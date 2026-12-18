@@ -22,8 +22,16 @@ import java.nio.ByteBuffer;
 
 import org.agrona.concurrent.UnsafeBuffer;
 import org.apache.cassandra.db.rows.AbstractBufferCellData;
+import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FastByteOperations;
+import org.apache.cassandra.utils.memory.ByteBufferCloner;
+import org.apache.cassandra.utils.memory.Cloner;
 
 /// [CellData] objects stored in in-memory tries.
 /// Uses one 32-byte cell of an in-memory trie's buffer to store the data of a cell (without path and column id). This
@@ -42,6 +50,13 @@ public abstract class TrieCellData extends AbstractBufferCellData
 
         /// Release a handle which will no longer be used.
         void release(long handle, int length);
+
+        /// Copy the data of the given handle to the given buffer at its position, without changing the position.
+        default void copy(long handle, int length, ByteBuffer dest)
+        {
+            ByteBuffer src = load(handle, length);
+            FastByteOperations.copy(src, src.position(), dest, dest.position(), length);
+        }
     }
 
     public static final int OFFSET_TIMESTAMP = 24;
@@ -113,6 +128,30 @@ public abstract class TrieCellData extends AbstractBufferCellData
         this.buffer = buffer;
         this.inBufferPos = inBufferPos;
     }
+
+    /// With a byte buffer cloner, makes the cell without a view of the value: the value is copied straight into a
+    /// buffer of the cloner, and the cell path is used as given.
+    @Override
+    public Cell<?> toClonedCell(ColumnMetadata column, CellPath cellPath, Cloner cloner)
+    {
+        if (!(cloner instanceof ByteBufferCloner))
+            return toCell(column, cellPath).clone(cloner);
+
+        return new BufferCell(column, timestamp(), ttl(), localDeletionTimeAsUnsignedInt(), copyValue((ByteBufferCloner) cloner), cellPath);
+    }
+
+    private ByteBuffer copyValue(ByteBufferCloner cloner)
+    {
+        int length = valueSize();
+        if (length == 0)
+            return ByteBufferUtil.EMPTY_BYTE_BUFFER;
+        ByteBuffer copy = cloner.allocate(length);
+        copyValue(copy);
+        return copy;
+    }
+
+    /// Copies the value to the given buffer at its position, without changing the position.
+    abstract void copyValue(ByteBuffer dest);
 
     @Override
     public boolean isCounterCell()
@@ -191,6 +230,12 @@ public abstract class TrieCellData extends AbstractBufferCellData
             buf.limit(inBufferPos + OFFSET_DATA + length);
             return buf; // we don't need to slice
         }
+
+        @Override
+        void copyValue(ByteBuffer dest)
+        {
+            buffer.getBytes(inBufferPos + OFFSET_DATA, dest, dest.position(), length);
+        }
     }
 
     public static class EmbeddedNoTTL extends Embedded
@@ -257,6 +302,12 @@ public abstract class TrieCellData extends AbstractBufferCellData
             long handle = buffer.getLong(inBufferPos + OFFSET_EXTERNAL_HANDLE);
             int length = buffer.getInt(inBufferPos + OFFSET_EXTERNAL_LENGTH);
             return handler.load(handle, length);
+        }
+
+        @Override
+        void copyValue(ByteBuffer dest)
+        {
+            handler.copy(buffer.getLong(inBufferPos + OFFSET_EXTERNAL_HANDLE), buffer.getInt(inBufferPos + OFFSET_EXTERNAL_LENGTH), dest);
         }
 
         public static void release(UnsafeBuffer buffer, int inBufferPos, ExternalBufferHandler handler)

@@ -193,4 +193,13 @@ public interface CellData<V, C extends CellData<?, ?>> extends IDataSize
      * Binds a CellData object to the given column and cell path to turn it into a Cell.
      */
     Cell<V> toCell(ColumnMetadata column, CellPath cellPath);
+
+    /**
+     * Binds a CellData object to the given column and cell path, as {@link #toCell}, and clones the resulting cell with
+     * the given cloner. The cell path may be used as given.
+     */
+    default Cell<?> toClonedCell(ColumnMetadata column, CellPath cellPath, Cloner cloner)
+    {
+        return toCell(column, cellPath).clone(cloner);
+    }
 }

@@ -642,7 +642,8 @@ public class TrieMemtable extends AbstractShardedMemtable
                                           trie,
                                           metadata,
                                           droppedColumnsSource,
-                                          copyToHeap);
+                                          copyToHeap,
+                                          false);
     }
 
 
@@ -825,7 +826,10 @@ public class TrieMemtable extends AbstractShardedMemtable
 
             public Iterator<TrieBackedPartition> iterator()
             {
-                return new PartitionIterator(toFlush, actualMetadata, metadata.get(), false);
+                // The writer walks a row several times. Rows of tables with dropped columns stay trie-backed, as
+                // their filter keeps the cells written after a drop.
+                TableMetadata current = metadata.get();
+                return new PartitionIterator(toFlush, actualMetadata, current, false, current.droppedColumns.isEmpty());
             }
 
             public long partitionKeysSize()
@@ -1077,13 +1081,15 @@ public class TrieMemtable extends AbstractShardedMemtable
         final TableMetadata metadata;
         final TableMetadata droppedColumnsSource;
         final boolean copyToHeap;
+        final boolean materializeRows;
 
-        PartitionIterator(DeletionAwareTrie<Object, TrieTombstoneMarker> source, TableMetadata metadata, TableMetadata droppedColumnsSource, boolean copyToHeap)
+        PartitionIterator(DeletionAwareTrie<Object, TrieTombstoneMarker> source, TableMetadata metadata, TableMetadata droppedColumnsSource, boolean copyToHeap, boolean materializeRows)
         {
             super(source, Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY);
             this.metadata = metadata;
             this.droppedColumnsSource = droppedColumnsSource;
             this.copyToHeap = copyToHeap;
+            this.materializeRows = materializeRows;
         }
 
         @Override
@@ -1101,7 +1107,8 @@ public class TrieMemtable extends AbstractShardedMemtable
                                               tailTrie,
                                               metadata,
                                               droppedColumnsSource,
-                                              copyToHeap);
+                                              copyToHeap,
+                                              materializeRows);
         }
     }
 
@@ -1124,7 +1131,7 @@ public class TrieMemtable extends AbstractShardedMemtable
                                                    DataRange dataRange,
                                                    long minLocalDeletionTime)
         {
-            this.iter = new PartitionIterator(source, metadata, droppedColumnsSource, copyToHeap);
+            this.iter = new PartitionIterator(source, metadata, droppedColumnsSource, copyToHeap, false);
             this.metadata = metadata;
             this.columnFilter = columnFilter;
             this.dataRange = dataRange;
@@ -1725,6 +1732,15 @@ public class TrieMemtable extends AbstractShardedMemtable
         public ByteBuffer load(long address, int length)
         {
             return MemoryUtil.getByteBuffer(address, length, ByteOrder.BIG_ENDIAN);
+        }
+
+        @Override
+        public void copy(long address, int length, ByteBuffer dest)
+        {
+            if (dest.hasArray())
+                MemoryUtil.getBytes(address, dest.array(), dest.arrayOffset() + dest.position(), length);
+            else
+                MemoryUtil.setBytes(address, MemoryUtil.getAddress(dest) + dest.position(), length);
         }
 
         @Override

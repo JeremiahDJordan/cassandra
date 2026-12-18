@@ -28,6 +28,7 @@ import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.OpOrder;
+import org.apache.cassandra.utils.memory.MemoryUtil;
 
 import static org.apache.cassandra.db.tries.InMemoryReadTrie.CELL_SIZE;
 import static org.apache.cassandra.db.tries.InMemoryReadTrie.getBufferIdx;
@@ -143,8 +144,7 @@ public class BufferManagerMultibuf implements BufferManager
             if (leadBit + BUF_START_SHIFT == 31)
                 throw new TrieSpaceExhaustedException();
 
-            ByteBuffer newBuffer = bufferType.allocate(BUF_START_SIZE << leadBit);
-            buffers[leadBit] = new UnsafeBuffer(newBuffer);
+            buffers[leadBit] = new UnsafeBuffer(allocateBuffer(BUF_START_SIZE << leadBit));
             // Note: Since we are not moving existing data to a new buffer, we are okay with no happens-before enforcing
             // writes. Any reader that sees a pointer in the new buffer may only do so after reading the volatile write
             // that attached the new path.
@@ -152,6 +152,20 @@ public class BufferManagerMultibuf implements BufferManager
 
         allocatedPos += CELL_SIZE;
         return v;
+    }
+
+    /// Allocates a buffer of the given size. An off-heap buffer starts on a multiple of the cell size, so that no cell
+    /// spans two cache lines: it is a slice of a larger allocated buffer, which [FileUtils#cleanWithAttachment]
+    /// releases.
+    private ByteBuffer allocateBuffer(int size)
+    {
+        if (bufferType == BufferType.ON_HEAP)
+            return bufferType.allocate(size);
+
+        ByteBuffer allocated = bufferType.allocate(size + CELL_SIZE);
+        int start = (int) (-MemoryUtil.getAddress(allocated) & (CELL_SIZE - 1));
+        allocated.position(start).limit(start + size);
+        return allocated.slice();
     }
 
     @Override
@@ -288,7 +302,7 @@ public class BufferManagerMultibuf implements BufferManager
             if (b != null)
             {
                 buffers[i] = null;
-                FileUtils.clean(b.byteBuffer());
+                FileUtils.cleanWithAttachment(b.byteBuffer());
             }
         }
     }

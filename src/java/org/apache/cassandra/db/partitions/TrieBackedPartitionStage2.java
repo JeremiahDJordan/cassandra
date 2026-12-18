@@ -271,10 +271,13 @@ public class TrieBackedPartitionStage2 implements Partition
      * @param comparator for converting key to byte-comparable
      * @param trie destination
      * @param row content to put
+     * @return the row data put in the trie
      */
-    protected static void putInTrie(ClusteringComparator comparator, InMemoryTrie<Object> trie, Row row) throws TrieSpaceExhaustedException
+    protected static RowData putInTrie(ClusteringComparator comparator, InMemoryTrie<Object> trie, Row row) throws TrieSpaceExhaustedException
     {
-        trie.putSingleton(comparator.asByteComparable(row.clustering()), rowToData(row), NO_CONFLICT_RESOLVER);
+        RowData data = rowToData(row);
+        trie.putSingleton(comparator.asByteComparable(row.clustering()), data, NO_CONFLICT_RESOLVER);
+        return data;
     }
 
     public TableMetadata metadata()
@@ -354,8 +357,8 @@ public class TrieBackedPartitionStage2 implements Partition
     {
         // skip static row if present - the static clustering sorts before BOTTOM so that it's never included in
         // any slices (we achieve this by using the byte ByteSource.EXCLUDED for its representation, which is lower
-        // than BOTTOM's ByteSource.LT_NEXT_COMPONENT).
-        return trie.subtrie(BOTTOM_PATH, null);
+        // than BOTTOM's ByteSource.LT_NEXT_COMPONENT). Without a static row the whole trie needs no intersection.
+        return hasStaticRow() ? trie.subtrie(BOTTOM_PATH, null) : trie;
     }
 
     public Iterator<Row> rowIterator()
@@ -470,6 +473,9 @@ public class TrieBackedPartitionStage2 implements Partition
 
     private Iterator<Row> slice(ClusteringBound start, ClusteringBound end, boolean reversed)
     {
+        if ((start == null || start.isBottom()) && end == null)
+            return rowIterator(nonStaticSubtrie(), Direction.fromBoolean(reversed));
+
         ByteComparable endPath = end != null ? path(end) : null;
         // use BOTTOM as bound to skip over static rows
         ByteComparable startPath = start != null ? path(start) : BOTTOM_PATH;
@@ -608,6 +614,7 @@ public class TrieBackedPartitionStage2 implements Partition
 
         private int rowCountIncludingStatic;
         private long dataSize;
+        private int rowsAffectedColumnCount;
 
         public ContentBuilder(TableMetadata metadata, DeletionTime partitionLevelDeletion, boolean isReverseOrder, boolean collectDataSize)
         {
@@ -635,10 +642,11 @@ public class TrieBackedPartitionStage2 implements Partition
 
         public ContentBuilder addRow(Row row) throws TrieSpaceExhaustedException
         {
-            putInTrie(comparator, trie, row);
+            RowData data = putInTrie(comparator, trie, row);
             ++rowCountIncludingStatic;
             if (collectDataSize)
                 dataSize += row.dataSize();
+            rowsAffectedColumnCount += affectedColumnCount(data, row.isStatic(), metadata);
             return this;
         }
 
@@ -679,5 +687,19 @@ public class TrieBackedPartitionStage2 implements Partition
             assert collectDataSize;
             return Ints.saturatedCast(dataSize);
         }
+
+        public int rowsAffectedColumnCount()
+        {
+            return rowsAffectedColumnCount;
+        }
+    }
+
+    /**
+     * The number of columns a row of an update affects, see {@link PartitionUpdate#affectedColumnCount()}. A deleted
+     * regular row affects all regular columns.
+     */
+    static int affectedColumnCount(RowData row, boolean isStatic, TableMetadata metadata)
+    {
+        return row.deletion.isLive() || isStatic ? BTree.size(row.columnsBTree) : metadata.regularColumns().size();
     }
 }

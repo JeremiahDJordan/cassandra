@@ -58,6 +58,7 @@ import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
+import org.apache.cassandra.utils.memory.Cloner;
 import org.apache.cassandra.utils.memory.HeapCloner;
 
 /// In-memory partition backed by a deletion-aware trie. The rows of the partition are values in the leaves of the trie,
@@ -174,7 +175,7 @@ public class TrieBackedPartition implements Partition
     }
 
     /// Create a row with the given properties and content, making sure to copy all off-heap data to keep it alive when
-    /// the given access mode requires it.
+    /// the given access mode requires it. Rows are always materialized when they are copied (see [#materializeRows]).
     public static TrieBackedPartition create(DecoratedKey partitionKey,
                                              RegularAndStaticColumns columnMetadata,
                                              EncodingStats encodingStats,
@@ -183,11 +184,12 @@ public class TrieBackedPartition implements Partition
                                              DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
                                              TableMetadata metadata,
                                              TableMetadata droppedColumnsSource,
-                                             boolean copyToHeap)
+                                             boolean copyToHeap,
+                                             boolean materializeRows)
     {
         return copyToHeap
                ? new WithCopyingToHeap(partitionKey, columnMetadata, encodingStats, rowCountIncludingStatic, tombstoneCount, trie, metadata, droppedColumnsSource)
-               : new WithDroppedColumnsSource(partitionKey, columnMetadata, encodingStats, rowCountIncludingStatic, tombstoneCount, trie, metadata, droppedColumnsSource);
+               : new WithDroppedColumnsSource(partitionKey, columnMetadata, encodingStats, rowCountIncludingStatic, tombstoneCount, trie, metadata, droppedColumnsSource, materializeRows);
     }
 
     /// Identifies the root of a row in a partition trie: the row's liveness info, or for a row that only has
@@ -221,11 +223,28 @@ public class TrieBackedPartition implements Partition
         return new RowIterator(trie, direction);
     }
 
-    /// Conversion from row branch to [Row]. [WithCopyingToHeap] overrides this to do the necessary copying
-    /// (hence the non-static method).
+    /// Conversion from row branch to [Row]: a trie-backed view of the row, or with [#materializeRows] a [BTreeRow] built
+    /// in one walk of the trie, copied with [#cloner] if it gives one.
     Row toRow(DeletionAwareTrie<Object, TrieTombstoneMarker> rowContent, Clustering<?> clustering)
     {
-        return rowContent != null ? TrieBackedRow.create(metadata, clustering, rowContent) : null;
+        if (rowContent == null)
+            return null;
+        if (!materializeRows())
+            return TrieBackedRow.create(metadata, clustering, rowContent);
+        return TrieBackedRow.toBTreeRow(metadata, clustering, rowContent, cloner());
+    }
+
+    /// Whether rows are presented as [BTreeRow]s rather than views of the trie. A consumer that walks a row more than
+    /// once (e.g. a flush, which collects statistics and serializes) then walks the trie only once.
+    boolean materializeRows()
+    {
+        return false;
+    }
+
+    /// The cloner materialized rows are copied with, or null to leave their cells referencing the trie's memory.
+    Cloner cloner()
+    {
+        return null;
     }
 
     /// Put the given row in the trie, used by methods to build stand-alone partitions.
@@ -493,7 +512,7 @@ public class TrieBackedPartition implements Partition
 
     /// Implementation of [UnfilteredRowIterator] for this partition.
     ///
-    /// Looks for row and tombstone markers in the trie and presents each branch as a [TrieBackedRow] or
+    /// Looks for row and tombstone markers in the trie and presents each branch as a [Row] (see [#toRow]) or
     /// [RangeTombstoneMarker]. Because the legacy convention is that the static row and partition-level deletion are
     /// given separately by methods of the iterator, they are filtered out from the returned content -- the former by
     /// excluding the static key from the translation of [Slice#ALL], and the latter by excluding covering deletions
@@ -657,17 +676,25 @@ public class TrieBackedPartition implements Partition
     private static class WithDroppedColumnsSource extends TrieBackedPartition
     {
         final TableMetadata droppedColumnsSource;
+        final boolean materializeRows;
 
-        public WithDroppedColumnsSource(DecoratedKey partitionKey, RegularAndStaticColumns columns, EncodingStats stats, int rowCountIncludingStatic, int tombstoneCount, DeletionAwareTrie<Object, TrieTombstoneMarker> trie, TableMetadata metadata, TableMetadata droppedColumnsSource)
+        public WithDroppedColumnsSource(DecoratedKey partitionKey, RegularAndStaticColumns columns, EncodingStats stats, int rowCountIncludingStatic, int tombstoneCount, DeletionAwareTrie<Object, TrieTombstoneMarker> trie, TableMetadata metadata, TableMetadata droppedColumnsSource, boolean materializeRows)
         {
             super(partitionKey, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, metadata);
             this.droppedColumnsSource = droppedColumnsSource;
+            this.materializeRows = materializeRows;
         }
 
         @Override
         protected TableMetadata droppedColumnsSource()
         {
             return droppedColumnsSource;
+        }
+
+        @Override
+        boolean materializeRows()
+        {
+            return materializeRows;
         }
     }
 
@@ -683,18 +710,15 @@ public class TrieBackedPartition implements Partition
                                  TableMetadata metadata,
                                  TableMetadata droppedColumnsSource)
         {
-            super(partitionKey, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, metadata, droppedColumnsSource);
+            super(partitionKey, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, metadata, droppedColumnsSource, true);
         }
 
-        /// Copies the row to the heap as a `BTreeRow`, built directly from the trie cells. Readers of memtable data
-        /// convert rows to `BTreeRow` anyway (e.g. `ImmutableBTreePartition` via `BTreeRow.asBTreeRow`), so this
-        /// does the one copy that is needed instead of rebuilding the row as a new on-heap trie.
+        /// Rows are copied to the heap as `BTreeRow`s. Readers of memtable data convert rows to `BTreeRow` anyway (e.g.
+        /// `ImmutableBTreePartition` via `BTreeRow.asBTreeRow`), so this does the one copy that is needed.
         @Override
-        Row toRow(DeletionAwareTrie<Object, TrieTombstoneMarker> data, Clustering<?> clustering)
+        Cloner cloner()
         {
-            if (data == null)
-                return null;
-            return TrieBackedRow.toBTreeRow(metadata, clustering, data, HeapCloner.instance);
+            return HeapCloner.instance;
         }
     }
 

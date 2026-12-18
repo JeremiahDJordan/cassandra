@@ -396,7 +396,7 @@ public final class FileUtils
             Object buf = buffer;
             if (withAttachment)
             {
-                while (mhDirectBufferCleaner.bindTo(buf).invoke() == null && mhDirectBufferAttachment.bindTo(buf).invoke() != null && mhDirectBufferAttachment.bindTo(buf).invoke().getClass().isInstance(clsDirectBuffer))
+                while (mhDirectBufferCleaner.bindTo(buf).invoke() == null && clsDirectBuffer.isInstance(mhDirectBufferAttachment.bindTo(buf).invoke()))
                 {
                     buf = mhDirectBufferAttachment.bindTo(buf).invoke();
                 }
