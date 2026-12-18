@@ -24,6 +24,8 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -45,6 +47,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
@@ -198,22 +201,32 @@ public class IndexStatusManager
             // Gossiper has not been started. If we attempt to propagate when not started an exception is
             // logged and this causes a number of dtests to fail.
             if (Gossiper.instance.isEnabled())
-            {
-                CassandraVersion minVersion = Gossiper.instance.getMinVersion();
-                String newSerializedStatusMap = IndexStatusFormat.toSerializedFormat(minVersion, statusMap);
-
-                statusPropagationExecutor.submit(() -> {
-                    // schedule gossiper update asynchronously to avoid potential deadlock when another thread is holding
-                    // gossiper taskLock.
-                    VersionedValue value = StorageService.instance.valueFactory.indexStatus(newSerializedStatusMap);
-                    Gossiper.instance.addLocalApplicationState(ApplicationState.INDEX_STATUS, value);
-                });
-            }
+                publishLocalIndexStatus(statusMap);
         }
         catch (Exception e)
         {
             logger.warn("Unable to propagate index status: {}", e.getMessage());
         }
+    }
+
+    public synchronized void republishLocalIndexStatus()
+    {
+        Map<String, Index.Status> statusMap = peerIndexStatus.get(FBUtilities.getBroadcastAddressAndPort());
+        if (statusMap != null)
+            publishLocalIndexStatus(statusMap);
+    }
+
+    private void publishLocalIndexStatus(Map<String, Index.Status> statusMap)
+    {
+        CassandraVersion minVersion = Gossiper.instance.getMinVersion();
+        String newSerializedStatusMap = IndexStatusFormat.toSerializedFormat(minVersion, statusMap);
+
+        statusPropagationExecutor.submit(() -> {
+            // schedule gossiper update asynchronously to avoid potential deadlock when another thread is holding
+            // gossiper taskLock.
+            VersionedValue value = StorageService.instance.valueFactory.indexStatus(newSerializedStatusMap);
+            Gossiper.instance.addLocalApplicationState(ApplicationState.INDEX_STATUS, value);
+        });
     }
 
     @VisibleForTesting
@@ -254,5 +267,11 @@ public class IndexStatusManager
     private String identifier(String keyspace, String index)
     {
         return keyspace + '.' + index;
+    }
+
+    @VisibleForTesting
+    public void shutdownAndWait(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
+    {
+        ExecutorUtils.shutdownAndWait(timeout, unit, statusPropagationExecutor);
     }
 }
