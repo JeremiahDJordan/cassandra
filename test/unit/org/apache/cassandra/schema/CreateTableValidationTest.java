@@ -152,6 +152,21 @@ public class CreateTableValidationTest extends CQLTester
     }
 
     @Test
+    public void testColumnNameWithPercentSign()
+    {
+        expectedFailure("CREATE TABLE %s (pk int, ck int, \"v%%s\" int, PRIMARY KEY (pk, ck)) WITH CLUSTERING ORDER BY (\"v%%s\" ASC);",
+                        "Only clustering key columns can be defined in CLUSTERING ORDER directive: [v%s] are not clustering columns");
+        expectedFailure("CREATE TABLE %s (pk int, ck int, \"a%%s\" int, b int, PRIMARY KEY (pk, ck)) WITH COMPACT STORAGE;",
+                        "COMPACT STORAGE with composite PRIMARY KEY allows no more than one column not part of the PRIMARY KEY (got: a%s, b)");
+
+        String type = createType("CREATE TYPE %s (l list<int>)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY)");
+        assertThatExceptionOfType(InvalidRequestException.class)
+        .isThrownBy(() -> alterTableMayThrow("ALTER TABLE %s ADD \"u%%s\" " + type))
+        .withMessage("Non-frozen UDTs with nested non-frozen collections are not supported for column u%s");
+    }
+
+    @Test
     public void testNonAlphanummericTableName() throws Throwable
     {
         assertInvalidMessage(String.format("%s.d-3: Table name must not be empty or contain non-alphanumeric-underscore characters (got \"d-3\")", KEYSPACE),
