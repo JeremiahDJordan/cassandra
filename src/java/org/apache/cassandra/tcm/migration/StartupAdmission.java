@@ -495,28 +495,37 @@ public class StartupAdmission
      * metadata, or without one a release before 6.0, and stored peers of a release before 6.0, unless a gossip state
      * with the same host id (the same address for a stored row without one) shows that the node left or was removed,
      * or is a member and shows its version, or shows a version of 6.0 or later whether or not it is a member, its
-     * release distinguishing CASSANDRA_5 from an Apache Cassandra 5.0 node at messaging version 13. The stored
-     * peers among them are also added to {@code stored}.
+     * release distinguishing CASSANDRA_5 from an Apache Cassandra 5.0 node at messaging version 13. A member is left
+     * out when another gossip state with its host id shows a version of 6.0 or later and a later generation: that is
+     * the node's old address. The stored peers among them are also added to {@code stored}.
      */
     private List<String> olderPeers(LocalState local, Evidence evidence, List<String> stored)
     {
         List<String> older = new ArrayList<>();
         Set<UUID> seenHostIds = new HashSet<>();
         Set<InetAddressAndPort> seenEndpoints = new HashSet<>();
+        Map<UUID, Integer> newerGenerations = new HashMap<>();
+        for (EndpointState state : evidence.states.values())
+        {
+            UUID hostId = hostId(state);
+            if (hostId != null && showsVersion(state) && !hasLeft(state) && !isOlder(state))
+                newerGenerations.merge(hostId, state.getHeartBeatState().getGeneration(), Math::max);
+        }
         for (Map.Entry<InetAddressAndPort, EndpointState> entry : evidence.states.entrySet())
         {
             EndpointState state = entry.getValue();
             UUID hostId = hostId(state);
             if (isSelf(entry.getKey(), hostId, local))
                 continue;
-            boolean showsVersion = messagingVersion(state) != null || releaseVersion(state) != null;
-            if (hasLeft(state) || (showsVersion && (isMember(state) || !isOlder(state))))
+            if (hasLeft(state) || (showsVersion(state) && (isMember(state) || !isOlder(state))))
             {
                 seenEndpoints.add(entry.getKey());
                 if (hostId != null)
                     seenHostIds.add(hostId);
             }
-            if (isMember(state) && isOlder(state))
+            Integer newerGeneration = hostId == null ? null : newerGenerations.get(hostId);
+            boolean oldAddress = newerGeneration != null && newerGeneration > state.getHeartBeatState().getGeneration();
+            if (isMember(state) && isOlder(state) && !oldAddress)
                 older.add(describe(entry.getKey(), state));
         }
         for (StoredPeer peer : evidence.storedPeers)
@@ -533,6 +542,11 @@ public class StartupAdmission
             }
         }
         return older;
+    }
+
+    private static boolean showsVersion(EndpointState state)
+    {
+        return messagingVersion(state) != null || releaseVersion(state) != null;
     }
 
     private static boolean isOlder(EndpointState state)

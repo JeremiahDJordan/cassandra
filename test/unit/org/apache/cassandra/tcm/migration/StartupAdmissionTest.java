@@ -188,6 +188,29 @@ public class StartupAdmissionTest
     }
 
     @Test
+    public void testOldAddressOfUpgradedPeer()
+    {
+        UUID hostId = UUID.randomUUID();
+        EndpointState oldAddress = withStatus(withHostId(ring50(), hostId), vvf.shutdown(true));
+        EndpointState newAddress = withGeneration(ring60(hostId), 2);
+        for (StorageCompatibilityMode mode : TARGET_MODES)
+        {
+            Decision decision = admission(mode).decide(booted(HCD_2), evidence().state(peer, oldAddress).state(seed2, newAddress).build());
+            assertEquals(Outcome.UPGRADE, decision.outcome);
+            assertTrue(decision.skippedOlderPeers.isEmpty());
+        }
+
+        // the older release started after the newer one
+        Evidence restartedOlder = evidence().state(peer, withGeneration(oldAddress, 3)).state(seed2, newAddress).build();
+        assertRefused(Refusal.OLDER_PEERS, admission(NONE).decide(booted(HCD_2), restartedOlder));
+
+        Decision decision = admission(NONE).decide(booted(HCD_2), evidence().state(peer, oldAddress).state(seed2, newAddress).state(seed1, ring50()).build());
+        assertRefused(Refusal.OLDER_PEERS, decision);
+        assertContains(decision, seed1.toString());
+        assertFalse(decision.message, decision.message.contains(peer.toString()));
+    }
+
+    @Test
     public void testRollingFromCassandra5ToUpgrading()
     {
         EndpointState upgraded = ring(DIGEST, MessagingService.VERSION_50, "6.0.0");
@@ -625,6 +648,14 @@ public class StartupAdmissionTest
             if (!skipped.contains(entry.getKey()))
                 copy.addApplicationState(entry.getKey(), entry.getValue());
         }
+        return copy;
+    }
+
+    private static EndpointState withGeneration(EndpointState state, int generation)
+    {
+        EndpointState copy = new EndpointState(new HeartBeatState(generation, 0));
+        for (Map.Entry<ApplicationState, VersionedValue> entry : state.states())
+            copy.addApplicationState(entry.getKey(), entry.getValue());
         return copy;
     }
 
