@@ -111,6 +111,27 @@ public class HintsStoreTest
         assertFalse("All hints files should be deleted", store.hasFiles());
     }
 
+    @Test
+    public void testDeleteExpiredHintsKeepsFilesWithinGcGrace() throws IOException
+    {
+        final long now = System.currentTimeMillis();
+        final long gcGraceMillis = TimeUnit.SECONDS.toMillis(Schema.instance.largestGcgs());
+        final long recentTime = now - gcGraceMillis / 2;
+        final long oldTime = now - gcGraceMillis - TimeUnit.HOURS.toMillis(1);
+        HintsDescriptor recent = new HintsDescriptor(hostId, recentTime);
+        HintsDescriptor old = new HintsDescriptor(hostId, oldTime);
+        writeHints(directory, recent, 1, recentTime);
+        writeHints(directory, old, 1, oldTime);
+        assertTrue(new File(directory, recent.fileName()).trySetLastModified(recentTime));
+        assertTrue(new File(directory, old.fileName()).trySetLastModified(oldTime));
+
+        HintsStore store = HintsCatalog.load(directory, ImmutableMap.of()).get(hostId);
+        store.deleteExpiredHints(now);
+
+        assertTrue("Hints file within gc grace should be kept", new File(directory, recent.fileName()).exists());
+        assertFalse("Hints file older than gc grace should be deleted", new File(directory, old.fileName()).exists());
+    }
+
     /**
      * Test multiple threads delete hints files.
      * It could happen when hint service is running a removal process, meanwhile operator issues a NodeTool command to delete.
