@@ -169,8 +169,16 @@ public abstract class CommitLogSegment
             throw new FSWriteError(e, logFile);
         }
 
-        SyncUtil.trySyncDir(logFile.parent());
-        this.buffer = createBuffer();
+        try
+        {
+            SyncUtil.trySyncDir(logFile.parent());
+            this.buffer = createBuffer();
+        }
+        catch (Throwable t)
+        {
+            Throwables.perform(t, channel::close, () -> FileUtils.deleteWithConfirm(logFile));
+            throw t;
+        }
     }
 
     /**
