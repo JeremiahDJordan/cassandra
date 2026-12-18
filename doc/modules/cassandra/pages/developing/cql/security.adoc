@@ -167,11 +167,11 @@ used and the role does not exist the statement is a no-op.
 DROP ROLE intentionally does not terminate any open user sessions.
 Currently connected sessions will remain connected and will retain the
 ability to perform any database actions which do not require
-xref:cassandra:developing/cql/security.adoc#authorization[authorization].
+xref:cassandra:managing/operating/security.adoc#authorization[authorization].
 However, if authorization is enabled, xref:cassandra:developing/cql/security.adoc#cql-permissions[permissions] of the dropped role are also revoked,
-subject to the xref:cassandra:developing/cql/security.adoc#auth-caching[caching options] configured in xref:cassandra:developing/cql/configuring.adoc#cassandra.yaml[cassandra-yaml] file.
-Should a dropped role be subsequently recreated and have new xref:security.adoc#grant-permission-statement[permissions] or
-xref:security.adoc#grant-role-statement[roles] granted to it, any client sessions still
+subject to the xref:cassandra:managing/operating/security.adoc#auth-caching[caching options] configured in xref:cassandra:managing/configuration/cass_yaml_file.adoc[cassandra-yaml] file.
+Should a dropped role be subsequently recreated and have new xref:cassandra:developing/cql/security.adoc#grant-permission-statement[permissions] or
+xref:cassandra:developing/cql/security.adoc#grant-role-statement[roles] granted to it, any client sessions still
 connected will acquire the newly granted permissions and roles.
 ====
 
@@ -332,8 +332,81 @@ Existing users can be listed using the `LIST USERS` statement:
 include::cassandra:example$BNF/list_users_statement.bnf[]
 ----
 
-Note that this statement is equivalent to xref:security.adoc#list-roles-statement[LIST ROLES], but only roles with the `LOGIN` privilege are included in the output.
+Note that this statement is equivalent to xref:cassandra:developing/cql/security.adoc#list-roles-statement[LIST ROLES], but only roles with the `LOGIN` privilege are included in the output.
 
+[[databaseIdentity]]
+=== Database Identities
+
+Identities map client certificate identities to roles when a mutual TLS authenticator is configured
+(see xref:cassandra:getting-started/mtlsauthenticators.adoc[Getting started with mTLS authenticators]).
+A client presenting a certificate with a mapped identity is logged in as the corresponding role.
+Each identity maps to exactly one role. A role can have multiple identities.
+
+[[AddIdentityStmt]]
+==== ADD IDENTITY
+
+Mapping an identity to a role uses the `ADD IDENTITY` statement:
+
+[source, bnf]
+----
+include::cassandra:example$BNF/add_identity_statement.bnf[]
+----
+
+_Sample:_
+
+[source,cql]
+----
+include::cassandra:example$CQL/add_identity.cql[]
+----
+
+`ADD IDENTITY` requires the client to have `CREATE` permission on `ALL ROLES` and, unless the target is
+the role with which it identified at login, `ALTER` permission on the target role. The creator of a role is
+automatically granted `ALTER` on it. Only a client with `SUPERUSER` status may add an identity to a role
+with `SUPERUSER` status, whether held directly or inherited through granted roles.
+
+Attempting to add an identity that already exists, or to add one to a role that does not exist, results in
+an invalid query condition. When `IF NOT EXISTS` is used and the identity exists, the statement is a no-op.
+
+[[dropIdentityStmt]]
+==== DROP IDENTITY
+
+Removing an identity uses the `DROP IDENTITY` statement:
+
+[source, bnf]
+----
+include::cassandra:example$BNF/drop_identity_statement.bnf[]
+----
+
+For example:
+
+[source,cql]
+----
+include::cassandra:example$CQL/drop_identity.cql[]
+----
+
+`DROP IDENTITY` requires the client to have `DROP` permission on the role the identity is mapped to. Only a
+client with `SUPERUSER` status may remove an identity from a role with `SUPERUSER` status, whether held
+directly or inherited through granted roles.
+
+Attempting to drop an identity which does not exist results in an invalid query condition unless the
+`IF EXISTS` option is used. If the option is used and the identity does not exist the statement is a no-op.
+Dropping a role also removes all identities mapped to it.
+
+[[delegatedRoleAdministration]]
+==== Delegating role and identity administration
+
+Role and identity management can be delegated to a role without `SUPERUSER` status:
+
+[source,cql]
+----
+include::cassandra:example$CQL/delegated_role_admin.cql[]
+----
+
+With only `CREATE` on `ALL ROLES`, `role_admin` can create roles and add or drop identities on the roles it
+creates, because the creator is automatically granted `ALTER` and `DROP` on them. To manage identities of
+existing roles, grant `ALTER` (to add) and `DROP` (to remove) on `ALL ROLES` or on specific roles.
+
+[[dataControl]]
 == Data Control
 
 [[cql-permissions]]
@@ -397,7 +470,7 @@ and which statements are enabled by that permission.
 
 | `CREATE` | `ALL FUNCTIONS IN KEYSPACE` | `CREATE FUNCTION` and `CREATE AGGREGATE` in specified keyspace
 
-| `CREATE` | `ALL ROLES` | `CREATE ROLE`
+| `CREATE` | `ALL ROLES` | `CREATE ROLE` and `ADD IDENTITY`
 
 | `ALTER` | `ALL KEYSPACES` | `ALTER KEYSPACE` and `ALTER TABLE` in any keyspace
 
@@ -411,9 +484,9 @@ and which statements are enabled by that permission.
 
 | `ALTER` | `FUNCTION` | `CREATE FUNCTION` and `CREATE AGGREGATE`: replacing existing
 
-| `ALTER` | `ALL ROLES` | `ALTER ROLE` on any role
+| `ALTER` | `ALL ROLES` | `ALTER ROLE` and `ADD IDENTITY` on any role
 
-| `ALTER` | `ROLE` | `ALTER ROLE`
+| `ALTER` | `ROLE` | `ALTER ROLE` and `ADD IDENTITY`
 
 | `DROP` | `ALL KEYSPACES` | `DROP KEYSPACE` and `DROP TABLE` in any keyspace
 
@@ -427,9 +500,9 @@ and which statements are enabled by that permission.
 
 | `DROP` | `FUNCTION` | `DROP FUNCTION`
 
-| `DROP` | `ALL ROLES` | `DROP ROLE` on any role
+| `DROP` | `ALL ROLES` | `DROP ROLE` and `DROP IDENTITY` on any role
 
-| `DROP` | `ROLE` | `DROP ROLE`
+| `DROP` | `ROLE` | `DROP ROLE` and `DROP IDENTITY`
 
 | `SELECT` | `ALL KEYSPACES` | `SELECT` on any table
 
