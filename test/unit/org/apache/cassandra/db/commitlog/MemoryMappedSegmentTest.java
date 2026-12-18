@@ -19,13 +19,23 @@
 package org.apache.cassandra.db.commitlog;
 
 
+import java.io.IOException;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.concurrent.atomic.AtomicReference;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.File;
 import org.mockito.Mockito;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
@@ -72,8 +82,34 @@ public class MemoryMappedSegmentTest
                 .adviceOnFileToFreePageCache(anyInt(), anyInt(), anyInt(), any(File.class));
     }
 
+    @Test
+    public void shouldCloseAndDeleteFileWhenMappingFails()
+    {
+        //given
+        AtomicReference<Path> path = new AtomicReference<>();
+        AtomicReference<FileChannel> channel = new AtomicReference<>();
+
+        //when
+        assertThatThrownBy(() -> new MemoryMappedSegment(CommitLog.instance, CommitLog.instance.getSegmentManager(), p -> {
+            path.set(p);
+            channel.set(new ShortWriteChannel(FileChannel.open(p, StandardOpenOption.WRITE, StandardOpenOption.READ, StandardOpenOption.CREATE))
+            {
+                @Override
+                public MappedByteBuffer map(MapMode mode, long position, long size) throws IOException
+                {
+                    throw new IOException("Cannot allocate memory");
+                }
+            });
+            return channel.get();
+        })).isInstanceOf(FSWriteError.class);
+
+        //then
+        assertThat(channel.get().isOpen()).isFalse();
+        assertThat(path.get()).doesNotExist();
+    }
+
     private MemoryMappedSegment memoryMappedSegment()
     {
-        return Mockito.spy(new MemoryMappedSegment(CommitLog.instance, CommitLog.instance.getSegmentManager()));
+        return Mockito.spy(new MemoryMappedSegment(CommitLog.instance, CommitLog.instance.getSegmentManager(), CommitLogSegment::openChannel));
     }
 }

@@ -47,6 +47,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.INativeLibrary;
 import org.apache.cassandra.utils.IntegerInterval;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
 
@@ -127,8 +128,16 @@ public abstract class CommitLogSegment
                                      ? new CompressedSegment(commitLog, manager, CommitLogSegment::openChannel)
                                      : DatabaseDescriptor.getDiskAccessMode() == Config.DiskAccessMode.standard
                                        ? new UncompressedSegment(commitLog, manager, CommitLogSegment::openChannel)
-                                       : new MemoryMappedSegment(commitLog, manager);
-        segment.writeLogHeader();
+                                       : new MemoryMappedSegment(commitLog, manager, CommitLogSegment::openChannel);
+        try
+        {
+            segment.writeLogHeader();
+        }
+        catch (Throwable t)
+        {
+            segment.abortCreation(t);
+            throw t;
+        }
         return segment;
     }
 
@@ -148,11 +157,6 @@ public abstract class CommitLogSegment
     /**
      * Constructs a new segment file.
      */
-    CommitLogSegment(CommitLog commitLog, AbstractCommitLogSegmentManager manager)
-    {
-        this(commitLog, manager, CommitLogSegment::openChannel);
-    }
-
     CommitLogSegment(CommitLog commitLog, AbstractCommitLogSegmentManager manager, ThrowingFunction<Path, FileChannel, IOException> channelFactory)
     {
         this.manager = manager;
@@ -173,7 +177,15 @@ public abstract class CommitLogSegment
             throw new FSWriteError(e, logFile);
         }
 
-        buffer = createBuffer(commitLog);
+        try
+        {
+            buffer = createBuffer(commitLog);
+        }
+        catch (Throwable t)
+        {
+            Throwables.perform(t, channel::close, () -> FileUtils.deleteWithConfirm(logFile));
+            throw t;
+        }
     }
 
     static FileChannel openChannel(Path path) throws IOException
@@ -431,6 +443,17 @@ public abstract class CommitLogSegment
         if (deleteFile)
             FileUtils.deleteWithConfirm(logFile);
         manager.addSize(-onDiskSize());
+    }
+
+    /**
+     * Closes and deletes a segment whose creation failed with {@code cause}, adding any failure to do so to it.
+     */
+    void abortCreation(Throwable cause)
+    {
+        Throwables.perform(cause,
+                           this::internalClose,
+                           () -> FileUtils.deleteWithConfirm(logFile),
+                           () -> manager.addSize(-onDiskSize()));
     }
 
     /**

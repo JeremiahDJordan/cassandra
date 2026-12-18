@@ -171,13 +171,20 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
     public CommitLogSegment createSegment()
     {
         CommitLogSegment segment = CommitLogSegment.createSegment(commitLog, this);
-
-        cdcSizeTracker.processNewSegment(segment);
-        // After processing, the state of the segment can either be PERMITTED or FORBIDDEN
-        if (segment.getCDCState() == CDCState.PERMITTED)
+        try
         {
-            // Hard link file in cdc folder for realtime tracking
-            FileUtils.createHardLink(segment.logFile, segment.getCDCFile());
+            cdcSizeTracker.processNewSegment(segment);
+            // After processing, the state of the segment can either be PERMITTED or FORBIDDEN
+            if (segment.getCDCState() == CDCState.PERMITTED)
+            {
+                // Hard link file in cdc folder for realtime tracking
+                FileUtils.createHardLink(segment.logFile, segment.getCDCFile());
+            }
+        }
+        catch (Throwable t)
+        {
+            segment.abortCreation(t);
+            throw t;
         }
         return segment;
     }
