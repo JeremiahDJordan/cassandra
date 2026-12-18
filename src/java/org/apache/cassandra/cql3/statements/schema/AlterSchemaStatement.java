@@ -131,7 +131,7 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
         if (null != keyspace && keyspace.isVirtual())
             throw ire("Virtual keyspace '%s' is not user-modifiable", keyspaceName);
 
-        validateKeyspaceName(keyspaceName, AlterSchemaStatement::ire);
+        validateKeyspaceName(keyspaceName, InvalidRequestException::new);
 
         SchemaTransformation transformation = DseUpgradeGuards.schemaChangesFrozen() || DseCompat.isDse51()
                                               ? new DseSchemaStatement(this) : this;
