@@ -137,6 +137,15 @@ public class CreateTableValidationTest extends CQLTester
     }
 
     @Test
+    public void testColumnNameWithPercentSign()
+    {
+        expectedFailure("CREATE TABLE %s (pk int, ck int, \"v%%s\" int, PRIMARY KEY (pk, ck)) WITH CLUSTERING ORDER BY (\"v%%s\" ASC);",
+                        "Only clustering key columns can be defined in CLUSTERING ORDER directive: [v%s] are not clustering columns");
+        expectedFailure("CREATE TABLE %s (pk int, ck int, \"a%%s\" int, b int, PRIMARY KEY (pk, ck)) WITH COMPACT STORAGE;",
+                        "COMPACT STORAGE with composite PRIMARY KEY allows no more than one column not part of the PRIMARY KEY (got: a%s, b)");
+    }
+
+    @Test
     public void testNonAlphanummericTableName()
     {
         assertThatExceptionOfType(ConfigurationException.class)
