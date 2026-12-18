@@ -52,6 +52,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.IntegerInterval;
 import org.apache.cassandra.utils.SyncUtil;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
 
@@ -166,8 +167,16 @@ public abstract class CommitLogSegment
             throw new FSWriteError(e, logFile);
         }
 
-        SyncUtil.trySyncDir(logFile.parent());
-        this.buffer = createBuffer();
+        try
+        {
+            SyncUtil.trySyncDir(logFile.parent());
+            this.buffer = createBuffer();
+        }
+        catch (Throwable t)
+        {
+            Throwables.perform(t, channel::close, () -> FileUtils.deleteWithConfirm(logFile));
+            throw t;
+        }
     }
 
     /**
@@ -435,6 +444,17 @@ public abstract class CommitLogSegment
         if (deleteFile)
             FileUtils.deleteWithConfirm(logFile);
         manager.addSize(-onDiskSize());
+    }
+
+    /**
+     * Closes and deletes a segment whose creation failed with {@code cause}, adding any failure to do so to it.
+     */
+    void abortCreation(Throwable cause)
+    {
+        Throwables.perform(cause,
+                           this::internalClose,
+                           () -> FileUtils.deleteWithConfirm(logFile),
+                           () -> manager.addSize(-onDiskSize()));
     }
 
     /**
