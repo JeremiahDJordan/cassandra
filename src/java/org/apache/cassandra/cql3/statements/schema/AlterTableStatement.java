@@ -339,7 +339,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                 for (AbstractType<?> fieldType : ((UserType) type).fieldTypes())
                 {
                     if (fieldType.isMultiCell())
-                        throw ire("Non-frozen UDTs with nested non-frozen collections are not supported for column " + column.name);
+                        throw ire("Non-frozen UDTs with nested non-frozen collections are not supported for column %s", column.name);
                 }
             }
 
