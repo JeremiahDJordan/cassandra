@@ -388,6 +388,8 @@ public class StatementRestrictions
             ClusteringColumnRestrictions.Builder clusteringColumnsRestrictionSet = ClusteringColumnRestrictions.builder(table, allowFiltering, indexRegistry, indexHints);
             RestrictionSet.Builder nonPrimaryKeyRestrictionSet = RestrictionSet.builder();
             ImmutableSet.Builder<ColumnMetadata> notNullColumnsBuilder = ImmutableSet.builder();
+            // a view's filter is evaluated without indexes, so = on an analyzed column compares raw values
+            IndexRegistry restrictionIndexes = forView ? null : indexRegistry;
 
 
             // ORDER BY clause. We add it first because orderings are not really restrictions
@@ -419,11 +421,11 @@ public class StatementRestrictions
                     if (!forView)
                         throw invalidRequest("Unsupported restriction: %s", relation);
 
-                    notNullColumnsBuilder.addAll(relation.toRestriction(table, boundNames, indexHints).getColumnDefs());
+                    notNullColumnsBuilder.addAll(relation.toRestriction(table, boundNames, restrictionIndexes, indexHints).getColumnDefs());
                 }
                 else
                 {
-                    Restriction restriction = relation.toRestriction(table, boundNames, indexHints);
+                    Restriction restriction = relation.toRestriction(table, boundNames, restrictionIndexes, indexHints);
 
                     if (relation.isLIKE() && (!type.allowUseOfSecondaryIndices() || !restriction.hasSupportingIndex(indexRegistry, indexHints)))
                     {
