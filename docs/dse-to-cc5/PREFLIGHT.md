@@ -272,9 +272,11 @@ cover the other replicas, so make no grant change between the preflight and the 
   not have the setting and does not filter system and system_schema by permissions`. Once no client depends on the
   filtering, or the upgrade owner accepts its loss, set `system_keyspaces_filtering: false` in DSE's `cassandra.yaml`
   and restart the DSE nodes one at a time.
-- **`AUTH_SCHEME`**, blocking: `DSE authentication or role management HCD 2.0 does not have: <list>` (LDAP or Kerberos
-  schemes, LDAP role management, any other `com.datastax.bdp.` class). Move every role to internal authentication on
-  DSE (`default_scheme: internal` without `other_schemes`, `mode: internal`).
+- **`AUTH_SCHEME`**, blocking: `DSE authentication or role management HCD 2.0 does not have: <list>` (with
+  authentication enabled, a scheme other than `internal`, such as LDAP, Kerberos or DSE 6.9's OIDC; a role management
+  `mode` or a value of `mode_by_authentication` other than `internal`; any other `com.datastax.bdp.` class). Move every
+  role to internal authentication on DSE (`default_scheme: internal` without `other_schemes`, `mode: internal` without
+  `mode_by_authentication`).
 - **`AUTH_CONFIG_CHANGE`**, warning: `DSE security classes HCD 2.0 does not have: <list>` (`DseAuthenticator`,
   `DseRoleManager`, `DseAuthorizer` in their internal modes; reported only without `AUTH_SCHEME`). Set their HCD 2.0
   counterparts in HCD 2.0's `cassandra.yaml` (runbook section 3b step 3); the roles and grants are kept.

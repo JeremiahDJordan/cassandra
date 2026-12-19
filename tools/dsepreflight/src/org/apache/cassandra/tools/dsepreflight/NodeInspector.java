@@ -104,8 +104,8 @@ final class NodeInspector
     static final Pattern HINTS_FILE = Pattern.compile("([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})" +
                                                       "-(\\d+)-(v?)(\\d+)\\.hints");
     static final Pattern COMMITLOG_FILE = Pattern.compile("CommitLog-(\\d+)-(\\d+)\\.log");
-    /** The DSE authentication schemes HCD 2.0 does not have. */
-    static final Set<String> UNSUPPORTED_SCHEMES = Set.of("ldap", "kerberos");
+    /** The only DSE authentication scheme and role management mode HCD 2.0 has. */
+    static final String INTERNAL = "internal";
     static final String DSE_CLASS_PREFIX = "com.datastax.bdp.";
     static final String GOSSIPING_PROPERTY_FILE_SNITCH = "GossipingPropertyFileSnitch";
     static final String DSE_SIMPLE_SNITCH = "DseSimpleSnitch";
@@ -881,11 +881,12 @@ final class NodeInspector
                 String defaultScheme = getString(dse, "authentication_options", "default_scheme");
                 List<String> schemes = new ArrayList<>();
                 if (defaultScheme != null)
-                    schemes.add(defaultScheme.trim().toLowerCase());
-                NodeLayout.stringList(get(dse, "authentication_options", "other_schemes"))
-                          .forEach(s -> schemes.add(s.toLowerCase()));
+                    schemes.add(defaultScheme.trim().toLowerCase(Locale.ROOT));
+                for (String scheme : NodeLayout.stringList(get(dse, "authentication_options", "other_schemes")))
+                    if (!scheme.isEmpty())
+                        schemes.add(scheme.toLowerCase(Locale.ROOT));
                 Set<String> unsupported = new TreeSet<>(schemes);
-                unsupported.retainAll(UNSUPPORTED_SCHEMES);
+                unsupported.remove(INTERNAL);
                 if (enabled && !unsupported.isEmpty())
                     blocked.add("authentication_options in dse.yaml uses the schemes " + unsupported +
                                 " (default_scheme " + defaultScheme + ", other_schemes " +
@@ -915,14 +916,27 @@ final class NodeInspector
 
         if (isDseClass(roleManager))
         {
-            String mode = getString(dse, "role_management_options", "mode");
-            if (roleManager.endsWith(".DseRoleManager") && (mode == null || !mode.trim().equalsIgnoreCase("ldap")))
+            if (roleManager.endsWith(".DseRoleManager"))
+            {
+                String mode = getString(dse, "role_management_options", "mode");
+                if (mode != null && !mode.trim().equalsIgnoreCase(INTERNAL))
+                    blocked.add("role_management_options.mode is " + mode + " in dse.yaml");
+                // the role management mode by authentication scheme, which takes over the mode for that scheme
+                Object byScheme = get(dse, "role_management_options", "mode_by_authentication");
+                if (byScheme instanceof Map)
+                {
+                    for (Map.Entry<?, ?> entry : ((Map<?, ?>) byScheme).entrySet())
+                        if (entry.getValue() != null && !entry.getValue().toString().trim().equalsIgnoreCase(INTERNAL))
+                            blocked.add("role_management_options.mode_by_authentication." + entry.getKey() + " is " +
+                                        entry.getValue() + " in dse.yaml");
+                }
                 changes.add("role_manager: CassandraRoleManager (was " + roleManager + " in mode " +
-                            (mode == null ? "internal" : mode) + ')');
-            else if (roleManager.endsWith(".DseRoleManager"))
-                blocked.add("role_management_options.mode is ldap in dse.yaml");
+                            (mode == null ? INTERNAL : mode) + ')');
+            }
             else
+            {
                 blocked.add("role_manager " + roleManager);
+            }
         }
 
         if (isDseClass(authorizer))
