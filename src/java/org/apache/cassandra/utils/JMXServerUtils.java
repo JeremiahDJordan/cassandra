@@ -61,6 +61,7 @@ import org.apache.cassandra.auth.jmx.AuthorizationProxy;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_JMX_AUTHORIZER;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_JMX_REMOTE_LOGIN_CONFIG;
+import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_JMX_SERIAL_FILTER;
 import static org.apache.cassandra.config.CassandraRelevantProperties.COM_SUN_MANAGEMENT_JMXREMOTE_ACCESS_FILE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.COM_SUN_MANAGEMENT_JMXREMOTE_AUTHENTICATE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.COM_SUN_MANAGEMENT_JMXREMOTE_PASSWORD_FILE;
@@ -196,7 +197,10 @@ public class JMXServerUtils
     private static Map<String, Object> configureSecureCredentials()
     {
         Map<String, Object> env = new HashMap<>();
-        env.put("jmx.remote.rmi.server.credentials.filter.pattern", String.class.getName() + ";!*");
+        // the credentials are a username and a password; the limits bound what reading them allocates
+        env.put("jmx.remote.rmi.server.credentials.filter.pattern", "maxarray=16;maxdepth=2;maxbytes=65536;" + String.class.getName() + ";!*");
+        // limits only for the parameters of calls, as MBean operations can take any type
+        env.put("jmx.remote.rmi.server.serial.filter.pattern", CASSANDRA_JMX_SERIAL_FILTER.getString());
         return env;
     }
 
