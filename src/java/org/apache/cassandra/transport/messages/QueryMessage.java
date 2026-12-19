@@ -25,6 +25,7 @@ import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.tracing.Tracing;
@@ -115,7 +116,19 @@ public class QueryMessage extends Message.Request
 
             QueryHandler queryHandler = ClientState.getCQLQueryHandler();
             statement = queryHandler.parse(query, state, options);
-            Message.Response response = queryHandler.process(statement, state, options, getCustomPayload(), requestTime);
+            Message.Response response;
+            try
+            {
+                response = queryHandler.process(statement, state, options, getCustomPayload(), requestTime);
+            }
+            catch (StaleTableMetadataException e)
+            {
+                // the schema changed after the statement was parsed, parse it and its JSON values again against the
+                // current schema
+                options.clearJsonValuesCache();
+                statement = queryHandler.parse(query, state, options);
+                response = queryHandler.process(statement, state, options, getCustomPayload(), requestTime);
+            }
             QueryEvents.instance.notifyQuerySuccess(statement, query, options, state, queryStartTime, response);
 
             if (options.skipMetadata() && response instanceof ResultMessage.Rows)

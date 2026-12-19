@@ -115,6 +115,7 @@ import org.apache.cassandra.exceptions.ReadSizeAbortException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RequestValidationException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
@@ -379,6 +380,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         checkNotNull(cl, "Invalid empty consistency level");
 
         cl.validateForRead();
+        StaleTableMetadataException.throwIfStale(table);
         if (Guardrails.readConsistencyLevels.enabled(state.getClientState())) // to avoid EnumSet allocation
             Guardrails.readConsistencyLevels.guard(EnumSet.of(cl), state.getClientState());
 

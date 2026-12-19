@@ -45,6 +45,17 @@ public interface QueryHandler
 
     QueryHandler.Prepared getPrepared(MD5Digest id);
 
+    /**
+     * Removes {@code prepared} from the prepared statements if it is still cached under {@code id}, leaving a statement
+     * prepared again under the same id. Returns false if this handler still returns {@code prepared} for {@code id},
+     * so that clients aren't asked to prepare it again.
+     */
+    default boolean evictPrepared(MD5Digest id, Prepared prepared)
+    {
+        QueryProcessor.instance.evictPrepared(id, prepared);
+        return getPrepared(id) != prepared;
+    }
+
     ResultMessage processPrepared(CQLStatement statement,
                                   QueryState state,
                                   QueryOptions options,
