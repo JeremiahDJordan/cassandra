@@ -366,9 +366,17 @@ fail to load shows here first.
   Warning: `the table <ks>.<t> has the dropped vector column[s] <columns>`: the same rewrite, unless every sstable of
   the table was rewritten since the drop. In the mixed phase: report to the upgrade owner. DSE 6.8 and DSE 5.1 have no
   vector type.
-- **`TDE_TABLE`**, blocking, in three forms:
+- **`TDE_TABLE`**, blocking, in four forms:
   - `encrypted (TDE) tables: <list>`: decrypt them on DSE (`ALTER TABLE ... WITH compression = {'class':
     'LZ4Compressor'}`, then `nodetool upgradesstables -a` on every node) before the upgrade.
+  - The rewrite of the other tables, checked on every node: `sstables still encrypted (TDE) or with a CompressionInfo.db
+    that cannot be read: <list>`, the entries as in the last form. HCD 2.0 cannot open such sstables: it stops at its
+    start with `disk_failure_policy: stop` or `die`, or leaves their data out of reads. A table the first form names
+    too is still encrypted in the schema: its remedy comes first. An entry that cannot be read is not known to be
+    encrypted: find out why the file cannot be read (permissions, a damaged file) and fix it. An entry listed without
+    the transaction logs may be an sstable a committed rewrite replaced: run the tool again once the log of that
+    directory reads. Otherwise the rewrite was skipped or failed on this node: run `nodetool upgradesstables -a
+    <keyspace> <table>` on this node, then the tool again.
   - `system_info_encryption.enabled is true in dse.yaml`, or `tables system_info_encryption encrypted, still with an
     encrypting compression: <list>` (`system.batches`, `system.paxos`, `system_backups.backup_configurations`,
     `system_backups.backup_stores`): do not `ALTER` these system tables; set `enabled: false` under
@@ -969,7 +977,8 @@ the access-control and schema checks (`PROXY_GRANT`, `DSE_ONLY_PERMISSION`, `DSE
 - **`SNITCH`**, **`EC2_NAMING`**, **`IDENTITY_MISMATCH`**, warning: as in section 3, against `system.local`; for
   `DseSimpleSnitch`, use `GossipingPropertyFileSnitch` with `dc=` and `rack=` of `system.local`.
 - **`TDE_TABLE`** (`system_info_encryption`), **`TDE_COMMITLOG`**, blocking: turn them off as in section 3
-  (appendix B).
+  (appendix B). `sstables still encrypted (TDE) or with a CompressionInfo.db that cannot be read: <list>`: as in
+  section 3.
 - **`TDE_TABLE`** (sstables), blocking: `sstables of the tables system_info_encryption encrypts, still encrypted or with
   a CompressionInfo.db that cannot be read, while the setting is off in dse.yaml: <list>` (or `... while dse.yaml
   cannot be read: <list>`; the entries as in section 3; DSE 5.1 has no `system_backups`). HCD 2.0 has no encrypting

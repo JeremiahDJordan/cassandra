@@ -945,6 +945,29 @@ public class DsePreflightTest
         .isEqualTo("system_info_encryption.enabled is true in dse.yaml");
     }
 
+    /**
+     * An sstable of a user table still encrypted on this node, which the schema no longer encrypts, blocks; with
+     * system_info_encryption on, next to the finding of the setting.
+     */
+    @Test
+    public void encryptedSSTablesOfAUserTableBlock() throws IOException
+    {
+        DseNodeFixture node = node();
+        Path secret = sstableOf(node, "lab", "secret", TableId.generate(), "bb-1-bti",
+                                "org.apache.cassandra.io.compress.LZ4Compressor");
+        assertReady(run(node));
+
+        Path compressionInfo = secret.resolve("bb-1-bti-CompressionInfo.db");
+        writeCompressionInfo(compressionInfo, "org.apache.cassandra.io.compress.Encryptor");
+        String message = "sstables still encrypted (TDE) or with a CompressionInfo.db that cannot be read: lab.secret: " +
+                         compressionInfo + " (Encryptor)";
+        assertThat(assertBlocked(run(node), "TDE_TABLE").messages("TDE_TABLE")).isEqualTo(message);
+
+        node.editYaml("dse.yaml", yaml -> section(yaml, "system_info_encryption").put("enabled", true));
+        assertThat(assertBlocked(run(node), "TDE_TABLE").findings("TDE_TABLE")).extracting(f -> f.message)
+                                                                               .containsExactlyInAnyOrder(SYSTEM_INFO_ENCRYPTION_MESSAGE, message);
+    }
+
     /** An encrypted sstable that a committed rewrite replaced, which DSE deletes in the background, is left out. */
     @Test
     public void anEncryptedSSTableACommittedRewriteReplacedIsLeftOut() throws IOException
