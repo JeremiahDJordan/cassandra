@@ -336,9 +336,15 @@ public class Dse51PreflightTest
         {
             assertReady(run(thriftOff()));
             LifecycleTransaction.waitForDeletions();
-            assertThat(appender.list).filteredOn(e -> e.getLevel().isGreaterOrEqual(Level.ERROR))
-                                     .extracting(ILoggingEvent::getFormattedMessage)
-                                     .isEmpty();
+            // every thread logs to the root logger: read the events under the appender's lock
+            List<ILoggingEvent> events;
+            synchronized (appender)
+            {
+                events = new ArrayList<>(appender.list);
+            }
+            assertThat(events).filteredOn(e -> e.getLevel().isGreaterOrEqual(Level.ERROR))
+                              .extracting(ILoggingEvent::getFormattedMessage)
+                              .isEmpty();
         }
         finally
         {
