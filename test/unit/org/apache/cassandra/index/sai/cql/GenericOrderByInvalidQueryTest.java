@@ -87,6 +87,23 @@ public class GenericOrderByInvalidQueryTest extends SAITester
         executeOrderByAndAssertInvalidRequestException("decimal");
     }
 
+    @Test
+    public void cannotOrderTupleColumn()
+    {
+        createTable("CREATE TABLE %s (pk int primary key, val frozen<tuple<int, int>>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        executeOrderByAndAssertInvalidRequestException("tuple<int, int>");
+    }
+
+    @Test
+    public void cannotOrderUDTColumn()
+    {
+        String udt = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (pk int primary key, val frozen<" + udt + ">)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        executeOrderByAndAssertInvalidRequestException("frozen<" + udt + ">");
+    }
+
     private void executeOrderByAndAssertInvalidRequestException(String cqlType)
     {
         assertThatThrownBy(() -> execute("SELECT * FROM %s ORDER BY val ASC LIMIT 1"))
