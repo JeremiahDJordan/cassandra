@@ -131,6 +131,13 @@ public class PostingsReader implements OrdinalPostingList
         return totalPostingsRead;
     }
 
+    @Override
+    public int lastPosting()
+    {
+        long length = blockMaxValues.length();
+        return length == 0 ? END_OF_STREAM : (int) blockMaxValues.get(length - 1);
+    }
+
     public interface InputCloser
     {
         InputCloser NOOP = () -> {};

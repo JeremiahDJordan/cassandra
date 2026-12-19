@@ -74,6 +74,14 @@ public interface PostingList extends Closeable
      */
     int advance(int targetRowID) throws IOException;
 
+    /**
+     * @return an upper bound on the last posting of this list, or {@link #END_OF_STREAM} - 1 if unknown.
+     */
+    default int lastPosting()
+    {
+        return END_OF_STREAM - 1;
+    }
+
     class EmptyPostingList implements PostingList
     {
         @Override
@@ -140,6 +148,12 @@ public interface PostingList extends Closeable
         public int nextPosting() throws IOException
         {
             return delegate.nextPosting();
+        }
+
+        @Override
+        public int lastPosting()
+        {
+            return delegate.lastPosting();
         }
 
         @Override

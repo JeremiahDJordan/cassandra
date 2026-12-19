@@ -193,6 +193,55 @@ public class LazyMergePostingListTest
         source.assertAllClosed();
     }
 
+    /**
+     * An advance into the middle of contiguous lists skips closed lists that end before the target without reopening
+     * them, reads only the first window, and returns all remaining rows when drained.
+     */
+    @Test
+    public void testAdvanceToMiddleOfContiguousListsSkipsDeadLists() throws IOException
+    {
+        int[][] lists = new int[400][1000];
+        for (int i = 0; i < lists.length; i++)
+            for (int j = 0; j < 1000; j++)
+                lists[i][j] = i * 1000 + j;
+
+        InstrumentedSource source = new InstrumentedSource(lists, 16);
+        try (PostingList merged = LazyMergePostingList.merge(source, 16))
+        {
+            assertEquals(200_000, merged.advance(200_000));
+            for (int row = 200_001; row < 200_010; row++)
+                assertEquals(row, merged.nextPosting());
+            int reopened = source.opened.size() - lists.length;
+            assertTrue("reopened " + reopened + " lists", reopened > 0 && reopened < 150);
+            for (int i = lists.length; i < source.opened.size(); i++)
+                assertTrue("reopened dead list " + source.opened.get(i).id, source.opened.get(i).id >= 200);
+            for (int row = 200_010; row < 400_000; row++)
+                assertEquals(row, merged.nextPosting());
+            assertEquals(PostingList.END_OF_STREAM, merged.nextPosting());
+        }
+        source.assertAllClosed();
+    }
+
+    /** Multi-row lists whose only posting at or after firstRow is their last posting are not reopened. */
+    @Test
+    public void testLastRemainingPostingIsNotReopened() throws IOException
+    {
+        int[][] lists = new int[100][5];
+        for (int i = 0; i < lists.length; i++)
+            lists[i] = new int[]{ i, 100 + i, 200 + i, 300 + i, 400 + i };
+
+        InstrumentedSource source = new InstrumentedSource(lists, 4);
+        source.firstRow = 400;
+        try (PostingList merged = LazyMergePostingList.merge(source, 4))
+        {
+            for (int row = 400; row < 500; row++)
+                assertEquals(row, merged.nextPosting());
+            assertEquals(PostingList.END_OF_STREAM, merged.nextPosting());
+            assertEquals(lists.length, source.opened.size());
+        }
+        source.assertAllClosed();
+    }
+
     /** A merge above the maximum capacity whose lists have no row at or after the first row is empty and closed. */
     @Test
     public void testOverCapacityMergeBeforeFirstRow() throws IOException
@@ -433,6 +482,12 @@ public class LazyMergePostingListTest
         public int size()
         {
             return size >= 0 ? size : delegate.size();
+        }
+
+        @Override
+        public int lastPosting()
+        {
+            return delegate.lastPosting();
         }
 
         @Override

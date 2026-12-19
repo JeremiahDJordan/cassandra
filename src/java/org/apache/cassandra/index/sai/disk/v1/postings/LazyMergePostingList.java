@@ -34,10 +34,11 @@ import static com.google.common.base.Preconditions.checkState;
  * posting once. See {@link #merge}.
  * <p>
  * The walk reads each list from the source's first row on, keeps open the {@code maxCapacity} lists with the smallest
- * postings (plus the one it is opening), and closes the others after recording their next posting and id. All postings
- * below the smallest recorded posting are in the open lists. When a read reaches or skips past that bound, the merge
- * reads the remaining lists in geometrically growing row windows into a {@link BitSet}, keeping open lists across
- * partial windows. A recorded list of one row is not reopened.
+ * postings (plus the one it is opening), and closes the others after recording their next posting, last posting, and
+ * id. All postings below the smallest recorded posting are in the open lists. When a read reaches or skips past that
+ * bound, the merge reads the remaining lists in geometrically growing row windows into a {@link BitSet}, keeping open
+ * lists across partial windows and skipping closed lists whose last posting is before the read position. A recorded
+ * list of one remaining row is not reopened.
  */
 @NotThreadSafe
 public final class LazyMergePostingList implements PostingList
@@ -152,6 +153,7 @@ public final class LazyMergePostingList implements PostingList
         int last = 0;
         long segmentRows = 0;
         int taken = 0;
+        int maxEndRow = -1;
         try
         {
             from = source.firstRow();
@@ -167,13 +169,21 @@ public final class LazyMergePostingList implements PostingList
             {
                 source.checkpoint();
                 Candidate candidate = candidate(lists.get(taken), ids[taken++], from);
-                left += candidate.remaining();
+                if (candidate.head <= last)
+                {
+                    left += candidate.remaining();
+                    maxEndRow = Math.max(maxEndRow, Math.min(last, candidate.lastPosting));
+                }
                 size += offer(candidate, last);
             }
             for (long id = from > last ? -1 : nextId; id >= 0; id = source.nextPostingListId())
             {
                 Candidate candidate = candidate(source.open(id), id, from);
-                left += candidate.remaining();
+                if (candidate.head <= last)
+                {
+                    left += candidate.remaining();
+                    maxEndRow = Math.max(maxEndRow, Math.min(last, candidate.lastPosting));
+                }
                 size += offer(candidate, last);
             }
         }
@@ -186,7 +196,7 @@ public final class LazyMergePostingList implements PostingList
         // as in MergePostingList
         this.size = (int) Math.min(size, Integer.MAX_VALUE);
         this.firstRow = from;
-        this.lastRow = last;
+        this.lastRow = maxEndRow >= 0 ? maxEndRow : last;
         long rangeRows = Math.max(0, last - (long) from + 1);
         this.postingsLeft = segmentRows <= rangeRows
                             ? left
@@ -376,12 +386,13 @@ public final class LazyMergePostingList implements PostingList
         {
             source.checkpoint();
             int posting = closedLists.postings[i];
+            int endPosting = closedLists.endPostings[i];
             long id = closedLists.ids[i];
-            if (posting > lastRow)
+            if (posting > lastRow || endPosting < from)
                 continue;
             if (posting > windowEnd)
             {
-                closedLists.set(kept++, posting, id);
+                closedLists.set(kept++, posting, endPosting, id);
                 if (posting < minClosed)
                     minClosed = posting;
                 continue;
@@ -402,7 +413,7 @@ public final class LazyMergePostingList implements PostingList
                 }
                 if (!finalWindow && posting <= lastRow)
                 {
-                    closedLists.set(kept++, posting, id);
+                    closedLists.set(kept++, posting, endPosting, posting == endPosting ? ~id : id);
                     if (posting < minClosed)
                         minClosed = posting;
                 }
@@ -467,7 +478,7 @@ public final class LazyMergePostingList implements PostingList
         if (displaced != null)
         {
             if (displaced.head <= upperRow)
-                closedLists.add(displaced.head, displaced.singleton ? ~displaced.id : displaced.id);
+                closedLists.add(displaced.head, displaced.lastPosting, displaced.singleRemaining ? ~displaced.id : displaced.id);
             displaced.close();
         }
         return size;
@@ -483,8 +494,10 @@ public final class LazyMergePostingList implements PostingList
         final PostingList postings;
         /** The source id of the list. */
         final long id;
-        /** True when the list has only one posting. */
-        final boolean singleton;
+        /** True when {@link #head} is the only remaining posting of this list. */
+        final boolean singleRemaining;
+        /** An upper bound on the last posting of this list. */
+        final int lastPosting;
         /** The next posting of the list, or {@link PostingList#END_OF_STREAM} if the list has no more postings. */
         int head;
 
@@ -492,8 +505,10 @@ public final class LazyMergePostingList implements PostingList
         {
             this.postings = postings;
             this.id = postingListId;
-            this.singleton = postings.size() == 1;
-            this.head = first(postings, from);
+            int last = postings.lastPosting();
+            this.lastPosting = last;
+            this.head = last < from ? END_OF_STREAM : first(postings, from);
+            this.singleRemaining = postings.size() == 1 || head == last;
         }
 
         int size()
@@ -519,7 +534,7 @@ public final class LazyMergePostingList implements PostingList
         void skipTo(int from) throws IOException
         {
             if (head < from)
-                head = postings.advance(from);
+                head = lastPosting < from ? END_OF_STREAM : postings.advance(from);
         }
 
         @Override
@@ -675,12 +690,14 @@ public final class LazyMergePostingList implements PostingList
     }
 
     /**
-     * Posting lists that are closed before their end, kept in displacement order with their next posting and id. The
-     * id is inverted ({@code ~id}) when the recorded posting is the list's only remaining posting.
+     * Posting lists that are closed before their end, kept in displacement order with their next posting, last
+     * posting, and id. The id is inverted ({@code ~id}) when the recorded posting is the list's only remaining
+     * posting.
      */
     private static final class ClosedLists
     {
         private int[] postings = new int[0];
+        private int[] endPostings = new int[0];
         private long[] ids = new long[0];
         private int size;
         private int minPosting = Integer.MAX_VALUE;
@@ -691,24 +708,27 @@ public final class LazyMergePostingList implements PostingList
             return size == 0 ? Long.MAX_VALUE : minPosting;
         }
 
-        void add(int posting, long id)
+        void add(int posting, int endPosting, long id)
         {
             if (size == postings.length)
             {
                 int length = Math.max(16, postings.length * 2);
                 postings = Arrays.copyOf(postings, length);
+                endPostings = Arrays.copyOf(endPostings, length);
                 ids = Arrays.copyOf(ids, length);
             }
             postings[size] = posting;
+            endPostings[size] = endPosting;
             ids[size] = id;
             size++;
             if (posting < minPosting)
                 minPosting = posting;
         }
 
-        void set(int index, int posting, long id)
+        void set(int index, int posting, int endPosting, long id)
         {
             postings[index] = posting;
+            endPostings[index] = endPosting;
             ids[index] = id;
         }
 
@@ -721,6 +741,7 @@ public final class LazyMergePostingList implements PostingList
         void clear()
         {
             postings = new int[0];
+            endPostings = new int[0];
             ids = new long[0];
             size = 0;
             minPosting = Integer.MAX_VALUE;
