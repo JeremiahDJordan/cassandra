@@ -727,6 +727,27 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             return supported;
         }
 
+        @Override
+        public boolean needsFiltering(Index.Group indexGroup, IndexHints indexHints)
+        {
+            return (numberOfValues() > 0 && !isSupportedBy(indexGroup, indexHints, Operator.CONTAINS))
+                   || (numberOfKeys() > 0 && !isSupportedBy(indexGroup, indexHints, Operator.CONTAINS_KEY))
+                   || (numberOfNegativeValues() > 0 && !isSupportedBy(indexGroup, indexHints, Operator.NOT_CONTAINS))
+                   || (numberOfNegativeKeys() > 0 && !isSupportedBy(indexGroup, indexHints, Operator.NOT_CONTAINS_KEY))
+                   || (numberOfEntries() > 0 && !isSupportedBy(indexGroup, indexHints, Operator.EQ))
+                   || (numberOfNegativeEntries() > 0 && !isSupportedBy(indexGroup, indexHints, Operator.NEQ));
+        }
+
+        private boolean isSupportedBy(Index.Group indexGroup, IndexHints indexHints, Operator operator)
+        {
+            for (Index index : indexGroup.getIndexes())
+            {
+                if (!indexHints.excludes(index) && index.supportsExpression(columnDef, operator))
+                    return true;
+            }
+            return false;
+        }
+
         public int numberOfValues()
         {
             return values.size();
