@@ -1441,10 +1441,12 @@ step 1's `<copies>` (neither inside the other), outside DSE's data directories; 
 the order of `data_file_directories`):
    ```
    snap=pre-hcd-<timestamp>; Q=<quarantine>/$snap; dirs=(<each data directory, in data_file_directories order>)
-   bad=$(for dd in "${dirs[@]}"; do [ -d "$dd/system_schema" ] || echo "$dd"; done
+   bad=$(for dd in "${dirs[@]}"; do [ -d "$dd/system" ] || echo "$dd"; done
          [ ${#dirs[@]} -gt 0 ] || echo "(empty dirs)"
          [ ${#dirs[@]} -eq 0 ] || [ "$(realpath -m -- "${dirs[@]}" | sort -u | wc -l)" -eq ${#dirs[@]} ] ||
-           echo "(a directory listed twice)")
+           echo "(a directory listed twice)"
+         s=0; for dd in "${dirs[@]}"; do [ ! -d "$dd/system_schema" ] || s=1; done
+         [ $s = 1 ] || echo "(no system_schema)")
    newest=$(for dd in "${dirs[@]}"; do printf '%s\n' "$dd"/system_schema/*/snapshots/pre-hcd-*; done |
             xargs -r -d '\n' ls -td 2>/dev/null | head -n 1 | sed 's|.*/||')
    if [ -n "$bad" ]; then echo "STOP: check dirs: $bad"
@@ -1466,7 +1468,8 @@ the order of `data_file_directories`):
            cp -p "$d/snapshots/$snap"/* "$d/" || ok=0; rm -f "$d/manifest.json" "$d/schema.cql"
          fi
        done
-       chown -R <DSE's OS user>: "$dd/system" "$dd/system_schema" || ok=0
+       chown -R <DSE's OS user>: "$dd/system" || ok=0
+       [ ! -d "$dd/system_schema" ] || chown -R <DSE's OS user>: "$dd/system_schema" || ok=0
      done
      if [ "$ok" = 1 ]; then
        touch "$Q/.restored"; for dd in "${dirs[@]}"; do ls "$dd"/system_schema/tables-*/; done
@@ -1474,15 +1477,20 @@ the order of `data_file_directories`):
    fi
    ```
 Each table directory's files go to `<quarantine>/pre-hcd-<timestamp>/<n>/<keyspace>/<table directory>`, `<n>` being the
-data directory's position in `dirs`, from 1. Before running it, compare `dirs` with `data_file_directories` in DSE's
-`cassandra.yaml`: every data directory, once, in that order. The last `ls` must list the snapshot's sstables of
-`system_schema.tables` in at least one data directory (in the others it may list only `snapshots`, nothing, or an `ls`
-error); if it does not, or if a data directory was left out of `dirs`, do not start DSE: `rm -f "$Q/.restored"`, run the
-undo below with the same `dirs`; then, if `dirs` was wrong, correct it and run the block again, and if it was right,
-stop and report. The block marks the restore done only when every move, copy and chown succeeded; "a move, a copy or a
-chown failed" (a full disk, for example): undo, fix the cause, run it again (a table directory whose files could not all
-be moved gets no copy). The block changes nothing when it stops (at most an empty `<quarantine>`, with any parent
-directories it created, is left): on a directory of `dirs` that holds no `system_schema`, an empty `dirs` or a directory
+data directory's position in `dirs`, from 1. With several data directories, HCD 2.0's first start moved `system_schema`
+and the `system` tables, with their snapshots, into the first one, except `system.batches`, `system.paxos`,
+`system.compaction_history`, `system.prepared_statements` and `system.repairs`, which stay in each: every data directory
+holds `system`, and the others may hold no `system_schema`. If HCD 2.0 ran with `local_system_data_file_directory` set,
+it moved them, from every data directory, into that directory instead, outside `dirs`, and the block stops with `(no
+system_schema)`: report it. Before running it, compare `dirs` with `data_file_directories` in DSE's `cassandra.yaml`:
+every data directory, once, in that order. The last `ls` must list the snapshot's sstables of `system_schema.tables` in
+at least one data directory (in the others it may list only `snapshots`, nothing, or an `ls` error); if it does not, or
+if a data directory was left out of `dirs`, do not start DSE: `rm -f "$Q/.restored"`, run the undo below with the same
+`dirs`; then, if `dirs` was wrong, correct it and run the block again, and if it was right, stop and report. The block
+marks the restore done only when every move, copy and chown succeeded; "a move, a copy or a chown failed" (a full disk,
+for example): undo, fix the cause, run it again (a table directory whose files could not all be moved gets no copy). The
+block changes nothing when it stops (at most an empty `<quarantine>`, with any parent directories it created, is left):
+on a directory of `dirs` that holds no `system`, no `system_schema` in any of them, an empty `dirs` or a directory
 listed twice; on a snapshot that is not the newest by its time (it names the newest: if that is the snapshot of this
 node's last upgrade, run step 5's `--paxos-rollback` again with `--snapshot <that tag>` and step 6's reads of its new
 files, then set `snap` to it and run again: `snap` is always the tag of the `Snapshot:` line of the Paxos report whose
