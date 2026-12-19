@@ -224,8 +224,8 @@ public class TermsReader implements Closeable
      * Range query that uses the lower and upper bounds to retrieve the search results within the range. When
      * the expression is not null, it post-filters results using the expression.
      *
-     * @param rows the segment rows that the read can select, asked for only if the range has more than
-     *             {@code max_lazy_posting_lists} terms
+     * @param rows the segment rows that the read can select, asked for only if the range exceeds the initial open
+     *             posting list capacity
      */
     public PostingList rangeMatch(Expression exp, ByteComparable lower, ByteComparable upper, QueryEventListener.TrieIndexEventListener perQueryEventListener, QueryContext context, LazyMergePostingList.Rows rows)
     {
@@ -244,8 +244,8 @@ public class TermsReader implements Closeable
      * @param lower the inclusive lower bound of the scan, {@code null} if unbounded
      * @param upper the upper bound of the scan, {@code null} if unbounded
      * @param upperInclusive whether the term equal to {@code upper} is part of the range
-     * @param rows the segment rows that the read can select, asked for only if the range has more than
-     *             {@code max_lazy_posting_lists} terms
+     * @param rows the segment rows that the read can select, asked for only if the range exceeds the initial open
+     *             posting list capacity
      */
     public PostingList rangeMatch(ByteComparable lower, ByteComparable upper, boolean upperInclusive, QueryEventListener.TrieIndexEventListener perQueryEventListener, QueryContext context, LazyMergePostingList.Rows rows)
     {
@@ -272,8 +272,8 @@ public class TermsReader implements Closeable
      *                     {@code Expression#getAutomatonCommonPrefix()})
      * @param perQueryEventListener the event listener
      * @param context the query context
-     * @param rows the segment rows that the read can select, asked for only if more than
-     *             {@code max_lazy_posting_lists} terms match
+     * @param rows the segment rows that the read can select, asked for only if matching terms exceed the initial open
+     *             posting list capacity
      * @return the union of the posting lists of all matching terms, possibly {@link PostingList#EMPTY}
      */
     public PostingList intersect(CompiledAutomaton automaton,
@@ -414,18 +414,23 @@ public class TermsReader implements Closeable
             this.rows = rows;
         }
 
-        public PostingList execute()
+        private TrieTermsDictionaryReader openTermsReader()
         {
             // The start is always included: the callers encode an exclusive lower bound in the bound itself, with
             // a terminator or as the term that follows it.
-            TrieTermsDictionaryReader reader = new TrieTermsDictionaryReader(termDictionaryFile.instantiateRebufferer(null, ReadPattern.SEQUENTIAL),
-                                                                             termDictionaryRoot,
-                                                                             lower,
-                                                                             upper,
-                                                                             true,
-                                                                             upperInclusive,
-                                                                             termFilter != null,
-                                                                             termDictionaryFileEncodingVersion);
+            return new TrieTermsDictionaryReader(termDictionaryFile.instantiateRebufferer(null, ReadPattern.SEQUENTIAL),
+                                                 termDictionaryRoot,
+                                                 lower,
+                                                 upper,
+                                                 true,
+                                                 upperInclusive,
+                                                 termFilter != null,
+                                                 termDictionaryFileEncodingVersion);
+        }
+
+        public PostingList execute()
+        {
+            TrieTermsDictionaryReader reader = openTermsReader();
             try
             {
                 if (!reader.hasNext())
@@ -464,6 +469,9 @@ public class TermsReader implements Closeable
          */
         private PostingList readAndMergePostings(TrieTermsDictionaryReader reader) throws IOException
         {
+            int max = maxLazyPostingLists;
+            int rowLimit = context.rowLimit();
+            int initCapacity = max == Integer.MAX_VALUE ? max : (int) Math.min(max, Math.max(16L, 2L * rowLimit));
             IndexInput postingsInput = IndexFileUtils.instance().openInput(postingsFile);
             IndexInput postingsSummaryInput;
             try
@@ -476,7 +484,8 @@ public class TermsReader implements Closeable
                 throw t;
             }
             return LazyMergePostingList.merge(new RangePostingLists(reader, postingsInput, postingsSummaryInput),
-                                              maxLazyPostingLists);
+                                              initCapacity,
+                                              max);
         }
 
         /**
@@ -487,7 +496,7 @@ public class TermsReader implements Closeable
          */
         private class RangePostingLists implements LazyMergePostingList.Source
         {
-            private final TrieTermsDictionaryReader reader;
+            private TrieTermsDictionaryReader reader;
             private final IndexInput postingsInput;
             private final IndexInput postingsSummaryInput;
             private int steps = 0;
@@ -503,6 +512,8 @@ public class TermsReader implements Closeable
             @Override
             public long nextPostingListId()
             {
+                if (reader == null)
+                    return -1;
                 while (reader.hasNext())
                 {
                     checkpoint();
@@ -515,7 +526,19 @@ public class TermsReader implements Closeable
                         return entry.right;
                 }
                 reader.close();
+                reader = null;
                 return -1;
+            }
+
+            @Override
+            public void resetWalk()
+            {
+                if (reader != null)
+                {
+                    reader.close();
+                    reader = null;
+                }
+                reader = openTermsReader();
             }
 
             @Override
@@ -563,11 +586,21 @@ public class TermsReader implements Closeable
                 try
                 {
                     listener.onPostingListsMerged(opened);
-                    reader.close();
                 }
                 finally
                 {
-                    FileUtils.close(postingsInput, postingsSummaryInput);
+                    try
+                    {
+                        if (reader != null)
+                        {
+                            reader.close();
+                            reader = null;
+                        }
+                    }
+                    finally
+                    {
+                        FileUtils.close(postingsInput, postingsSummaryInput);
+                    }
                 }
             }
         }

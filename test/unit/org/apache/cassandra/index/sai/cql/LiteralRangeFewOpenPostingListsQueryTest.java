@@ -444,6 +444,58 @@ public class LiteralRangeFewOpenPostingListsQueryTest extends SAITester.Versione
         return expected;
     }
 
+    /** Small-LIMIT range queries return exact results when post-filtering or tombstones push past the initial open lists. */
+    @Test
+    public void testLimitQueryWithPostFilterAndTombstones()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text, o int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        disableCompaction();
+
+        List<Integer> keys = keysByToken(300);
+        for (int i = 0; i < keys.size(); i++)
+        {
+            int pk = keys.get(i);
+            execute("INSERT INTO %s (pk, v, o) VALUES (?, ?, ?)", pk, String.format("a%04d", i), i % 25);
+            if (i == 149)
+                flush();
+        }
+        flush();
+
+        // Post-filter skips 24 of 25 rows, forcing reads past the initial open lists
+        List<Integer> expectedFiltered = new ArrayList<>();
+        for (int i = 0; i < keys.size() && expectedFiltered.size() < 5; i++)
+            if (i % 25 == 7)
+                expectedFiltered.add(keys.get(i));
+        assertEquals(expectedFiltered,
+                     keysInTokenOrder(execute("SELECT pk FROM %s WHERE v LIKE 'a%%' AND o = 7 LIMIT 5 ALLOW FILTERING" + INDEX_ONLY)));
+
+        // Tombstones on the first 100 rows force LIMIT 5 past the initial open lists
+        for (int i = 0; i < 100; i++)
+            execute("DELETE FROM %s WHERE pk = ?", keys.get(i));
+        flush();
+        assertEquals(keys.subList(100, 105),
+                     keysInTokenOrder(execute("SELECT pk FROM %s WHERE v LIKE 'a%%' LIMIT 5" + INDEX_ONLY)));
+    }
+
+    private static List<Integer> keysInTokenOrder(UntypedResultSet result)
+    {
+        List<Integer> keys = new ArrayList<>();
+        for (UntypedResultSet.Row row : result)
+            keys.add(row.getInt("pk"));
+        return keys;
+    }
+
+    /** @return the keys 0 to count - 1, in token order */
+    private static List<Integer> keysByToken(int count)
+    {
+        List<Integer> keys = new ArrayList<>(count);
+        for (int i = 0; i < count; i++)
+            keys.add(i);
+        keys.sort(Comparator.comparingLong(LiteralRangeFewOpenPostingListsQueryTest::token));
+        return keys;
+    }
+
     private static Token token(ByteBuffer key)
     {
         return DatabaseDescriptor.getPartitioner().getToken(key);

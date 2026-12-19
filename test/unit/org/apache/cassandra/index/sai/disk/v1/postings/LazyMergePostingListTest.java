@@ -56,13 +56,14 @@ public class LazyMergePostingListTest
         {
             int[][] lists = randomLists(random);
             int maxCapacity = 1 + random.nextInt(7);
+            int initCapacity = 1 + random.nextInt(maxCapacity);
             TreeSet<Integer> expected = union(lists);
-            InstrumentedSource source = new InstrumentedSource(lists, maxCapacity);
+            InstrumentedSource source = new InstrumentedSource(lists, initCapacity);
             source.lastRow = random.nextInt(source.lastSegmentRow + 1);
             // vary reported list size to exercise both partial and final windows
             source.listSize = random.nextBoolean() ? 100_000 : -1;
             List<Integer> actual = new ArrayList<>();
-            try (PostingList merged = LazyMergePostingList.merge(source, maxCapacity))
+            try (PostingList merged = LazyMergePostingList.merge(source, initCapacity, maxCapacity))
             {
                 for (int row = merged.nextPosting(); row != PostingList.END_OF_STREAM; row = merged.nextPosting())
                     actual.add(row);
@@ -84,15 +85,16 @@ public class LazyMergePostingListTest
         {
             int[][] lists = randomLists(random);
             int maxCapacity = 1 + random.nextInt(7);
+            int initCapacity = 1 + random.nextInt(maxCapacity);
 
             TreeSet<Integer> expected = union(lists);
-            InstrumentedSource source = new InstrumentedSource(lists, maxCapacity);
+            InstrumentedSource source = new InstrumentedSource(lists, initCapacity);
             // the reads start at or after the first row, and select the rows up to the last row
             source.firstRow = random.nextInt(25);
             source.lastRow = random.nextInt(source.lastSegmentRow + 1);
             // vary reported list size to exercise both partial and final windows
             source.listSize = random.nextBoolean() ? 100_000 : -1;
-            try (PostingList merged = LazyMergePostingList.merge(source, maxCapacity))
+            try (PostingList merged = LazyMergePostingList.merge(source, initCapacity, maxCapacity))
             {
                 int target = source.firstRow;
                 while (true)
@@ -416,6 +418,48 @@ public class LazyMergePostingListTest
         skipSource.assertAllClosed();
     }
 
+    /** A short read with initCapacity below maxCapacity keeps at most initCapacity lists open and opens each once. */
+    @Test
+    public void testInitialCapacityLimitsOpenListsOnShortRead() throws IOException
+    {
+        int[][] lists = new int[200][5];
+        for (int i = 0; i < lists.length; i++)
+            for (int j = 0; j < 5; j++)
+                lists[i][j] = i + j * 200;
+
+        InstrumentedSource source = new InstrumentedSource(lists, 4);
+        try (PostingList merged = LazyMergePostingList.merge(source, 4, 64))
+        {
+            for (int row = 0; row < 4; row++)
+                assertEquals(row, merged.nextPosting());
+            assertEquals(lists.length, source.opened.size());
+        }
+        source.assertAllClosed();
+    }
+
+    /** Exceeding the retained-record cap drops records and re-walks while returning exact rows across partial windows. */
+    @Test
+    public void testRecordCapDropsRecordsAndRewalks() throws IOException
+    {
+        // 400 single-row lists at maxCapacity 4 exceed the 32 * 4 = 128 record cap; without dropping records,
+        // single-row lists would never be reopened (opened.size() == count).
+        int count = 400;
+        int[][] lists = new int[count][1];
+        for (int i = 0; i < count; i++)
+            lists[i][0] = i;
+        InstrumentedSource source = new InstrumentedSource(lists, 4);
+        source.listSize = 100_000;
+        try (PostingList merged = LazyMergePostingList.merge(source, 4))
+        {
+            for (int row = 0; row < count; row++)
+                assertEquals(row, merged.nextPosting());
+            assertEquals(PostingList.END_OF_STREAM, merged.nextPosting());
+            assertTrue("expected re-walk above record cap, opened " + source.opened.size(),
+                       source.opened.size() > count);
+        }
+        source.assertAllClosed();
+    }
+
     @Test
     public void testSizeIsClamped() throws IOException
     {
@@ -574,6 +618,7 @@ public class LazyMergePostingListTest
         private int openCount;
         private int walked;
         private boolean walkEnded;
+        private boolean reset;
         int closes;
         int failOnOpen = -1;
         int failOnWalk = -1;
@@ -612,6 +657,14 @@ public class LazyMergePostingListTest
         }
 
         @Override
+        public void resetWalk()
+        {
+            walked = 0;
+            walkEnded = false;
+            reset = true;
+        }
+
+        @Override
         public int firstRow()
         {
             return firstRow;
@@ -642,7 +695,8 @@ public class LazyMergePostingListTest
             if (opened.size() == failOnOpen)
                 throw new IOException("Simulated open failure");
             int id = (int) postingListId;
-            assertFalse("An exhausted list is never opened again", exhausted[id]);
+            if (!reset)
+                assertFalse("An exhausted list is never opened again", exhausted[id]);
             assertTrue("At most the capacity of lists are open, plus the one being opened", openCount <= maxCapacity);
             InstrumentedPostingList list = new InstrumentedPostingList(new IntArrayPostingList(lists[id]), this, id, listSize, failOnListClose);
             opened.add(list);
