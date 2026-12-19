@@ -27,6 +27,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.util.DataInputBuffer;
@@ -90,20 +91,42 @@ public class Dse6StaticColumnFetchTest extends CQLTester
         }
     }
 
+    /**
+     * Elements of a static collection, read with the filter a DSE 6 coordinator sends: a replica's data and digest hold
+     * the selected element only, as a DSE 6 replica's do, so its digest is that of a partition holding only that
+     * element. A filter that queries every static column too, as DSE 6 sends it when it holds this node at 12.
+     */
     @Test
     public void testFlushedStaticCollectionReadForSomeElements() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int, c int, s map<int, int> static, v int, PRIMARY KEY (k, c))");
-        execute("INSERT INTO %s (k, c, s, v) VALUES (0, 0, {1: 10, 2: 20}, 3)");
+        String table = "CREATE TABLE %s (k int, c int, s map<int, int> static, v int, PRIMARY KEY (k, c))";
+        String both = createTable(table);
+        execute("INSERT INTO %s (k, c, s, v) VALUES (0, 0, {1: 10, 2: 20}, 3) USING TIMESTAMP 1");
         flush();
+        String selectedOnly = createTable(table);
+        execute("INSERT INTO %s (k, c, s, v) VALUES (0, 0, {1: 10}, 3) USING TIMESTAMP 1");
+        flush();
+        ColumnMetadata s = currentTableMetadata().getColumn(ByteBufferUtil.bytes("s"));
 
-        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ DSE_6_8, DSE_6_9 })
+        for (String select : new String[]{ "SELECT s[1] FROM " + KEYSPACE + ".%s WHERE k = 0 AND c >= 0",
+                                           "SELECT v, s[1] FROM " + KEYSPACE + ".%s WHERE k = 0 AND c = 0" })
         {
-            DatabaseDescriptor.setStorageCompatibilityMode(mode);
-            ReadCommand command = parseReadCommand("SELECT s[1] FROM %s WHERE k = 0 AND c >= 0");
-            ReadCommand received = atVersion11(command);
-            assertThat(digest(received)).isEqualTo(digest(command));
-            assertThat(received.columnFilter()).isEqualTo(command.columnFilter());
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ DSE_6_8, DSE_6_9 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                ReadCommand received = atVersion11(parseReadCommand(String.format(select, both)));
+
+                ReadResponse data = atVersion11(response(received, MessagingService.VERSION_3014));
+                try (UnfilteredPartitionIterator partitions = data.makeIterator(received);
+                     UnfilteredRowIterator partition = partitions.next())
+                {
+                    ComplexColumnData elements = partition.staticRow().getComplexColumnData(s);
+                    assertThat(elements.cellsCount()).as(select).isEqualTo(1);
+                    assertThat(Int32Type.instance.compose(elements.getCellByIndex(0).path().get(0))).isEqualTo(1);
+                }
+                assertThat(digest(received)).as(select)
+                                            .isEqualTo(digest(parseReadCommand(String.format(select, selectedOnly))));
+            }
         }
     }
 

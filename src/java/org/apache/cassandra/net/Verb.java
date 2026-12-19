@@ -227,7 +227,7 @@ public class Verb
     public static Verb _SAMPLE                = new Verb("_SAMPLE",                49,  P1, rpcTimeout,      INTERNAL_RESPONSE, () -> NoPayload.serializer,                 () -> null                                                     );
     public static Verb _TEST_1                = new Verb("_TEST_1",                10,  P0, writeTimeout,    IMMEDIATE,         () -> NoPayload.serializer,                 () -> null                                                     );
     public static Verb _TEST_2                = new Verb("_TEST_2",                11,  P1, rpcTimeout,      IMMEDIATE,         () -> NoPayload.serializer,                 () -> null                                                     );
-    // Cassandra 3.x's REPAIR_MESSAGE, read from DSE 5.1 nodes only to refuse it
+    // Cassandra 3.x's REPAIR_MESSAGE, read from DSE 5.1 nodes, and DSE 6 nodes at 12, only to refuse it
     public static Verb _DSE51_REPAIR          = new Verb("_DSE51_REPAIR",          32,  P1, rpcTimeout,      IMMEDIATE,         () -> DseCompat.DSE51_REPAIR_SERIALIZER,    () -> null                                                     );
 
     /** @deprecated See CASSANDRA-15066 */
@@ -374,12 +374,12 @@ public class Verb
     /**
      * True for a verb a peer speaking the pre-4.0 dialect (DSE compatibility mode) sends: the generic responses
      * {@link #REQUEST_RSP} and {@link #INTERNAL_RSP}, the requests whose id is one of {@link #PRE40_REQUEST_IDS}, and
-     * in the DSE 5.1 mode {@link #_DSE51_REPAIR}. {@link #toPre40Verb()} gives no other verb.
+     * in the DSE modes {@link #_DSE51_REPAIR}. {@link #toPre40Verb()} gives no other verb.
      */
     boolean isSentInPre40Dialect()
     {
         if (this == _DSE51_REPAIR)
-            return DseCompat.isDse51();
+            return DseCompat.enabled();
         if (this == REQUEST_RSP || this == INTERNAL_RSP)
             return true;
         return kind != CUSTOM && !isResponse() && Arrays.binarySearch(PRE40_REQUEST_IDS, id) >= 0;
@@ -532,7 +532,7 @@ public class Verb
             verbs = idToCustomVerbMap;
         }
         Verb verb = id >= 0 && id < verbs.length ? verbs[id] : null;
-        if (verb == _DSE51_REPAIR && !DseCompat.isDse51())
+        if (verb == _DSE51_REPAIR && !DseCompat.enabled())
             verb = null;
         if (verb == null)
             throw new IllegalArgumentException("Unknown verb id " + id);

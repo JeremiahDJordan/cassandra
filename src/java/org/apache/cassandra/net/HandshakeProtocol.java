@@ -393,9 +393,10 @@ class HandshakeProtocol
     }
 
     /**
-     * The third and last message of a pre-4.0 handshake (DSE 6 mode): the initiator's version (4 bytes, the dialect),
-     * then its broadcast address at version 3.0 (5 bytes for IPv4, 17 for IPv6, no port; any other size is refused
-     * with {@link InvalidPre40Address}). Nothing after the address is read.
+     * The third and last message of a pre-4.0 handshake (DSE 6 mode): the initiator's version (4 bytes, the dialect as
+     * {@link DseCompat#pre40HandshakeVersion} carries it), then its broadcast address at version 3.0 (5 bytes for IPv4,
+     * 17 for IPv6, no port; any other size is refused with {@link InvalidPre40Address}). Nothing after the address is
+     * read.
      */
     static class ConfirmOutboundPre40
     {

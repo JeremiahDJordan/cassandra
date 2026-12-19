@@ -188,7 +188,7 @@ public final class DsePeers
      * not once they have seen this node's next start, and a restart leaves it no version for this node.
      * <p>
      * From then on ({@link #refusingPre40Handshakes()}) this node neither sends nor answers a pre-4.0 first message: a
-     * DSE peer stores the dialect of such a handshake as this node's version, over the DSE version, and peers reconnect
+     * DSE peer stores the version of such a handshake as this node's version, over the DSE version, and peers reconnect
      * while this node drains, also after it announced its shutdown to them. The connections already made stay up, and
      * 4.0-style handshakes are made; a message that needs a new connection to or from a DSE peer is lost, as when the
      * node stops: a DSE peer to which this node has no open connection does not get the version, and the answer of

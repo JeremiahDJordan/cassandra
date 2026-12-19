@@ -234,7 +234,7 @@ public abstract class ColumnFilter
      * A filter that fetches all regular columns and queries {@code queried}. In the DSE 6 modes it is the filter DSE
      * coordinators send: DSE 6.8 and 6.9 replicas read the static columns that a filter fetching every column doesn't
      * query from memtables only, so a read that returns static content queries them all, and another fetches only the
-     * queried ones unless it queries them all: it then fetches every column, as such a filter reads back at version 11.
+     * queried ones unless it queries them all: it then fetches every column.
      */
     private static ColumnFilter fetchingAllRegulars(
         TableMetadata metadata,
@@ -988,10 +988,12 @@ public abstract class ColumnFilter
                 if (!hasQueried)
                     return new WildCardColumnFilter(fetched);
 
-                // pre-4.0 (CASSANDRA-12768), and so in the DSE 6 dialect, fetching all regular columns fetched all
-                // static columns too; the sender does not have a FETCH_ALL_STATICS bit to say so, but from version 11
-                // lists the fetched static columns, which DSE 6 coordinators limit to the queried ones
-                if (DseCompat.isPre40Layout(version) && fetched.statics.containsAll(metadata.staticColumns()))
+                // pre-4.0 (CASSANDRA-12768) fetching all regular columns fetched all static columns too; the sender
+                // does not have a FETCH_ALL_STATICS bit to say so, but from version 11 lists the fetched static
+                // columns. DSE 6 lists only the queried ones and never reads the cells of a static complex column
+                // outside its selection, even when it queries every static column.
+                if (DseCompat.isPre40Layout(version) && fetched.statics.containsAll(metadata.staticColumns())
+                    && !(version == MessagingService.VERSION_3014 && DseCompat.isDse6()))
                     return new SelectionColumnFilter(FetchingStrategy.ALL_COLUMNS, queried, fetched, subSelections);
 
                 if (!isFetchAllStatics)

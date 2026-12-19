@@ -990,8 +990,9 @@ port again, until that node's gossip arrives). If the node refuses to start, loo
    (a single node, or the last node of the cluster: the switch to `UPGRADING` of section 5 then follows) and, for proxy
    grants, the WARN of "Security first", rule 2.
 
-<a id="s3b-step5"></a>**5.** Expected on the DSE 6.8 nodes whose seed list names the upgraded node, once per
-reconnection: `WARN ... Seed gossip version is 11; will not connect with that version` (DSE 6.9 does not log it). Not
+<a id="s3b-step5"></a>**5.** Expected on the DSE 6.8 nodes whose seed list names the upgraded node, when they connect
+to it at their own version (the first time after its upgrade, and after their own restart): `WARN ... Seed gossip
+version is 12; will not connect with that version` (DSE 6.9 does not log it). Not
 expected: `ERROR ... Unexpected error while negotiating internode protocol handshake` — report it (except on a node
 rolled back to DSE, at most once per upgraded node at its DSE start: section 4, and on every DSE node while a tool of
 this software contacts the DSE nodes, such as a refused `sstableloader`: expected).
@@ -2224,6 +2225,10 @@ for an index hint `Index hints are not supported in clusters below DS 12.` (not 
 * WARN `peer <peer> attempted a pre-4.0 streaming connection (requested version <v>): streaming with DSE peers is not
   supported in storage_compatibility_mode <mode>` — a DSE node tried to stream to this node (a repair or another
   operation run on DSE during the mixed phase): find it and stop it (section 1 item 5).
+* WARN `<connection> refused a message of <peer>: storage_compatibility_mode <mode> refuses repair message from a DSE 6
+  peer: it is not available while the upgrade from DSE is in progress`, at most once a minute per peer, counted under
+  `repair message from a DSE 6 peer` — a repair was run on a DSE node during the mixed phase: find it and stop it
+  (section 1 item 5).
 
 ### <a id="a10"></a>A.10 Commit log, hints, Paxos and batchlog
 

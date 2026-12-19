@@ -62,7 +62,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * ({@code CAL_BAC}) get one, an {@code INTERNAL_RESPONSE} with the request's id and the {@code FAIL} param, with which
  * the DSE 5.1 coordinator stops the repair at once; the others get none. The messages are those of the incremental
  * repair and of the full sequential one captured between DSE 5.1.51 nodes ({@link Dse51Fixtures#messages}); one split
- * over the frames of a large message is made from a captured {@code PREPARE_MESSAGE}. The same handler answers the read
+ * over the frames of a large message is made from a captured {@code PREPARE_MESSAGE}. DSE 6 sends the same verb at 12,
+ * refused the same way in the DSE 6 mode. The same handler answers the read
  * of a Thrift client a DSE 5.1 coordinator forwards with a failure response; that read is the captured read of the
  * fixtures with Apache Cassandra 3.x's Thrift flag set, which no capture holds, and the captured reads of a table
  * restricted to rows, which carry DSE 5.1's row-level access control.
@@ -118,21 +119,44 @@ public class Dse51RepairMessageTest
     @Test
     public void theIncrementalRepairIsAnsweredWithFailures() throws Throwable
     {
-        theRepairIsAnsweredWithFailures("repair-incremental");
+        theRepairIsAnsweredWithFailures("repair-incremental", DseCompat.REFUSED_DSE51_REPAIR_MESSAGE,
+                                        DSE51.messages("gossip-digest-ack").get(0).bytes, Verb.GOSSIP_DIGEST_ACK);
     }
 
     @Test
     public void theFullSequentialRepairIsAnsweredWithFailures() throws Throwable
     {
-        theRepairIsAnsweredWithFailures("repair-full-sequential");
+        theRepairIsAnsweredWithFailures("repair-full-sequential", DseCompat.REFUSED_DSE51_REPAIR_MESSAGE,
+                                        DSE51.messages("gossip-digest-ack").get(0).bytes, Verb.GOSSIP_DIGEST_ACK);
     }
 
     /**
-     * Every captured repair message, sent to this node in one frame with the captured gossip ACK after it: the messages
-     * with {@code CAL_BAC} are answered with a failure response each, the others with nothing, all are counted, and the
-     * ACK after them is read and handed on.
+     * DSE 6 sends Cassandra 3.x's {@code REPAIR_MESSAGE} at 12 ({@link DseCompat#pre40HandshakeVersion}): in the DSE 6
+     * mode the captured messages are refused as in DSE_5_1 and counted as DSE 6's; an echo request after them is read.
      */
-    private void theRepairIsAnsweredWithFailures(String file) throws Throwable
+    @Test
+    public void inTheDse6ModeTheRepairIsAnsweredWithFailures() throws Throwable
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+        Message<NoPayload> echo = Message.builder(Verb.ECHO_REQ, NoPayload.noPayload).withId(1).build();
+        byte[] next;
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Message.serializer.serialize(echo, out, VERSION_3014);
+            next = out.toByteArray();
+        }
+        theRepairIsAnsweredWithFailures("repair-full-sequential", DseCompat.REFUSED_DSE6_REPAIR_MESSAGE, next,
+                                        Verb.ECHO_REQ);
+        assertThat(DseCompatRefusals.count(DseCompat.REFUSED_DSE51_REPAIR_MESSAGE)).isZero();
+    }
+
+    /**
+     * Every captured repair message, sent to this node in one frame with {@code next} after it: the messages with
+     * {@code CAL_BAC} are answered with a failure response each, the others with nothing, all are counted under
+     * {@code refusal}, and {@code next} is read and handed on.
+     */
+    private void theRepairIsAnsweredWithFailures(String file, String refusal, byte[] next, Verb nextVerb)
+    throws Throwable
     {
         List<Dse51Fixtures.Message> repair = DSE51.messages(file);
         InetAddressAndPort coordinator = InetAddressAndPort.getByName(repair.get(0).from);
@@ -151,7 +175,7 @@ public class Dse51RepairMessageTest
                 expectingFailure.add(header.id);
         }
         assertThat(expectingFailure).isNotEmpty();
-        frame.add(DSE51.messages("gossip-digest-ack").get(0).bytes);
+        frame.add(next);
 
         process(coordinator, frame);
 
@@ -163,9 +187,9 @@ public class Dse51RepairMessageTest
             answered.add(response.left.id());
         }
         assertThat(answered).containsExactlyElementsOf(expectingFailure);
-        assertThat(DseCompatRefusals.count(DseCompat.REFUSED_DSE51_REPAIR_MESSAGE)).isEqualTo(repair.size());
+        assertThat(DseCompatRefusals.count(refusal)).isEqualTo(repair.size());
         awaitReceived(1);
-        assertThat(received.get(0).verb()).isEqualTo(Verb.GOSSIP_DIGEST_ACK);
+        assertThat(received.get(0).verb()).isEqualTo(nextVerb);
     }
 
     /**
@@ -254,33 +278,20 @@ public class Dse51RepairMessageTest
         assertThat(DseCompatRefusals.count(DseCompat.REFUSED_DSE51_RLAC_READ)).isEqualTo(reads.size());
     }
 
-    /** Outside DSE_5_1 the verb id 32 is not one of the pre-4.0 dialect: the header fails, as before. */
+    /** Outside the DSE modes the verb id 32 is unknown, as before; the stub verb has no metrics. */
     @Test
-    public void outsideTheModeTheVerbIdIsRefused() throws Throwable
+    public void outsideTheModesVerbId32IsUnknown()
     {
-        byte[] prepare = DSE51.messages("repair-incremental").get(0).bytes;
-        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.1");
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
-        assertThatThrownBy(() -> header(prepare, peer))
-        .isInstanceOf(Message.InvalidPre40MessageException.class)
-        .hasMessageContaining("verb id 32, not a verb of the pre-4.0 dialect");
-        assertThat(DseCompatRefusals.count(DseCompat.REFUSED_DSE51_REPAIR_MESSAGE)).isZero();
-    }
-
-    /** Outside DSE_5_1 the verb id 32 is unknown at 4.0 and later too, as before; the stub verb has no metrics. */
-    @Test
-    public void outsideTheModeVerbId32IsUnknown()
-    {
-        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.NONE,
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        assertThatThrownBy(() -> Verb.fromId(32))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Unknown verb id 32");
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_5_1,
                                                                              StorageCompatibilityMode.DSE_6_8 })
         {
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
-            assertThatThrownBy(() -> Verb.fromId(32)).as(mode.name())
-            .isInstanceOf(IllegalArgumentException.class)
-            .hasMessage("Unknown verb id 32");
+            assertThat(Verb.fromId(32)).as(mode.name()).isSameAs(Verb._DSE51_REPAIR);
         }
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
-        assertThat(Verb.fromId(32)).isSameAs(Verb._DSE51_REPAIR);
         // a refused message records its wait latency, so only a fresh instance tells
         assertThat(new MessagingMetrics().internalLatency).doesNotContainKey(Verb._DSE51_REPAIR);
     }
