@@ -473,11 +473,12 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
          */
         private @Nonnull UnfilteredRowIterator iteratePartition(@Nonnull UnfilteredRowIterator startIter)
         {
+            // The first keys' read can be empty and declare no columns, so declare every fetched column.
             return new AbstractUnfilteredRowIterator(
                 startIter.metadata(),
                 startIter.partitionKey(),
                 startIter.partitionLevelDeletion(),
-                startIter.columns(),
+                command.columnFilter().fetchedColumns(),
                 startIter.staticRow(),
                 startIter.isReverseOrder(),
                 startIter.stats())
@@ -741,9 +742,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 {
                     if (sourceKey.isIndexDataValid(staticRow, nowInSec))
                     {
-                        // If there are no regular rows, return the static row only
+                        // If there are no regular rows, return the static row only, or nothing if the read was empty
                         if (!clusters.hasNext())
-                            return new PrimaryKeyIterator(partition, staticRow, null, sourceKey, syntheticScoreColumn, controller.getOrderer(), nowInSec);
+                            return clusters.isEmpty() ? null : new PrimaryKeyIterator(partition, staticRow, null, sourceKey, syntheticScoreColumn, controller.getOrderer(), nowInSec);
 
                         isStaticValid = true;
                         break;
