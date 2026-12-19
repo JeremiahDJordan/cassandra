@@ -45,6 +45,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.paxos.cleanup.PaxosRepairState;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -277,7 +278,8 @@ public class PaxosUncommittedTracker
 
     synchronized void schedulePaxosAutoRepairs()
     {
-        if (!paxosRepairEnabled() || !autoRepairsEnabled)
+        // the repair's read prepare writes in_progress_read_ballot, which DSE's system.paxos does not have
+        if (!paxosRepairEnabled() || !autoRepairsEnabled || DseCompat.enabled())
             return;
 
         for (UncommittedTableData tableData : tableStates.values())

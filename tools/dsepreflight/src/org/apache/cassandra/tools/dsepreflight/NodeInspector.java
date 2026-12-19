@@ -22,6 +22,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
+import java.nio.ByteBuffer;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
@@ -50,24 +51,32 @@ import javax.annotation.Nullable;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Splitter;
 import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableList;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DseCompatibilityConfig;
+import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.CommitLogDescriptor;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.io.FSError;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.SSTableIdFactory;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.nodes.Dse6UpgradeNodesPersistence;
+import org.apache.cassandra.schema.Dse51ColumnTypes;
 import org.apache.cassandra.service.DseNonCoreTraces;
 import org.apache.cassandra.service.DseUpgradeMarker;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -104,8 +113,8 @@ final class NodeInspector
     static final Pattern HINTS_FILE = Pattern.compile("([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})" +
                                                       "-(\\d+)-(v?)(\\d+)\\.hints");
     static final Pattern COMMITLOG_FILE = Pattern.compile("CommitLog-(\\d+)-(\\d+)\\.log");
-    /** The DSE authentication schemes HCD 2.0 does not have. */
-    static final Set<String> UNSUPPORTED_SCHEMES = Set.of("ldap", "kerberos");
+    /** The only DSE authentication scheme and role management mode HCD 2.0 has. */
+    static final String INTERNAL = "internal";
     static final String DSE_CLASS_PREFIX = "com.datastax.bdp.";
     static final String GOSSIPING_PROPERTY_FILE_SNITCH = "GossipingPropertyFileSnitch";
     static final String DSE_SIMPLE_SNITCH = "DseSimpleSnitch";
@@ -164,8 +173,10 @@ final class NodeInspector
     @Nullable
     private String jvmOptionsUnreadable;
     private final Map<String, Long> liveBytesByDataDirectory = new LinkedHashMap<>();
-    /** the listings of the table directories of {@link #SYSTEM_INFO_ENCRYPTED_TABLES} the data directory scan made */
-    private final List<TableListing> systemInfoEncryptedListings = new ArrayList<>();
+    /** the listings of the table directories the data directory scan made */
+    private final List<TableListing> tableListings = new ArrayList<>();
+    /** DSE 5.1: the columns of each table that has dropped columns */
+    private final Map<String, Set<String>> columnsOfTablesWithDroppedColumns = new TreeMap<>();
 
     /** The {@code -Data.db} files of a table directory, and whether its transaction logs could be used to list them. */
     static final class TableListing
@@ -233,7 +244,10 @@ final class NodeInspector
             guarded(NodeLayout.JVM_OPTIONS, this::inspectJvmOptions);
         inspectSchema();
         guarded("the data directories", this::inspectDataDirectories);
-        guarded("the sstables system_info_encryption encrypts", this::inspectSystemInfoEncryptedSSTables);
+        guarded("the compression of the sstables", this::inspectEncryptedSSTables);
+        if (dse51)
+            guarded("the sstables of tables with dropped columns",
+                    this::inspectSSTablesNamingDroppedColumns);
         guarded("the hints directory", this::inspectHints);
         guarded("the commit log directory", this::inspectCommitLog);
         String readTables = (dse51 ? "system.local, system.peers, " : "") + "system_schema and system_auth are";
@@ -253,6 +267,7 @@ final class NodeInspector
                                                      nodesByDataCenter(),
                                                      nodesWithoutDataCenter(), local != null && peersRead, findings);
         guarded("the schema", schema::inspect);
+        columnsOfTablesWithDroppedColumns.putAll(schema.columnsOfTablesWithDroppedColumns);
         guarded("the access controls", schema::checkAccessControls);
         if (schema.schemaRead)
         {
@@ -881,11 +896,12 @@ final class NodeInspector
                 String defaultScheme = getString(dse, "authentication_options", "default_scheme");
                 List<String> schemes = new ArrayList<>();
                 if (defaultScheme != null)
-                    schemes.add(defaultScheme.trim().toLowerCase());
-                NodeLayout.stringList(get(dse, "authentication_options", "other_schemes"))
-                          .forEach(s -> schemes.add(s.toLowerCase()));
+                    schemes.add(defaultScheme.trim().toLowerCase(Locale.ROOT));
+                for (String scheme : NodeLayout.stringList(get(dse, "authentication_options", "other_schemes")))
+                    if (!scheme.isEmpty())
+                        schemes.add(scheme.toLowerCase(Locale.ROOT));
                 Set<String> unsupported = new TreeSet<>(schemes);
-                unsupported.retainAll(UNSUPPORTED_SCHEMES);
+                unsupported.remove(INTERNAL);
                 if (enabled && !unsupported.isEmpty())
                     blocked.add("authentication_options in dse.yaml uses the schemes " + unsupported +
                                 " (default_scheme " + defaultScheme + ", other_schemes " +
@@ -915,14 +931,27 @@ final class NodeInspector
 
         if (isDseClass(roleManager))
         {
-            String mode = getString(dse, "role_management_options", "mode");
-            if (roleManager.endsWith(".DseRoleManager") && (mode == null || !mode.trim().equalsIgnoreCase("ldap")))
+            if (roleManager.endsWith(".DseRoleManager"))
+            {
+                String mode = getString(dse, "role_management_options", "mode");
+                if (mode != null && !mode.trim().equalsIgnoreCase(INTERNAL))
+                    blocked.add("role_management_options.mode is " + mode + " in dse.yaml");
+                // the role management mode by authentication scheme, which takes over the mode for that scheme
+                Object byScheme = get(dse, "role_management_options", "mode_by_authentication");
+                if (byScheme instanceof Map)
+                {
+                    for (Map.Entry<?, ?> entry : ((Map<?, ?>) byScheme).entrySet())
+                        if (entry.getValue() != null && !entry.getValue().toString().trim().equalsIgnoreCase(INTERNAL))
+                            blocked.add("role_management_options.mode_by_authentication." + entry.getKey() + " is " +
+                                        entry.getValue() + " in dse.yaml");
+                }
                 changes.add("role_manager: CassandraRoleManager (was " + roleManager + " in mode " +
-                            (mode == null ? "internal" : mode) + ')');
-            else if (roleManager.endsWith(".DseRoleManager"))
-                blocked.add("role_management_options.mode is ldap in dse.yaml");
+                            (mode == null ? INTERNAL : mode) + ')');
+            }
             else
+            {
                 blocked.add("role_manager " + roleManager);
+            }
         }
 
         if (isDseClass(authorizer))
@@ -1283,19 +1312,19 @@ final class NodeInspector
     private void inspectDataDirectories()
     {
         liveBytesByDataDirectory.putAll(scanDataDirectories(layout.dataDirectories, dse51, true, findings,
-                                                            systemInfoEncryptedListings));
+                                                            tableListings));
         report.inputs.put("live_sstable_bytes", new LinkedHashMap<>(liveBytesByDataDirectory));
         checkDiskSpace();
     }
 
     /**
      * Checks the names of the sstables of the data directories, and with {@code solr} that no DSE Search data is left;
-     * returns their size in bytes by data directory. The listings of the tables of
-     * {@link #SYSTEM_INFO_ENCRYPTED_TABLES} are added to {@code systemInfoEncryptedListings} when not null.
+     * returns their size in bytes by data directory. The listings of the table directories are added to
+     * {@code tableListings} when not null.
      */
     static Map<String, Long> scanDataDirectories(List<File> dataDirectories, boolean dse51, boolean solr,
                                                  List<Finding> findings,
-                                                 @Nullable List<TableListing> systemInfoEncryptedListings)
+                                                 @Nullable List<TableListing> tableListings)
     {
         Map<String, Long> liveBytesByDataDirectory = new LinkedHashMap<>();
         List<String> unreadableTransactionLogs = new ArrayList<>();
@@ -1327,7 +1356,7 @@ final class NodeInspector
                         {
                             bytes += inspectTableDirectory(keyspace.name() + '.' + tableName(table.name()), table,
                                                            dse51, formatProblemsFound, unreadableTransactionLogs,
-                                                           invalidTransactionLogs, systemInfoEncryptedListings);
+                                                           invalidTransactionLogs, tableListings);
                         }
                         catch (RuntimeException e)
                         {
@@ -1381,14 +1410,13 @@ final class NodeInspector
 
     /**
      * Checks the sstables of a table directory (and of its secondary index directories); returns their size in bytes.
-     * The listing of a table of {@link #SYSTEM_INFO_ENCRYPTED_TABLES} is added to {@code systemInfoEncryptedListings}
-     * when not null.
+     * The listing of the directory is added to {@code tableListings} when not null.
      */
     private static long inspectTableDirectory(String table, File directory, boolean dse51,
                                               Map<String, Map<String, List<String>>> problems,
                                               List<String> unreadableTransactionLogs,
                                               List<String> invalidTransactionLogs,
-                                              @Nullable List<TableListing> systemInfoEncryptedListings)
+                                              @Nullable List<TableListing> tableListings)
     {
         long bytes = 0;
         for (File file : directory.listUnchecked(f -> true))
@@ -1399,7 +1427,7 @@ final class NodeInspector
                 if (file.name().startsWith("."))
                     bytes += inspectTableDirectory(table + " (index " + file.name().substring(1) + ')', file, dse51,
                                                    problems, unreadableTransactionLogs, invalidTransactionLogs,
-                                                   systemInfoEncryptedListings);
+                                                   tableListings);
                 continue;
             }
             bytes += file.length();
@@ -1439,8 +1467,8 @@ final class NodeInspector
                         .computeIfAbsent(table, t -> new ArrayList<>())
                         .add(name);
         }
-        if (systemInfoEncryptedListings != null && SYSTEM_INFO_ENCRYPTED_TABLES.contains(table))
-            systemInfoEncryptedListings.add(new TableListing(table, directory, committed, throughLogs));
+        if (tableListings != null)
+            tableListings.add(new TableListing(table, directory, committed, throughLogs));
         return bytes;
     }
 
@@ -1583,19 +1611,24 @@ final class NodeInspector
     }
 
     /**
-     * The sstables of {@link #SYSTEM_INFO_ENCRYPTED_TABLES} whose {@code CompressionInfo.db} still names an encrypting
-     * compressor, or cannot be read, while {@code system_info_encryption} is off in dse.yaml (it has its own finding
-     * while on): they stay encrypted until they are rewritten, and HCD 2.0 leaves out an sstable whose compressor it
-     * does not have. The sstables are those the data directory scan listed: of committed transactions, as DSE deletes
-     * those a committed rewrite replaced in the background, or every one when the transaction logs cannot be used.
+     * The sstables whose {@code CompressionInfo.db} still names an encrypting compressor, or cannot be read: HCD 2.0
+     * leaves out an sstable whose compressor it does not have. Those of {@link #SYSTEM_INFO_ENCRYPTED_TABLES} are
+     * checked while {@code system_info_encryption} is off in dse.yaml (it has its own finding while on): they stay
+     * encrypted until they are rewritten. The sstables are those the data directory scan listed: of committed
+     * transactions, as DSE deletes those a committed rewrite replaced in the background, or every one when the
+     * transaction logs cannot be used.
      */
-    private void inspectSystemInfoEncryptedSSTables()
+    private void inspectEncryptedSSTables()
     {
-        if (isTrue(get(layout.dseConf, "system_info_encryption", "enabled")))
-            return;
+        boolean systemInfoEncryption = isTrue(get(layout.dseConf, "system_info_encryption", "enabled"));
+        List<String> systemInfoEncrypted = new ArrayList<>();
         List<String> encrypted = new ArrayList<>();
-        for (TableListing listing : systemInfoEncryptedListings)
+        for (TableListing listing : tableListings)
         {
+            boolean systemInfoTable = SYSTEM_INFO_ENCRYPTED_TABLES.contains(listing.table);
+            if (systemInfoTable && systemInfoEncryption)
+                continue;
+            List<String> entries = systemInfoTable ? systemInfoEncrypted : encrypted;
             String withoutLogs = listing.throughLogs ? "" : ", listed without the transaction logs";
             for (File data : listing.dataFiles)
             {
@@ -1606,25 +1639,106 @@ final class NodeInspector
                 {
                     String compressor = sstableCompressor(compressionInfo.toPath());
                     if (compressor != null && isEncryptingCompressor(compressor))
-                        encrypted.add(listing.table + ": " + compressionInfo + " (" + compressor + withoutLogs + ')');
+                        entries.add(listing.table + ": " + compressionInfo + " (" + compressor + withoutLogs + ')');
                 }
                 catch (IOException e)
                 {
                     // listed without the logs, an sstable without a TOC.txt may still be being written: the entry of
                     // its transaction log names it
                     if (listing.throughLogs || hasToc(data))
-                        encrypted.add(listing.table + ": " + compressionInfo + " (cannot be read: " + rootCause(e) +
-                                      withoutLogs + ')');
+                        entries.add(listing.table + ": " + compressionInfo + " (cannot be read: " + rootCause(e) +
+                                    withoutLogs + ')');
                 }
             }
         }
-        if (!encrypted.isEmpty())
+        if (!systemInfoEncrypted.isEmpty())
             findings.add(blocking("TDE_TABLE", "sstables of the tables system_info_encryption encrypts, still " +
                                                "encrypted or with a CompressionInfo.db that cannot be read, while " +
                                                (layout.unreadable.containsKey(NodeLayout.DSE_YAML)
                                                 ? "dse.yaml cannot be read: "
                                                 : "the setting is off in dse.yaml: ") +
-                                               list(encrypted)));
+                                               list(systemInfoEncrypted)));
+        if (!encrypted.isEmpty())
+            findings.add(blocking("TDE_TABLE", "sstables still encrypted (TDE) or with a CompressionInfo.db that " +
+                                               "cannot be read: " + list(encrypted)));
+    }
+
+    /**
+     * DSE 5.1: the sstables whose serialization header names a column the table no longer has (of that kind, static or
+     * regular), of a type the DSE 5.1 mode does not write once its user types are expanded, as HCD 2.0 reads a dropped
+     * column: a non-frozen UDT, which becomes a non-frozen tuple, or a custom type. Every compaction, scrub, cleanup
+     * and {@code upgradesstables -a} of such an sstable fails; DSE 5.1 rewrites an sstable with the table's columns
+     * only. The header's type decides, not the dropped column's record, which a column dropped again under another
+     * type replaces, and which older releases wrote as a frozen tuple.
+     */
+    private void inspectSSTablesNamingDroppedColumns()
+    {
+        List<String> naming = new ArrayList<>();
+        for (TableListing listing : tableListings)
+        {
+            Set<String> live = columnsOfTablesWithDroppedColumns.get(listing.table);
+            if (live == null)
+                continue;
+            for (File data : listing.dataFiles)
+            {
+                try
+                {
+                    Descriptor descriptor = Descriptor.fromFileWithComponent(data, false).left;
+                    SerializationHeader.Component header =
+                        StatsComponent.load(descriptor, MetadataType.HEADER).serializationHeader();
+                    if (header == null)
+                    {
+                        if (data.exists() && (listing.throughLogs || hasToc(data)))
+                            naming.add(listing.table + ": " + data + " (no serialization header)");
+                        continue;
+                    }
+                    Set<String> named = new TreeSet<>();
+                    for (boolean isStatic : new boolean[]{ true, false })
+                    {
+                        Map<ByteBuffer, AbstractType<?>> columns = isStatic ? header.getStaticColumns()
+                                                                            : header.getRegularColumns();
+                        for (Map.Entry<ByteBuffer, AbstractType<?>> column : columns.entrySet())
+                        {
+                            String name = UTF8Type.instance.getString(column.getKey());
+                            AbstractType<?> type = withFrozenTuples(column.getValue()).expandUserTypes();
+                            if (!live.contains((isStatic ? "static " : "regular ") + name)
+                                && Dse51ColumnTypes.unreadable(type) != null)
+                                named.add(SchemaInspector.safe(name));
+                        }
+                    }
+                    if (!named.isEmpty() && data.exists())
+                        naming.add(listing.table + ": " + data + " (" + String.join(", ", named) + ')');
+                }
+                catch (IOException | RuntimeException e)
+                {
+                    // an sstable a compaction removed since the listing is no finding
+                    if (data.exists() && (listing.throughLogs || hasToc(data)))
+                        naming.add(listing.table + ": " + data + " (its serialization header cannot be read: " +
+                                   rootCause(e) + ')');
+                }
+            }
+        }
+        if (!naming.isEmpty())
+            findings.add(blocking("DROPPED_COLUMN_TYPE",
+                                  "sstables whose serialization header names a dropped column of a type the DSE 5.1 " +
+                                  "mode does not write, a non-frozen UDT or a custom type, which HCD 2.0 cannot " +
+                                  "compact in that mode: " + list(naming)));
+    }
+
+    /**
+     * {@code type} with each tuple but a UDT frozen, at any depth: DSE 5.1, whose tuples are always frozen, names a
+     * frozen tuple without {@code FrozenType}, which parses as a non-frozen one.
+     */
+    private static AbstractType<?> withFrozenTuples(AbstractType<?> type)
+    {
+        if (type.isTuple() && !type.isUDT())
+            return type.freeze();
+        if (type.subTypes().isEmpty())
+            return type;
+        ImmutableList.Builder<AbstractType<?>> subTypes = ImmutableList.builder();
+        for (AbstractType<?> subType : type.subTypes())
+            subTypes.add(withFrozenTuples(subType));
+        return type.with(subTypes.build(), type.isMultiCell());
     }
 
     /**

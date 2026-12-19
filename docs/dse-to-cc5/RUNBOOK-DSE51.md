@@ -132,9 +132,10 @@ fast on them:
    does not have, such as `UNMASK` and `SELECT_MASKED`, with the client warning `<permissions> not granted to role
    '<role>' on <resource>: storage_compatibility_mode DSE_5_1 writes only the permissions DSE has`, until the switch to
    `UPGRADING`.
-3. **Authentication:** only DSE's internal scheme. LDAP, Kerberos and LDAP role management block the upgrade
-   (preflight); the classes become `PasswordAuthenticator`, `CassandraRoleManager` and `CassandraAuthorizer` (the
-   security classes of [RUNBOOK-DSE6.md section 3b step 3](RUNBOOK-DSE6.md#s3b-step3)).
+3. **Authentication:** only DSE's internal scheme. LDAP, Kerberos and LDAP role management (`role_management_options`
+   `mode` or `mode_by_authentication`) block the upgrade (preflight); the classes become `PasswordAuthenticator`,
+   `CassandraRoleManager` and `CassandraAuthorizer` (the security classes of [RUNBOOK-DSE6.md section 3b step
+   3](RUNBOOK-DSE6.md#s3b-step3)).
 4. **From the preflight until the end of the upgrade, run no `GRANT`, `REVOKE`, `RESTRICT ROWS` or `UNRESTRICT ROWS`
    and no role change on any node.** An upgraded node checks DSE 5.1's access controls once, at its start, on its own
    replica of `system_auth.role_permissions` and on the schema; the other replicas were checked by the preflight run on
@@ -158,7 +159,9 @@ fast on them:
    start that a peer claiming its rack or data center bypasses the certificate check: where mutual internode TLS is
    required, switch DSE 5.1 to `internode_encryption: all` with `require_client_auth: true` before the upgrade. DSE 5.1
    has no `server_encryption_options.optional` key and refuses it; on HCD 2.0 set `server_encryption_options.optional:
-   false` (with `optional` unset and a keystore set, HCD 2.0 also accepts plain text).
+   false` (with `optional` unset and a keystore set, HCD 2.0 also accepts plain text). With listen addresses other
+   than the broadcast addresses and `internode_encryption: dc` or `rack`, check `preferred_ip` as [RUNBOOK-DSE6.md
+   section 1](RUNBOOK-DSE6.md#s1-listen-address) says.
 
 ## <a id="stop"></a>Stopping a node
 
@@ -382,7 +385,10 @@ Then, on DSE 5.1:
    * every column of a type HCD 2.0 loads but does not write for DSE 5.1, a type outside those of Cassandra 3.11 and
      DSE's geometric and date range types, such as a custom type (`COLUMN_TYPE`): drop it as
      [PREFLIGHT.md](PREFLIGHT.md) section 7 says (its secondary indexes first), or its table for a column of the primary
-     key; an upgraded node refuses to start on it (appendix A.3).
+     key; an upgraded node refuses to start on it (appendix A.3);
+   * every sstable whose header names a dropped column of a type the DSE 5.1 mode does not write
+     (`DROPPED_COLUMN_TYPE`), also after the drop of a `COLUMN_TYPE` column: `nodetool upgradesstables -a <keyspace>
+     <table>` on that node, as [PREFLIGHT.md](PREFLIGHT.md) section 7 says.
 
 <a id="s1-item3"></a>**3. Thrift off.** HCD 2.0 has no Thrift. DSE 5.1's installed `cassandra.yaml` has `start_rpc:
 true`, so nearly every node needs `start_rpc: false` (and no `-Dcassandra.start_rpc=true` among its JVM options), with
@@ -530,12 +536,13 @@ section 3b step 3](RUNBOOK-DSE6.md#s3b-step3) says (`cluster_name`, `num_tokens`
 addresses and ports, with `storage_port`, `ssl_storage_port` and `native_transport_port` as DSE runs with them (a
 `-Dcassandra.<key>=` value on DSE's command line over the file's), the seeds, the snitch mapped as that table says and
 `cassandra-rackdc.properties` with the data center and rack of the node's `system.local`, the authentication classes
-mapped, `internode_compression`, `client_encryption_options`, `saved_caches_directory`, `cdc_raw_directory`; with
-internode TLS, `server_encryption_options` with the keys HCD 2.0 accepts, DSE 5.1's `store_type` among them, and, where
-mutual internode TLS is required, `optional: false` ("Security first", rule 6); HCD 2.0 opens the same truststore with
-its password, while DSE 5.1 loads it without one, so a PKCS12 truststore DSE 5.1 trusts its peers with already holds its
-certificates unencrypted; a new one is written as below) and set these keys where the shipped file has them (do not add
-a second copy; uncomment those it has commented out):
+mapped, `internode_compression`, `client_encryption_options`, `saved_caches_directory`, `cdc_raw_directory`, the
+user-defined function settings as that step says; with internode TLS, `server_encryption_options` with the keys HCD
+2.0 accepts, DSE 5.1's `store_type` among them, and, where mutual internode TLS is required, `optional: false`
+("Security first", rule 6); HCD 2.0 opens the same truststore with its password, while DSE 5.1 loads it without one, so
+a PKCS12 truststore DSE 5.1 trusts its peers with already holds its certificates unencrypted; a new one is written as
+below) and set these keys where the shipped file has them (do not add a second copy; uncomment those it has commented
+out):
    ```
    storage_compatibility_mode: DSE_5_1
    sstable:
@@ -1351,11 +1358,12 @@ brackets); "refuses" means an upgraded node also refuses to start, "fails" that 
 | Tiered storage, in-memory compaction | `ALTER TABLE … WITH compaction` to a strategy of Apache Cassandra | blocks [`TIERED_STORAGE`, `UNLOADABLE_CLASS`], fails |
 | `DateTieredCompactionStrategy` | `ALTER TABLE … WITH compaction = {'class': 'TimeWindowCompactionStrategy', …}` | blocks [`UNLOADABLE_CLASS`], fails |
 | Columns of a type HCD 2.0 loads but does not write for DSE 5.1 (a custom type) | drop them, or their tables (section 1 item 2) | blocks [`COLUMN_TYPE`], refuses |
+| A dropped column of such a type, or a dropped non-frozen UDT column, that sstables still name | `nodetool upgradesstables -a <keyspace> <table>` on that node (section 1 item 2) | blocks [`DROPPED_COLUMN_TYPE`] |
 | Compressors other than LZ4, Snappy, Deflate | section 1 item 2 | refuses; the preflight blocks on encryption [`TDE_TABLE`] and on a class HCD 2.0 cannot load [`UNLOADABLE_CLASS`], not on the rest: the check by hand of section 1 item 2 |
 | Thrift (`start_rpc`) | section 1 item 3 | blocks [`THRIFT`] |
 | A second native port (`native_transport_port_ssl`) | section 1 item 4 | blocks [`NATIVE_PORTS`] |
 | `-Dcassandra.force_3_0_protocol_version=true`, `-Denable-old-dse-state=true` | remove them from the JVM options | blocks [`JVM_OPTIONS`] |
-| LDAP or Kerberos, LDAP role management, other DSE security classes | internal authentication | blocks [`AUTH_SCHEME`] |
+| LDAP or Kerberos, LDAP role management (`mode` or `mode_by_authentication`), other DSE security classes | internal authentication | blocks [`AUTH_SCHEME`] |
 | Encrypted tables | decrypt (`ALTER TABLE … WITH compression = {'class': 'LZ4Compressor'}`, then `nodetool upgradesstables -a` on every node) | blocks [`TDE_TABLE`], refuses |
 | `system_info_encryption` in `dse.yaml` (DSE 5.1 then encrypts `system.batches`, `system.paxos`, its commit log, saved caches and hints files) | `enabled: false` under `system_info_encryption`; step 4's restart on every node, with the `system_key_directory` still in place; then `nodetool upgradesstables -a system batches paxos` on every node, and the wait until the hints files written before are delivered | blocks [`TDE_TABLE`, `HINTS_COMPRESSION` for the files left] |
 | `transparent_data_encryption_options` in `cassandra.yaml` (DSE 5.1 then encrypts its commit log) | `enabled: false`; step 4's restart on every node, with the keystore it names still in place | blocks [`TDE_COMMITLOG`] |

@@ -138,6 +138,12 @@ final class SchemaInspector
     private final Set<String> graphSchemaKeyspaces = new TreeSet<>();
     private final Map<String, TableMetadata> built = new HashMap<>();
 
+    /**
+     * DSE 5.1: the columns of each table ({@code <keyspace>.<table>}) that has dropped columns, each as its kind and
+     * name ({@code regular v}, {@code static s})
+     */
+    final Map<String, Set<String>> columnsOfTablesWithDroppedColumns = new TreeMap<>();
+
     /** whether the schema could be read; the summary depends on it */
     boolean schemaRead;
     int keyspaceCount;
@@ -1038,6 +1044,17 @@ final class SchemaInspector
         if (!unloadable.isEmpty())
             findings.add(blocking("UNLOADABLE_TABLE",
                                   "dropped columns of a type HCD 2.0 cannot load: " + list(unloadable)));
+        if (!dse51)
+            return;
+        for (UntypedResultSet.Row row : droppedColumns)
+        {
+            String keyspace = row.getString("keyspace_name");
+            String table = row.getString("table_name");
+            Set<String> names = new TreeSet<>();
+            for (UntypedResultSet.Row column : columns.getOrDefault(keyspace, Map.of()).getOrDefault(table, List.of()))
+                names.add(column.getString("kind") + ' ' + column.getString("column_name"));
+            columnsOfTablesWithDroppedColumns.put(keyspace + '.' + table, names);
+        }
     }
 
     // ---- functions and triggers ----

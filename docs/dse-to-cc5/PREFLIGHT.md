@@ -272,9 +272,11 @@ cover the other replicas, so make no grant change between the preflight and the 
   not have the setting and does not filter system and system_schema by permissions`. Once no client depends on the
   filtering, or the upgrade owner accepts its loss, set `system_keyspaces_filtering: false` in DSE's `cassandra.yaml`
   and restart the DSE nodes one at a time.
-- **`AUTH_SCHEME`**, blocking: `DSE authentication or role management HCD 2.0 does not have: <list>` (LDAP or Kerberos
-  schemes, LDAP role management, any other `com.datastax.bdp.` class). Move every role to internal authentication on
-  DSE (`default_scheme: internal` without `other_schemes`, `mode: internal`).
+- **`AUTH_SCHEME`**, blocking: `DSE authentication or role management HCD 2.0 does not have: <list>` (with
+  authentication enabled, a scheme other than `internal`, such as LDAP, Kerberos or DSE 6.9's OIDC; a role management
+  `mode` or a value of `mode_by_authentication` other than `internal`; any other `com.datastax.bdp.` class). Move every
+  role to internal authentication on DSE (`default_scheme: internal` without `other_schemes`, `mode: internal` without
+  `mode_by_authentication`).
 - **`AUTH_CONFIG_CHANGE`**, warning: `DSE security classes HCD 2.0 does not have: <list>` (`DseAuthenticator`,
   `DseRoleManager`, `DseAuthorizer` in their internal modes; reported only without `AUTH_SCHEME`). Set their HCD 2.0
   counterparts in HCD 2.0's `cassandra.yaml` (runbook section 3b step 3); the roles and grants are kept.
@@ -366,9 +368,17 @@ fail to load shows here first.
   Warning: `the table <ks>.<t> has the dropped vector column[s] <columns>`: the same rewrite, unless every sstable of
   the table was rewritten since the drop. In the mixed phase: report to the upgrade owner. DSE 6.8 and DSE 5.1 have no
   vector type.
-- **`TDE_TABLE`**, blocking, in three forms:
+- **`TDE_TABLE`**, blocking, in four forms:
   - `encrypted (TDE) tables: <list>`: decrypt them on DSE (`ALTER TABLE ... WITH compression = {'class':
     'LZ4Compressor'}`, then `nodetool upgradesstables -a` on every node) before the upgrade.
+  - The rewrite of the other tables, checked on every node: `sstables still encrypted (TDE) or with a CompressionInfo.db
+    that cannot be read: <list>`, the entries as in the last form. HCD 2.0 cannot open such sstables: it stops at its
+    start with `disk_failure_policy: stop` or `die`, or leaves their data out of reads. A table the first form names
+    too is still encrypted in the schema: its remedy comes first. An entry that cannot be read is not known to be
+    encrypted: find out why the file cannot be read (permissions, a damaged file) and fix it. An entry listed without
+    the transaction logs may be an sstable a committed rewrite replaced: run the tool again once the log of that
+    directory reads. Otherwise the rewrite was skipped or failed on this node: run `nodetool upgradesstables -a
+    <keyspace> <table>` on this node, then the tool again.
   - `system_info_encryption.enabled is true in dse.yaml`, or `tables system_info_encryption encrypted, still with an
     encrypting compression: <list>` (`system.batches`, `system.paxos`, `system_backups.backup_configurations`,
     `system_backups.backup_stores`): do not `ALTER` these system tables; set `enabled: false` under
@@ -969,13 +979,22 @@ the access-control and schema checks (`PROXY_GRANT`, `DSE_ONLY_PERMISSION`, `DSE
 - **`SNITCH`**, **`EC2_NAMING`**, **`IDENTITY_MISMATCH`**, warning: as in section 3, against `system.local`; for
   `DseSimpleSnitch`, use `GossipingPropertyFileSnitch` with `dc=` and `rack=` of `system.local`.
 - **`TDE_TABLE`** (`system_info_encryption`), **`TDE_COMMITLOG`**, blocking: turn them off as in section 3
-  (appendix B).
+  (appendix B). `sstables still encrypted (TDE) or with a CompressionInfo.db that cannot be read: <list>`: as in
+  section 3.
 - **`TDE_TABLE`** (sstables), blocking: `sstables of the tables system_info_encryption encrypts, still encrypted or with
   a CompressionInfo.db that cannot be read, while the setting is off in dse.yaml: <list>` (or `... while dse.yaml
   cannot be read: <list>`; the entries as in section 3; DSE 5.1 has no `system_backups`). HCD 2.0 has no encrypting
   compressor and leaves such an sstable out at its start, with the batches and Paxos state it holds. With the
   `system_key_directory` still in place, run `nodetool upgradesstables -a system batches paxos` on this node, then the
   tool again, before the first node of the cluster is upgraded.
+- **`DROPPED_COLUMN_TYPE`**, blocking: `sstables whose serialization header names a dropped column of a type the DSE 5.1
+  mode does not write, a non-frozen UDT or a custom type, which HCD 2.0 cannot compact in that mode: <ks>.<t>: <Data.db
+  path> (<columns>), ...` (or `(its serialization header cannot be read: <error>)`, `(no serialization header)`). The
+  header names a column the table no longer has (as a static or a regular column) with such a type; HCD 2.0 reads a
+  dropped non-frozen UDT as a non-frozen tuple, which the DSE 5.1 mode does not write either: every compaction, scrub,
+  cleanup and `upgradesstables -a` of the sstable would fail. DSE 5.1 rewrites an sstable with the table's columns only:
+  run `nodetool upgradesstables -a <keyspace> <table>` on this node, then the tool again. If it fails on DSE 5.1, stop
+  and report.
 - **`SSTABLE_FORMAT`**, blocking: `big sstables older than me` (also names before Cassandra 2.2): `nodetool
   upgradesstables` on DSE 5.1 first (section 1 item 2); a release that does not write `me` is upgraded within DSE 5.1
   first, with DataStax's procedure. `big sstables newer than me`, `trie sstables, which DSE 5.1 does not write`,

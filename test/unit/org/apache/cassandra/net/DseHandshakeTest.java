@@ -33,6 +33,7 @@ import java.nio.channels.ClosedChannelException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -70,7 +71,10 @@ import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.dsecompat.DseFixtures.Handshake;
 import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.HeartBeatState;
+import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injection;
@@ -86,11 +90,13 @@ import org.apache.cassandra.net.OutboundConnectionInitiator.Result;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result.MessagingSuccess;
 import org.apache.cassandra.net.OutboundConnectionInitiator.SslFallbackConnectionType;
 import org.apache.cassandra.net.OutboundConnectionSettings.Framing;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.NODES_DISABLE_PERSISTING_TO_SYSTEM_KEYSPACE;
 import static org.apache.cassandra.locator.InetAddressAndPort.Serializer.inetAddressAndPortSerializer;
 import static org.apache.cassandra.net.ConnectionType.SMALL_MESSAGES;
 import static org.apache.cassandra.net.MessagingService.VERSION_30;
@@ -138,6 +144,8 @@ public class DseHandshakeTest
     @BeforeClass
     public static void startup()
     {
+        // this JVM has no commit log to persist peers with
+        NODES_DISABLE_PERSISTING_TO_SYSTEM_KEYSPACE.setBoolean(true);
         DatabaseDescriptor.daemonInitialization();
     }
 
@@ -349,6 +357,81 @@ public class DseHandshakeTest
             // the established connection created the inbound handlers of the peer; its channel is closed by now
             MessagingService.instance().removeInbound(namedPeer);
         }
+    }
+
+    /**
+     * With {@code internode_encryption: dc} or {@code rack}, a peer that connects in plain text from the listen address
+     * it gossips, or that this node recorded as its preferred address, other than its broadcast address, is checked by
+     * its broadcast address; with several such peers, it is refused only if each must encrypt. A source address no
+     * peer has is checked as it is.
+     */
+    @Test
+    public void unencryptedPre40ConnectionFromTheListenAddressOfAPeerIsCheckedByItsBroadcastAddress() throws Exception
+    {
+        dse6();
+        InetAddressAndPort local = withDefaultPort("127.0.0.13");
+        InetAddressAndPort remote = withDefaultPort("127.0.0.14");
+        // every address but the local peer's broadcast address is of another data center, whose peers must encrypt
+        Predicate<InetAddressAndPort> otherDataCenter = peer -> !peer.equals(local);
+
+        assertThat(firstMessageAnswered(otherDataCenter, local)).isFalse();
+
+        InetAddressAndPort listen = InetAddressAndPort.getByAddress(ABANDONING_PEER.getAddress());
+        VersionedValue.VersionedValueFactory values = StorageService.instance.valueFactory;
+        Map<ApplicationState, VersionedValue> listenStates = Map.of(ApplicationState.INTERNAL_ADDRESS_AND_PORT,
+                                                                    values.internalAddressAndPort(listen),
+                                                                    ApplicationState.INTERNAL_IP,
+                                                                    values.internalIP(listen.getAddress()));
+        try
+        {
+            for (ApplicationState state : listenStates.keySet())
+            {
+                // the gossip state of a peer with only its listen address: the INTERNAL_IP of a DSE 5.1 peer, or the
+                // INTERNAL_ADDRESS_AND_PORT derived from it for a DSE 6 peer
+                gossipListenAddress(remote, state, listenStates.get(state));
+                assertThat(firstMessageAnswered(otherDataCenter, local)).as(state.name()).isFalse();
+                gossipListenAddress(local, state, listenStates.get(state));
+                assertThat(firstMessageAnswered(otherDataCenter, local)).as(state.name()).isTrue();
+                annulEndpoints(local, remote);
+            }
+
+            // before gossip: the preferred address recorded for the peer
+            Nodes.peers().update(local, p -> p.setPreferredAddressAndPort(listen), true);
+            assertThat(firstMessageAnswered(otherDataCenter, local)).isTrue();
+        }
+        finally
+        {
+            annulEndpoints(local, remote);
+            Nodes.peers().remove(local, true, true);
+        }
+    }
+
+    /**
+     * Whether our inbound handler answers an unencrypted pre-4.0 first message from {@code peer}, the handshake then
+     * completing.
+     */
+    private static boolean firstMessageAnswered(Predicate<InetAddressAndPort> mustEncrypt, InetAddressAndPort peer)
+    {
+        byte[] third = bytes(new ConfirmOutboundPre40(DseCompat.DSE_DIALECT, peer).encode());
+        try
+        {
+            Refused refused = refusedWithEncryptionFor(mustEncrypt, plainFirstMessage(DseCompat.DSE_DIALECT), third);
+            assertThat(refused.open).isEqualTo(!refused.replies.isEmpty());
+            return !refused.replies.isEmpty();
+        }
+        finally
+        {
+            MessagingService.instance().versions.reset(peer);
+            MessagingService.instance().removeInbound(peer);
+        }
+    }
+
+    /** Gives {@code peer} a gossip state that holds only its listen address, in {@code state}. */
+    private static void gossipListenAddress(InetAddressAndPort peer, ApplicationState state, VersionedValue listen)
+    {
+        EndpointState endpointState = new EndpointState(new HeartBeatState(1, 0));
+        endpointState.addApplicationState(state, listen);
+        Gossiper.instance.endpointStateMap.put(peer, endpointState);
     }
 
     /**

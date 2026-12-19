@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -945,6 +946,29 @@ public class DsePreflightTest
         .isEqualTo("system_info_encryption.enabled is true in dse.yaml");
     }
 
+    /**
+     * An sstable of a user table still encrypted on this node, which the schema no longer encrypts, blocks; with
+     * system_info_encryption on, next to the finding of the setting.
+     */
+    @Test
+    public void encryptedSSTablesOfAUserTableBlock() throws IOException
+    {
+        DseNodeFixture node = node();
+        Path secret = sstableOf(node, "lab", "secret", TableId.generate(), "bb-1-bti",
+                                "org.apache.cassandra.io.compress.LZ4Compressor");
+        assertReady(run(node));
+
+        Path compressionInfo = secret.resolve("bb-1-bti-CompressionInfo.db");
+        writeCompressionInfo(compressionInfo, "org.apache.cassandra.io.compress.Encryptor");
+        String message = "sstables still encrypted (TDE) or with a CompressionInfo.db that cannot be read: lab.secret: " +
+                         compressionInfo + " (Encryptor)";
+        assertThat(assertBlocked(run(node), "TDE_TABLE").messages("TDE_TABLE")).isEqualTo(message);
+
+        node.editYaml("dse.yaml", yaml -> section(yaml, "system_info_encryption").put("enabled", true));
+        assertThat(assertBlocked(run(node), "TDE_TABLE").findings("TDE_TABLE")).extracting(f -> f.message)
+                                                                               .containsExactlyInAnyOrder(SYSTEM_INFO_ENCRYPTION_MESSAGE, message);
+    }
+
     /** An encrypted sstable that a committed rewrite replaced, which DSE deletes in the background, is left out. */
     @Test
     public void anEncryptedSSTableACommittedRewriteReplacedIsLeftOut() throws IOException
@@ -1062,6 +1086,35 @@ public class DsePreflightTest
         Run run = assertBlocked(run(node), "AUTH_SCHEME");
         assertThat(run.messages("AUTH_SCHEME")).contains("[kerberos, ldap]").contains("role_management_options.mode is ldap");
         assertThat(run.codes(Finding.Severity.WARNING)).doesNotContain("AUTH_CONFIG_CHANGE");
+    }
+
+    /** DSE 6.9's OIDC scheme and role mode block, as does a role mode by authentication scheme other than internal. */
+    @Test
+    public void oidcAndRoleModesByAuthenticationBlock() throws IOException
+    {
+        DseNodeFixture node = node();
+        node.editYaml("dse.yaml", yaml -> {
+            section(yaml, "authentication_options").put("other_schemes", List.of("internal", "oidc"));
+            section(yaml, "role_management_options").put("mode", "oidc");
+        });
+        Run run = assertBlocked(run(node), "AUTH_SCHEME");
+        assertThat(run.messages("AUTH_SCHEME")).contains("uses the schemes [oidc]").contains("role_management_options.mode is oidc");
+
+        DseNodeFixture byScheme = node();
+        byScheme.editYaml("dse.yaml", yaml -> section(yaml, "role_management_options").put("mode_by_authentication", Map.of("internal", "ldap")));
+        assertThat(assertBlocked(run(byScheme), "AUTH_SCHEME").messages("AUTH_SCHEME"))
+        .isEqualTo("DSE authentication or role management HCD 2.0 does not have: " +
+                   "role_management_options.mode_by_authentication.internal is ldap in dse.yaml");
+
+        // a blank entry, and internal in another case, are no other scheme; a scheme without a role mode takes the mode
+        DseNodeFixture internal = node();
+        internal.editYaml("dse.yaml", yaml -> {
+            section(yaml, "authentication_options").put("other_schemes", List.of("", "INTERNAL"));
+            Map<String, Object> withoutMode = new HashMap<>();
+            withoutMode.put("ldap", null);
+            section(yaml, "role_management_options").put("mode_by_authentication", withoutMode);
+        });
+        assertReady(run(internal));
     }
 
     @Test

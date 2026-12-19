@@ -23,13 +23,17 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.security.cert.Certificate;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
+import com.google.common.net.HostAndPort;
+import com.google.common.net.InetAddresses;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,9 +57,16 @@ import io.netty.handler.ssl.SslHandler;
 import org.apache.cassandra.auth.IInternodeAuthenticator;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
+import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions.InternodeEncryption;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.OutboundConnectionSettings.Framing;
+import org.apache.cassandra.nodes.IPeerInfo;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.security.ISslContextFactory;
 import org.apache.cassandra.security.SSLFactory;
 import org.apache.cassandra.streaming.StreamDeserializingTask;
@@ -427,7 +438,7 @@ public class InboundConnectionInitiator
                 return;
             }
 
-            if (isEncryptionRequired(pre40EncryptionCheckAddress(remote)) && !isChannelEncrypted(ctx))
+            if (!isChannelEncrypted(ctx) && isPre40EncryptionRequired(remote))
             {
                 logger.warn("peer {} attempted to establish an unencrypted pre-4.0 connection", remote);
                 failHandshake(ctx);
@@ -455,6 +466,57 @@ public class InboundConnectionInitiator
             });
 
             // the pipeline is set up once the third message arrives (confirmPre40)
+        }
+
+        /**
+         * Whether a pre-4.0 first message must come encrypted: the source address must encrypt
+         * ({@link #pre40EncryptionCheckAddress}) and, when it is no gossip endpoint but the listen address of peers, so
+         * must each of them. A peer's listen address is its preferred address as this node recorded it (with
+         * {@code Ec2MultiRegionSnitch}, or {@code GossipingPropertyFileSnitch} with {@code prefer_local}), which it has
+         * before it learns the peer's gossip state, as at its start, or the one the peer gossips.
+         */
+        private boolean isPre40EncryptionRequired(InetSocketAddress remote)
+        {
+            InetAddressAndPort source = pre40EncryptionCheckAddress(remote);
+            if (!isEncryptionRequired(source))
+                return false;
+            if (settings.encryption.internode_encryption == InternodeEncryption.all
+                || Gossiper.instance.getEndpointStateForEndpoint(source) != null)
+                return true;
+            InetAddress address = remote.getAddress();
+            for (IPeerInfo peer : Nodes.peers().all())
+            {
+                InetAddressAndPort preferred = peer.getPreferredAddressAndPort();
+                if (peer.isExisting() && preferred != null && preferred.getAddress().equals(address)
+                    && !isEncryptionRequired(peer.getPeerAddressAndPort()))
+                    return false;
+            }
+            for (Map.Entry<InetAddressAndPort, EndpointState> entry : Gossiper.instance.endpointStateMap.entrySet())
+            {
+                VersionedValue listen = entry.getValue().getApplicationState(ApplicationState.INTERNAL_ADDRESS_AND_PORT);
+                if (listen == null)
+                    listen = entry.getValue().getApplicationState(ApplicationState.INTERNAL_IP);
+                IPeerInfo peer = Nodes.peers().get(entry.getKey());
+                if (listen != null && address.equals(addressLiteral(listen.value))
+                    && (peer == null || peer.isExisting()) && !isEncryptionRequired(entry.getKey()))
+                    return false;
+            }
+            return true;
+        }
+
+        /** The address of an address literal with an optional port, never resolved on the event loop; null if none. */
+        @Nullable
+        private static InetAddress addressLiteral(String value)
+        {
+            try
+            {
+                String host = HostAndPort.fromString(value).getHost();
+                return InetAddresses.isInetAddress(host) ? InetAddresses.forString(host) : null;
+            }
+            catch (IllegalArgumentException e)
+            {
+                return null;
+            }
         }
 
         /**
