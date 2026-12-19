@@ -149,6 +149,16 @@ public class QueryContext
         return MonotonicClock.Global.approxTime.now() - queryStartTimeNanos;
     }
 
+    /**
+     * @return the row limit of this query, or {@link Integer#MAX_VALUE} when unbounded or not ordered by token
+     */
+    public int rowLimit()
+    {
+        if (command == null || command.isTopK() || command.limits().isDistinct())
+            return Integer.MAX_VALUE;
+        return command.limits().rows();
+    }
+
     public void addSstablesHit(long val)
     {
         checkThreadOwnership();

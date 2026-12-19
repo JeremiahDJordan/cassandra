@@ -33,76 +33,112 @@ import static com.google.common.base.Preconditions.checkState;
  * A {@link PostingList} that merges more sorted posting lists than it keeps open into their union, which returns each
  * posting once. See {@link #merge}.
  * <p>
- * The walk reads each list from the source's first row on, and keeps open the {@code maxCapacity} lists with the
- * smallest postings, plus the one it is opening. It closes the others after it records their next posting and id,
- * 12 bytes each. All the postings below the smallest recorded posting, the bound, are in the open lists. When a read
- * reaches the bound, or skips past it, the merge refills the open lists at the read position: it reopens the recorded
- * lists that may have a posting below the largest head of the open lists, keeps open the {@code maxCapacity} lists
- * with the smallest heads, and records the others again. A recorded list of one row is not opened again, its record
- * holds its row. Before each refill, the merge estimates the cost of the refills and of the postings that the open
- * lists read and skip after the first refill, in postings read into a bit set: an open as {@link #OPEN_COST}, a
- * posting of the open lists as {@link #QUEUE_COST}. When the estimate passes half of what reading the lists into a bit
- * set from the first row to the last row of the read would cost, the merge reads them into a bit set of the rows from
- * the read position to the last row of the read, which serves the rest. So a read that stops soon after the open
- * lists doesn't read the rest of its rows, and a read that goes on pays for the refills before the switch.
+ * The walk reads each list from the source's first row on, keeps open the {@code initCapacity} lists with the smallest
+ * postings (plus the one it is opening), and closes the others. When {@code initCapacity == maxCapacity} and displaced
+ * lists stay within the record cap ({@link #MAX_RECORDED_PER_CAPACITY} times {@code maxCapacity}), their next posting,
+ * last posting, and id are recorded; otherwise only the smallest displaced posting is tracked and the source is
+ * re-walked if reads reach that bound. All postings below that bound are in the open lists. When a read reaches or
+ * skips past it, the merge reads the remaining lists in geometrically growing row windows into a {@link BitSet} (or a
+ * sorted {@code int[]} when sparse), keeping open lists across partial windows and skipping closed lists whose last
+ * posting is before the read position. A recorded list of one remaining row is not reopened.
  */
 @NotThreadSafe
 public final class LazyMergePostingList implements PostingList
 {
-    /** The cost of opening a posting list and advancing it, in postings read into the bit set. */
-    private static final int OPEN_COST = 64;
-    /** The cost of reading or skipping a posting of the open lists, in postings read into the bit set. */
-    private static final int QUEUE_COST = 12;
-    /** The refills and the open lists may spend the cost of the bit set divided by this, see the class doc. */
-    private static final int REFILL_SHARE = 2;
+    /** Minimum estimated postings covered by the first bit-set window. */
+    private static final int MIN_WINDOW_POSTINGS = 65_536;
+    /** Multiplier on {@code maxCapacity} for the first bit-set window. */
+    private static final int WINDOW_CAPACITY_MULTIPLE = 12;
+    /** Factor by which successive bit-set windows grow until reaching {@link #lastRow}. */
+    private static final int WINDOW_GROWTH = 16;
+    /** Minimum span in rows per posting above which a sparse sorted array is used instead of a bit set. */
+    private static final int SPARSE_BITS_PER_POSTING = 64;
+    /** Minimum span in rows before considering the sparse array over a bit set. */
+    private static final int MIN_SPARSE_SPAN = 65_536;
+    /** Maximum displaced list records retained per unit of {@code maxCapacity} (262,144 records / 4 MiB at 8,192). */
+    private static final int MAX_RECORDED_PER_CAPACITY = 32;
 
     private final Source source;
+    /** The largest number of open posting lists allowed for this merge (used to size windows and record cap). */
+    private final int maxCapacity;
+    /** Maximum number of closed-list records retained in memory before falling back to re-walking the source. */
+    private final int maxRecorded;
     /** The total number of postings in all matching posting lists, including duplicate postings. */
     private final int size;
+    /** The first row that the read selects, see {@link Rows#firstRow()}. */
+    private final int firstRow;
     /** The last row that the read selects, see {@link Rows#lastRow()}. */
     private final int lastRow;
-    /** The number of postings of the lists from the first row on. */
-    private final long postingsFromFirstRow;
-    /** {@link #postingsFromFirstRow} times the share of the rows from the first row on that are up to the last row. */
+    /** Estimated postings in {@code [firstRow, lastRow]}. */
     private final long postingsLeft;
     /** The open posting lists. */
     private final CandidateQueue queue;
-    /** The posting lists that are closed before their end. */
+    /** Posting lists closed before their end, kept in displacement order. */
     private final ClosedLists closedLists = new ClosedLists();
-    /** The number of recorded lists that the refills took back. */
-    private long refilled;
-    /** The postings of all the lists at or after the read position, once the refills stop, or null. */
+    /** True when displaced lists were not recorded and reading past the open lists must reset and re-walk the source. */
+    private boolean recordsDropped;
+    /** True once surviving lists exceeded {@link #maxRecorded}, preventing repeated record allocation on later windows. */
+    private boolean recordCapExceeded;
+    /** Smallest next posting among displaced lists that were not recorded, or {@link Long#MAX_VALUE}. */
+    private long minUnrecorded = Long.MAX_VALUE;
+    /** The last posting returned or skipped past while serving from the open lists, or -1. */
+    private int lastReturned = -1;
+    /** The postings of all lists in the current window {@code [restStart, restEnd]}, or null. */
     private BitSet rest;
     /** The posting of the first bit of {@link #rest}. */
     private int restStart;
     /** The next posting of {@link #rest}. */
     private int restHead;
+    /** Sorted unique postings in the current window {@code [restStart, restEnd]} when sparse, or null. */
+    private int[] restArray;
+    private int restArrayPos;
+    private int restArrayLen;
+    /** Inclusive end row of the current bit-set / sparse-array window. */
+    private int restEnd;
+    /** Smallest next posting among remaining open and closed lists after {@link #restEnd}. */
+    private int nextWindowStart;
+    /** Target postings for the current bit-set window, grown geometrically across windows. */
+    private long windowPostings;
     private boolean closed;
 
     /**
      * Merges the posting lists of the source, of which it takes ownership: the returned posting list closes it, and
-     * so does this method if it fails. It walks the source once. As long as it finds no more than
-     * {@code maxCapacity} non-empty lists, it keeps them open, and if the walk ends there they are merged by a
-     * {@link MergePostingList}. The ids of these lists are kept in case the walk goes on.
+     * so does this method if it fails. As long as the initial walk finds no more than {@code maxCapacity} non-empty
+     * lists, it keeps them open, and if the walk ends there they are merged by a {@link MergePostingList}.
      *
      * @param maxCapacity the largest number of open posting lists. A value less than 1 counts as 1.
      */
     public static PostingList merge(Source source, int maxCapacity) throws IOException
     {
+        return merge(source, maxCapacity, maxCapacity);
+    }
+
+    /**
+     * Merges the posting lists of the source, keeping at most {@code initCapacity} lists open during the initial walk
+     * while sizing subsequent windows and the retained-record cap from {@code maxCapacity}. When
+     * {@code initCapacity < maxCapacity}, displaced lists are not retained during the initial walk, keeping open
+     * readers and retained memory proportional to {@code initCapacity} for small-limit queries.
+     *
+     * @param initCapacity the number of open posting lists kept during the initial walk (clamped to {@code [1, maxCapacity]})
+     * @param maxCapacity the largest number of open posting lists. A value less than 1 counts as 1.
+     */
+    public static PostingList merge(Source source, int initCapacity, int maxCapacity) throws IOException
+    {
         maxCapacity = Math.max(1, maxCapacity);
+        initCapacity = Math.max(1, Math.min(initCapacity, maxCapacity));
         List<PostingList> lists = new ArrayList<>();
-        long[] ids = new long[Math.min(16, maxCapacity)];
+        long[] ids = new long[Math.min(16, initCapacity)];
         LazyMergePostingList lazy = null;
         PostingList merged = null;
         try
         {
             for (long id = source.nextPostingListId(); id >= 0; id = source.nextPostingListId())
             {
-                if (lists.size() == maxCapacity)
+                if (lists.size() == initCapacity)
                 {
                     List<PostingList> open = lists;
                     lists = null;
-                    lazy = new LazyMergePostingList(source, open, ids, id, maxCapacity);
+                    lazy = new LazyMergePostingList(source, open, ids, id, initCapacity, maxCapacity);
                     break;
                 }
 
@@ -113,7 +149,7 @@ public final class LazyMergePostingList implements PostingList
                     continue;
                 }
                 if (lists.size() == ids.length)
-                    ids = Arrays.copyOf(ids, Math.min(2 * ids.length, maxCapacity));
+                    ids = Arrays.copyOf(ids, Math.min(2 * ids.length, initCapacity));
                 ids[lists.size()] = id;
                 lists.add(postings);
             }
@@ -140,16 +176,20 @@ public final class LazyMergePostingList implements PostingList
      * Takes over the open lists, with their ids, and walks the rest of the source from the given id. On failure, it
      * closes all the lists, but not the source.
      */
-    private LazyMergePostingList(Source source, List<PostingList> lists, long[] ids, long nextId, int capacity) throws IOException
+    private LazyMergePostingList(Source source, List<PostingList> lists, long[] ids, long nextId, int initCapacity, int maxCapacity) throws IOException
     {
         this.source = source;
-        this.queue = new CandidateQueue(capacity);
+        this.maxCapacity = maxCapacity;
+        this.maxRecorded = (int) Math.min(Integer.MAX_VALUE, (long) MAX_RECORDED_PER_CAPACITY * maxCapacity);
+        this.recordsDropped = initCapacity < maxCapacity;
+        this.queue = new CandidateQueue(initCapacity);
         long size = 0;
         long left = 0;
         int from = 0;
         int last = 0;
         long segmentRows = 0;
         int taken = 0;
+        int maxEndRow = -1;
         try
         {
             from = source.firstRow();
@@ -163,15 +203,24 @@ public final class LazyMergePostingList implements PostingList
             }
             while (taken < lists.size())
             {
+                source.checkpoint();
                 Candidate candidate = candidate(lists.get(taken), ids[taken++], from);
-                left += candidate.remaining();
-                size += offer(candidate);
+                if (candidate.head <= last)
+                {
+                    left += candidate.remaining();
+                    maxEndRow = Math.max(maxEndRow, Math.min(last, candidate.lastPosting));
+                }
+                size += offer(candidate, last);
             }
             for (long id = from > last ? -1 : nextId; id >= 0; id = source.nextPostingListId())
             {
                 Candidate candidate = candidate(source.open(id), id, from);
-                left += candidate.remaining();
-                size += offer(candidate);
+                if (candidate.head <= last)
+                {
+                    left += candidate.remaining();
+                    maxEndRow = Math.max(maxEndRow, Math.min(last, candidate.lastPosting));
+                }
+                size += offer(candidate, last);
             }
         }
         catch (Throwable t)
@@ -182,45 +231,124 @@ public final class LazyMergePostingList implements PostingList
         }
         // as in MergePostingList
         this.size = (int) Math.min(size, Integer.MAX_VALUE);
-        this.lastRow = last;
+        this.firstRow = from;
+        this.lastRow = maxEndRow >= 0 ? maxEndRow : last;
         long rangeRows = Math.max(0, last - (long) from + 1);
-        this.postingsFromFirstRow = left;
         this.postingsLeft = segmentRows <= rangeRows
                             ? left
                             : left / segmentRows * rangeRows + left % segmentRows * rangeRows / segmentRows;
         queue.startServing();
     }
 
+    private long effectiveClosedBound()
+    {
+        long bound = Math.min(minUnrecorded, closedLists.bound());
+        return bound == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(bound, (long) lastReturned + 1);
+    }
+
+    private boolean readNextWindow(int from) throws IOException
+    {
+        if (from > lastRow)
+        {
+            exhaustRest();
+            return false;
+        }
+        readWindow(from);
+        return true;
+    }
+
     @Override
     public int nextPosting() throws IOException
     {
-        if (rest == null && queue.head() > closedLists.bound())
-            refill((int) closedLists.bound());
-        if (rest == null)
+        if (rest == null && restArray == null)
         {
-            int posting = queue.nextPosting();
-            closedLists.consume(posting);
-            return posting;
+            long bound = effectiveClosedBound();
+            if (queue.head() > bound)
+            {
+                if (bound > lastRow || !readNextWindow((int) bound))
+                    return END_OF_STREAM;
+            }
+            else
+            {
+                int posting = queue.nextPosting();
+                if (posting != END_OF_STREAM)
+                    lastReturned = posting;
+                return posting;
+            }
         }
-
-        int posting = restHead;
-        if (posting != END_OF_STREAM)
-            restHead = restHead(posting + 1);
-        return posting;
+        while (true)
+        {
+            if (restArray != null)
+            {
+                if (restArrayPos < restArrayLen)
+                {
+                    source.checkpoint();
+                    return restArray[restArrayPos++];
+                }
+            }
+            else
+            {
+                int posting = restHead;
+                if (posting != END_OF_STREAM)
+                {
+                    source.checkpoint();
+                    restHead = restHead(posting + 1);
+                    return posting;
+                }
+            }
+            if (restEnd >= lastRow || !readNextWindow(Math.max(restEnd + 1, nextWindowStart)))
+                return END_OF_STREAM;
+        }
     }
 
     @Override
     public int advance(int targetPosting) throws IOException
     {
-        if (rest == null)
+        if (targetPosting > lastRow)
+        {
+            exhaustRest();
+            return END_OF_STREAM;
+        }
+        if (rest == null && restArray == null)
         {
             queue.skipTo(targetPosting);
-            if (targetPosting > closedLists.bound())
-                refill(targetPosting);
+            if (targetPosting > (long) lastReturned + 1)
+                lastReturned = targetPosting - 1;
+            return nextPosting();
         }
-        if (rest != null && restHead < targetPosting)
+        if (targetPosting > restEnd)
+        {
+            if (!readNextWindow(Math.max(targetPosting, nextWindowStart)))
+                return END_OF_STREAM;
+        }
+        if (restArray != null)
+        {
+            if (restArrayPos < restArrayLen && restArray[restArrayPos] < targetPosting)
+            {
+                int idx = Arrays.binarySearch(restArray, restArrayPos, restArrayLen, targetPosting);
+                restArrayPos = idx >= 0 ? idx : -idx - 1;
+            }
+            return nextPosting();
+        }
+        if (restHead < targetPosting)
             restHead = restHead(targetPosting);
         return nextPosting();
+    }
+
+    private void exhaustRest()
+    {
+        rest = null;
+        restArray = null;
+        restArrayPos = 0;
+        restArrayLen = 0;
+        restHead = END_OF_STREAM;
+        restEnd = lastRow;
+        nextWindowStart = END_OF_STREAM;
+        FileUtils.closeQuietly(queue.candidates());
+        queue.clear();
+        closedLists.clear();
+        minUnrecorded = Long.MAX_VALUE;
+        recordsDropped = false;
     }
 
     /**
@@ -243,97 +371,265 @@ public final class LazyMergePostingList implements PostingList
         FileUtils.closeQuietly(source);
     }
 
-    /**
-     * Refills the open lists at {@code from}, which is at or below the heads of the open lists: reopens the recorded
-     * lists whose recorded posting is below the largest head of the open lists, or all of them if fewer than
-     * {@code maxCapacity} lists are open, keeps open the lists with the smallest heads, and records the others. All
-     * the recorded postings are then at or above the heads of the open lists. Reads the rest into the bit set instead
-     * if the refills, and the postings read from the open lists since the first one, would cost more than
-     * {@code 1 / REFILL_SHARE} of the bit set.
-     */
-    private void refill(int from) throws IOException
+    private long estimatedRemainingPostings(int from)
     {
-        queue.startSelecting();
-        if (refilled == 0)
-            queue.moves = 0;
-        long share = (postingsLeft + (long) closedLists.size * OPEN_COST) / REFILL_SHARE;
-        long budget = (share - queue.moves * QUEUE_COST) / OPEN_COST - refilled;
-        if (closedLists.countBelow(queue.isFull() ? queue.head() : Integer.MAX_VALUE, budget) > budget)
-        {
-            readRest(from);
-            return;
-        }
-        closedLists.heapify();
-        while (closedLists.size > 0 && (!queue.isFull() || closedLists.bound() < queue.head()))
-        {
-            source.checkpoint();
-            refilled++;
-            int posting = closedLists.postings[0];
-            long id = closedLists.ids[0];
-            closedLists.pop();
-            if (id < 0)
-            {
-                // a list of one row is not opened again, its record holds the row, which the read may be past
-                if (posting >= from)
-                    offer(new Candidate(posting, id));
-                continue;
-            }
-            offer(candidate(source.open(id), id, Math.max(posting, from)));
-        }
-        queue.startServing();
+        long totalRows = Math.max(1, lastRow - (long) firstRow + 1);
+        long remRows = Math.max(0, lastRow - (long) from + 1);
+        if (remRows >= totalRows)
+            return postingsLeft;
+        return Math.max(1, postingsLeft / totalRows * remRows + postingsLeft % totalRows * remRows / totalRows);
+    }
+
+    private int nextWindowEnd(int from, long estRem)
+    {
+        long remRows = Math.max(1, lastRow - (long) from + 1);
+        if (windowPostings == 0)
+            windowPostings = Math.max(MIN_WINDOW_POSTINGS, (long) maxCapacity * WINDOW_CAPACITY_MULTIPLE);
+        else
+            windowPostings = Math.min(Long.MAX_VALUE / WINDOW_GROWTH, windowPostings * WINDOW_GROWTH);
+
+        if (windowPostings >= estRem / 2)
+            return lastRow;
+        long winRows = Math.max(1, (long) (remRows * ((double) windowPostings / estRem)));
+        return (int) Math.min(lastRow, (long) from + winRows - 1);
     }
 
     /**
-     * Reads the postings of all the lists from {@code from} to the last row into {@link #rest}, and closes them: the
-     * open ones, whose heads are at or after {@code from}, and the recorded ones. The bit set starts with 8 bits per
-     * posting from the first row on, at least 64, and grows when a posting is past its size.
+     * Reads the postings of all lists overlapping {@code [from, windowEnd]} into a {@link BitSet} or sparse sorted
+     * {@code int[]}, keeping open lists in {@link #queue} and compacting {@link #closedLists} across partial windows
+     * until {@link #lastRow} is reached.
      */
-    private void readRest(int from) throws IOException
+    private void readWindow(int from) throws IOException
     {
+        long estRem = estimatedRemainingPostings(from);
+        int windowEnd = nextWindowEnd(from, estRem);
+        boolean finalWindow = windowEnd >= lastRow;
+        rest = null;
+        restArray = null;
         restStart = from;
-        long rows = Math.max(0, lastRow - (long) from + 1);
-        BitSet postings = new BitSet((int) Math.min(rows, Math.max(64, 8 * postingsFromFirstRow)));
-        for (Candidate candidate : queue.candidates())
+        restEnd = windowEnd;
+        long rows = Math.max(0, windowEnd - (long) from + 1);
+        long estPostings = finalWindow ? estRem : Math.min(estRem, windowPostings);
+        RestCollector collector = new RestCollector(rows, estPostings);
+
+        if (recordsDropped)
+        {
+            readWindowByRewalk(from, windowEnd, finalWindow, collector);
+            collector.finish(from);
+            return;
+        }
+
+        int minNext = END_OF_STREAM;
+        int keptQueue = 0;
+        for (int i = 0; i < queue.size; i++)
         {
             source.checkpoint();
-            for (int posting = candidate.head; posting <= lastRow; posting = candidate.next())
+            Candidate candidate = queue.heap[i];
+            candidate.skipTo(from);
+            int posting = candidate.head;
+            for (; posting <= windowEnd; posting = candidate.next())
+                collector.add(posting);
+            candidate.head = posting;
+            if (finalWindow || posting > lastRow)
             {
-                source.checkpoint();
-                postings.set(posting - from);
+                queue.heap[i] = null;
+                candidate.close();
+            }
+            else
+            {
+                if (keptQueue != i)
+                {
+                    queue.heap[keptQueue] = candidate;
+                    queue.heap[i] = null;
+                }
+                keptQueue++;
+                if (posting < minNext)
+                    minNext = posting;
             }
         }
-        FileUtils.closeQuietly(queue.candidates());
-        queue.clear();
+        queue.size = keptQueue;
+        int kept = 0;
+        int minClosed = Integer.MAX_VALUE;
         for (int i = 0; i < closedLists.size; i++)
         {
             source.checkpoint();
             int posting = closedLists.postings[i];
+            int endPosting = closedLists.endPostings[i];
             long id = closedLists.ids[i];
-            if (posting > lastRow)
+            if (posting > lastRow || endPosting < from)
                 continue;
-            // a list of one row is not opened again, its record holds the row
+            if (posting > windowEnd)
+            {
+                closedLists.set(kept++, posting, endPosting, id);
+                if (posting < minClosed)
+                    minClosed = posting;
+                continue;
+            }
             if (id < 0)
             {
                 if (posting >= from)
-                    postings.set(posting - from);
+                    collector.add(posting);
                 continue;
             }
             try (PostingList list = source.open(id))
             {
-                int target = Math.max(posting, from);
-                posting = list.nextPosting();
-                if (posting < target)
-                    posting = list.advance(target);
-                for (; posting <= lastRow; posting = list.nextPosting())
+                posting = first(list, Math.max(posting, from));
+                for (; posting <= windowEnd; posting = list.nextPosting())
+                    collector.add(posting);
+                if (!finalWindow && posting <= lastRow)
                 {
-                    source.checkpoint();
-                    postings.set(posting - from);
+                    closedLists.set(kept++, posting, endPosting, posting == endPosting ? ~id : id);
+                    if (posting < minClosed)
+                        minClosed = posting;
                 }
             }
         }
+        if (finalWindow)
+        {
+            closedLists.clear();
+            nextWindowStart = END_OF_STREAM;
+        }
+        else
+        {
+            closedLists.finishCompact(kept, minClosed);
+            nextWindowStart = Math.min(minNext, minClosed);
+        }
+        collector.finish(from);
+    }
+
+    private void readWindowByRewalk(int from, int windowEnd, boolean finalWindow, RestCollector collector) throws IOException
+    {
+        FileUtils.closeQuietly(queue.candidates());
+        queue.clear();
         closedLists.clear();
-        rest = postings;
-        restHead = restHead(from);
+        recordsDropped = recordCapExceeded;
+        minUnrecorded = Long.MAX_VALUE;
+        source.resetWalk();
+
+        for (long id = source.nextPostingListId(); id >= 0; id = source.nextPostingListId())
+        {
+            source.checkpoint();
+            try (PostingList list = source.open(id))
+            {
+                if (list.isEmpty())
+                    continue;
+                int last = list.lastPosting();
+                if (last < from)
+                    continue;
+                int posting = first(list, from);
+                if (posting > lastRow)
+                    continue;
+                if (posting <= windowEnd)
+                {
+                    for (; posting <= windowEnd; posting = list.nextPosting())
+                        collector.add(posting);
+                }
+                if (!finalWindow && posting <= lastRow)
+                    recordClosed(posting, last, list.size() == 1 || posting == last ? ~id : id);
+            }
+        }
+        if (finalWindow)
+        {
+            nextWindowStart = END_OF_STREAM;
+        }
+        else
+        {
+            long minPending = Math.min(minUnrecorded, closedLists.bound());
+            nextWindowStart = minPending > lastRow ? END_OF_STREAM : (int) minPending;
+        }
+    }
+
+    private void recordClosed(int posting, int endPosting, long id)
+    {
+        if (recordsDropped)
+        {
+            if (posting < minUnrecorded)
+                minUnrecorded = posting;
+            return;
+        }
+        if (closedLists.size >= maxRecorded)
+        {
+            minUnrecorded = Math.min(posting, Math.min(minUnrecorded, closedLists.bound()));
+            closedLists.clear();
+            recordsDropped = true;
+            recordCapExceeded = true;
+            return;
+        }
+        closedLists.add(posting, endPosting, id);
+    }
+
+    /**
+     * Collects postings in {@code [restStart, restEnd]} into either a {@link BitSet} or, when the span is sparse
+     * relative to the estimated posting count, a sorted deduplicated {@code int[]}.
+     */
+    private final class RestCollector
+    {
+        private final long rows;
+        private BitSet bits;
+        private int[] array;
+        private int arrayLen;
+
+        RestCollector(long rows, long estPostings)
+        {
+            this.rows = rows;
+            if (rows >= MIN_SPARSE_SPAN && rows > (long) SPARSE_BITS_PER_POSTING * estPostings)
+                array = new int[(int) Math.max(64, Math.min(estPostings, 1 << 20))];
+            else
+                bits = new BitSet((int) Math.min(rows, Math.max(64, 8 * estPostings)));
+        }
+
+        void add(int posting)
+        {
+            source.checkpoint();
+            if (array != null)
+            {
+                if ((long) arrayLen * SPARSE_BITS_PER_POSTING >= rows)
+                {
+                    bits = new BitSet((int) rows);
+                    for (int i = 0; i < arrayLen; i++)
+                    {
+                        source.checkpoint();
+                        bits.set(array[i] - restStart);
+                    }
+                    array = null;
+                    bits.set(posting - restStart);
+                }
+                else
+                {
+                    if (arrayLen == array.length)
+                        array = Arrays.copyOf(array, array.length * 2);
+                    array[arrayLen++] = posting;
+                }
+            }
+            else
+            {
+                bits.set(posting - restStart);
+            }
+        }
+
+        void finish(int from)
+        {
+            if (array != null)
+            {
+                Arrays.sort(array, 0, arrayLen);
+                int unique = 0;
+                for (int i = 0; i < arrayLen; i++)
+                {
+                    source.checkpoint();
+                    int v = array[i];
+                    if (unique == 0 || v != array[unique - 1])
+                        array[unique++] = v;
+                }
+                restArray = array;
+                restArrayPos = 0;
+                restArrayLen = unique;
+            }
+            else
+            {
+                rest = bits;
+                restHead = restHead(from);
+            }
+        }
     }
 
     private int restHead(int from)
@@ -374,14 +670,14 @@ public final class LazyMergePostingList implements PostingList
      *
      * @return the number of postings of the candidate
      */
-    private int offer(Candidate candidate) throws IOException
+    private int offer(Candidate candidate, int upperRow) throws IOException
     {
         int size = candidate.size();
-        Candidate displaced = candidate.head == END_OF_STREAM ? candidate : queue.select(candidate);
+        Candidate displaced = candidate.head > upperRow ? candidate : queue.select(candidate);
         if (displaced != null)
         {
-            if (displaced.head != END_OF_STREAM)
-                closedLists.add(displaced.head, displaced.recordId);
+            if (displaced.head <= upperRow)
+                recordClosed(displaced.head, displaced.lastPosting, displaced.singleRemaining ? ~displaced.id : displaced.id);
             displaced.close();
         }
         return size;
@@ -393,30 +689,30 @@ public final class LazyMergePostingList implements PostingList
      */
     private static final class Candidate implements Closeable
     {
-        /** The underlying open posting list, or null for a list of one row that is not open, whose row is the head. */
+        /** The underlying open posting list. */
         final PostingList postings;
-        /** The id of the list, as {@link ClosedLists} records it. */
-        final long recordId;
+        /** The source id of the list. */
+        final long id;
+        /** True when {@link #head} is the only remaining posting of this list. */
+        final boolean singleRemaining;
+        /** An upper bound on the last posting of this list. */
+        final int lastPosting;
         /** The next posting of the list, or {@link PostingList#END_OF_STREAM} if the list has no more postings. */
         int head;
 
         Candidate(PostingList postings, long postingListId, int from) throws IOException
         {
             this.postings = postings;
-            this.recordId = postings.size() == 1 ? ~postingListId : postingListId;
-            this.head = first(postings, from);
-        }
-
-        Candidate(int row, long recordId)
-        {
-            this.postings = null;
-            this.recordId = recordId;
-            this.head = row;
+            this.id = postingListId;
+            int last = postings.lastPosting();
+            this.lastPosting = last;
+            this.head = last < from ? END_OF_STREAM : first(postings, from);
+            this.singleRemaining = postings.size() == 1 || head == last;
         }
 
         int size()
         {
-            return postings == null ? 1 : postings.size();
+            return postings.size();
         }
 
         /** @return the number of postings from the head on. */
@@ -431,44 +727,36 @@ public final class LazyMergePostingList implements PostingList
 
         int next() throws IOException
         {
-            return postings == null ? END_OF_STREAM : postings.nextPosting();
+            return postings.nextPosting();
         }
 
         void skipTo(int from) throws IOException
         {
             if (head < from)
-                head = postings == null ? END_OF_STREAM : postings.advance(from);
+                head = lastPosting < from ? END_OF_STREAM : postings.advance(from);
         }
 
         @Override
         public void close() throws IOException
         {
-            if (postings != null)
-                postings.close();
+            postings.close();
         }
     }
 
     /**
-     * A binary heap of the open candidates by head. It owns its candidates. In selection mode, during the walk and the
-     * refills, the largest head is on top, and a candidate with a smaller head replaces it in a full queue. In serving
-     * mode, the smallest head is on top, and a candidate is closed and removed when it is exhausted.
+     * A binary heap of the open candidates by head. It owns its candidates. In selection mode during the walk, the
+     * largest head is on top, and a candidate with a smaller head replaces it in a full queue. In serving mode, the
+     * smallest head is on top, and a candidate is closed and removed when it is exhausted.
      */
-    private static final class CandidateQueue
+    private final class CandidateQueue
     {
         private final Candidate[] heap;
         private int size;
         private boolean serving;
-        /** The number of postings read or skipped. */
-        long moves;
 
         CandidateQueue(int length)
         {
             heap = new Candidate[length];
-        }
-
-        boolean isFull()
-        {
-            return size == heap.length;
         }
 
         List<Candidate> candidates()
@@ -484,17 +772,7 @@ public final class LazyMergePostingList implements PostingList
 
         void startServing()
         {
-            setServing(true);
-        }
-
-        void startSelecting()
-        {
-            setServing(false);
-        }
-
-        private void setServing(boolean serving)
-        {
-            this.serving = serving;
+            this.serving = true;
             for (int i = size / 2 - 1; i >= 0; i--)
                 siftDown(heap[i], i);
         }
@@ -540,6 +818,7 @@ public final class LazyMergePostingList implements PostingList
                 Candidate top = heap[0];
                 top.head = top.next();
                 topChanged(top);
+                source.checkpoint();
             }
             while (head() == posting);
             return posting;
@@ -553,13 +832,13 @@ public final class LazyMergePostingList implements PostingList
                 Candidate top = heap[0];
                 top.skipTo(target);
                 topChanged(top);
+                source.checkpoint();
             }
         }
 
         /** Restores the order after the head of the top candidate changed, and removes it if it is exhausted. */
         private void topChanged(Candidate top) throws IOException
         {
-            moves++;
             if (top.head != END_OF_STREAM)
             {
                 siftDown(top, 0);
@@ -610,144 +889,67 @@ public final class LazyMergePostingList implements PostingList
     }
 
     /**
-     * The posting lists that are closed before their end, with their recorded posting, which is at or below their
-     * next posting. They are in the order of their recording until the first refill, and then in a binary heap by
-     * recorded posting. The id of a list of one row is stored as {@code ~id}, and its posting is its row.
+     * Posting lists that are closed before their end, kept in displacement order with their next posting, last
+     * posting, and id. The id is inverted ({@code ~id}) when the recorded posting is the list's only remaining
+     * posting.
      */
     private static final class ClosedLists
     {
         private int[] postings = new int[0];
+        private int[] endPostings = new int[0];
         private long[] ids = new long[0];
         private int size;
-        private boolean heap;
-        /** The smallest recorded posting before the first refill. */
         private int minPosting = Integer.MAX_VALUE;
 
         /** @return the smallest recorded posting, or {@link Long#MAX_VALUE} if there is none. */
         long bound()
         {
-            return size == 0 ? Long.MAX_VALUE : heap ? postings[0] : minPosting;
+            return size == 0 ? Long.MAX_VALUE : minPosting;
         }
 
-        void add(int posting, long id)
+        void add(int posting, int endPosting, long id)
         {
             if (size == postings.length)
             {
-                int length = Math.max(16, size * 2);
+                int length = Math.max(16, postings.length * 2);
                 postings = Arrays.copyOf(postings, length);
+                endPostings = Arrays.copyOf(endPostings, length);
                 ids = Arrays.copyOf(ids, length);
             }
-            int index = size++;
-            if (!heap)
-            {
-                postings[index] = posting;
-                ids[index] = id;
-                minPosting = Math.min(minPosting, posting);
-                return;
-            }
-            while (index > 0)
-            {
-                int parent = (index - 1) >>> 1;
-                if (postings[parent] <= posting)
-                    break;
-                postings[index] = postings[parent];
-                ids[index] = ids[parent];
-                index = parent;
-            }
+            postings[size] = posting;
+            endPostings[size] = endPosting;
+            ids[size] = id;
+            size++;
+            if (posting < minPosting)
+                minPosting = posting;
+        }
+
+        void set(int index, int posting, int endPosting, long id)
+        {
             postings[index] = posting;
+            endPostings[index] = endPosting;
             ids[index] = id;
         }
 
-        void heapify()
+        void finishCompact(int newSize, int min)
         {
-            if (heap)
-                return;
-            heap = true;
-            for (int i = size / 2 - 1; i >= 0; i--)
-                siftDown(i, postings[i], ids[i]);
-        }
-
-        /**
-         * @return the number of lists of the heap whose recorded posting is less than the given one, or a number
-         * greater than {@code limit} if there are more than {@code limit}.
-         */
-        long countBelow(int posting, long limit)
-        {
-            if (heap)
-                return countBelow(0, posting, limit, 0);
-            long count = 0;
-            for (int i = 0; i < size && count <= limit; i++)
-            {
-                if (postings[i] < posting)
-                    count++;
-            }
-            return count;
-        }
-
-        private long countBelow(int index, int posting, long limit, long count)
-        {
-            if (index >= size || postings[index] >= posting || count > limit)
-                return count;
-            count = countBelow(2 * index + 1, posting, limit, count + 1);
-            return countBelow(2 * index + 2, posting, limit, count);
-        }
-
-        /** Removes the list with the smallest recorded posting from the heap. */
-        void pop()
-        {
-            size--;
-            if (size > 0)
-                siftDown(0, postings[size], ids[size]);
-        }
-
-        /**
-         * Moves the recorded postings that are equal to the given posting, which the merge returns, past it, and
-         * removes the lists of one row among them.
-         */
-        void consume(int posting)
-        {
-            if (bound() != posting)
-                return;
-            heapify();
-            while (size > 0 && postings[0] == posting)
-            {
-                if (ids[0] < 0)
-                    pop();
-                else
-                    siftDown(0, posting + 1, ids[0]);
-            }
-        }
-
-        private void siftDown(int index, int posting, long id)
-        {
-            while (true)
-            {
-                int child = 2 * index + 1;
-                if (child >= size)
-                    break;
-                if (child + 1 < size && postings[child + 1] < postings[child])
-                    child++;
-                if (postings[child] >= posting)
-                    break;
-                postings[index] = postings[child];
-                ids[index] = ids[child];
-                index = child;
-            }
-            postings[index] = posting;
-            ids[index] = id;
+            size = newSize;
+            minPosting = min;
         }
 
         void clear()
         {
             postings = new int[0];
+            endPostings = new int[0];
             ids = new long[0];
             size = 0;
+            minPosting = Integer.MAX_VALUE;
         }
     }
 
     /**
      * The rows of a segment that a read can select. The merge asks for them once, if the walk finds more than
-     * {@code maxCapacity} lists.
+     * {@code initCapacity} lists.
      */
     public interface Rows
     {
@@ -774,9 +976,16 @@ public final class LazyMergePostingList implements PostingList
     {
         /**
          * @return the id, not negative, of the next posting list of the range, or a negative value after the last one.
-         * The merge walks the range once. To check for query cancellation or timeout, throw an exception.
+         * To check for query cancellation or timeout, throw an exception.
          */
         long nextPostingListId() throws IOException;
+
+        /**
+         * Resets {@link #nextPostingListId()} to the start of the range. Called when closed-list records were omitted
+         * (for small-limit walks) or dropped (above the record cap) and reads go past the open lists; may be called
+         * again on later windows if surviving lists also exceed the record cap.
+         */
+        void resetWalk() throws IOException;
 
         /**
          * @return a new posting list that is independent of the other posting lists that this source opened. It is
@@ -785,8 +994,9 @@ public final class LazyMergePostingList implements PostingList
         PostingList open(long postingListId) throws IOException;
 
         /**
-         * Called for each posting list that the merge reopens or reads to its end after the walk, and for each posting
-         * that it reads to the end. To check for query cancellation or timeout, as the walk does, throw an exception.
+         * Called for each posting list that the merge reopens or reads after the walk, for each open-list skip, and
+         * for each posting read after the walk. To check for query cancellation or timeout, as the walk does, throw an
+         * exception.
          */
         void checkpoint();
 

@@ -56,6 +56,12 @@ public class IntArrayPostingList implements OrdinalPostingList
     }
 
     @Override
+    public int lastPosting()
+    {
+        return postings.length == 0 ? END_OF_STREAM : postings[postings.length - 1];
+    }
+
+    @Override
     public int advance(int targetRowID)
     {
         for (int i = idx; i < postings.length; ++i)
