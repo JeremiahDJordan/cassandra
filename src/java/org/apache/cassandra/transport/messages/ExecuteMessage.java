@@ -30,6 +30,7 @@ import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.exceptions.PreparedQueryNotFoundException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.net.ArtificialLatency;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
@@ -167,7 +168,18 @@ public class ExecuteMessage extends Message.Request
 
             long requestStartTime = currentTimeMillis();
 
-            Message.Response response = handler.processPrepared(statement, state, queryOptions, getCustomPayload(), requestTime);
+            Message.Response response;
+            try
+            {
+                response = handler.processPrepared(statement, state, queryOptions, getCustomPayload(), requestTime);
+            }
+            catch (StaleTableMetadataException e)
+            {
+                // let the client prepare the statement again against the current schema
+                if (!handler.evictPrepared(statementId, prepared))
+                    throw e;
+                throw new PreparedQueryNotFoundException(statementId);
+            }
 
             QueryEvents.instance.notifyExecuteSuccess(prepared.statement, prepared.rawCQLStatement, options, state, requestStartTime, response);
 
