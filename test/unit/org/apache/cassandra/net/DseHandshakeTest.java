@@ -426,7 +426,13 @@ public class DseHandshakeTest
             while ((reply = channel.readOutbound()) != null)
                 result.replies.add(bytes(reply));
             result.open = channel.isOpen();
-            for (ILoggingEvent event : appender.list)
+            // the handshake timeouts of the real sockets of other tests may log meanwhile
+            List<ILoggingEvent> events;
+            synchronized (appender)
+            {
+                events = new ArrayList<>(appender.list);
+            }
+            for (ILoggingEvent event : events)
                 if (event.getLevel() == Level.WARN && event.getFormattedMessage().contains(ABANDONING_PEER.toString()))
                     result.warnings.add(event.getFormattedMessage());
         }
