@@ -925,6 +925,16 @@ the seed list. With several data centers the node keeps the data center and rack
    * Renamed: `native_transport_address` -> `rpc_address`; `native_transport_broadcast_address` ->
      `broadcast_rpc_address`; `native_transport_interface` -> `rpc_interface`; `native_transport_interface_prefer_ipv6`
      -> `rpc_interface_prefer_ipv6`.
+   * The user-defined function settings, when DSE sets them, under HCD 2.0's names: `enable_user_defined_functions` ->
+     `user_defined_functions_enabled`, in place of the shipped file's `user_defined_functions_enabled: false` (with it
+     false, HCD 2.0 loads each Java function as a broken one, and calls to it and to the aggregates built on it fail);
+     `enable_user_defined_functions_threads` -> `user_defined_functions_threads_enabled`, with `allow_insecure_udfs:
+     true` when it is false (HCD 2.0 refuses to start otherwise); `allow_insecure_udfs` as it is. Not
+     `enable_scripted_user_defined_functions`, with which HCD 2.0 refuses to start when true, nor DSE's UDF timeouts and
+     heap limits: with the threads enabled, HCD 2.0 runs Java functions with its own
+     `user_defined_functions_warn_timeout` (500ms), `user_defined_functions_fail_timeout` (1500ms) and
+     `user_function_timeout_policy` (`die`, which stops the node): set them if a function runs longer (with the threads
+     off, no timeout applies).
    * `client_encryption_options`: the keys DSE sets, under the names HCD 2.0 accepts, with the same rules as
      `server_encryption_options` above (DSE's `keystore_type` and `truststore_type` become `store_type`; leave out the
      keys DSE's file sets to no value).
