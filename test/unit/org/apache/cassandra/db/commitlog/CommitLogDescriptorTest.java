@@ -90,10 +90,11 @@ public class CommitLogDescriptorTest
         int expectedVersion = StorageCompatibilityMode.current().storageMessagingVersion();
         Assert.assertEquals(expectedVersion, new CommitLogDescriptor(1340512736956320000L, null, neverEnabledEncryption).getMessagingVersion());
 
-        // CURRENT_VERSION is computed from MessagingService.current_version (doesn't respect SCM)
-        // but when we read from a filename, it should return the messaging version that corresponds to the version in the filename
+        // CURRENT_VERSION is computed from the current storage messaging version (VERSION_DS_23 shares the
+        // VERSION_DS_21 mutation wire/storage format for rollback compatibility).
         String newCLName = "CommitLog-" + CommitLogDescriptor.CURRENT_VERSION + "-1340512736956320000.log";
-        Assert.assertEquals(MessagingService.current_version, CommitLogDescriptor.fromFileName(newCLName).getMessagingVersion());
+        Assert.assertEquals(StorageCompatibilityMode.NONE.storageMessagingVersion(),
+                            CommitLogDescriptor.fromFileName(newCLName).getMessagingVersion());
     }
 
     @Test
@@ -364,10 +365,12 @@ public class CommitLogDescriptorTest
         {
             int commitLogVersion = CommitLogDescriptor.currentVersion(messagingVersion.value);
 
-            // special case for MessagingService.VERSION_3014
+            // special cases where commitlog format did not change from the previous messaging version
             int expectedMessagingVersion = messagingVersion.value;
             if (MessagingService.Version.VERSION_3014 == messagingVersion)
                 expectedMessagingVersion = MessagingService.VERSION_30;
+            else if (MessagingService.Version.VERSION_DS_23 == messagingVersion)
+                expectedMessagingVersion = MessagingService.VERSION_DS_21;
 
             Assert.assertEquals(expectedMessagingVersion, CommitLogDescriptor.getMessagingVersion(commitLogVersion));
         }

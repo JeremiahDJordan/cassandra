@@ -161,7 +161,7 @@ public enum StorageCompatibilityMode
             case UPGRADING:
             case NONE:
             default:
-                return MessagingService.current_version;
+                return Math.min(MessagingService.current_version, MessagingService.VERSION_DS_21);
         }
     }
 

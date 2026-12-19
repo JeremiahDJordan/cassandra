@@ -69,6 +69,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_23;
 
 public class Mutation implements IMutation, Supplier<Mutation>
 {
@@ -389,6 +390,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
     private int serializedSizeDS12;
     private int serializedSizeDS20;
     private int serializedSizeDS21;
+    private int serializedSizeDS23;
     private int serializedSizeDSE68;
 
     public int serializedSize(int version)
@@ -436,6 +438,10 @@ public class Mutation implements IMutation, Supplier<Mutation>
                 if (serializedSizeDS21 == 0)
                     serializedSizeDS21 = (int) serializer.serializedSize(this, VERSION_DS_21);
                 return serializedSizeDS21;
+            case VERSION_DS_23:
+                if (serializedSizeDS23 == 0)
+                    serializedSizeDS23 = (int) serializer.serializedSize(this, VERSION_DS_23);
+                return serializedSizeDS23;
             case VERSION_DSE_68:
                 if (serializedSizeDSE68 == 0)
                     serializedSizeDSE68 = (int) serializer.serializedSize(this, VERSION_DSE_68);
@@ -536,6 +542,11 @@ public class Mutation implements IMutation, Supplier<Mutation>
             serialization(mutation, version);
         }
 
+        private static int cacheOrdinal(int version)
+        {
+            return MessagingService.getVersionOrdinal(version == VERSION_DS_23 ? VERSION_DS_21 : version);
+        }
+
         /**
          * Retrieve the cached serialization of this mutation, or compute and cache said serialization if it doesn't
          * exist yet. Note that this method is _not_ synchronized even though it may (and will often) be called
@@ -548,7 +559,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
         @SuppressWarnings("JavadocReference")
         private Serialization serialization(Mutation mutation, int version)
         {
-            int versionOrdinal = MessagingService.getVersionOrdinal(version);
+            int versionOrdinal = cacheOrdinal(version);
             // Retrieves the cached version, or build+cache it if it's not cached already.
             Serialization serialization = mutation.cachedSerializations[versionOrdinal];
             if (serialization == null)
@@ -643,7 +654,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
 
                 //Only cache serializations that don't hit the limit
                 if (!teeIn.isLimitReached())
-                    m.cachedSerializations[MessagingService.getVersionOrdinal(version)] = new CachedSerialization(dob.toByteArray());
+                    m.cachedSerializations[cacheOrdinal(version)] = new CachedSerialization(dob.toByteArray());
 
                 return m;
             }

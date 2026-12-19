@@ -155,7 +155,7 @@ public final class Batch
              */
             int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
             int verbatimVersion = DseCompat.isDse6() ? storageVersion : MessagingService.current_version;
-            return version == verbatimVersion && version == storageVersion
+            return version == verbatimVersion && MessagingService.isMutationWireCompatible(version, storageVersion)
                  ? createRemote(id, creationTime, readEncodedMutations(in))
                  : createLocal(id, creationTime, decodeMutations(in, version));
         }

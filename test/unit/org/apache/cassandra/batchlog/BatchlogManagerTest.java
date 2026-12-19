@@ -275,7 +275,7 @@ public class BatchlogManagerTest
             received = Batch.serializer.deserialize(new DataInputBuffer(out.buffer(), false), MessagingService.current_version);
         }
         // the mutations stay encoded only when the current and the storage versions agree, as in mode NONE
-        assertEquals(MessagingService.current_version == StorageCompatibilityMode.current().storageMessagingVersion(), !received.isLocal());
+        assertEquals(MessagingService.isMutationWireCompatible(MessagingService.current_version, StorageCompatibilityMode.current().storageMessagingVersion()), !received.isLocal());
         BatchlogManager.store(received);
 
         BatchlogManager.instance.startBatchlogReplay().get();

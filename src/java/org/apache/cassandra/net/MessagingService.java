@@ -229,10 +229,11 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         VERSION_DS_12(MessagingService.VERSION_DS_12, false), // adds index hints (CNDB-13129)
         VERSION_DS_20(MessagingService.VERSION_DS_20, true), // DS Converged Cassandra 5.0
         VERSION_DS_21(MessagingService.VERSION_DS_21, true), // adds trie commitlog/partition update serialization
+        VERSION_DS_23(MessagingService.VERSION_DS_23, true), // adds trie table streaming and trie coordinator reads
         VERSION_DSE_68(MessagingService.VERSION_DSE_68, false), // DSE 6.8
         ;
 
-        public static final Version CURRENT = VERSION_DS_21; // TODO - we should consider what should be there - also there is CASSANDRA-19126 which changes the logic here
+        public static final Version CURRENT = VERSION_DS_23; // TODO - we should consider what should be there - also there is CASSANDRA-19126 which changes the logic here
 
         public final int value;
         public final boolean supportsExtendedDeletionTime;
@@ -277,8 +278,10 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int VERSION_DS_12 = 102; // adds index hints (CNDB-13129)
     public static final int VERSION_DS_20 = 110; // DS Converged Cassandra 5.0
     public static final int VERSION_DS_21 = 111; // adds trie commitlog/partition update serialization
+    // 112 is reserved for VERSION_DS_22
+    public static final int VERSION_DS_23 = 113; // adds trie table streaming and trie coordinator reads
     public static final int minimum_version = VERSION_40;
-    public static final int maximum_version = VERSION_DS_21;
+    public static final int maximum_version = VERSION_DS_23;
     // we want to use a modified behavior for the tools and clients - that is, since they are not running a server, they
     // should not need to run in a compatibility mode. They should be able to connect to the server regardless whether
     // it uses messaving version 4 or 5
@@ -335,6 +338,25 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         if (version >= VERSION_DS_10 && version < VERSION_DS_20)
             return false;
         return version != VERSION_DSE_68;
+    }
+
+    /**
+     * Whether the given messaging version supports trie table streaming and trie coordinator read verbs.
+     */
+    public static boolean supportsTrieReads(int version)
+    {
+        return version >= VERSION_DS_23 && version != VERSION_DSE_68;
+    }
+
+    /**
+     * Whether two messaging versions produce byte-identical {@link org.apache.cassandra.db.Mutation} serializations.
+     */
+    public static boolean isMutationWireCompatible(int v1, int v2)
+    {
+        if (v1 == v2)
+            return true;
+        return (v1 == VERSION_DS_21 || v1 == VERSION_DS_23)
+            && (v2 == VERSION_DS_21 || v2 == VERSION_DS_23);
     }
 
     /**

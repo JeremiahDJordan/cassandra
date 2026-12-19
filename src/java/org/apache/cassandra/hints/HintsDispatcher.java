@@ -219,7 +219,7 @@ final class HintsDispatcher implements AutoCloseable
         List<ByteBuffer> buffersToSend = new ArrayList<>();
         List<Hint> hintsToSend = new ArrayList<>();
         int fileVersion = reader.descriptor().messagingVersion();
-        boolean sameVersion = fileVersion == messagingVersion;
+        boolean sameVersion = MessagingService.isMutationWireCompatible(fileVersion, messagingVersion);
         boolean dse6File = reader.descriptor().version == HintsDescriptor.VERSION_DSE_6;
 
         while (encodedHints.hasNext())
