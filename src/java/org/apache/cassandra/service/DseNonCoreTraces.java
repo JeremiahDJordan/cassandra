@@ -35,6 +35,7 @@ import org.apache.cassandra.nodes.Dse6UpgradeNodesPersistence;
 import org.apache.cassandra.nodes.DseNodeWorkloads;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
@@ -60,6 +61,8 @@ public final class DseNonCoreTraces
                                                                 "cfs_archive", "dse_advrep");
     /** The keyspaces of DSE 5.1's Analytics and Search: DSE 6 core creates {@code solr_admin} on every node. */
     public static final Set<String> DSE51_NON_CORE_KEYSPACES = Set.of("spark_system", "solr_admin");
+    /** The suffix of the {@code LocalStrategy} keyspace of a DSE 5.1 graph. */
+    private static final String DSE51_GRAPH_PRIVATE_SUFFIX = "_pvt";
     private static final List<String> SEARCH_INDEX_PACKAGES = List.of("com.datastax.bdp.search.solr.",
                                                                       "com.datastax.bdp.cassandra.index.solr.");
 
@@ -97,7 +100,7 @@ public final class DseNonCoreTraces
             // of LocalStrategy, which no CQL statement creates
             if (row.has("graph_engine") ||
                 dse51 && replicationClasses.containsKey(keyspace + "_system") &&
-                isLocalStrategy(replicationClasses.get(keyspace + "_pvt")))
+                isLocalStrategy(replicationClasses.get(keyspace + DSE51_GRAPH_PRIVATE_SUFFIX)))
                 found.add("graph keyspace " + keyspace);
         }
         for (String name : Schema.instance.getKeyspaces())
@@ -138,6 +141,20 @@ public final class DseNonCoreTraces
         if (node.workload != null && isNonCore(node.workload))
             found.add("workload " + node.workload);
         return found;
+    }
+
+    /**
+     * Whether {@code keyspace} is the {@code LocalStrategy} keyspace {@code <graph>_pvt} of a DSE 5.1 graph of
+     * {@code keyspaces} in {@code DSE_5_1}, a graph as {@link #verifyAtStartup} counts it: the schema loads it for the
+     * start to refuse the graph.
+     */
+    public static boolean isDse51GraphPrivateKeyspace(KeyspaceMetadata keyspace, Keyspaces keyspaces)
+    {
+        if (!DseCompat.isDse51() || keyspace.params.replication.klass != LocalStrategy.class ||
+            !keyspace.name.endsWith(DSE51_GRAPH_PRIVATE_SUFFIX))
+            return false;
+        String graph = keyspace.name.substring(0, keyspace.name.length() - DSE51_GRAPH_PRIVATE_SUFFIX.length());
+        return keyspaces.containsKeyspace(graph) && keyspaces.containsKeyspace(graph + "_system");
     }
 
     private static boolean isLocalStrategy(String replicationClass)
