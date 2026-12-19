@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.disk.v1.postings;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -25,8 +26,11 @@ import java.util.stream.Collectors;
 
 import org.junit.Test;
 
+import com.sun.management.ThreadMXBean;
+
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.postings.IntArrayPostingList;
+import org.apache.cassandra.io.util.FileUtils;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -240,6 +244,48 @@ public class LazyMergePostingListTest
             assertEquals(lists.length, source.opened.size());
         }
         source.assertAllClosed();
+    }
+
+    /** A few rows spread across a very large segment use a sparse array instead of a span-sized bit set. */
+    @Test
+    public void testSparseRowsOverLargeSegmentStayBounded() throws IOException
+    {
+        int span = 1 << 28; // 268M rows -> a full-span bit set would be 32 MiB
+        int count = 500;
+        int[][] lists = new int[count][2];
+        int step = span / (2 * count);
+        for (int i = 0; i < count; i++)
+        {
+            lists[i][0] = i * step;
+            lists[i][1] = (i + count) * step;
+        }
+        ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+        assertTrue("The thread allocation is counted", threads.isThreadAllocatedMemoryEnabled());
+        // Warm class initialization so standalone runs measure only merge allocations.
+        FileUtils.closeQuietly((AutoCloseable) null);
+
+        InstrumentedSource source = new InstrumentedSource(lists, 64);
+        source.lastRow = source.lastSegmentRow = span - 1;
+        long allocated = threads.getCurrentThreadAllocatedBytes();
+        try (PostingList merged = LazyMergePostingList.merge(source, 64))
+        {
+            for (int i = 0; i < 2 * count; i++)
+                assertEquals(i * step, merged.nextPosting());
+            assertEquals(PostingList.END_OF_STREAM, merged.nextPosting());
+        }
+        allocated = threads.getCurrentThreadAllocatedBytes() - allocated;
+        assertTrue("allocated " + allocated, allocated < (2 << 20));
+        source.assertAllClosed();
+
+        InstrumentedSource advSource = new InstrumentedSource(lists, 64);
+        advSource.lastRow = advSource.lastSegmentRow = span - 1;
+        try (PostingList merged = LazyMergePostingList.merge(advSource, 64))
+        {
+            for (int i = 0; i < 2 * count; i += 7)
+                assertEquals(i * step, merged.advance(i * step));
+            assertEquals(PostingList.END_OF_STREAM, merged.advance(span));
+        }
+        advSource.assertAllClosed();
     }
 
     /** A merge above the maximum capacity whose lists have no row at or after the first row is empty and closed. */

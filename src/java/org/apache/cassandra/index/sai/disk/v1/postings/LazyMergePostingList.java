@@ -36,9 +36,9 @@ import static com.google.common.base.Preconditions.checkState;
  * The walk reads each list from the source's first row on, keeps open the {@code maxCapacity} lists with the smallest
  * postings (plus the one it is opening), and closes the others after recording their next posting, last posting, and
  * id. All postings below the smallest recorded posting are in the open lists. When a read reaches or skips past that
- * bound, the merge reads the remaining lists in geometrically growing row windows into a {@link BitSet}, keeping open
- * lists across partial windows and skipping closed lists whose last posting is before the read position. A recorded
- * list of one remaining row is not reopened.
+ * bound, the merge reads the remaining lists in geometrically growing row windows into a {@link BitSet} (or a sorted
+ * {@code int[]} when sparse), keeping open lists across partial windows and skipping closed lists whose last posting
+ * is before the read position. A recorded list of one remaining row is not reopened.
  */
 @NotThreadSafe
 public final class LazyMergePostingList implements PostingList
@@ -49,6 +49,10 @@ public final class LazyMergePostingList implements PostingList
     private static final int WINDOW_CAPACITY_MULTIPLE = 12;
     /** Factor by which successive bit-set windows grow until reaching {@link #lastRow}. */
     private static final int WINDOW_GROWTH = 16;
+    /** Minimum span in rows per posting above which a sparse sorted array is used instead of a bit set. */
+    private static final int SPARSE_BITS_PER_POSTING = 64;
+    /** Minimum span in rows before considering the sparse array over a bit set. */
+    private static final int MIN_SPARSE_SPAN = 65_536;
 
     private final Source source;
     /** The largest number of open posting lists allowed for this merge. */
@@ -73,7 +77,11 @@ public final class LazyMergePostingList implements PostingList
     private int restStart;
     /** The next posting of {@link #rest}. */
     private int restHead;
-    /** Inclusive end row of the current bit-set window. */
+    /** Sorted unique postings in the current window {@code [restStart, restEnd]} when sparse, or null. */
+    private int[] restArray;
+    private int restArrayPos;
+    private int restArrayLen;
+    /** Inclusive end row of the current bit-set / sparse-array window. */
     private int restEnd;
     /** Smallest next posting among remaining open and closed lists after {@link #restEnd}. */
     private int nextWindowStart;
@@ -224,7 +232,7 @@ public final class LazyMergePostingList implements PostingList
     @Override
     public int nextPosting() throws IOException
     {
-        if (rest == null)
+        if (rest == null && restArray == null)
         {
             long bound = effectiveClosedBound();
             if (queue.head() > bound)
@@ -242,12 +250,23 @@ public final class LazyMergePostingList implements PostingList
         }
         while (true)
         {
-            int posting = restHead;
-            if (posting != END_OF_STREAM)
+            if (restArray != null)
             {
-                source.checkpoint();
-                restHead = restHead(posting + 1);
-                return posting;
+                if (restArrayPos < restArrayLen)
+                {
+                    source.checkpoint();
+                    return restArray[restArrayPos++];
+                }
+            }
+            else
+            {
+                int posting = restHead;
+                if (posting != END_OF_STREAM)
+                {
+                    source.checkpoint();
+                    restHead = restHead(posting + 1);
+                    return posting;
+                }
             }
             if (restEnd >= lastRow || !readNextWindow(Math.max(restEnd + 1, nextWindowStart)))
                 return END_OF_STREAM;
@@ -262,7 +281,7 @@ public final class LazyMergePostingList implements PostingList
             exhaustRest();
             return END_OF_STREAM;
         }
-        if (rest == null)
+        if (rest == null && restArray == null)
         {
             queue.skipTo(targetPosting);
             if (targetPosting > (long) lastReturned + 1)
@@ -274,6 +293,15 @@ public final class LazyMergePostingList implements PostingList
             if (!readNextWindow(Math.max(targetPosting, nextWindowStart)))
                 return END_OF_STREAM;
         }
+        if (restArray != null)
+        {
+            if (restArrayPos < restArrayLen && restArray[restArrayPos] < targetPosting)
+            {
+                int idx = Arrays.binarySearch(restArray, restArrayPos, restArrayLen, targetPosting);
+                restArrayPos = idx >= 0 ? idx : -idx - 1;
+            }
+            return nextPosting();
+        }
         if (restHead < targetPosting)
             restHead = restHead(targetPosting);
         return nextPosting();
@@ -282,6 +310,9 @@ public final class LazyMergePostingList implements PostingList
     private void exhaustRest()
     {
         rest = null;
+        restArray = null;
+        restArrayPos = 0;
+        restArrayLen = 0;
         restHead = END_OF_STREAM;
         restEnd = lastRow;
         nextWindowStart = END_OF_STREAM;
@@ -334,19 +365,22 @@ public final class LazyMergePostingList implements PostingList
     }
 
     /**
-     * Reads the postings of all lists overlapping {@code [from, windowEnd]} into a {@link BitSet}, keeping open lists
-     * in {@link #queue} and compacting {@link #closedLists} across partial windows until {@link #lastRow} is reached.
+     * Reads the postings of all lists overlapping {@code [from, windowEnd]} into a {@link BitSet} or sparse sorted
+     * {@code int[]}, keeping open lists in {@link #queue} and compacting {@link #closedLists} across partial windows
+     * until {@link #lastRow} is reached.
      */
     private void readWindow(int from) throws IOException
     {
         long estRem = estimatedRemainingPostings(from);
         int windowEnd = nextWindowEnd(from, estRem);
         boolean finalWindow = windowEnd >= lastRow;
+        rest = null;
+        restArray = null;
         restStart = from;
         restEnd = windowEnd;
         long rows = Math.max(0, windowEnd - (long) from + 1);
         long estPostings = finalWindow ? estRem : Math.min(estRem, windowPostings);
-        BitSet bits = new BitSet((int) Math.min(rows, Math.max(64, 8 * estPostings)));
+        RestCollector collector = new RestCollector(rows, estPostings);
 
         int minNext = END_OF_STREAM;
         int keptQueue = 0;
@@ -357,10 +391,7 @@ public final class LazyMergePostingList implements PostingList
             candidate.skipTo(from);
             int posting = candidate.head;
             for (; posting <= windowEnd; posting = candidate.next())
-            {
-                source.checkpoint();
-                bits.set(posting - from);
-            }
+                collector.add(posting);
             candidate.head = posting;
             if (finalWindow || posting > lastRow)
             {
@@ -400,17 +431,14 @@ public final class LazyMergePostingList implements PostingList
             if (id < 0)
             {
                 if (posting >= from)
-                    bits.set(posting - from);
+                    collector.add(posting);
                 continue;
             }
             try (PostingList list = source.open(id))
             {
                 posting = first(list, Math.max(posting, from));
                 for (; posting <= windowEnd; posting = list.nextPosting())
-                {
-                    source.checkpoint();
-                    bits.set(posting - from);
-                }
+                    collector.add(posting);
                 if (!finalWindow && posting <= lastRow)
                 {
                     closedLists.set(kept++, posting, endPosting, posting == endPosting ? ~id : id);
@@ -429,8 +457,81 @@ public final class LazyMergePostingList implements PostingList
             closedLists.finishCompact(kept, minClosed);
             nextWindowStart = Math.min(minNext, minClosed);
         }
-        rest = bits;
-        restHead = restHead(from);
+        collector.finish(from);
+    }
+
+    /**
+     * Collects postings in {@code [restStart, restEnd]} into either a {@link BitSet} or, when the span is sparse
+     * relative to the estimated posting count, a sorted deduplicated {@code int[]}.
+     */
+    private final class RestCollector
+    {
+        private final long rows;
+        private BitSet bits;
+        private int[] array;
+        private int arrayLen;
+
+        RestCollector(long rows, long estPostings)
+        {
+            this.rows = rows;
+            if (rows >= MIN_SPARSE_SPAN && rows > (long) SPARSE_BITS_PER_POSTING * estPostings)
+                array = new int[(int) Math.max(64, Math.min(estPostings, 1 << 20))];
+            else
+                bits = new BitSet((int) Math.min(rows, Math.max(64, 8 * estPostings)));
+        }
+
+        void add(int posting)
+        {
+            source.checkpoint();
+            if (array != null)
+            {
+                if ((long) arrayLen * SPARSE_BITS_PER_POSTING >= rows)
+                {
+                    bits = new BitSet((int) rows);
+                    for (int i = 0; i < arrayLen; i++)
+                    {
+                        source.checkpoint();
+                        bits.set(array[i] - restStart);
+                    }
+                    array = null;
+                    bits.set(posting - restStart);
+                }
+                else
+                {
+                    if (arrayLen == array.length)
+                        array = Arrays.copyOf(array, array.length * 2);
+                    array[arrayLen++] = posting;
+                }
+            }
+            else
+            {
+                bits.set(posting - restStart);
+            }
+        }
+
+        void finish(int from)
+        {
+            if (array != null)
+            {
+                Arrays.sort(array, 0, arrayLen);
+                int unique = 0;
+                for (int i = 0; i < arrayLen; i++)
+                {
+                    source.checkpoint();
+                    int v = array[i];
+                    if (unique == 0 || v != array[unique - 1])
+                        array[unique++] = v;
+                }
+                restArray = array;
+                restArrayPos = 0;
+                restArrayLen = unique;
+            }
+            else
+            {
+                rest = bits;
+                restHead = restHead(from);
+            }
+        }
     }
 
     private int restHead(int from)
