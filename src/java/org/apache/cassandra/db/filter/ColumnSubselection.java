@@ -86,6 +86,8 @@ public abstract class ColumnSubselection implements Comparable<ColumnSubselectio
 
     protected abstract CellPath comparisonPath();
 
+    protected abstract CellPath endInclusive();
+
     protected abstract ColumnSubselection rebind(TableMetadata newTable);
 
     public int compareTo(ColumnSubselection other)
@@ -128,6 +130,11 @@ public abstract class ColumnSubselection implements Comparable<ColumnSubselectio
         public CellPath comparisonPath()
         {
             return from;
+        }
+
+        protected CellPath endInclusive()
+        {
+            return to;
         }
 
         @Override
@@ -174,6 +181,11 @@ public abstract class ColumnSubselection implements Comparable<ColumnSubselectio
         }
 
         public CellPath comparisonPath()
+        {
+            return element;
+        }
+
+        protected CellPath endInclusive()
         {
             return element;
         }

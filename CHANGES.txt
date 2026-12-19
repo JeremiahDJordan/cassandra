@@ -263,6 +263,7 @@ Merged from 4.1:
  * Fix races deleting CDC files and commit log segments (CASSANDRA-19039)
  * PreV5Handlers.toFlushItem may leak memory on disconnected channel (CASSANDRA-21766)
 Merged from 4.0:
+ * Fix collection sub-selections that start at the same element (CASSANDRA-XXXXX)
  * Fix runtime changes to the native transport in-flight byte limits (CASSANDRA-XXXXX)
  * Fail commit log replay on configuration errors in the last segment (CASSANDRA-XXXXX)
  * Leave the data older than a row's queried data out of the digest of a read by name (CASSANDRA-XXXXX)
