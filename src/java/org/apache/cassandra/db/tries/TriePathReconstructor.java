@@ -25,8 +25,8 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 public class TriePathReconstructor implements Cursor.ResettingTransitionsReceiver
 {
-    protected byte[] keyBytes = new byte[32];
-    protected int keyPos = 0;
+    public byte[] keyBytes = new byte[32];
+    public int keyPos = 0;
 
     public void addPathByte(int nextByte)
     {

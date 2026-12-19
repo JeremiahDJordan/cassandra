@@ -66,8 +66,9 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         PARTITION,
         RANGE,
         ROW,
-        COLUMN
-        // we don't yet use cell-level tombstones
+        COLUMN,
+        /// On-disk-only cell-level deletion marker used by TrieTable compaction.
+        CELL
     }
 
     /// The deletion that is in effect to the left of the current position (i.e. preceding in the forward direction).
@@ -80,6 +81,12 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
     default boolean hasLevelMarker(LevelMarker level)
     {
         return false;
+    }
+
+    @Nullable
+    default LevelMarker levelMarker()
+    {
+        return null;
     }
 
     /// If this is a point deletion, the deletion that is in effect at the specific key (regardless if the current
@@ -474,6 +481,12 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         }
 
         @Override
+        public LevelMarker levelMarker()
+        {
+            return levelMarkerIfPresent;
+        }
+
+        @Override
         public RangeTombstoneMarker toRangeTombstoneMarker(ByteComparable clusteringPrefixAsByteComparable,
                                                            ByteComparable.Version byteComparableVersion,
                                                            ClusteringComparator comparator)
@@ -770,6 +783,8 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
 
         private Covering dropIfCoveredByBoth(Covering point, Covering left, Covering right)
         {
+            if (point == null)
+                return null;
             return (left == null || right == null || point.supersedes(left) || point.supersedes(right))
                    ? point
                    : null;
@@ -855,13 +870,20 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
 
     enum LevelMarker implements TrieTombstoneMarker
     {
-        // We currently only need row level markers.
-        ROW;
+        ROW,
+        /// On-disk-only complex column level marker for complex columns holding only Kind.CELL point tombstones.
+        COLUMN;
 
         @Override
         public boolean hasLevelMarker(LevelMarker level)
         {
             return this == level;
+        }
+
+        @Override
+        public LevelMarker levelMarker()
+        {
+            return this;
         }
 
         @Override

@@ -53,6 +53,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -167,6 +168,12 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             indexWriter = new StorageAttachedIndexWriter(indexDescriptor, metadata, indexes, txn, keyCount, perIndexComponentsOnly, group.table().metric);
 
             indexWriter.begin();
+
+            if (sstable instanceof TrieTableReader)
+            {
+                throw new UnsupportedOperationException(
+                    "Storage-attached indexes (SAI) cannot be built on trie format SSTable " + sstable.descriptor);
+            }
 
             long previousBytesRead = 0;
 

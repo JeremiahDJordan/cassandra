@@ -24,6 +24,6 @@ package org.apache.cassandra.db.tries;
 /// [RangeState#succedingState] of the preceding boundary.
 ///
 /// @param <S> The range state type of the trie.
-interface BasicRangeCursor<S extends RangeState<S>> extends BasicCursor<S>
+public interface BasicRangeCursor<S extends RangeState<S>> extends BasicCursor<S>
 {
 }

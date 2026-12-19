@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.db.tries;
 
+import java.io.Closeable;
 import java.util.AbstractMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -32,13 +33,14 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 /// and skips over the returned branches. When a branch that satisfies the predicate is found, the iterator calls
 /// [#getContent] which in turn refers to a trie-specific flavour of `mapContent`; if the latter returns null, the null
 /// will not be returned by the iterator, but the branch will still be skipped.
-public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TriePathReconstructor implements Iterator<V>
+public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TriePathReconstructor implements Iterator<V>, Closeable
 {
     final C cursor;
     private final Predicate<? super T> predicate;
     private V next;
     private boolean gotNext;
     private boolean started;
+    private boolean closed;
 
     TrieTailsIterator(C cursor, Predicate<? super T> predicate)
     {
@@ -95,8 +97,18 @@ public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TrieP
     {
         gotNext = true;
         next = null;
-        cursor.close();     // exhausted; a file-backed cursor holds a buffer until closed
+        close();
         return false;
+    }
+
+    @Override
+    public void close()
+    {
+        if (!closed)
+        {
+            closed = true;
+            cursor.close();     // release any file-backed cursor buffer
+        }
     }
 
     public V next()

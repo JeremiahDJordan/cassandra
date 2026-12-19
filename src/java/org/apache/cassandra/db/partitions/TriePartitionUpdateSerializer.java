@@ -523,8 +523,8 @@ public class TriePartitionUpdateSerializer
     {
         static
         {
-            // MarkerSerDe records the level marker as one boolean, so it can only encode ROW. A second constant needs a format change.
-            assert TrieTombstoneMarker.LevelMarker.values().length == 1 : "MarkerSerDe encodes only the ROW level marker";
+            // MarkerSerDe records the level marker as one boolean for ROW; on-disk-only markers (e.g. COLUMN) are rejected at write time.
+            assert TrieTombstoneMarker.LevelMarker.ROW.ordinal() == 0 : "MarkerSerDe expects ROW to be ordinal 0";
         }
 
         private final SerializationHeader header;
@@ -564,12 +564,16 @@ public class TriePartitionUpdateSerializer
             }
             else
             {
+                if (covering.deletionKind().ordinal() >= WIRE_KIND_COUNT)
+                    throw new IllegalArgumentException("Deletion kind " + covering.deletionKind() + " cannot be serialized in VERSION_DS_21 wire format");
                 out.writeBoolean(true);
                 header.writeDeletionTime(covering, out);
                 out.writeByte(covering.deletionKind().ordinal());
             }
         }
 
+        // VERSION_DS_21 wire format only supports PARTITION..COLUMN (ordinals 0..3); on-disk Kind.CELL is never written on the wire.
+        private static final int WIRE_KIND_COUNT = TrieTombstoneMarker.Kind.COLUMN.ordinal() + 1;
         private static final TrieTombstoneMarker.Kind[] KINDS = TrieTombstoneMarker.Kind.values();
 
         /**
@@ -583,7 +587,7 @@ public class TriePartitionUpdateSerializer
             if (dt.isLive())
                 throw new IOException("Live deletion time in a deletion marker");
             int ordinal = in.readByte() & 0xFF;
-            if (ordinal >= KINDS.length)
+            if (ordinal >= WIRE_KIND_COUNT)
                 throw new IOException("Invalid TrieTombstoneMarker.Kind ordinal: " + ordinal);
             return TrieTombstoneMarker.covering(dt, KINDS[ordinal]);
         }
@@ -593,6 +597,8 @@ public class TriePartitionUpdateSerializer
          */
         private void serializeTrieTombstoneMarker(TrieTombstoneMarker marker, DataOutputPlus out) throws IOException
         {
+            if (marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN))
+                throw new IllegalArgumentException("On-disk COLUMN level marker cannot be serialized in VERSION_DS_21 wire format");
             serializeCovering(marker.leftDeletion(), out);
             serializeCovering(marker.rightDeletion(), out);
             serializeCovering(marker.pointDeletion(), out);
