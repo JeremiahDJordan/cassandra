@@ -332,6 +332,25 @@ public class ColumnFilterTest
         assertCellFetchedQueried(false, false, filter, s2, path1);
     }
 
+    @Test
+    public void testSelectCellsAndSlicesStartingAtTheSameCell()
+    {
+        ColumnFilter filter = ColumnFilter.selectionBuilder()
+                                          .select(v2, path1)
+                                          .slice(v2, path1, path2)
+                                          .slice(s2, path1, path3)
+                                          .slice(s2, path1, path2)
+                                          .build();
+        testRoundTrips(filter);
+        assertEquals("[s2[1:3], v2[1:2]]", filter.toString());
+        assertEquals("s2[1:3], v2[1:2]", filter.toCQLString(Redaction.NONE));
+        assertEquals("s2[?:?], v2[?:?]", filter.toCQLString(Redaction.REDACT));
+        assertCellFetchedQueried(true, true, filter, v2, path1, path2);
+        assertCellFetchedQueried(false, false, filter, v2, path0, path3, path4);
+        assertCellFetchedQueried(true, true, filter, s2, path1, path2, path3);
+        assertCellFetchedQueried(false, false, filter, s2, path0, path4);
+    }
+
     // select with metadata
 
     @Test
