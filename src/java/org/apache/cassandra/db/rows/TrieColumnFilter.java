@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.rows;
 
 import java.nio.ByteBuffer;
+import java.util.Comparator;
 import java.util.Map;
 import java.util.SortedSet;
 import java.util.function.Predicate;
@@ -156,12 +157,30 @@ public class TrieColumnFilter
                 SortedSet<ColumnSubselection> subselection = subselections != null ? subselections.get(column.name) : null;
                 if (subselection != null && !subselection.isEmpty())
                 {
-                    // include only the subselection
+                    // include only the subselection, merging overlapping subselections (sorted by their start) and
+                    // skipping empty slices, as the ranges put in the trie must not overlap
+                    Comparator<CellPath> comparator = column.cellPathComparator();
+                    CellPath start = null;
+                    CellPath end = null;
                     for (ColumnSubselection ss : subselection)
                     {
-                        trie.putRecursive(TrieBackedRow.cellKey(id, column, ss.startInclusive()), INCLUDED_START, false, TrieColumnFilter::addNew);
-                        trie.putRecursive(TrieBackedRow.cellKey(id, column, ss.endInclusive()), INCLUDED_END, true, TrieColumnFilter::addNew);
+                        if (comparator.compare(ss.startInclusive(), ss.endInclusive()) > 0)
+                            continue;
+
+                        if (start == null || comparator.compare(ss.startInclusive(), end) > 0)
+                        {
+                            if (start != null)
+                                includeCells(id, column, start, end);
+                            start = ss.startInclusive();
+                            end = ss.endInclusive();
+                        }
+                        else if (comparator.compare(ss.endInclusive(), end) > 0)
+                        {
+                            end = ss.endInclusive();
+                        }
                     }
+                    if (start != null)
+                        includeCells(id, column, start, end);
 
                     // preserve column marker and deletion
                     trie.putRecursive(columnKey, MARKER, false, TrieColumnFilter::addNew);
@@ -188,6 +207,12 @@ public class TrieColumnFilter
                 trie.putRecursive(columnKey, dropValueEnd, true, TrieColumnFilter::addNew);
             }
         }
+    }
+
+    private void includeCells(int id, ColumnMetadata column, CellPath start, CellPath end) throws TrieSpaceExhaustedException
+    {
+        trie.putRecursive(TrieBackedRow.cellKey(id, column, start), INCLUDED_START, false, TrieColumnFilter::addNew);
+        trie.putRecursive(TrieBackedRow.cellKey(id, column, end), INCLUDED_END, true, TrieColumnFilter::addNew);
     }
 
     /// Apply dropping columns by applying a deletion over them with the drop time. Anything older will be removed, and
