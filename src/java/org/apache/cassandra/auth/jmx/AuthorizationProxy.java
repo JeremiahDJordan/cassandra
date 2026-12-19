@@ -486,8 +486,8 @@ public class AuthorizationProxy implements InvocationHandler
                 return Permission.MODIFY;
             case "invoke":
                 return Permission.EXECUTE;
-            case "getInstanceOf":
             case "getMBeanInfo":
+            case "getObjectInstance":
             case "hashCode":
             case "isInstanceOf":
             case "isRegistered":
