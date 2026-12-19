@@ -234,7 +234,7 @@ public abstract class ColumnFilter
      * A filter that fetches all regular columns and queries {@code queried}. In the DSE 6 modes it is the filter DSE
      * coordinators send: DSE 6.8 and 6.9 replicas read the static columns that a filter fetching every column doesn't
      * query from memtables only, so a read that returns static content queries them all, and another fetches only the
-     * queried ones unless it queries them all: it then fetches every column.
+     * queried ones, and only the selected elements of a static collection, as DSE 6 replicas do.
      */
     private static ColumnFilter fetchingAllRegulars(
         TableMetadata metadata,
@@ -243,8 +243,7 @@ public abstract class ColumnFilter
         boolean returnStaticContentOnPartitionWithNoRows)
     {
         boolean dse6 = StorageCompatibilityMode.current().isDse6();
-        if (!returnStaticContentOnPartitionWithNoRows
-            && (dse6 ? !queried.statics.containsAll(metadata.staticColumns()) : !isUpgradingFromVersionLowerThan50()))
+        if (!returnStaticContentOnPartitionWithNoRows && (dse6 || !isUpgradingFromVersionLowerThan50()))
             return SelectionColumnFilter.newInstance(FetchingStrategy.ALL_REGULARS_AND_QUERIED_STATICS_COLUMNS,
                                                      metadata, queried, subSelections);
 
