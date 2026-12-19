@@ -56,7 +56,9 @@ import accord.utils.UnhandledEnum;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config.PaxosVariant;
+import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.ast.AssignmentOperator;
@@ -88,13 +90,17 @@ import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.distributed.util.QueryResultUtil;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.OverloadedException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.AccordTestUtils;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
+import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.AssertionUtils;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
@@ -124,6 +130,8 @@ public abstract class AccordCQLTestBase extends AccordTestBase
     private static final Logger logger = LoggerFactory.getLogger(AccordCQLTestBase.class);
     private final int maxConcurrency;
     private static final int INTEROP_MAX_CONCURRENCY = 16;
+
+    private static volatile CQLStatement[] parsedTransactions;
 
     protected AccordCQLTestBase(TransactionalMode transactionalMode)
     {
@@ -315,6 +323,41 @@ public abstract class AccordCQLTestBase extends AccordTestBase
                          "COMMIT TRANSACTION";
 
             cluster.coordinator(1).executeWithResult(txn, ConsistencyLevel.SERIAL);
+        });
+    }
+
+    @Test
+    public void testTransactionParsedBeforeAddColumn() throws Exception
+    {
+        String other = qualifiedAccordTableName + "01";
+        test(Arrays.asList("CREATE TABLE " + qualifiedAccordTableName + " (k int, c int, v int, primary key (k, c)) WITH " + transactionalMode.asCqlParam(),
+                           "CREATE TABLE " + other + " (k int, c int, v int, primary key (k, c)) WITH " + transactionalMode.asCqlParam()),
+             cluster -> {
+            // the changed table is written by an update, read by a LET, or read by the returned SELECT
+            String[] txns = { "BEGIN TRANSACTION\n" +
+                              "  UPDATE " + qualifiedAccordTableName + " SET v = 2 WHERE k = 1 AND c = 1;\n" +
+                              "COMMIT TRANSACTION",
+                              "BEGIN TRANSACTION\n" +
+                              "  LET row1 = (SELECT v FROM " + qualifiedAccordTableName + " WHERE k = 1 AND c = 1);\n" +
+                              "  UPDATE " + other + " SET v = 2 WHERE k = 1 AND c = 1;\n" +
+                              "COMMIT TRANSACTION",
+                              "BEGIN TRANSACTION\n" +
+                              "  SELECT v FROM " + qualifiedAccordTableName + " WHERE k = 1 AND c = 1;\n" +
+                              "COMMIT TRANSACTION" };
+            cluster.get(1).runOnInstance(() -> {
+                parsedTransactions = new CQLStatement[txns.length];
+                for (int i = 0; i < txns.length; i++)
+                    parsedTransactions[i] = QueryProcessor.getStatement(txns[i], ClientState.forInternalCalls());
+            });
+
+            cluster.schemaChange("ALTER TABLE " + qualifiedAccordTableName + " ADD v2 int");
+
+            cluster.get(1).runOnInstance(() -> {
+                QueryOptions options = QueryOptions.forInternalCalls(org.apache.cassandra.db.ConsistencyLevel.SERIAL, Collections.emptyList());
+                for (CQLStatement parsedTransaction : parsedTransactions)
+                    Assertions.assertThatThrownBy(() -> parsedTransaction.execute(QueryState.forInternalCalls(), options, Dispatcher.RequestTime.forImmediateExecution()))
+                              .isInstanceOf(StaleTableMetadataException.class);
+            });
         });
     }
 

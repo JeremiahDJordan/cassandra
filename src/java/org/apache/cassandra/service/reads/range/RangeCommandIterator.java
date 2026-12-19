@@ -32,6 +32,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
@@ -467,7 +468,9 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
             long latency = nanoTime() - requestTime.startedAtNanos();
             rangeMetrics.executionTimeMetrics.addNano(latency);
             rangeMetrics.serviceTimeMetrics.addNano(latency);
-            Keyspace.openAndGetStore(command.metadata()).metric.coordinatorScanLatency.update(latency, TimeUnit.NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.openAndGetStoreIfExists(command.metadata());
+            if (cfs != null)
+                cfs.metric.coordinatorScanLatency.update(latency, TimeUnit.NANOSECONDS);
         }
     }
 

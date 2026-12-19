@@ -110,6 +110,7 @@ import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureException;
 import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.exceptions.TruncateException;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.exceptions.WriteFailureException;
@@ -944,7 +945,9 @@ public class StorageProxy implements StorageProxyMBean
             metrics.casWriteMetrics.serviceTimeMetrics.addNano(latency);
             metrics.writeMetricsForLevel(consistencyForPaxos).executionTimeMetrics.addNano(latency);
             metrics.writeMetricsForLevel(consistencyForPaxos).serviceTimeMetrics.addNano(latency);
-            Keyspace.openAndGetStore(metadata).metric.coordinatorCasWriteLatency.update(latency, NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.openAndGetStoreIfExists(metadata);
+            if (cfs != null)
+                cfs.metric.coordinatorCasWriteLatency.update(latency, NANOSECONDS);
             CostCalculator.populateCostSensors(sensors);
         }
     }
@@ -2797,7 +2800,14 @@ public class StorageProxy implements StorageProxyMBean
     throws UnavailableException, IsBootstrappingException, ReadFailureException, ReadTimeoutException, InvalidRequestException
     {
         ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(group.metadata().keyspace);
-        ColumnFamilyStore cfs = Keyspace.openAndGetStore(group.metadata());
+        ColumnFamilyStore cfs = Keyspace.openAndGetStoreIfExists(group.metadata());
+        if (cfs == null)
+        {
+            // the table was dropped after the statement was prepared
+            StaleTableMetadataException exception = new StaleTableMetadataException(group.metadata());
+            readTracker.onError(exception);
+            throw exception;
+        }
 
         if (!cfs.isReadyToServeData() && !systemKeyspaceQuery(group.queries))
         {
@@ -3089,6 +3099,11 @@ public class StorageProxy implements StorageProxyMBean
             readTracker.onError(e);
             throw e;
         }
+        catch (StaleTableMetadataException e)
+        {
+            readTracker.onError(e);
+            throw e;
+        }
         catch (RequestExecutionException e)
         {
             // Fallback for types outside the concrete families above -- typically a base-typed or
@@ -3127,9 +3142,12 @@ public class StorageProxy implements StorageProxyMBean
             metrics.casReadMetrics.serviceTimeMetrics.addNano(serviceLatency);
             metrics.readMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
             metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
-            ColumnFamilyStore cfs = Keyspace.open(metadata.keyspace).getColumnFamilyStore(metadata.name);
-            cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
-            cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.openAndGetStoreIfExists(metadata);
+            if (cfs != null)
+            {
+                cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+                cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
         }
     }
 
@@ -3294,6 +3312,11 @@ public class StorageProxy implements StorageProxyMBean
             readTracker.onError(e);
             throw e;
         }
+        catch (StaleTableMetadataException e)
+        {
+            readTracker.onError(e);
+            throw e;
+        }
         finally
         {
             // We don't base latency tracking on the startedAtNanos of the RequestTime because queries which involve
@@ -3309,7 +3332,12 @@ public class StorageProxy implements StorageProxyMBean
             metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
             // TODO avoid giving every command the same latency number.  Can fix this in CASSADRA-5329
             for (ReadCommand command : group.queries)
-                Keyspace.openAndGetStore(command.metadata()).metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            {
+                // the table may have been dropped while the coordinator caught up during the read
+                ColumnFamilyStore cfs = Keyspace.openAndGetStoreIfExists(command.metadata());
+                if (cfs != null)
+                    cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
         }
     }
 
@@ -3577,20 +3605,80 @@ public class StorageProxy implements StorageProxyMBean
         sensors.registerSensor(requestContext, Type.TOTAL_COST);
         RequestTracker.instance.set(sensors);
 
-        PartitionIterator partitions = RangeCommands.partitions(command, consistencyLevel, readCoordinator, requestTime, readTracker);
-        partitions = PartitionIterators.filteredRowTrackingIterator(partitions, readTracker::onFilteredPartition, readTracker::onFilteredRow, readTracker::onFilteredRow);
+        PartitionIterator rangePartitions;
+        try
+        {
+            rangePartitions = RangeCommands.partitions(command, consistencyLevel, readCoordinator, requestTime, readTracker);
+        }
+        catch (RuntimeException e)
+        {
+            // top-K reads consume the range iterator here
+            readTracker.onError(e);
+            throw e;
+        }
+        PartitionIterator partitions = PartitionIterators.filteredRowTrackingIterator(rangePartitions, readTracker::onFilteredPartition, readTracker::onFilteredRow, readTracker::onFilteredRow);
 
-        // Range reads are lazy: compute cost sensors once the iterator is fully consumed.
-        return PartitionIterators.doOnClose(partitions, () -> {
-            try
+        // Range reads are lazy: compute cost sensors once the iterator is fully consumed, and report a failed
+        // iteration as an error rather than as done.
+        return new PartitionIterator()
+        {
+            private boolean failed;
+
+            public boolean hasNext()
             {
-                CostCalculator.populateCostSensors(sensors);
+                try
+                {
+                    return partitions.hasNext();
+                }
+                catch (RuntimeException e)
+                {
+                    onError(e);
+                    throw e;
+                }
             }
-            finally
+
+            public RowIterator next()
             {
-                readTracker.onDone();
+                try
+                {
+                    return partitions.next();
+                }
+                catch (RuntimeException e)
+                {
+                    onError(e);
+                    throw e;
+                }
             }
-        });
+
+            private void onError(RuntimeException e)
+            {
+                if (!failed)
+                {
+                    failed = true;
+                    readTracker.onError(e);
+                }
+            }
+
+            public void close()
+            {
+                try
+                {
+                    partitions.close();
+                }
+                finally
+                {
+                    try
+                    {
+                        CostCalculator.populateCostSensors(sensors);
+                    }
+                    finally
+                    {
+                        if (!failed)
+                            readTracker.onDone();
+                    }
+                }
+            }
+        };
     }
 
     /**

@@ -41,6 +41,7 @@ import org.apache.cassandra.db.marshal.RedactionUtil;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.exceptions.PreparedQueryNotFoundException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.metrics.ClientMetrics;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
@@ -294,7 +295,24 @@ public class BatchMessage extends Message.Request
     {
         try
         {
-            Response response = queryHandler.processBatch(batch, queryState, batchOptions, getCustomPayload(), requestTime);
+            Response response;
+            try
+            {
+                response = queryHandler.processBatch(batch, queryState, batchOptions, getCustomPayload(), requestTime);
+            }
+            catch (StaleTableMetadataException e)
+            {
+                // let the client prepare the stale statements again against the current schema
+                PreparedQueryNotFoundException unprepared = null;
+                for (int i = 0; i < statements.size(); i++)
+                {
+                    Object query = queryOrIdList.get(i);
+                    if (query instanceof MD5Digest && StaleTableMetadataException.isStale(statements.get(i).metadata())
+                        && queryHandler.evictPrepared((MD5Digest) query, preparedList.get(i)) && unprepared == null)
+                        unprepared = new PreparedQueryNotFoundException((MD5Digest) query);
+                }
+                throw unprepared == null ? e : unprepared;
+            }
             if (queries != null)
                 QueryEvents.instance.notifyBatchSuccess(batchType, statements, queries, values, options, queryState, requestStartMillisTime, response);
 

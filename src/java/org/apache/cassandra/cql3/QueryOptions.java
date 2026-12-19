@@ -211,6 +211,14 @@ public abstract class QueryOptions implements RealTimeFunctionContext
     }
 
     /**
+     * Forgets the JSON values parsed by an earlier execution, which parsed them against the columns of that time.
+     */
+    public void clearJsonValuesCache()
+    {
+        jsonValuesCache = null;
+    }
+
+    /**
      * Tells whether or not this <code>QueryOptions</code> contains the column specifications for the bound variables.
      * <p>The column specifications will be present only for prepared statements.</p>
      * @return <code>true</code> this <code>QueryOptions</code> contains the column specifications for the bound

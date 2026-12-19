@@ -76,6 +76,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.IsBootstrappingException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.CQLMetrics;
@@ -279,6 +280,26 @@ public class QueryProcessor implements QueryHandler
         SystemKeyspace.removePreparedStatement(id);
     }
 
+    @Override
+    public boolean evictPrepared(MD5Digest id, Prepared prepared)
+    {
+        evictIfCached(id, prepared);
+        String query = prepared.statement.getRawCQLStatement();
+        if (query != null)
+        {
+            // the statement is cached both with and without the keyspace in its id
+            evictIfCached(computeId(query, null), prepared);
+            evictIfCached(computeId(query, prepared.keyspace), prepared);
+        }
+        return true;
+    }
+
+    private static void evictIfCached(MD5Digest id, Prepared prepared)
+    {
+        if (preparedStatements.asMap().remove(id, prepared))
+            SystemKeyspace.removePreparedStatement(id, prepared.timestamp);
+    }
+
     public Prepared getPrepared(MD5Digest id)
     {
         return preparedStatements.getIfPresent(id);
@@ -397,6 +418,7 @@ public class QueryProcessor implements QueryHandler
 
     private ResultMessage processNodeLocalSelect(SelectStatement statement, QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
+        StaleTableMetadataException.throwIfStale(statement.table);
         ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(statement.keyspace());
         ClientRequestMetrics levelMetrics = metrics.readMetricsForLevel(ConsistencyLevel.NODE_LOCAL);
         ClientRequestMetrics globalMetrics = metrics.readMetrics;

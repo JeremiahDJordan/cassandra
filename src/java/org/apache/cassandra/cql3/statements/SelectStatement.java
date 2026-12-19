@@ -128,6 +128,7 @@ import org.apache.cassandra.exceptions.ReadSizeAbortException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RequestValidationException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
@@ -505,6 +506,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         checkNotNull(cl, "Invalid empty consistency level");
 
         cl.validateForRead();
+        StaleTableMetadataException.throwIfStale(table);
         validateQueryOptions(state, options);
 
         long nowInSec = options.getNowInSeconds(state);

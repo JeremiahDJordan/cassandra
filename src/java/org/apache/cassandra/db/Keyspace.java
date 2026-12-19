@@ -190,7 +190,7 @@ public class Keyspace
 
     public static ColumnFamilyStore openAndGetStoreIfExists(TableMetadata table)
     {
-        Keyspace keyspace = open(table.keyspace);
+        Keyspace keyspace = openIfExists(table.keyspace);
         if (keyspace == null)
             return null;
         return keyspace.getIfExists(table.id);

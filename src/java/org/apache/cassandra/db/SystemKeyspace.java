@@ -1982,6 +1982,15 @@ public final class SystemKeyspace
                         key.byteBuffer());
     }
 
+    /**
+     * Removes the prepared statement written with {@code timestamp} or before, but not one written again since.
+     */
+    public static void removePreparedStatement(MD5Digest key, long timestamp)
+    {
+        executeInternal(format("DELETE FROM %s USING TIMESTAMP ? WHERE prepared_id = ?", PreparedStatements),
+                        timestamp, key.byteBuffer());
+    }
+
     public static void resetPreparedStatements()
     {
         ColumnFamilyStore preparedStatements = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(PREPARED_STATEMENTS);
