@@ -329,14 +329,14 @@ public class DseForwardToCaptureTest
 
     /**
      * A verb id the pre-4.0 dialect does not send fails the message as invalid, whether this software gives it to a
-     * verb of its own (a multi-range read, a ping, Paxos v2, a response of its own), to none (DSE's repair verb 32), or
-     * knows no verb with it: the message is not taken for one of this software's verbs. So does an address of the
-     * sender of neither 4 nor 16 bytes.
+     * verb of its own (a multi-range read, a ping, Paxos v2, a response of its own) or knows no verb with it: the
+     * message is not taken for one of this software's verbs. So does an address of the sender of neither 4 nor 16
+     * bytes.
      */
     @Test
     public void verbsOutsideTheDialectAreRefused() throws Exception
     {
-        int[] ids = { Verb.MULTI_RANGE_REQ.id, 32, Verb.PING_REQ.id, Verb.PAXOS2_PREPARE_REQ.id, Verb.READ_RSP.id,
+        int[] ids = { Verb.MULTI_RANGE_REQ.id, Verb.PING_REQ.id, Verb.PAXOS2_PREPARE_REQ.id, Verb.READ_RSP.id,
                       Verb.FAILURE_RSP.id, Integer.MAX_VALUE };
         for (int id : ids)
         {

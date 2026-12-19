@@ -511,9 +511,9 @@ public class DseTlsPortsTest
     /**
      * A node rolled back to DSE 6.8.65 with internode_encryption all, of which this node still has the gossip state
      * and the version of a node of this software, and no other node relays its new state: its flagged first message,
-     * given up, then its plain one at 11 with the third message, both with TLS on this node's ssl_storage_port (the
-     * extra socket of the mode), make this node connect to it at the dialect on ssl_storage_port, the only port it
-     * listens on.
+     * given up, then its plain one at 12, our answer, with the third message, both with TLS on this node's
+     * ssl_storage_port (the extra socket of the mode), make this node connect to it at the dialect on ssl_storage_port,
+     * the only port it listens on.
      */
     @Test
     public void aNodeRolledBackToDse68IsDialledOnSslStoragePort() throws Throwable
@@ -547,15 +547,15 @@ public class DseTlsPortsTest
             {
                 socket.setSoTimeout(10_000);
                 socket.getOutputStream().write(DseFixtures.handshakes(DseVersion.DSE_6_8_65).get(0).msg1);
-                assertThat(new DataInputStream(socket.getInputStream()).readInt()).isEqualTo(DSE_DIALECT);
+                assertThat(new DataInputStream(socket.getInputStream()).readInt()).isEqualTo(VERSION_40);
             }
             try (Socket socket = tlsSocket(localSsl, rolledBack))
             {
                 socket.setSoTimeout(10_000);
                 DataOutputStream out = new DataOutputStream(socket.getOutputStream());
-                out.write(DseHandshakeTest.plainFirstMessage(DSE_DIALECT));
-                assertThat(new DataInputStream(socket.getInputStream()).readInt()).isEqualTo(DSE_DIALECT);
-                out.write(DseHandshakeTest.bytes(new HandshakeProtocol.ConfirmOutboundPre40(DSE_DIALECT, rolledBack)
+                out.write(DseHandshakeTest.plainFirstMessage(VERSION_40));
+                assertThat(new DataInputStream(socket.getInputStream()).readInt()).isEqualTo(VERSION_40);
+                out.write(DseHandshakeTest.bytes(new HandshakeProtocol.ConfirmOutboundPre40(VERSION_40, rolledBack)
                                                  .encode()));
                 out.flush();
                 Util.spinAssertEquals("recorded at the dialect", DSE_DIALECT, () -> versions.getRaw(rolledBack),

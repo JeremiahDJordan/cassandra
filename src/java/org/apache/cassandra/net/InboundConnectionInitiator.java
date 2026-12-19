@@ -322,10 +322,10 @@ public class InboundConnectionInitiator
                     return;
                 }
                 if (DseCompat.enabled() && initiate.isPre40()
-                    && (initiate.requestMessagingVersion == DseCompat.NET_VERSION_PUBLISHED
-                        || initiate.requestMessagingVersion == DseCompat.DSE_VERSION_BYTE))
+                    && isDseRequestAnsweredOtherwise(initiate.requestMessagingVersion))
                 {
-                    // a DSE node may give up such a socket without a third message and reconnect at 11 on a new one
+                    // a DSE node may give up such a socket without a third message and reconnect at our answer on a
+                    // new one
                     logger.debug("no third pre-4.0 handshake message from {} (requested version {}) within {} ms " +
                                  "(on {}); closing the socket",
                                  remote, initiate.requestMessagingVersion, HandshakeProtocol.TIMEOUT_MILLIS,
@@ -414,8 +414,8 @@ public class InboundConnectionInitiator
         /**
          * A pre-4.0 first message (DSE mode): refused unanswered for streaming, a version below 3.0 or encryption,
          * which a DSE-flagged one is checked for on its source address ({@link #isPre40EncryptionRequired}) and a plain
-         * one only when every peer must encrypt; otherwise answered with the dialect, awaiting the third message, which
-         * is checked on the broadcast address it names.
+         * one only when every peer must encrypt; otherwise answered with {@link DseCompat#pre40HandshakeVersion},
+         * awaiting the third message, which is checked on the broadcast address it names.
          */
         private void initiatePre40(ChannelHandlerContext ctx)
         {
@@ -449,7 +449,7 @@ public class InboundConnectionInitiator
                 return;
             }
 
-            // draining: a DSE peer would store the dialect of the answer as this node's version
+            // draining: a DSE peer would store the version of the answer as this node's version
             // (DsePeers#sendDseVersionBeforeShutdown)
             if (DsePeers.refusingPre40Handshakes())
             {
@@ -462,14 +462,26 @@ public class InboundConnectionInitiator
             // on another event loop: remember first who it said it is
             if (initiate.announcesDse())
                 AnnouncedDsePeers.record(remote.getAddress(), initiate.dseMessagingVersion);
-            logger.debug("peer {} sent a pre-4.0 handshake (requested version {}); answering {}", remote, requested, DseCompat.DSE_DIALECT);
-            ByteBuf response = HandshakeProtocol.Accept.respondPre40(DseCompat.DSE_DIALECT, ctx.alloc());
+            int answer = DseCompat.pre40HandshakeVersion(DseCompat.DSE_DIALECT);
+            logger.debug("peer {} sent a pre-4.0 handshake (requested version {}); answering {}", remote, requested, answer);
+            ByteBuf response = HandshakeProtocol.Accept.respondPre40(answer, ctx.alloc());
             AsyncChannelPromise.writeAndFlush(ctx, response, (ChannelFutureListener) future -> {
                 if (!future.isSuccess())
                     exceptionCaught(future.channel(), future.cause());
             });
 
             // the pipeline is set up once the third message arrives (confirmPre40)
+        }
+
+        /**
+         * Whether a pre-4.0 first message requests a version DSE requests (its own first message, 11 or 12) other than
+         * the one we answer ({@link DseCompat#pre40HandshakeVersion}).
+         */
+        private static boolean isDseRequestAnsweredOtherwise(int requested)
+        {
+            boolean dseRequest = requested == DseCompat.DSE_VERSION_BYTE || requested == DseCompat.DSE_DIALECT
+                                 || requested == DseCompat.NET_VERSION_PUBLISHED;
+            return dseRequest && requested != DseCompat.pre40HandshakeVersion(DseCompat.DSE_DIALECT);
         }
 
         /**
@@ -547,8 +559,8 @@ public class InboundConnectionInitiator
         }
 
         /**
-         * The third (and last) message of the pre-4.0 handshake: the peer's version and address. Only the dialect we
-         * answered with is accepted.
+         * The third (and last) message of the pre-4.0 handshake: the peer's version and address. Only the version we
+         * answered or the dialect is accepted: DSE 6.9 continues at the lower of its request and our answer.
          */
         @VisibleForTesting
         void confirmPre40(ChannelHandlerContext ctx, ByteBuf in)
@@ -568,10 +580,12 @@ public class InboundConnectionInitiator
                 return;
 
             logger.trace("Received third handshake message from peer {}, message = {}", ctx.channel().remoteAddress(), confirmOutboundPre40);
-            if (confirmOutboundPre40.maxMessagingVersion != DseCompat.DSE_DIALECT)
+            int confirmed = confirmOutboundPre40.maxMessagingVersion;
+            int answered = DseCompat.pre40HandshakeVersion(DseCompat.DSE_DIALECT);
+            if (confirmed != answered && confirmed != DseCompat.DSE_DIALECT)
             {
                 logger.warn("peer {} ({}) confirmed the pre-4.0 handshake with version {} instead of the {} we answered; closing",
-                            ctx.channel().remoteAddress(), confirmOutboundPre40.from, confirmOutboundPre40.maxMessagingVersion, DseCompat.DSE_DIALECT);
+                            ctx.channel().remoteAddress(), confirmOutboundPre40.from, confirmed, answered);
                 failHandshake(ctx);
                 return;
             }

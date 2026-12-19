@@ -206,8 +206,8 @@ public class DseLegacyLZ4ConnectionTest
             out.flush();
             byte[] reply = new byte[4];
             in.readFully(reply);
-            assertThat(reply).containsExactly(0, 0, 0, DseCompat.DSE_DIALECT);
-            out.write(bytes(new ConfirmOutboundPre40(DseCompat.DSE_DIALECT, dsePeer).encode()));
+            assertThat(reply).containsExactly(0, 0, 0, VERSION_40);
+            out.write(bytes(new ConfirmOutboundPre40(VERSION_40, dsePeer).encode()));
             out.flush();
             // the pipeline is the legacy LZ4 one, not the unframed legacy one (logged once it is installed)
             Util.spinAssertEquals("legacy LZ4 pipeline, " + context, 1,
@@ -287,7 +287,7 @@ public class DseLegacyLZ4ConnectionTest
             assertThat(ByteBuffer.wrap(dse.firstMessage.get(), 0, 4).getInt()).as("magic").isEqualTo(Message.PROTOCOL_MAGIC);
             int flags = ByteBuffer.wrap(dse.firstMessage.get(), 4, 4).getInt();
             assertThat(flags & CMP).as("compression requested").isEqualTo(CMP);
-            assertThat((flags >>> 8) & 0xFF).isEqualTo(DseCompat.DSE_DIALECT);
+            assertThat((flags >>> 8) & 0xFF).isEqualTo(VERSION_40);
             assertThat(flags >>> 16).as("a pre-4.0 first message").isZero();
             assertThat(dse.received.get()).as("seed %d", seed).isEqualTo(stream);
         }

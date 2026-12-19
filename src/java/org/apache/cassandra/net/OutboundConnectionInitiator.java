@@ -338,7 +338,8 @@ public class OutboundConnectionInitiator<SuccessType extends OutboundConnectionI
             if (DseCompat.enabled() && requestMessagingVersion < VERSION_40 && type.isMessaging())
             {
                 // DSE compatibility mode, a peer known to speak the 3.0.14 dialect: the 8-byte pre-4.0 first message
-                msg = new Initiate(requestMessagingVersion, null, type, settings.framing, settings.from);
+                msg = new Initiate(DseCompat.pre40HandshakeVersion(requestMessagingVersion), null, type,
+                                   settings.framing, settings.from);
             }
             else if (DseCompat.enabled() && requestMessagingVersion >= VERSION_40)
             {
@@ -409,14 +410,16 @@ public class OutboundConnectionInitiator<SuccessType extends OutboundConnectionI
                     }
                     else if (requestMessagingVersion < VERSION_40)
                     {
-                        // the peer echoes our version or, at the dialect, answers a DSE version; others are final
+                        // the peer echoes the version we sent or, at the dialect, answers a DSE version; others are
+                        // final
+                        int sent = DseCompat.pre40HandshakeVersion(requestMessagingVersion);
                         int answer = msg.pre40PeerVersion;
-                        if (answer == requestMessagingVersion || (requestMessagingVersion == DseCompat.DSE_DIALECT && DseCompat.isDseHandshakeVersion(answer)))
+                        if (answer == sent || (requestMessagingVersion == DseCompat.DSE_DIALECT && DseCompat.isDseHandshakeVersion(answer)))
                         {
                             // pre-4.0 peers never CRC their frames: legacy encoders for CRC and UNPROTECTED alike
                             frameEncoder = settings.framing == OutboundConnectionSettings.Framing.LZ4 ? FrameEncoderLegacyLZ4.instance : FrameEncoderLegacy.instance;
                             result = (Result<SuccessType>) messagingSuccess(ctx.channel(), requestMessagingVersion, frameEncoder.allocator());
-                            ConfirmOutboundPre40 confirm = new ConfirmOutboundPre40(requestMessagingVersion, settings.from);
+                            ConfirmOutboundPre40 confirm = new ConfirmOutboundPre40(sent, settings.from);
                             logger.trace("sending third handshake message to peer {}, msg = {}", settings.connectTo, confirm);
                             AsyncChannelPromise.writeAndFlush(ctx, confirm.encode(),
                                                               future -> { if (!future.isSuccess()) exceptionCaught(ctx, future.cause()); });
