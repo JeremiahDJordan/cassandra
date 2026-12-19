@@ -987,6 +987,14 @@ the access-control and schema checks (`PROXY_GRANT`, `DSE_ONLY_PERMISSION`, `DSE
   compressor and leaves such an sstable out at its start, with the batches and Paxos state it holds. With the
   `system_key_directory` still in place, run `nodetool upgradesstables -a system batches paxos` on this node, then the
   tool again, before the first node of the cluster is upgraded.
+- **`DROPPED_COLUMN_TYPE`**, blocking: `sstables whose serialization header names a dropped column of a type the DSE 5.1
+  mode does not write, a non-frozen UDT or a custom type, which HCD 2.0 cannot compact in that mode: <ks>.<t>: <Data.db
+  path> (<columns>), ...` (or `(its serialization header cannot be read: <error>)`, `(no serialization header)`). The
+  header names a column the table no longer has (as a static or a regular column) with such a type; HCD 2.0 reads a
+  dropped non-frozen UDT as a non-frozen tuple, which the DSE 5.1 mode does not write either: every compaction, scrub,
+  cleanup and `upgradesstables -a` of the sstable would fail. DSE 5.1 rewrites an sstable with the table's columns only:
+  run `nodetool upgradesstables -a <keyspace> <table>` on this node, then the tool again. If it fails on DSE 5.1, stop
+  and report.
 - **`SSTABLE_FORMAT`**, blocking: `big sstables older than me` (also names before Cassandra 2.2): `nodetool
   upgradesstables` on DSE 5.1 first (section 1 item 2); a release that does not write `me` is upgraded within DSE 5.1
   first, with DataStax's procedure. `big sstables newer than me`, `trie sstables, which DSE 5.1 does not write`,
