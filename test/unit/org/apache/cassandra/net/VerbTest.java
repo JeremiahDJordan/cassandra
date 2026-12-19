@@ -37,8 +37,8 @@ import static org.junit.Assert.assertTrue;
 public class VerbTest
 {
     /**
-     * Every verb is read back from its id in every mode, except the DSE 5.1 repair stub, whose id is a verb only in
-     * DSE_5_1 and stays unknown in the other modes.
+     * Every verb is read back from its id in every mode, except the repair stub of DSE peers, whose id is a verb only
+     * in the DSE modes and stays unknown in the other modes.
      */
     @Test
     public void idsMatch()
@@ -51,7 +51,7 @@ public class VerbTest
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 for (Verb v : Verb.getValues())
                 {
-                    if (v == Verb._DSE51_REPAIR && !mode.isDse51())
+                    if (v == Verb._DSE51_REPAIR && !mode.isDse())
                         assertThrows(mode.name(), IllegalArgumentException.class, () -> Verb.fromId(v.id));
                     else
                         assertEquals(mode.name(), v, Verb.fromId(v.id));

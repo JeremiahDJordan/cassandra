@@ -15,10 +15,18 @@
  */
 
 package org.apache.cassandra.exceptions;
+import java.io.IOException;
+
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.net.MessagingService.VERSION_3014;
+import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -77,6 +85,66 @@ public class RequestFailureReasonTest
         assertEquals(RequestFailureReason.UNKNOWN, RequestFailureReason.fromCode(9));
         assertEquals(RequestFailureReason.UNKNOWN, RequestFailureReason.fromCode(10));
         assertEquals(RequestFailureReason.UNKNOWN, RequestFailureReason.fromCode(11));
+    }
+
+    /**
+     * In the DSE 6 mode a failure code below 4.0 is DSE 6's, which it writes at 12: 0 unknown, 1 too many tombstones,
+     * 2 index not available, 3 CDC segment full, 4 counter forwarding failure, 5 unknown table, 6 unknown keyspace,
+     * 7 unknown column, 256 and up its own.
+     */
+    @Test
+    public void testDse6CodesBelow40() throws IOException
+    {
+        RequestFailureReason[] dse6 = { RequestFailureReason.UNKNOWN, RequestFailureReason.READ_TOO_MANY_TOMBSTONES,
+                                        RequestFailureReason.INDEX_NOT_AVAILABLE, RequestFailureReason.UNKNOWN,
+                                        RequestFailureReason.UNKNOWN, RequestFailureReason.UNKNOWN_TABLE,
+                                        RequestFailureReason.INCOMPATIBLE_SCHEMA, RequestFailureReason.UNKNOWN_COLUMN };
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8,
+                                                                                    StorageCompatibilityMode.DSE_6_9 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
+                for (int code = 0; code < dse6.length; code++)
+                    assertEquals(dseMode + " code " + code, dse6[code], readPre40(code));
+                assertEquals(RequestFailureReason.UNKNOWN, readPre40(256));
+                assertEquals(RequestFailureReason.UNKNOWN, readPre40(263));
+                // between nodes of this software, from 4.0, the codes are this software's
+                assertEquals(RequestFailureReason.TIMEOUT, roundTrip(RequestFailureReason.TIMEOUT, VERSION_40));
+            }
+            // DSE 5.1's codes are read as this software's
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+            assertEquals(RequestFailureReason.TIMEOUT, readPre40(2));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    private static RequestFailureReason roundTrip(RequestFailureReason reason, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            RequestFailureReason.serializer.serialize(reason, out, version);
+            try (DataInputBuffer in = new DataInputBuffer(out.toByteArray()))
+            {
+                return RequestFailureReason.serializer.deserialize(in, version);
+            }
+        }
+    }
+
+    private static RequestFailureReason readPre40(int code) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeShort(code);
+            try (DataInputBuffer in = new DataInputBuffer(out.toByteArray()))
+            {
+                return RequestFailureReason.serializer.deserialize(in, VERSION_3014);
+            }
+        }
     }
 
     @Test

@@ -174,9 +174,9 @@ public final class DseDialectVersions
     /**
      * Records the version an inbound handshake settled on, then calls {@link #versionRaised}, except for a pre-4.0
      * handshake from a peer gossiping that it runs this software: it had a stale version of this node. A first message
-     * only DSE sends is recorded whatever gossip says: the peer was rolled back to DSE. So is a plain one at 11 from a
-     * peer that announced DSE ({@link AnnouncedDsePeers}), as DSE 6.8.65 reconnects; a 4.0-style handshake forgets the
-     * announcement.
+     * only DSE sends is recorded whatever gossip says: the peer was rolled back to DSE. So is a plain one at the
+     * version we answer ({@link DseCompat#pre40HandshakeVersion}) from a peer that announced DSE
+     * ({@link AnnouncedDsePeers}), as DSE 6.8.65 reconnects; a 4.0-style handshake forgets the announcement.
      *
      * @param requestedVersion the version the peer's first message requested
      * @param type the connection type of the peer's first message
@@ -189,12 +189,13 @@ public final class DseDialectVersions
         // the peer is DSE whatever gossip says: its first message is one only DSE sends (DSE leaves the connection
         // type bits at 0, which this software's pre-4.0 first messages always set), or DSE 6.8.65's plain reconnect
         // after announcing DSE. A 4.0-style first message also carries 12 in its legacy byte (acceptVersions.min of a
-        // node without the mode), so only a pre-4.0 handshake can show a DSE peer.
+        // node without the mode), so only a pre-4.0 handshake can show a DSE peer; a plain one at 12 does not, as this
+        // software sends it too (DseCompat#pre40HandshakeVersion).
         boolean peerIsDse = version < VERSION_40
                             && (type == ConnectionType.LEGACY_MESSAGES
                                 || requestedVersion == DseCompat.DSE_VERSION_BYTE
-                                || requestedVersion == DseCompat.NET_VERSION_PUBLISHED
-                                || (requestedVersion == DseCompat.DSE_DIALECT && AnnouncedDsePeers.announced(peer)));
+                                || (requestedVersion == DseCompat.pre40HandshakeVersion(DseCompat.DSE_DIALECT)
+                                    && AnnouncedDsePeers.announced(peer)));
         boolean keep;
         boolean wasPre40 = false;
         Integer kept = null;

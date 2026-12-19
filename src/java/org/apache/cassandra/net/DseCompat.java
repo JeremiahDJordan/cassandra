@@ -43,7 +43,10 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
  */
 public final class DseCompat
 {
-    /** The messaging version DSE uses with non-DSE peers, and the only one this software speaks with DSE. */
+    /**
+     * The messaging version of the layout DSE uses with non-DSE peers, and the only one this software speaks with DSE;
+     * a handshake with DSE 6 carries 12 for it ({@link #pre40HandshakeVersion}).
+     */
     public static final int DSE_DIALECT = MessagingService.VERSION_3014;
 
     /** The value DSE puts in the "requested version" byte of its first handshake message. */
@@ -94,7 +97,13 @@ public final class DseCompat
     /** The {@code compatstatus} key of the refused repair messages of DSE 5.1 nodes. */
     public static final String REFUSED_DSE51_REPAIR_MESSAGE = "repair message from a DSE 5.1 peer";
 
-    /** The payload of Cassandra 3.x's {@code REPAIR_MESSAGE}, which DSE 5.1 sends: refused when read. */
+    /** The {@code compatstatus} key of the refused repair messages of DSE 6 nodes. */
+    public static final String REFUSED_DSE6_REPAIR_MESSAGE = "repair message from a DSE 6 peer";
+
+    /**
+     * The payload of Cassandra 3.x's {@code REPAIR_MESSAGE}, which DSE 5.1 sends, and DSE 6 at 12
+     * ({@link #pre40HandshakeVersion}): refused when read.
+     */
     static final IVersionedSerializer<Object> DSE51_REPAIR_SERIALIZER = new IVersionedSerializer<>()
     {
         public void serialize(Object t, DataOutputPlus out, int version)
@@ -104,8 +113,8 @@ public final class DseCompat
 
         public Object deserialize(DataInputPlus in, int version)
         {
-            String refusal = DseCompatRefusals.refuse(REFUSED_DSE51_REPAIR_MESSAGE, Reason.UPGRADE_IN_PROGRESS);
-            throw new DseRefusedMessageException(refusal);
+            String what = isDse51() ? REFUSED_DSE51_REPAIR_MESSAGE : REFUSED_DSE6_REPAIR_MESSAGE;
+            throw new DseRefusedMessageException(DseCompatRefusals.refuse(what, Reason.UPGRADE_IN_PROGRESS));
         }
 
         public long serializedSize(Object t, int version)
@@ -213,12 +222,24 @@ public final class DseCompat
     /**
      * True for a plain pre-4.0 first handshake message: a requested version up to 4.0 and no accepted range. DSE sends
      * one at 12 once it has stored {@code OSS_40} for the peer (from a gossip {@code NET_VERSION} of
-     * {@link #NET_VERSION_PUBLISHED}); a 4.0-style message always carries a maximum of 12 or more, so there is no
-     * ambiguity.
+     * {@link #NET_VERSION_PUBLISHED} or from our handshake, {@link #pre40HandshakeVersion}); a 4.0-style message always
+     * carries a maximum of 12 or more, so there is no ambiguity.
      */
     public static boolean isPre40Initiate(int requestedVersion, int minVersion, int maxVersion)
     {
         return requestedVersion <= MessagingService.VERSION_40 && minVersion == 0 && maxVersion == 0;
+    }
+
+    /**
+     * The version a pre-4.0 handshake carries for a connection at {@code version}: 12 for the dialect in the DSE 6
+     * mode, {@code version} otherwise. DSE 6 reads 12 as Cassandra 4.0 ({@code OSS_40}) and keeps the 3.0.14 layout of
+     * every message, but sends its column filters as it reads them (at 11 it makes one that does not select every
+     * regular column select them all), its failure reasons with its own codes, and its repair messages. The connection
+     * itself stays at the dialect.
+     */
+    public static int pre40HandshakeVersion(int version)
+    {
+        return version == DSE_DIALECT && isDse6() ? MessagingService.VERSION_40 : version;
     }
 
     /**

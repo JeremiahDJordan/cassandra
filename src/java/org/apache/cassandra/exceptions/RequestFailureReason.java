@@ -129,6 +129,25 @@ public enum RequestFailureReason
         return reason.code <= MAX_PRE40_CODE ? reason.code : UNKNOWN.code;
     }
 
+    /**
+     * The reason of a code DSE 6 sends below 4.0, from its own table, which it uses at 12
+     * ({@link DseCompat#pre40HandshakeVersion}): 1 too many tombstones, 2 index not available, 5 unknown table and
+     * 7 unknown column are reasons here too, 6 unknown keyspace is reported here as an incompatible schema; its other
+     * codes (3 CDC segment full, 4 counter forwarding failure, its own from 256) are not.
+     */
+    private static RequestFailureReason fromDse6Code(int code)
+    {
+        switch (code)
+        {
+            case 1: return READ_TOO_MANY_TOMBSTONES;
+            case 2: return INDEX_NOT_AVAILABLE;
+            case 5: return UNKNOWN_TABLE;
+            case 6: return INCOMPATIBLE_SCHEMA;
+            case 7: return UNKNOWN_COLUMN;
+            default: return UNKNOWN;
+        }
+    }
+
     public static final class Serializer implements IVersionedSerializer<RequestFailureReason>
     {
         private Serializer()
@@ -149,6 +168,8 @@ public enum RequestFailureReason
         {
             boolean pre40 = DseCompat.isPre40Layout(version);
             assert pre40 || version >= VERSION_40;
+            if (pre40 && DseCompat.isDse6())
+                return fromDse6Code(in.readUnsignedShort());
             return fromCode(pre40 ? in.readUnsignedShort() : in.readUnsignedVInt32());
         }
 
