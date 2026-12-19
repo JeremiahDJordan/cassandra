@@ -386,11 +386,17 @@ public class DseCommitLogReplayTest extends CQLTester
         try
         {
             body.run();
-            return appender.list.stream()
-                                .filter(event -> event.getLevel() == Level.INFO)
-                                .map(ILoggingEvent::getFormattedMessage)
-                                .filter(line -> line.startsWith("Deleted DataStax Enterprise "))
-                                .collect(Collectors.toList());
+            // flushes log on other threads: read the events under the appender's lock
+            List<ILoggingEvent> events;
+            synchronized (appender)
+            {
+                events = new ArrayList<>(appender.list);
+            }
+            return events.stream()
+                         .filter(event -> event.getLevel() == Level.INFO)
+                         .map(ILoggingEvent::getFormattedMessage)
+                         .filter(line -> line.startsWith("Deleted DataStax Enterprise "))
+                         .collect(Collectors.toList());
         }
         finally
         {
