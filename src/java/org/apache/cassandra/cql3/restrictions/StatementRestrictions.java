@@ -837,9 +837,9 @@ public class StatementRestrictions
         {
             // If there's an index on these columns but the restriction is not supported on this index, throw a more specific error message
             if (unsupported.size() == 1)
-                throw invalidRequest(String.format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, unsupported.iterator().next()));
+                throw invalidRequest(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, unsupported.iterator().next());
             else
-                throw invalidRequest(String.format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_MULTI, unsupported));
+                throw invalidRequest(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_MULTI, unsupported);
         }
     }
 
