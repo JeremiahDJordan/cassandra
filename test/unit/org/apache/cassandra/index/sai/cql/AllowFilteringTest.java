@@ -413,6 +413,19 @@ public class AllowFilteringTest extends SAITester
     }
 
     @Test
+    public void testUnsupportedIndexRestrictionsOnColumnNameWithPercentSign()
+    {
+        createTable("CREATE TABLE %s (a text PRIMARY KEY, \"b%%s\" text, \"c%%n\" text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(\"b%%s\") USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(\"c%%n\") USING 'StorageAttachedIndex'");
+
+        assertInvalidMessage(String.format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, "b%s"),
+                             "SELECT * FROM %s WHERE \"b%%s\" > 'Test'");
+        assertInvalidMessage(String.format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_MULTI, "[b%s, c%n]"),
+                             "SELECT * FROM %s WHERE \"b%%s\" > 'Test' AND \"c%%n\" > 'Test'");
+    }
+
+    @Test
     public void testIndexedColumnDoesNotSupportLikeRestriction()
     {
         createTable("CREATE TABLE %s (a text, b text, c text, d text, PRIMARY KEY (a, b))");
