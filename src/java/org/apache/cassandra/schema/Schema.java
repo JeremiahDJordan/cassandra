@@ -59,6 +59,7 @@ import org.apache.cassandra.locator.LocalStrategy;
 import org.apache.cassandra.schema.KeyspaceMetadata.KeyspaceDiff;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.SchemaTransformation.SchemaTransformationResult;
+import org.apache.cassandra.service.DseNonCoreTraces;
 import org.apache.cassandra.service.PendingRangeCalculatorService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
@@ -266,8 +267,8 @@ public class Schema implements SchemaProvider
 
     /**
      * The distributed keyspaces that own token ranges: all but those with {@link LocalStrategy}, outside tests only
-     * {@link SchemaConstants#DSE_LOCAL_STRATEGY_KEYSPACE_NAMES}. {@link #distributedKeyspacesWithLocalStrategy()}
-     * includes them.
+     * {@link SchemaConstants#DSE_LOCAL_STRATEGY_KEYSPACE_NAMES} and, in {@code DSE_5_1}, the private keyspace of a DSE
+     * 5.1 graph. {@link #distributedKeyspacesWithLocalStrategy()} includes them.
      */
     public Keyspaces distributedKeyspaces()
     {
@@ -828,13 +829,17 @@ public class Schema implements SchemaProvider
                : Collections.emptyMap();
     }
 
-    /** Whether a distributed keyspace uses {@link LocalStrategy}, refused but for the DSE 6 local keyspaces. */
+    /**
+     * Whether a distributed keyspace uses {@link LocalStrategy}, refused but for the DSE 6 local keyspaces and, in
+     * {@code DSE_5_1}, the private keyspace of a DSE 5.1 graph ({@link DseNonCoreTraces#isDse51GraphPrivateKeyspace}).
+     */
     private static boolean hasRefusedLocalStrategyKeyspace(Keyspaces keyspaces)
     {
         for (KeyspaceMetadata ksm : keyspaces)
         {
             if (ksm.params.replication.klass == LocalStrategy.class
-                && !SchemaConstants.isDseLocalStrategyKeyspace(ksm.name))
+                && !SchemaConstants.isDseLocalStrategyKeyspace(ksm.name)
+                && !DseNonCoreTraces.isDse51GraphPrivateKeyspace(ksm, keyspaces))
                 return true;
         }
         return false;
