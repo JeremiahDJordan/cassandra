@@ -41,6 +41,7 @@ import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.locator.Endpoints;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.ReplicaPlan;
@@ -199,6 +200,10 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
                 coordinatorBehindErrors++;
         }
         int totalRetriableFailures = transactionRetryErrors + coordinatorBehindErrors;
+
+        // the coordinator has caught up, so a command built from older table metadata would be rejected again
+        if (coordinatorBehindErrors > 0)
+            StaleTableMetadataException.throwIfStale(command.metadata());
 
         // TODO (nicetohave): This could be smarter and check if retrying would succeed instead of pessimistically
         // failing unless all errors are retriable

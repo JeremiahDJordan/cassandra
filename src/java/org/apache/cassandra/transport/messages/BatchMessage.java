@@ -34,6 +34,7 @@ import org.apache.cassandra.cql3.statements.BatchStatement;
 import org.apache.cassandra.cql3.statements.ModificationStatement;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.PreparedQueryNotFoundException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.tracing.Tracing;
@@ -227,7 +228,24 @@ public class BatchMessage extends Message.Request
             BatchStatement batch = new BatchStatement(batchType, VariableSpecifications.empty(), statements, Attributes.none());
 
             long queryTime = currentTimeMillis();
-            Message.Response response = handler.processBatch(batch, state, batchOptions, getCustomPayload(), requestTime);
+            Message.Response response;
+            try
+            {
+                response = handler.processBatch(batch, state, batchOptions, getCustomPayload(), requestTime);
+            }
+            catch (StaleTableMetadataException e)
+            {
+                // let the client prepare the stale statements again against the current schema
+                PreparedQueryNotFoundException unprepared = null;
+                for (int i = 0; i < statements.size(); i++)
+                {
+                    Object query = queryOrIdList.get(i);
+                    if (query instanceof MD5Digest && StaleTableMetadataException.isStale(statements.get(i).metadata())
+                        && handler.evictPrepared((MD5Digest) query, prepared.get(i)) && unprepared == null)
+                        unprepared = new PreparedQueryNotFoundException((MD5Digest) query);
+                }
+                throw unprepared == null ? e : unprepared;
+            }
             if (queries != null)
                 QueryEvents.instance.notifyBatchSuccess(batchType, statements, queries, values, options, state, queryTime, response);
             return response;

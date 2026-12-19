@@ -107,6 +107,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.Replica;
@@ -660,6 +661,10 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
 
         SinglePartitionReadCommand.Group group = SinglePartitionReadCommand.Group.create(commands, limits);
 
+        // a NODE_LOCAL request reads locally too; internal calls run the statement as given
+        if (!local || cl == ConsistencyLevel.NODE_LOCAL)
+            StaleTableMetadataException.throwIfStale(metadata());
+
         if (local)
         {
             try (ReadExecutionController executionController = group.executionController();
@@ -751,6 +756,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
 
     private ResultMessage executeWithCondition(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
+        StaleTableMetadataException.throwIfStale(metadata());
         CQL3CasRequest request = makeCasRequest(queryState, options, requestTime);
 
         try (RowIterator result = StorageProxy.cas(keyspace(),
@@ -912,6 +918,9 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
 
     public ResultMessage executeInternalWithCondition(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
+        // a NODE_LOCAL request runs here too; internal calls run the statement as given
+        if (options.getConsistency() == ConsistencyLevel.NODE_LOCAL)
+            StaleTableMetadataException.throwIfStale(metadata());
         CQL3CasRequest request = makeCasRequest(state, options, requestTime);
 
         try (RowIterator result = casInternal(state.getClientState(), request, options.getTimestamp(state), options.getNowInSeconds(state)))
