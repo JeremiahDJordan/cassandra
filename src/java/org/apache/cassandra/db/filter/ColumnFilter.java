@@ -565,11 +565,23 @@ public abstract class ColumnFilter
             if (subSelections == null)
                 return null;
 
-            SortedSetMultimap<ColumnIdentifier, ColumnSubselection> s = TreeMultimap.create(Comparator.naturalOrder(), Comparator.naturalOrder());
+            TreeMultimap<ColumnIdentifier, ColumnSubselection> s = TreeMultimap.create(Comparator.naturalOrder(), Comparator.naturalOrder());
             for (ColumnSubselection subSelection : subSelections)
             {
-                if (fullySelectedComplexColumns == null || !fullySelectedComplexColumns.contains(subSelection.column()))
-                    s.put(subSelection.column().name, subSelection);
+                ColumnMetadata column = subSelection.column();
+                if (fullySelectedComplexColumns != null && fullySelectedComplexColumns.contains(column))
+                    continue;
+
+                // Sub-selections starting at the same path compare equal: keep the one ending last, which includes
+                // the others.
+                ColumnSubselection sameStart = s.get(column.name).ceiling(subSelection);
+                if (sameStart != null && sameStart.compareTo(subSelection) == 0)
+                {
+                    if (column.cellPathComparator().compare(subSelection.endInclusive(), sameStart.endInclusive()) <= 0)
+                        continue;
+                    s.remove(column.name, sameStart);
+                }
+                s.put(column.name, subSelection);
             }
 
             return s;
