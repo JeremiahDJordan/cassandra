@@ -104,6 +104,16 @@ class SimpleShardTracker implements ShardTracker
     }
 
     @Override
+    public boolean advanceToNextShard()
+    {
+        if (currentEnd == null)
+            return false;
+        ++index;
+        currentEnd = calculateCurrentEnd();
+        return true;
+    }
+
+    @Override
     public int count()
     {
         return sortedTokens.length;

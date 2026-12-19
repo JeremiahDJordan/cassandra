@@ -34,10 +34,15 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.writers.SSTableDataSink;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionData;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Throwables;
@@ -153,6 +158,21 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
         DecoratedKey key = partition.partitionKey();
         maybeReopenEarly(key);
         return writer.append(partition);
+    }
+
+    public AbstractRowIndexEntry writePartitionTrie(DecoratedKey key,
+                                                    byte[] pkPath,
+                                                    int pkPathLen,
+                                                    DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie,
+                                                    TrieTablePartitionData partData,
+                                                    DeletionTime partitionDeletionForStats,
+                                                    boolean hasOnDiskCellMarkers,
+                                                    TableMetadata sourceMetadata)
+    {
+        TrieTableWriter trieWriter = (TrieTableWriter) writer;
+        if (hasOnDiskCellMarkers)
+            trieWriter.setHasOnDiskCellMarkers();
+        return trieWriter.writeCompactedPartitionTrie(key, pkPath, pkPathLen, partitionTrie, partData, sourceMetadata);
     }
 
     // attempts to append the row, if fails resets the writer position

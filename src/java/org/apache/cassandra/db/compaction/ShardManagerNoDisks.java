@@ -176,6 +176,19 @@ public class ShardManagerNoDisks implements ShardManager
         }
 
         @Override
+        public boolean advanceToNextShard()
+        {
+            if (currentEnd == null)
+                return false;
+            currentStart = currentEnd;
+            if (++nextShardIndex == count)
+                currentEnd = null;
+            else
+                currentEnd = getEndToken(rangeStep * nextShardIndex);
+            return true;
+        }
+
+        @Override
         public int count()
         {
             return count;
