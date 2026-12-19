@@ -227,8 +227,14 @@ public class DseLegacyLZ4ConnectionTest
     private static List<ILoggingEvent> events(ListAppender<ILoggingEvent> log, InetAddressAndPort peer, String suffix)
     {
         String prefix = peer.toString();
+        // the event loops log meanwhile: read the events under the appender's lock
+        List<ILoggingEvent> events;
+        synchronized (log)
+        {
+            events = new ArrayList<>(log.list);
+        }
         List<ILoggingEvent> result = new ArrayList<>();
-        for (ILoggingEvent event : log.list.toArray(new ILoggingEvent[0]))
+        for (ILoggingEvent event : events)
         {
             String message = event.getFormattedMessage();
             if (message.startsWith(prefix) && message.contains(suffix))
