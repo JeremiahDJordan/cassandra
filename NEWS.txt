@@ -64,6 +64,23 @@ format. As with previous messaging-version increments, repair and schema pushes
 wait until all nodes in a rolling upgrade reach the new messaging version
 (`VERSION_DS_23`).
 
+TRIE READ PATH NOTICE
+---------------------
+An opt-in tombstone-independent trie read path (`trie_read_path_enabled`,
+default `false`) is available when all participating replicas run
+`VERSION_DS_23` or newer. When a read touches more deletion markers than
+`trie_read_exact_tombstone_budget` (default derived from
+`tombstone_warn_threshold`), replicas switch from `EXACT` to `SUMMARIZED`
+deletion summaries so skipped tombstones are neither scanned nor shipped.
+In `SUMMARIZED` mode, `read_repair = BLOCKING` still catches and repairs
+tombstones shadowing live data on another contacted replica via the Step 2
+deletion check, but dead-key-only tombstones where no contacted replica holds
+live data are not propagated until anti-entropy repair (or until a stale
+replica holding older live data is contacted). Because skipped tombstones are
+not materialized during reads, `tombstone_warn_threshold`,
+`tombstone_failure_threshold`, and read tombstone metrics count only tombstones
+actually visited by the read.
+
 Snapshotting is fast (especially if you have JNA installed) and takes
 effectively zero disk space until you start compacting the live data
 files again.  Thus, best practice is to ALWAYS snapshot before any

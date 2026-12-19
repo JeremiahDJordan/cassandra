@@ -62,6 +62,7 @@ import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
+import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -565,6 +566,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         private long dataSize;
 
         private boolean isBuilt;
+        private boolean hasAnyMutation;
 
         public Builder(TableMetadata metadata,
                        DecoratedKey key,
@@ -599,6 +601,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
             if (row.isEmpty())
                 return;
 
+            hasAnyMutation = true;
             putInTrie(mutator, metadata, metadata.comparator, row);
         }
 
@@ -606,6 +609,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         public void addPartitionDeletion(DeletionTime deletionTime)
         {
             assertNotBuilt();
+            if (!deletionTime.isLive())
+                hasAnyMutation = true;
             putPartitionDeletionInTrie(mutator, deletionTime);
         }
 
@@ -613,10 +618,129 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         public void add(RangeTombstone range)
         {
             assertNotBuilt();
+            hasAnyMutation = true;
             putRangeDeletionInTrie(mutator,
                                    metadata.comparator.asByteComparable(range.deletedSlice().start()),
                                    metadata.comparator.asByteComparable(range.deletedSlice().end()),
                                    range.deletionTime());
+        }
+
+        public void addRangeDeletion(byte[] startBoundOss50, byte[] endBoundOss50, DeletionTime deletionTime)
+        {
+            assertNotBuilt();
+            if (deletionTime.isLive())
+                return;
+            hasAnyMutation = true;
+            putRangeDeletionInTrie(mutator,
+                                   ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, startBoundOss50),
+                                   ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, endBoundOss50),
+                                   deletionTime);
+        }
+
+        public void addRowDeletion(byte[] clusteringPath, DeletionTime deletionTime)
+        {
+            assertNotBuilt();
+            if (deletionTime.isLive())
+                return;
+            hasAnyMutation = true;
+            ByteComparable rowKey = ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, clusteringPath);
+            try
+            {
+                mutator.delete(RangeTrie.branch(rowKey,
+                                                BYTE_COMPARABLE_VERSION,
+                                                TrieTombstoneMarker.covering(deletionTime, TrieTombstoneMarker.Kind.ROW)));
+                mutator.delete(RangeTrie.point(rowKey,
+                                               BYTE_COMPARABLE_VERSION,
+                                               true,
+                                               TrieTombstoneMarker.LevelMarker.ROW));
+                mutator.delete(RangeTrie.point(rowKey,
+                                               BYTE_COMPARABLE_VERSION,
+                                               false,
+                                               TrieTombstoneMarker.LevelMarker.ROW));
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new AssertionError(e);
+            }
+        }
+
+        public void addComplexDeletion(byte[] clusteringPath, byte[] colPath, DeletionTime deletionTime)
+        {
+            assertNotBuilt();
+            if (deletionTime.isLive())
+                return;
+            hasAnyMutation = true;
+            ByteComparable rowKey = ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, clusteringPath);
+            ByteComparable colKey = ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, colPath);
+            try
+            {
+                mutator.delete(RangeTrie.branch(colKey,
+                                                BYTE_COMPARABLE_VERSION,
+                                                TrieTombstoneMarker.covering(deletionTime, TrieTombstoneMarker.Kind.COLUMN)));
+                mutator.delete(RangeTrie.point(rowKey,
+                                               BYTE_COMPARABLE_VERSION,
+                                               true,
+                                               TrieTombstoneMarker.LevelMarker.ROW));
+                mutator.delete(RangeTrie.point(rowKey,
+                                               BYTE_COMPARABLE_VERSION,
+                                               false,
+                                               TrieTombstoneMarker.LevelMarker.ROW));
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new AssertionError(e);
+            }
+        }
+
+        public void addLivenessInfo(byte[] clusteringPath, LivenessInfo info)
+        {
+            assertNotBuilt();
+            if (info.isEmpty())
+                return;
+            hasAnyMutation = true;
+            ByteComparable rowKey = ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, clusteringPath);
+            try
+            {
+                mutator.apply(DeletionAwareTrie.singleton(rowKey, BYTE_COMPARABLE_VERSION, info));
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new AssertionError(e);
+            }
+        }
+
+        public void addCellData(byte[] clusteringPath, byte[] fullCellPath, byte[] complexColPath, CellData<?, ?> cell)
+        {
+            assertNotBuilt();
+            hasAnyMutation = true;
+            // Apply row marker, optional complex marker, and cell leaf in a single trie so empty ancestor markers are
+            // not pruned before their child cell is attached.
+            InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> cellTrie = TrieBackedRow.newTrie();
+            try
+            {
+                cellTrie.putSingleton(ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, clusteringPath),
+                                      LivenessInfo.EMPTY,
+                                      noConflictInData());
+                if (complexColPath != null)
+                {
+                    cellTrie.putSingleton(ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, complexColPath),
+                                          TrieBackedRow.COMPLEX_COLUMN_MARKER,
+                                          noConflictInData());
+                }
+                cellTrie.putSingleton(ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, fullCellPath),
+                                      cell,
+                                      noConflictInData());
+                mutator.apply(cellTrie);
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new AssertionError(e);
+            }
+        }
+
+        public boolean isEmpty()
+        {
+            return !hasAnyMutation && rowCountIncludingStatic == 0 && tombstoneCount == 0 && dataSize == 0;
         }
 
         @Override
