@@ -266,6 +266,38 @@ public class ColumnFilterRowTest
     }
 
     @Test
+    public void testFilterComplexColumnWithOverlappingSubselections()
+    {
+        Row.Builder builder = newBuilder(Clustering.STATIC_CLUSTERING);
+        builder.newRow(Clustering.STATIC_CLUSTERING);
+        builder.addComplexDeletion(s2, COMPLEX_DELETION);
+        for (int i = 0; i < 7; i++)
+            builder.addCell(complexCell(s2, i, 200 + i));
+        Row row = builder.build();
+
+        // Subselections sharing their start or their end, an empty slice and a separate element
+        ColumnFilter filter = ColumnFilter.selectionBuilder()
+                                          .select(s2, cellPath(1))
+                                          .slice(s2, cellPath(1), cellPath(2))
+                                          .slice(s2, cellPath(2), cellPath(3))
+                                          .select(s2, cellPath(3))
+                                          .slice(s2, cellPath(4), cellPath(2))
+                                          .select(s2, cellPath(5))
+                                          .build();
+        Row filtered = row.filter(filter, metadata);
+
+        assertNotNull(filtered);
+        assertNull(filtered.getCell(s2, cellPath(0)));
+        assertNotNull(filtered.getCell(s2, cellPath(1)));
+        assertNotNull(filtered.getCell(s2, cellPath(2)));
+        assertNotNull(filtered.getCell(s2, cellPath(3)));
+        assertNull(filtered.getCell(s2, cellPath(4)));
+        assertNotNull(filtered.getCell(s2, cellPath(5)));
+        assertNull(filtered.getCell(s2, cellPath(6)));
+        assertEquals(COMPLEX_DELETION, filtered.getComplexColumnData(s2).complexDeletion());
+    }
+
+    @Test
     public void testFilterStaticSimpleColumn()
     {
         // Create a static row
