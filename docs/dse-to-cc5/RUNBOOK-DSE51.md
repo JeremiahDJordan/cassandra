@@ -159,7 +159,9 @@ fast on them:
    start that a peer claiming its rack or data center bypasses the certificate check: where mutual internode TLS is
    required, switch DSE 5.1 to `internode_encryption: all` with `require_client_auth: true` before the upgrade. DSE 5.1
    has no `server_encryption_options.optional` key and refuses it; on HCD 2.0 set `server_encryption_options.optional:
-   false` (with `optional` unset and a keystore set, HCD 2.0 also accepts plain text).
+   false` (with `optional` unset and a keystore set, HCD 2.0 also accepts plain text). With listen addresses other
+   than the broadcast addresses and `internode_encryption: dc` or `rack`, check `preferred_ip` as [RUNBOOK-DSE6.md
+   section 1](RUNBOOK-DSE6.md#s1-listen-address) says.
 
 ## <a id="stop"></a>Stopping a node
 
