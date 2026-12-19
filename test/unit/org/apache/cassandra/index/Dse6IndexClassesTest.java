@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.index;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.After;
@@ -23,6 +25,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
@@ -217,11 +220,17 @@ public class Dse6IndexClassesTest extends CQLTester
             {
                 withLogAppender(SecondaryIndexManager.class, managerLog -> withLogAppender(NoopIndex.class, noopLog -> {
                     cfs.indexManager.addIndex(foreign, true);
+                    // the index build logs from another thread: read the events under the appender's lock
+                    List<ILoggingEvent> managerEvents;
+                    synchronized (managerLog)
+                    {
+                        managerEvents = new ArrayList<>(managerLog.list);
+                    }
                     // the ERROR of the manager and the one of the no-op index, with the texts they always had
-                    assertThat(managerLog.list).as(mode.toString())
-                                               .noneMatch(e -> e.getFormattedMessage().contains("DSE_6"))
-                                               .anyMatch(e -> e.getLevel() == Level.ERROR &&
-                                                              e.getFormattedMessage().equals(managerMessage));
+                    assertThat(managerEvents).as(mode.toString())
+                                             .noneMatch(e -> e.getFormattedMessage().contains("DSE_6"))
+                                             .anyMatch(e -> e.getLevel() == Level.ERROR &&
+                                                            e.getFormattedMessage().equals(managerMessage));
                     assertThat(noopLog.list).as(mode.toString()).hasSize(1);
                     assertThat(noopLog.list.get(0).getLevel()).as(mode.toString()).isEqualTo(Level.ERROR);
                     assertThat(noopLog.list.get(0).getFormattedMessage()).as(mode.toString()).isEqualTo(message);
