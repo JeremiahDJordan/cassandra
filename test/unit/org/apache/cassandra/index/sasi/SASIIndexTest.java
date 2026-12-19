@@ -98,4 +98,14 @@ public class SASIIndexTest extends CQLTester
             assertFalse(execute(select + " ALLOW FILTERING").isEmpty());
         }
     }
+
+    @Test
+    public void testUnsupportedRestrictionOnColumnNameWithPercentSign() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, \"v%%s\" int)");
+        createIndex(format("CREATE CUSTOM INDEX ON %%s(\"v%%%%s\") USING '%s'", SASIIndex.class.getName()));
+
+        assertInvalidMessage(format(StatementRestrictions.HAS_UNSUPPORTED_SASI_INDEX_RESTRICTION_MESSAGE, "v%s"),
+                             "SELECT * FROM %s WHERE \"v%%s\" = 2");
+    }
 }
