@@ -56,6 +56,7 @@ import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.IncludingExcludingBounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
@@ -231,6 +232,44 @@ public class TrieTableReader extends SSTableReaderWithFilter
         if (tail == null)
             return null;
         return normalizePartitionTrie(tail, targetMetadata);
+    }
+
+    public boolean mayContain(DecoratedKey key)
+    {
+        if (rawTrie == null)
+            return false;
+        if (getFirst() != null && key.compareTo(getFirst()) < 0)
+            return false;
+        if (getLast() != null && key.compareTo(getLast()) > 0)
+            return false;
+        return inBloomFilter(key);
+    }
+
+    @Nullable
+    public DeletionAwareTrie<Object, TrieTombstoneMarker> subtrieForKeyRange(AbstractBounds<PartitionPosition> keyRange)
+    {
+        if (rawTrie == null)
+            return null;
+        PartitionPosition left = keyRange.left;
+        PartitionPosition right = keyRange.right;
+        boolean inclusiveLeft = keyRange instanceof Bounds || keyRange instanceof IncludingExcludingBounds;
+        boolean inclusiveRight = keyRange instanceof Bounds || keyRange instanceof Range;
+        if (filterFirst() && getFirst() != null)
+        {
+            int cmp = left.compareTo(getFirst());
+            if (cmp < 0)
+            {
+                left = getFirst();
+                inclusiveLeft = true;
+            }
+        }
+        if (right != null && !right.isMinimum() && left.compareTo(right) > 0)
+            return null;
+        if (right != null && !right.isMinimum() && left.compareTo(right) == 0 && !(inclusiveLeft && inclusiveRight))
+            return null;
+        ByteComparable leftBound = left.isMinimum() ? null : left.asComparableBound(inclusiveLeft);
+        ByteComparable rightBound = (right == null || right.isMinimum()) ? null : right.asComparableBound(!inclusiveRight);
+        return rawTrie.subtrie(leftBound, rightBound);
     }
 
     public boolean filterFirst()
