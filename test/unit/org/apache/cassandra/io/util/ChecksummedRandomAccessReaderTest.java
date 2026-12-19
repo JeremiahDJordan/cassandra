@@ -30,6 +30,7 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public class ChecksummedRandomAccessReaderTest
@@ -98,6 +99,44 @@ public class ChecksummedRandomAccessReaderTest
 
             assertArrayEquals(expected, b);
 
+            assertTrue(reader.isEOF());
+        }
+    }
+
+    @Test
+    public void seekBackAfterSeekToEnd() throws IOException
+    {
+        final File data = FileUtils.createTempFile("testSeekBackAfterSeekToEnd", "data");
+        final File crc = FileUtils.createTempFile("testSeekBackAfterSeekToEnd", "crc");
+
+        final byte[] dataBytes = new byte[2 * 64 * 1024];   // exact multiple of the crc chunk size
+        ThreadLocalRandom.current().nextBytes(dataBytes);
+
+        try (SequentialWriter writer = new ChecksummedSequentialWriter(data, crc, SequentialWriterOption.DEFAULT))
+        {
+            writer.write(dataBytes);
+            writer.finish();
+        }
+
+        try (RandomAccessReader reader = ChecksummedRandomAccessReader.open(data, crc))
+        {
+            // Stop part way into the first chunk, jump to the end, then come back to the same position, and after
+            // another jump to the end, to the start of the chunk.
+            final int position = 1000;
+            reader.readFully(new byte[position]);
+            reader.seek(reader.length());
+            assertTrue(reader.isEOF());
+            assertEquals(-1, reader.read());
+            reader.seek(position);
+            assertEquals(dataBytes[position], reader.readByte());
+            reader.seek(reader.length());
+            assertTrue(reader.isEOF());
+            reader.seek(0);
+
+            byte[] b = new byte[dataBytes.length];
+            reader.readFully(b);
+
+            assertArrayEquals(dataBytes, b);
             assertTrue(reader.isEOF());
         }
     }
