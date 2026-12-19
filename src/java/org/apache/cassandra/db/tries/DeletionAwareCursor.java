@@ -90,6 +90,14 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
     @Override
     DeletionAwareCursor<T, D> tailCursor(Direction direction);
 
+    /// Returns a tail trie capturing this cursor's current position without holding any resources of this cursor open.
+    default DeletionAwareTrie<T, D> snapshotTailTrie()
+    {
+        DeletionAwareCursor<T, D> tail = tailCursor(direction());
+        tail.close();
+        return tail::tailCursor;
+    }
+
 
     /// Process the trie using the given [DeletionAwareWalker], providing access to both live and
     /// deletion branches.
@@ -290,6 +298,9 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
     {
         if (c == null && deletionBranch == null)
             return null;
+
+        if (deletionBranch == null && c != null)
+            return c.snapshotTailTrie();
 
         // Create a trie cursor now to make sure changes to c or deletionBranch do not affect it.
         DeletionAwareCursor<T, D> cursor = combineTailCursors(c, deletionBranch);

@@ -327,6 +327,13 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         }
 
         @Override
+        public boolean validate()
+        {
+            long ldt = localDeletionTime();
+            return isLive() || (ldt >= 0 && ldt <= CellData.MAX_DELETION_TIME);
+        }
+
+        @Override
         public RangeTombstoneMarker toRangeTombstoneMarker(ByteComparable clusteringPrefixAsByteComparable,
                                                            ByteComparable.Version byteComparableVersion,
                                                            ClusteringComparator comparator)
