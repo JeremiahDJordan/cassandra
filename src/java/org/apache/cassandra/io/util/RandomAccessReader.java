@@ -65,7 +65,19 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
     private void reBufferAt(long position)
     {
         bufferHolder.release();
-        bufferHolder = rebufferer.rebuffer(position);
+        try
+        {
+            bufferHolder = rebufferer.rebuffer(position);
+        }
+        catch (Throwable t)
+        {
+            // The reader must neither release the holder again nor read from the buffer of the released one, whose
+            // memory may have been reused (by the chunk cache, or by the failed read itself). It stays at the
+            // position it failed to load, so that a later read tries to load it again.
+            bufferHolder = Rebufferer.emptyBufferHolderAt(position);
+            buffer = bufferHolder.buffer();
+            throw t;
+        }
         buffer = bufferHolder.buffer();
         buffer.position(Ints.checkedCast(position - bufferHolder.offset()));
 
