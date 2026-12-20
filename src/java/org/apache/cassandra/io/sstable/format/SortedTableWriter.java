@@ -371,6 +371,7 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
     {
         dataMark = dataWriter.mark();
         indexWriter.mark();
+        metadataCollector.mark();
     }
 
     @Override
@@ -387,6 +388,7 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
         dataWriter.resetAndTruncate(dataMark);
         partitionWriter.reset();
         indexWriter.resetAndTruncate();
+        metadataCollector.resetToMark();
     }
 
     @Override
