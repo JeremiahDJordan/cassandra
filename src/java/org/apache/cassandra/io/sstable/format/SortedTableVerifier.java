@@ -52,7 +52,6 @@ import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
-import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
@@ -188,7 +187,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
         outputHandler.output("Deserializing sstable metadata for %s ", sstable);
         try
         {
-            StatsComponent statsComponent = StatsComponent.load(sstable.descriptor, MetadataType.VALIDATION, MetadataType.STATS, MetadataType.HEADER);
+            StatsComponent statsComponent = StatsComponent.load(sstable.descriptor);
             if (statsComponent.validationMetadata() != null &&
                 !statsComponent.validationMetadata().partitioner.equals(sstable.getPartitioner().getClass().getCanonicalName()))
                 throw new IOException("Partitioner does not match validation metadata");
