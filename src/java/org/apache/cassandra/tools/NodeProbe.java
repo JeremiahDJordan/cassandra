@@ -1348,6 +1348,11 @@ public class NodeProbe implements AutoCloseable
         return ssProxy.getViewBuildStatuses(keyspace, view);
     }
 
+    public String rebuildView(String keyspace, String table, List<String> views)
+    {
+        return ssProxy.rebuildMaterializedView(keyspace, table, views);
+    }
+
     public void pauseHintsDelivery()
     {
         hsProxy.pauseDispatch();
