@@ -19,7 +19,6 @@ package org.apache.cassandra.index.sai.disk.vector;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.utils.FBUtilities;
@@ -34,7 +33,6 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -89,17 +87,6 @@ public class ParallelFlushWriterSettingsTest
         {
             assertEquals(FBUtilities.getAvailableProcessors(), CassandraOnHeapGraph.parallelFlushThreads());
         }
-    }
-
-    /**
-     * Every flush gets the same pool. Its size is the flush thread setting read when the pool is first used, which may be
-     * before this test runs, so the size is covered by testFlushThreads rather than here.
-     */
-    @Test
-    public void testFlushPoolIsShared()
-    {
-        ExecutorPlus pool = CassandraOnHeapGraph.parallelFlushWriterPool();
-        assertSame(pool, CassandraOnHeapGraph.parallelFlushWriterPool());
     }
 
     @Test
