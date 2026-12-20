@@ -1220,6 +1220,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Gossiper.instance.start(SystemKeyspace.incrementAndGetGeneration(), appStates); // needed for node-ring gathering.
             gossipActive = true;
 
+            // Publish the index statuses set before gossip started
+            IndexStatusManager.instance.republishLocalIndexStatus();
+
             sstablesTracker.register((notification, o) -> {
                 if (!(notification instanceof SSTablesVersionsInUseChangeNotification))
                     return;
