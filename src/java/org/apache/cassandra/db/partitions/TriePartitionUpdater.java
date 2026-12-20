@@ -160,6 +160,9 @@ public class TriePartitionUpdater
             // We will only count one of the sides as we want to increase the count by one for each pair.
             if (TriePartitionUpdate.startsRowDeletion(update))
                 currentPartition.markAddedTombstones(1);
+            if (update != null && update.isBoundary())
+                currentPartition.markAddedDeletionBranchMarkers(1);
+            recordMarkerMetadata(update);
 
             dataSize += dataSizeOfMarker(update);
             return update;
@@ -170,21 +173,51 @@ public class TriePartitionUpdater
             int hadTombstone = TriePartitionUpdate.startsRowDeletion(existing) ? 1 : 0;
             int hasTombstone = merged != null && TriePartitionUpdate.startsRowDeletion(merged) ? 1 : 0;
             currentPartition.markAddedTombstones(hasTombstone - hadTombstone);
+            int hadBoundary = existing.isBoundary() ? 1 : 0;
+            int hasBoundary = merged != null && merged.isBoundary() ? 1 : 0;
+            if (hasBoundary != hadBoundary)
+                currentPartition.markAddedDeletionBranchMarkers(hasBoundary - hadBoundary);
+            recordMarkerMetadata(update);
             dataSize -= dataSizeOfMarker(existing);
             dataSize += dataSizeOfMarker(merged);
             return merged;
         }
     }
 
+    private void recordMarkerMetadata(@Nullable TrieTombstoneMarker marker)
+    {
+        if (marker == null)
+            return;
+        recordCoveringMetadata(marker.leftDeletion());
+        recordCoveringMetadata(marker.rightDeletion());
+    }
+
+    private void recordCoveringMetadata(@Nullable Covering covering)
+    {
+        if (covering == null)
+            return;
+        int flags = TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH;
+        if (covering.deletionKind() == TrieTombstoneMarker.Kind.PARTITION
+            || currentPartition.hasStaticColumns())
+            flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
+        currentPartition.recordDeletionTimestamp(covering.markedForDeleteAt(), flags);
+    }
+
     private void dropLevelMarker(Object o)
     {
         if (o == LivenessInfo.EMPTY)
             currentPartition.markInsertedRows(-1);
-        if (o instanceof TrieTombstoneMarker && ((TrieTombstoneMarker) o).rightDeletion() != null)
+        if (o instanceof TrieTombstoneMarker)
         {
-            // Dropping ineffective row level markers does not change tombstoneCount.
-            // Only markers with the same deletion on both sides are dropped, so this subtracts 0.
-            dataSize -= dataSizeOfMarker((TrieTombstoneMarker) o);
+            TrieTombstoneMarker marker = (TrieTombstoneMarker) o;
+            if (marker.isBoundary())
+                currentPartition.markAddedDeletionBranchMarkers(-1);
+            if (marker.rightDeletion() != null)
+            {
+                // Dropping ineffective row level markers does not change tombstoneCount.
+                // Only markers with the same deletion on both sides are dropped, so this subtracts 0.
+                dataSize -= dataSizeOfMarker(marker);
+            }
         }
     }
 
@@ -197,6 +230,8 @@ public class TriePartitionUpdater
             {
                 this.dataSize += dataSizeOfLiveness(insert);
                 currentPartition.markInsertedRows(1);
+                if (insert.isExpiring())
+                    recordCellOrExpiringMetadata(insert.timestamp());
             }
             return insert;
         }
@@ -206,6 +241,8 @@ public class TriePartitionUpdater
                                                          insert);
             if (reconciled != existing)
                 this.dataSize += dataSizeOfLiveness(reconciled) - dataSizeOfLiveness(existing);
+            if (reconciled != null && reconciled.isExpiring())
+                recordCellOrExpiringMetadata(reconciled.timestamp());
 
             return reconciled;
         }
@@ -226,7 +263,11 @@ public class TriePartitionUpdater
         if (existing == null)
         {
             if (update != null)
+            {
                 this.dataSize += update.dataSizeWithoutPath();
+                if (update.isTombstone() || update.isExpiring())
+                    recordCellOrExpiringMetadata(update.timestamp());
+            }
             return update;
         }
         else
@@ -247,8 +288,18 @@ public class TriePartitionUpdater
                     this.dataSize -= existing.dataSizeWithoutPath();
                 }
             }
+            if (reconciled != null && (reconciled.isTombstone() || reconciled.isExpiring()))
+                recordCellOrExpiringMetadata(reconciled.timestamp());
             return reconciled;
         }
+    }
+
+    private void recordCellOrExpiringMetadata(long timestamp)
+    {
+        int flags = TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING;
+        if (currentPartition.hasStaticColumns())
+            flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
+        currentPartition.recordDeletionTimestamp(timestamp, flags);
     }
 
     private static CellData<?, ?> maybeDeleted(CellData<?, ?> cell, Covering deletion)

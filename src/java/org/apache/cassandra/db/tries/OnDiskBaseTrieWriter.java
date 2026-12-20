@@ -64,6 +64,11 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     // On the way down we only collect the path, in TriePathReconstructor. A node is created when content or an
     // alternate branch is found, or when a child completes, so a path that leads to nothing leaves nothing behind.
 
+    /// Hook invoked just before handing a completed node to the node writer.
+    void beforeComplete(OnDiskNodeWriter.Node<T> node, byte[] path, int pathLength)
+    {
+    }
+
     /// Prepare for the walk of a trie. A writer can write several tries, one after the other.
     void start()
     {
@@ -187,6 +192,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             // The path to reach this node includes the key bytes until there's a node on path or we reach ascent
             // depth - 1: the transition out of that parent, followed by a chain of single-child transitions.
             int stopDepth = (next != null ? Math.max(next.depth, newLength) : newLength);
+            beforeComplete(node, keyBytes, keyPos);
             nodeWriter.complete(node, keyBytes, stopDepth + 1, keyPos);
             keyPos = stopDepth;
 

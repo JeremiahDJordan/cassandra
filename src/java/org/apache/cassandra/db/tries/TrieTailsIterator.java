@@ -218,12 +218,7 @@ public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TrieP
         @Override
         protected V getContent(T v)
         {
-            // Fix the location of the tail trie source. The trie we hand out keeps this cursor as the position to
-            // make its cursors from and has no close of its own, so release it here; [Cursor#close] leaves
-            // `tailCursor` callable precisely for this.
-            DeletionAwareCursor<T, D> tailCursor = cursor.tailCursor(cursor.direction());
-            tailCursor.close();
-            return mapContent(v, tailCursor::tailCursor, keyBytes, keyPos);
+            return mapContent(v, cursor.snapshotTailTrie(), keyBytes, keyPos);
         }
 
         protected abstract V mapContent(T value, DeletionAwareTrie<T, D> tailTrie, byte[] bytes, int byteLength);

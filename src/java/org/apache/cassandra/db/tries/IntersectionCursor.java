@@ -339,6 +339,14 @@ implements Cursor<T>
         }
 
         @Override
+        public DeletionAwareTrie<T, D> snapshotTailTrie()
+        {
+            if (state == State.SET_AHEAD)
+                return source.snapshotTailTrie();
+            return DeletionAwareCursor.super.snapshotTailTrie();
+        }
+
+        @Override
         public RangeCursor<D> deletionBranchCursor(Direction direction)
         {
             if ((source.encodedPosition() & MAY_HAVE_DELETION_BRANCH_BIT) == 0)

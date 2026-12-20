@@ -81,11 +81,23 @@ public class OnDiskCursor<T> implements Cursor<T>
              source.rebuffererFactory,
              source.byteComparableVersion,
              direction,
-             source.contentStyle);
-        // TODO: Think about passing buffers between source and tail.
+             source.contentStyle,
+             source.currentFullNodePostCodePos,
+             source.currentFullNodeCode);
+    }
+
+    OnDiskCursor(DataDeserializer<T> deserializer,
+                 RebuffererFactory rebuffererFactory,
+                 ByteComparable.Version byteComparableVersion,
+                 Direction direction,
+                 ContentStyle contentStyle,
+                 long postCodePos,
+                 int nodeCode)
+    {
+        this(deserializer, rebuffererFactory, byteComparableVersion, direction, contentStyle);
         try
         {
-            descendInto(Cursor.rootPosition(direction), source.currentFullNodePostCodePos, source.currentFullNodeCode);
+            descendInto(Cursor.rootPosition(direction), postCodePos, nodeCode);
         }
         catch (Throwable t)
         {
@@ -409,6 +421,11 @@ public class OnDiskCursor<T> implements Cursor<T>
     public Cursor<T> tailCursor(Direction direction)
     {
         return new OnDiskCursor<>(this, direction);
+    }
+
+    public long currentNodePosition()
+    {
+        return currentFullNodePostCodePos + 1;
     }
 
     /// The position of the alternate branch the current node carries in its ascent-side content slot, or [#NO_CHILD]
