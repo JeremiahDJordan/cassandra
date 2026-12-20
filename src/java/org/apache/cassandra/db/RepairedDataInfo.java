@@ -279,16 +279,26 @@ class RepairedDataInfo
             {
                 // We don't need to do anything until the DataLimits of the
                 // of the read have been reached
-                if (!limit.isDone() || repairedCounter.isDone())
+                if (!limit.isDone())
                     return null;
+
+                // The read may have opened the next repaired partition before reaching its limit, and its
+                // digest must be added before the repaired data digest is computed
+                if (repairedCounter.isDone())
+                {
+                    if (currentPartition != null)
+                        currentPartition.close();
+                    return null;
+                }
 
                 long countBeforeOverreads = repairedCounter.counted();
                 long overreadStartTime = nanoTime();
                 if (currentPartition != null)
                     consumePartition(currentPartition, repairedCounter);
 
+                // check the counter first: hasNext() opens the next partition, which must then be consumed
                 if (postLimitPartitions != null)
-                    while (postLimitPartitions.hasNext() && !repairedCounter.isDone())
+                    while (!repairedCounter.isDone() && postLimitPartitions.hasNext())
                         consumePartition(postLimitPartitions.next(), repairedCounter);
 
                 // we're not actually providing any more rows, just consuming the repaired data

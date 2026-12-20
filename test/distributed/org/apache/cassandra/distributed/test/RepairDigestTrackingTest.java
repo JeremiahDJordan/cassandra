@@ -77,6 +77,7 @@ import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -125,6 +126,35 @@ public class RepairDigestTrackingTest extends TestBaseImpl
             cluster.coordinator(1).execute("SELECT * FROM " + KS_TABLE, ConsistencyLevel.ALL);
             long ccAfter = getConfirmedInconsistencies(cluster.get(1));
             Assert.assertEquals("confirmed count should differ by 1 after range read", ccBefore + 1, ccAfter);
+        }
+    }
+
+    @Test
+    public void testGroupByLimitReachedBeforeRepairedDataCounter() throws Throwable
+    {
+        try (Cluster cluster = init(builder().withNodes(3).start()))
+        {
+            cluster.get(1).runOnInstance(() -> StorageProxy.instance.enableRepairedDataTrackingForRangeReads());
+
+            setupSchema(cluster, "CREATE TABLE " + KS_TABLE + " (k INT, c INT, s INT STATIC, v INT, PRIMARY KEY (k, c)) WITH read_repair='NONE'");
+            // repaired partitions 1 and 2, in token order
+            cluster.coordinator(1).execute("INSERT INTO " + KS_TABLE + " (k, c, s, v) VALUES (1, 1, 1, 1)", ConsistencyLevel.ALL);
+            cluster.coordinator(1).execute("INSERT INTO " + KS_TABLE + " (k, c, v) VALUES (1, 3, 3)", ConsistencyLevel.ALL);
+            cluster.coordinator(1).execute("INSERT INTO " + KS_TABLE + " (k, c, s, v) VALUES (2, 1, 2, 1)", ConsistencyLevel.ALL);
+            cluster.forEach(i -> i.flush(KEYSPACE));
+            cluster.forEach(i -> i.runOnInstance(markAllRepaired()));
+
+            // node1 reaches the limit in partition 1 and overreads into partition 2; node2 reaches it in the
+            // unrepaired partition 0, between them, after it has started reading partition 2; node3 reaches it
+            // in partition 2 itself
+            cluster.get(1).executeInternal("INSERT INTO " + KS_TABLE + " (k, c, v) VALUES (1, 0, 0)");
+            cluster.get(1).executeInternal("INSERT INTO " + KS_TABLE + " (k, c, v) VALUES (1, 2, 2)");
+            cluster.get(2).executeInternal("INSERT INTO " + KS_TABLE + " (k, c, v) VALUES (0, 0, 0)");
+
+            long ccBefore = getConfirmedInconsistencies(cluster.get(1));
+            assertRows(cluster.coordinator(1).execute("SELECT k, c, s FROM " + KS_TABLE + " GROUP BY k, c LIMIT 2", ConsistencyLevel.ALL),
+                       row(1, 0, 1), row(1, 1, 1));
+            assertEquals(ccBefore, getConfirmedInconsistencies(cluster.get(1)));
         }
     }
 
