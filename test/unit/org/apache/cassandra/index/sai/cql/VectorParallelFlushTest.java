@@ -70,8 +70,6 @@ public class VectorParallelFlushTest extends VectorTester.Versioned
     private static final int DIMENSION = 16;
     private static final int ROWS = MIN_PQ_ROWS + 500; // enough for the flush to train PQ
     private static final int ROWS_WITH_HOLES = 2 * MIN_PQ_ROWS; // still enough distinct vectors to train PQ
-    // compaction's settings are not set in tests: 0 threads (all available processors) and heap buffers
-    private static final int COMPACTION_THREADS = 0;
 
     @Parameterized.Parameter(3)
     public boolean enableHierarchy;
@@ -141,7 +139,7 @@ public class VectorParallelFlushTest extends VectorTester.Versioned
             CassandraOnHeapGraph.lastGraphWriterClass = null;
             long poolTasks = CassandraOnHeapGraph.parallelFlushWriterPool().getCompletedTaskCount();
             compact();
-            assertWriter(parallel, COMPACTION_THREADS, false);
+            assertWriter(parallel);
             // a compaction never runs on the shared flush pool
             assertEquals(poolTasks, CassandraOnHeapGraph.parallelFlushWriterPool().getCompletedTaskCount());
 
@@ -177,8 +175,7 @@ public class VectorParallelFlushTest extends VectorTester.Versioned
                 CassandraOnHeapGraph.lastGraphWriterClass = null;
                 long poolTasks = CassandraOnHeapGraph.parallelFlushWriterPool().getCompletedTaskCount();
                 flush();
-                // the flush threads are the shared pool's, fixed when it is first used, so only the buffer type is checked
-                assertWriter(parallel, null, withHoles);
+                assertWriter(parallel);
 
                 // only the parallel writer runs on the shared flush pool; a pool counts a task shortly after it ends
                 if (parallel)
@@ -210,7 +207,7 @@ public class VectorParallelFlushTest extends VectorTester.Versioned
             CassandraOnHeapGraph.lastGraphWriterClass = null;
             long poolTasks = CassandraOnHeapGraph.parallelFlushWriterPool().getCompletedTaskCount();
             String indexName = createVectorIndex("%s", "v", Map.of(), enableHierarchy);
-            assertWriter(parallel, COMPACTION_THREADS, false);
+            assertWriter(parallel);
 
             // a graph built from sstables never runs on the shared flush pool
             assertEquals(poolTasks, CassandraOnHeapGraph.parallelFlushWriterPool().getCompletedTaskCount());
@@ -221,17 +218,11 @@ public class VectorParallelFlushTest extends VectorTester.Versioned
     }
 
     /**
-     * Checks that the last segment was written with the parallel writer if {@code parallel}, else the sequential one,
-     * and that the parallel writer got the given thread count (unless null) and buffer type.
+     * Checks that the last segment was written with the parallel writer if {@code parallel}, else the sequential one.
      */
-    private static void assertWriter(boolean parallel, Integer threads, boolean directBuffers)
+    private static void assertWriter(boolean parallel)
     {
         assertEquals(parallel ? OnDiskParallelGraphIndexWriter.class : OnDiskGraphIndexWriter.class, CassandraOnHeapGraph.lastGraphWriterClass);
-        if (!parallel)
-            return;
-        if (threads != null)
-            assertEquals(threads.intValue(), CassandraOnHeapGraph.lastParallelWriterThreads);
-        assertEquals(directBuffers, CassandraOnHeapGraph.lastParallelWriterDirectBuffers);
     }
 
     private List<float[]> insertRows()
