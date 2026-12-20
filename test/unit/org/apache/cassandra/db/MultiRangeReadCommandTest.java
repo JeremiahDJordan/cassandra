@@ -56,6 +56,7 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -321,6 +322,21 @@ public class MultiRangeReadCommandTest
         }
     }
 
+    @Test
+    public void testSerializationForVersionsWithoutMultiRangeReads() throws Exception
+    {
+        MultiRangeReadCommand command = command(ranges(10), true);
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50 })
+        {
+            DataOutputBuffer output = new DataOutputBuffer();
+            assertThatThrownBy(() -> ReadCommand.serializer.serialize(command, output, version))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("Cannot serialize a multi-range read command for messaging version " + version);
+            assertEquals(0, output.position());
+        }
+        testSerializationRoundtrip(command, command, MessagingService.VERSION_DS_10);
+    }
+
     private static MultiRangeReadCommand command(List<AbstractBounds<PartitionPosition>> subRanges, boolean isRangeContinuation)
     {
         PartitionRangeReadCommand partitionRangeCommand = PartitionRangeReadCommand.allDataRead(cfs.metadata(), FBUtilities.nowInSeconds());
@@ -330,17 +346,17 @@ public class MultiRangeReadCommandTest
     private static void testSerializationRoundtrip(List<AbstractBounds<PartitionPosition>> subRanges, boolean isRangeContinuation) throws Exception
     {
         MultiRangeReadCommand command = command(subRanges, isRangeContinuation);
-        testSerializationRoundtrip(command, command);
+        testSerializationRoundtrip(command, command, MessagingService.current_version);
     }
 
-    private static void testSerializationRoundtrip(MultiRangeReadCommand command, MultiRangeReadCommand expected) throws Exception
+    private static void testSerializationRoundtrip(MultiRangeReadCommand command, MultiRangeReadCommand expected, int version) throws Exception
     {
         DataOutputBuffer output = new DataOutputBuffer();
-        ReadCommand.serializer.serialize(command, output, MessagingService.current_version);
-        assertEquals(ReadCommand.serializer.serializedSize(command, MessagingService.current_version), output.position());
+        ReadCommand.serializer.serialize(command, output, version);
+        assertEquals(ReadCommand.serializer.serializedSize(command, version), output.position());
 
         DataInputPlus input = new DataInputBuffer(output.buffer(), false);
-        MultiRangeReadCommand deserialized = (MultiRangeReadCommand)ReadCommand.serializer.deserialize(input, MessagingService.current_version);
+        MultiRangeReadCommand deserialized = (MultiRangeReadCommand)ReadCommand.serializer.deserialize(input, version);
 
         assertEquals(expected.metadata().id, deserialized.metadata().id);
         assertEquals(expected.nowInSec(), deserialized.nowInSec());
@@ -350,13 +366,14 @@ public class MultiRangeReadCommandTest
         assertEquals(expected.digestVersion(), deserialized.digestVersion());
         assertEquals(expected.ranges().size(), deserialized.ranges().size());
         Iterator<DataRange> expectedRangeIterator = expected.ranges().iterator();
-        Iterator<DataRange> deserializedRangeIterator = expected.ranges().iterator();
+        Iterator<DataRange> deserializedRangeIterator = deserialized.ranges().iterator();
         while (expectedRangeIterator.hasNext())
         {
             DataRange expectedRange = expectedRangeIterator.next();
             DataRange deserializedRange = deserializedRangeIterator.next();
             assertEquals(expectedRange.keyRange, deserializedRange.keyRange);
-            assertEquals(expectedRange.clusteringIndexFilter, deserializedRange.clusteringIndexFilter);
+            assertEquals(expectedRange.selectsAllPartition(), deserializedRange.selectsAllPartition());
+            assertEquals(expectedRange.isReversed(), deserializedRange.isReversed());
         }
     }
 
