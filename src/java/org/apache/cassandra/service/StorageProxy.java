@@ -149,6 +149,8 @@ import org.apache.cassandra.service.reads.AbstractReadExecutor;
 import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
+import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
+import org.apache.cassandra.service.reads.trie.TrieReadResult;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.triggers.TriggerExecutor;
@@ -2747,6 +2749,33 @@ public class StorageProxy implements StorageProxyMBean
                                                ConsistencyLevel consistencyLevel,
                                                Dispatcher.RequestTime requestTime,
                                                QueryInfoTracker.ReadTracker readTracker)
+    throws UnavailableException, ReadFailureException, ReadTimeoutException
+    {
+        int cmdCount = commands.size();
+
+        if (DatabaseDescriptor.isTrieReadPathEnabled())
+        {
+            if (cmdCount == 1)
+            {
+                TrieReadResult trieResult = TrieCoordinatorExecutor.tryExecuteSinglePartition(commands.get(0), consistencyLevel, requestTime, readTracker);
+                if (trieResult != null)
+                    return trieResult.toPartitionIterator();
+            }
+            else if (cmdCount > 1)
+            {
+                PartitionIterator groupIter = TrieCoordinatorExecutor.tryExecuteSinglePartitionGroup(commands, consistencyLevel, requestTime, readTracker);
+                if (groupIter != null)
+                    return groupIter;
+            }
+        }
+
+        return fetchRowsLegacy(commands, consistencyLevel, requestTime, readTracker);
+    }
+
+    private static PartitionIterator fetchRowsLegacy(List<SinglePartitionReadCommand> commands,
+                                                     ConsistencyLevel consistencyLevel,
+                                                     Dispatcher.RequestTime requestTime,
+                                                     QueryInfoTracker.ReadTracker readTracker)
     throws UnavailableException, ReadFailureException, ReadTimeoutException
     {
         int cmdCount = commands.size();

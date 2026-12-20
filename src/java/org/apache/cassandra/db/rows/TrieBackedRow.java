@@ -675,7 +675,7 @@ public class TrieBackedRow extends AbstractRow
     }
 
     /// Convert the cell-path part of the trie path into a cell path to use in a [Cell].
-    static CellPath cellPath(ColumnMetadata column, ByteSource.Peekable src)
+    public static CellPath cellPath(ColumnMetadata column, ByteSource.Peekable src)
     {
         int next = src.next();
         if (next == ByteSource.LT_NEXT_COMPONENT)
@@ -1071,7 +1071,7 @@ public class TrieBackedRow extends AbstractRow
         throw new AssertionError("Unknown content type: " + existing);
     }
 
-    static ByteComparable encodeUnsignedInt(long id)
+    public static ByteComparable encodeUnsignedInt(long id)
     {
         return v -> ByteSource.variableLengthUnsignedInteger(id);
     }

@@ -31,6 +31,7 @@ import org.apache.cassandra.db.rows.BufferCellData;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.OnDiskCursor;
@@ -269,11 +270,16 @@ public final class TrieTableSerDe
         private static final TrieTombstoneMarker.Kind[] KINDS = TrieTombstoneMarker.Kind.values();
         private static final TrieTombstoneMarker.LevelMarker[] LEVEL_MARKERS = TrieTombstoneMarker.LevelMarker.values();
 
-        private final SerializationHeader header;
+        private final EncodingStats stats;
 
         public MarkerSerDe(SerializationHeader header)
         {
-            this.header = header;
+            this(header.stats());
+        }
+
+        public MarkerSerDe(EncodingStats stats)
+        {
+            this.stats = stats;
         }
 
         @Override
@@ -329,7 +335,8 @@ public final class TrieTableSerDe
             else
             {
                 out.writeBoolean(true);
-                header.writeDeletionTime(covering, out);
+                out.writeUnsignedVInt(covering.markedForDeleteAt() - stats.minTimestamp);
+                out.writeUnsignedVInt32((int) (covering.localDeletionTime() - stats.minLocalDeletionTime));
                 out.writeByte(covering.deletionKind().ordinal());
             }
         }
@@ -338,8 +345,8 @@ public final class TrieTableSerDe
         {
             if (!in.readBoolean())
                 return null;
-            long markedAt = header.readTimestamp(in);
-            long localDeletionTime = header.readLocalDeletionTime(in);
+            long markedAt = in.readUnsignedVInt() + stats.minTimestamp;
+            long localDeletionTime = in.readUnsignedVInt32() + stats.minLocalDeletionTime;
             if (markedAt == Long.MIN_VALUE)
                 throw new IOException("Live deletion time in a deletion marker");
             if (localDeletionTime < 0)
