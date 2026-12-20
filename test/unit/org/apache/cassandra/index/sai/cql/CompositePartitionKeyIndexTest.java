@@ -17,11 +17,17 @@
  */
 package org.apache.cassandra.index.sai.cql;
 
+import java.util.ArrayList;
+import java.util.List;
+
+import com.datastax.driver.core.Row;
+
 import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.index.sai.SAITester;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class CompositePartitionKeyIndexTest extends SAITester
@@ -95,6 +101,42 @@ public class CompositePartitionKeyIndexTest extends SAITester
         flush();
         compact();
         runQueries();
+    }
+
+    /**
+     * A flushed row whose only cell is in a dropped column is gone, but its index key remains until compaction. Reading
+     * one key at a time, that row starts its partition, and the partition's later rows are returned.
+     */
+    @Test
+    public void testDroppedColumnOnlyRowWithPageSizeOne() throws Throwable
+    {
+        createTableWithDroppedColumnOnlyRow(1);
+        assertRowsNet(executeNetWithPaging("SELECT * FROM %s WHERE pk0 = 1", 1), row(1, 1, 1, "a"), row(1, 1, 0, "a"));
+    }
+
+    @Test
+    public void testDroppedColumnOnlyRowWithPageSizeOneMultiplePartitions() throws Throwable
+    {
+        createTableWithDroppedColumnOnlyRow(1, 2);
+        List<String> rows = new ArrayList<>();
+        for (Row row : executeNetWithPaging("SELECT pk1, ck, v0 FROM %s WHERE pk0 = 1", 1))
+            rows.add(row.getInt("pk1") + ":" + row.getInt("ck") + ':' + row.getString("v0"));
+        assertThat(rows).containsExactlyInAnyOrder("1:1:a", "1:0:a", "2:1:a", "2:0:a");
+    }
+
+    private void createTableWithDroppedColumnOnlyRow(int... pk1s)
+    {
+        createTable("CREATE TABLE %s (pk0 int, pk1 int, ck int, v0 text, v1 text, PRIMARY KEY ((pk0, pk1), ck)) WITH CLUSTERING ORDER BY (ck DESC)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(pk0) USING 'StorageAttachedIndex'");
+        for (int pk1 : pk1s)
+        {
+            execute("INSERT INTO %s (pk0, pk1, ck, v0, v1) VALUES (1, ?, 0, 'a', 'b')", pk1);
+            execute("INSERT INTO %s (pk0, pk1, ck, v0, v1) VALUES (1, ?, 1, 'a', 'b')", pk1);
+            execute("UPDATE %s SET v1 = 'x' WHERE pk0 = 1 AND pk1 = ? AND ck = 1000", pk1);
+        }
+        flush();
+        alterTable("ALTER TABLE %s DROP v1");
     }
 
     private Object[] expectedRow(int index) {
