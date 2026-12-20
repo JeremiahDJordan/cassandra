@@ -16,8 +16,10 @@
 package org.apache.cassandra.index.sai.cql;
 
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.plan.Plan;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -49,6 +51,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 public class PerQueryHybridVectorOptimizerOptionsTest extends VectorTester
 {
+    @BeforeClass
+    public static void setupJMX() throws Exception
+    {
+        // for the metrics of testPartitionKeyVector
+        startJMXServer();
+        createMBeanServerConnection();
+    }
+
     /**
      * Creates a shared table for hybrid sort-order tests.
      * <p>
@@ -161,6 +171,58 @@ public class PerQueryHybridVectorOptimizerOptionsTest extends VectorTester
                 "WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}",
                 Plan.NumericIndexScan.class,
                 row(0), row(1));
+    }
+
+    // -----------------------------------------------------------------------
+    // hybrid_sort_order — ANN ordering by a vector in the partition key
+    // -----------------------------------------------------------------------
+
+    /**
+     * The optimizer and the option choose the plan as for other vectors, so a selective WHERE only reads the partitions
+     * that match it.
+     */
+    @Test
+    public void testPartitionKeyVector()
+    {
+        createPartitionKeyVectorTable(false);
+
+        String selective = "SELECT k FROM %s WHERE n = 0 ORDER BY v ANN OF [0, 0] LIMIT 5";
+        assertRows(execute(selective), row(18), row(19));
+        waitForEquals(objectNameNoIndex("TotalPartitionsFetched", KEYSPACE, currentTable(), TableQueryMetrics.PerTable.METRIC_TYPE), 2);
+
+        assertQueryHasSubplan(selective, Plan.NumericIndexScan.class, row(18), row(19));
+        assertQueryHasSubplan(selective + SORT_THEN_FILTER, Plan.AnnIndexScan.class, row(18), row(19));
+        assertQueryHasSubplan("SELECT k FROM %s WHERE n >= 0 ORDER BY v ANN OF [0, 0] LIMIT 2" + FILTER_THEN_SORT,
+                              Plan.NumericIndexScan.class,
+                              row(0), row(1));
+    }
+
+    /**
+     * With static columns, ordering by a vector in the partition key is always sort-then-filter.
+     */
+    @Test
+    public void testPartitionKeyVectorWithStaticColumn()
+    {
+        createPartitionKeyVectorTable(true);
+
+        String selective = "SELECT k FROM %s WHERE n = 0 ORDER BY v ANN OF [0, 0] LIMIT 5";
+        assertQueryHasSubplan(selective, Plan.AnnIndexScan.class, row(18), row(19));
+        assertQueryHasSubplan(selective + FILTER_THEN_SORT, Plan.AnnIndexScan.class, row(18), row(19));
+    }
+
+    /**
+     * Creates a table of 20 partitions, of which n = 0 selects the two whose vectors are the farthest from [0, 0].
+     */
+    private void createPartitionKeyVectorTable(boolean withStaticColumn)
+    {
+        createTable("CREATE TABLE %s (k int, v vector<float, 2>, c int, n int, " + (withStaticColumn ? "s int static, " : "") +
+                    "PRIMARY KEY((k, v), c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' " +
+                    "WITH OPTIONS = {'similarity_function': 'euclidean'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+
+        for (int i = 0; i < 20; i++)
+            execute("INSERT INTO %s (k, v, c, n) VALUES (?, ?, 0, ?)", i, vector(0f, (float) i), i < 18 ? 1 : 0);
     }
 
     // -----------------------------------------------------------------------
