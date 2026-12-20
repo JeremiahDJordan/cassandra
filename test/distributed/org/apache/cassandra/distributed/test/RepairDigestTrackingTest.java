@@ -48,6 +48,8 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
@@ -60,6 +62,7 @@ import org.apache.cassandra.utils.DiagnosticSnapshotService;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
+import static org.apache.cassandra.config.CassandraRelevantProperties.RANGE_READ_ENDPOINT_GROUPING_ENABLED;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -211,6 +214,30 @@ public class RepairDigestTrackingTest extends TestBaseImpl
             Assert.assertEquals("confirmed count should increment by 1 after each partition read", ccBefore + 2, ccAfter);
 
             cluster.forEach(i -> i.runOnInstance(assertSnapshotPresent(snapshotName)));
+        }
+    }
+
+    @Test
+    public void testGroupByIndexQueryReadingPartitionInBatches() throws Throwable
+    {
+        // SAI range reads only request repaired data tracking without endpoint grouping
+        try (WithProperties properties = new WithProperties(RANGE_READ_ENDPOINT_GROUPING_ENABLED.getKey(), "false");
+             Cluster cluster = init(builder().withNodes(2).withConfig(config -> config.with(GOSSIP).with(NETWORK)).start()))
+        {
+            cluster.get(1).runOnInstance(() -> StorageProxy.instance.enableRepairedDataTrackingForRangeReads());
+
+            setupSchema(cluster, "CREATE TABLE " + KS_TABLE + " (k INT, c INT, v INT, PRIMARY KEY (k, c))");
+            cluster.schemaChange("CREATE CUSTOM INDEX ON " + KS_TABLE + " (v) USING 'StorageAttachedIndex'");
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
+
+            // more matching rows in the partition than the index reads in one batch
+            for (int c = 0; c < 150; c++)
+                cluster.coordinator(1).execute("INSERT INTO " + KS_TABLE + " (k, c, v) VALUES (0, ?, 1)", ConsistencyLevel.ALL, c);
+            cluster.forEach(i -> i.flush(KEYSPACE));
+            cluster.forEach(i -> i.runOnInstance(markAllRepaired()));
+
+            Object[][] rows = cluster.coordinator(1).execute("SELECT k, c FROM " + KS_TABLE + " WHERE v = 1 GROUP BY k, c", ConsistencyLevel.ALL);
+            assertEquals(150, rows.length);
         }
     }
 
