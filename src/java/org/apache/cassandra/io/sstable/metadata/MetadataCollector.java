@@ -150,6 +150,11 @@ public class MetadataCollector implements PartitionStatisticsCollector
 
     private final UUID originatingHostId;
 
+    /**
+     * The statistics saved by {@link #mark()}, or {@code null} if it was not called.
+     */
+    private Mark mark;
+
     public MetadataCollector(ClusteringComparator comparator)
     {
         this(comparator, StorageService.instance.getLocalHostUUID());
@@ -269,6 +274,24 @@ public class MetadataCollector implements PartitionStatisticsCollector
         localDeletionTimeTracker.update(newLocalDeletionTime);
         if (newLocalDeletionTime != Cell.NO_DELETION_TIME)
             estimatedTombstoneDropTime.update(newLocalDeletionTime);
+    }
+
+    /**
+     * Saves the statistics that writing a partition updates, for {@link #resetToMark()} to restore them if the write
+     * of the partition fails. The tombstone drop time histogram, an estimate, is not restored.
+     */
+    public void mark()
+    {
+        mark = new Mark();
+    }
+
+    /**
+     * Restores the statistics saved by the last {@link #mark()}, dropping those of the rows written since.
+     */
+    public void resetToMark()
+    {
+        assert mark != null : "resetToMark() called without mark()";
+        mark.reset();
     }
 
     private void updateTombstoneCount()
@@ -399,6 +422,40 @@ public class MetadataCollector implements PartitionStatisticsCollector
         estimatedTombstoneDropTime.releaseBuffers();
     }
 
+    private class Mark
+    {
+        private final long currentPartitionCells = MetadataCollector.this.currentPartitionCells;
+        private final ClusteringPrefix<?> minClustering = MetadataCollector.this.minClustering;
+        private final ClusteringPrefix<?> maxClustering = MetadataCollector.this.maxClustering;
+        private final boolean hasLegacyCounterShards = MetadataCollector.this.hasLegacyCounterShards;
+        private final boolean hasPartitionLevelDeletions = MetadataCollector.this.hasPartitionLevelDeletions;
+        private final long totalColumnsSet = MetadataCollector.this.totalColumnsSet;
+        private final long totalRows = MetadataCollector.this.totalRows;
+        private final int totalTombstones = MetadataCollector.this.totalTombstones;
+
+        private Mark()
+        {
+            timestampTracker.mark();
+            localDeletionTimeTracker.mark();
+            ttlTracker.mark();
+        }
+
+        private void reset()
+        {
+            MetadataCollector.this.currentPartitionCells = currentPartitionCells;
+            MetadataCollector.this.minClustering = minClustering;
+            MetadataCollector.this.maxClustering = maxClustering;
+            MetadataCollector.this.hasLegacyCounterShards = hasLegacyCounterShards;
+            MetadataCollector.this.hasPartitionLevelDeletions = hasPartitionLevelDeletions;
+            MetadataCollector.this.totalColumnsSet = totalColumnsSet;
+            MetadataCollector.this.totalRows = totalRows;
+            MetadataCollector.this.totalTombstones = totalTombstones;
+            timestampTracker.resetToMark();
+            localDeletionTimeTracker.resetToMark();
+            ttlTracker.resetToMark();
+        }
+    }
+
     public static class MinMaxLongTracker
     {
         private final long defaultMin;
@@ -407,6 +464,10 @@ public class MetadataCollector implements PartitionStatisticsCollector
         private boolean isSet = false;
         private long min;
         private long max;
+
+        private boolean markedIsSet;
+        private long markedMin;
+        private long markedMax;
 
         public MinMaxLongTracker()
         {
@@ -444,6 +505,20 @@ public class MetadataCollector implements PartitionStatisticsCollector
         {
             return isSet ? max : defaultMax;
         }
+
+        void mark()
+        {
+            markedIsSet = isSet;
+            markedMin = min;
+            markedMax = max;
+        }
+
+        void resetToMark()
+        {
+            isSet = markedIsSet;
+            min = markedMin;
+            max = markedMax;
+        }
     }
 
     public static class MinMaxIntTracker
@@ -454,6 +529,10 @@ public class MetadataCollector implements PartitionStatisticsCollector
         private boolean isSet = false;
         private int min;
         private int max;
+
+        private boolean markedIsSet;
+        private int markedMin;
+        private int markedMax;
 
         public MinMaxIntTracker()
         {
@@ -490,6 +569,20 @@ public class MetadataCollector implements PartitionStatisticsCollector
         public int max()
         {
             return isSet ? max : defaultMax;
+        }
+
+        void mark()
+        {
+            markedIsSet = isSet;
+            markedMin = min;
+            markedMax = max;
+        }
+
+        void resetToMark()
+        {
+            isSet = markedIsSet;
+            min = markedMin;
+            max = markedMax;
         }
     }
 }
