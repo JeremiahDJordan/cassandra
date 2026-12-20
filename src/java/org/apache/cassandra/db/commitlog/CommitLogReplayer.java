@@ -662,14 +662,16 @@ public class CommitLogReplayer implements CommitLogReadHandler
 
     /**
      * consult the known-persisted ranges for our sstables;
-     * if the position is covered by one of them it does not need to be replayed
+     * if the position is covered by one of them it does not need to be replayed.
+     * A mutation's position is its end, and an sstable persists the mutations in {@code (lower, upper]} of its
+     * commit log interval, so a mutation ending at the lower bound belongs to the previous memtable.
      *
      * @return true iff replay is necessary
      */
     private boolean shouldReplay(TableId tableId, CommitLogPosition position)
     {
         IntervalSet<CommitLogPosition> intervalSet = cfPersisted.get(tableId);
-        return intervalSet == null || !intervalSet.contains(position);
+        return intervalSet == null || !intervalSet.containsExcludingStart(position);
     }
 
     protected boolean pointInTimeExceeded(Mutation fm)
