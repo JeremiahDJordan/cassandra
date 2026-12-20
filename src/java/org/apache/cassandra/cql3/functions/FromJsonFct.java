@@ -65,7 +65,7 @@ public class FromJsonFct extends NativeScalarFunction
         String jsonArg = arguments.get(0);
         try
         {
-            Object object = JsonUtils.JSON_OBJECT_MAPPER.readValue(jsonArg, Object.class);
+            Object object = JsonUtils.CQL_JSON_OBJECT_MAPPER.readValue(jsonArg, Object.class);
             if (object == null)
                 return null;
 
