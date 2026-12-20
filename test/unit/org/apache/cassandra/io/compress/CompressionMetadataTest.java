@@ -236,6 +236,27 @@ public class CompressionMetadataTest
         }
     }
 
+    @Test
+    public void testCorruptOffsetReadLazily() throws IOException
+    {
+        for (String type : new String[]{ "mmap", "block_cache" })
+        {
+            CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_TYPE.setString(type);
+            CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_BLOCK_CACHE_SIZE.setString("100MiB");
+            File f = generateMetaDataFile(64, 0, 16, 16, 48);
+            try (CompressionMetadata metadata = CompressionMetadata.open(f, 64, true))
+            {
+                assertThatThrownBy(() -> metadata.chunkFor(16)).isInstanceOf(CorruptSSTableException.class);
+            }
+
+            f = generateMetaDataFile(64, 0, 1L << 32, (1L << 32) + 16, (1L << 32) + 32);
+            try (CompressionMetadata metadata = CompressionMetadata.open(f, 64, true))
+            {
+                assertThatThrownBy(() -> metadata.chunkFor(0)).isInstanceOf(CorruptSSTableException.class);
+            }
+        }
+    }
+
     private File generateMetaDataFile(long dataLength, long... offsets) throws IOException
     {
         return generateMetaDataFileWithChunkLength(16, dataLength, offsets);
@@ -742,10 +763,7 @@ public class CompressionMetadataTest
 
         File f = truncatedMetaDataFile();
 
-        try (CompressionMetadata metadata = CompressionMetadata.open(f, 64, true))
-        {
-            assertThatThrownBy(() -> metadata.chunkFor(0)).isInstanceOf(CorruptSSTableException.class);
-        }
+        assertThatThrownBy(() -> CompressionMetadata.open(f, 64, true)).isInstanceOf(CorruptSSTableException.class);
     }
 
     /**
