@@ -473,6 +473,10 @@ public final class IntegerType extends NumberType<BigInteger>
     @Override
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
+        // a number with a fraction or an exponent is rejected, as its Double is
+        if (parsed instanceof BigDecimal)
+            parsed = ((BigDecimal) parsed).doubleValue();
+
         try
         {
             return new Constants.Value(getSerializer().serialize(new BigInteger(parsed.toString())));

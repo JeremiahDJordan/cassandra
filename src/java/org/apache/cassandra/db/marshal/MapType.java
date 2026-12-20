@@ -337,7 +337,7 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
         if (parsed instanceof String)
-            parsed = JsonUtils.decodeJson((String) parsed);
+            parsed = JsonUtils.decodeCqlJson((String) parsed);
 
         if (!(parsed instanceof Map))
             throw new MarshalException(String.format(
