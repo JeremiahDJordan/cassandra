@@ -145,6 +145,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix nodetool verify reporting healthy BIG sstables as corrupt after min_index_interval or max_index_interval change (CASSANDRA-XXXXX)
  * Publish the local index status map when gossip starts at startup (CASSANDRA-XXXXX)
  * Don't select unrepaired sstables for single-sstable tombstone compaction when only_purge_repaired_tombstones is set (CASSANDRA-XXXXX)
  * Replay a commit log mutation that ends at the start of an sstable's commit log interval (CASSANDRA-XXXXX)

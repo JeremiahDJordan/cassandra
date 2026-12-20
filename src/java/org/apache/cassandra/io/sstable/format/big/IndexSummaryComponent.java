@@ -73,6 +73,15 @@ public class IndexSummaryComponent
      */
     public static IndexSummaryComponent load(File summaryFile, TableMetadata metadata) throws IOException
     {
+        return load(summaryFile, metadata, metadata.params.minIndexInterval, metadata.params.maxIndexInterval);
+    }
+
+    /**
+     * Load index summary, first key and last key from Summary.db file if it exists, checking the index intervals of
+     * the summary against the given ones instead of those of the table.
+     */
+    public static IndexSummaryComponent load(File summaryFile, TableMetadata metadata, int minIndexInterval, int maxIndexInterval) throws IOException
+    {
         if (!summaryFile.exists())
         {
             if (logger.isDebugEnabled())
@@ -86,8 +95,8 @@ public class IndexSummaryComponent
             long length = summaryFile.length();
             summary = IndexSummary.serializer.deserialize(iStream,
                                                           metadata.partitioner,
-                                                          metadata.params.minIndexInterval,
-                                                          metadata.params.maxIndexInterval,
+                                                          minIndexInterval,
+                                                          maxIndexInterval,
                                                           length);
             DecoratedKey first = metadata.partitioner.decorateKey(readKey(iStream));
             DecoratedKey last = metadata.partitioner.decorateKey(readKey(iStream));
