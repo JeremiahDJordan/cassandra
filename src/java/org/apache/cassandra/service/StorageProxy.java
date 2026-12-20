@@ -1618,10 +1618,15 @@ public class StorageProxy implements StorageProxyMBean
             ColumnFamilyStore firstColumnFamilyStore = null;
             for (IMutation mutation : mutations)
             {
-                Keyspace keyspace = Keyspace.open(mutation.getKeyspaceName());
+                // the keyspace or table may have been dropped during the write
+                Keyspace keyspace = Keyspace.openIfExists(mutation.getKeyspaceName());
+                if (keyspace == null)
+                    continue;
                 for (TableId tableId : mutation.getTableIds())
                 {
-                    ColumnFamilyStore store = keyspace.getColumnFamilyStore(tableId);
+                    ColumnFamilyStore store = keyspace.getIfExists(tableId);
+                    if (store == null)
+                        continue;
                     if (firstColumnFamilyStore == null)
                     {
                         store.metric.coordinatorWriteLatency.update(latency, NANOSECONDS);
