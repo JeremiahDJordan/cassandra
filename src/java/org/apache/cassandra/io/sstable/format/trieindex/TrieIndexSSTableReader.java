@@ -60,6 +60,7 @@ import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.Downsampling;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
+import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.RowIndexEntry;
@@ -1088,6 +1089,9 @@ public class TrieIndexSSTableReader extends SSTableReader
              @Nonnull IFilter bf = getBloomFilter(descriptor, components, validationMetadata, isOffline, metadata.get(), statsMetadata.totalRows))
         {
             TrieIndexSSTableReader sstable;
+            // a filter that was not in the components was recreated
+            if (bf != FilterFactory.AlwaysPresent && !components.contains(Component.FILTER) && descriptor.fileFor(Component.FILTER).exists())
+                components = SSTable.addGeneratedComponent(descriptor, components, Component.FILTER);
             dataFH = dataFHBuilder.complete();
             bloomFilter = bf.sharedCopy();
 

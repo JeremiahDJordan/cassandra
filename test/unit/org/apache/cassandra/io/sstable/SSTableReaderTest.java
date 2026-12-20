@@ -103,6 +103,7 @@ import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.schema.CachingParams;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.service.CacheService;
@@ -146,6 +147,7 @@ public class SSTableReaderTest
     public static final String CF_STANDARD_LOW_INDEX_INTERVAL = "StandardLowIndexInterval";
     public static final String CF_STANDARD_SMALL_BLOOM_FILTER = "StandardSmallBloomFilter";
     public static final String CF_STANDARD_PASS_THROUGH_BLOOM_FILTER = "StandardPassThroughBloomFilter";
+    public static final String CF_STANDARD_NO_BLOOM_FILTER = "StandardNoBloomFilter";
 
     private final List<Ref<?>> refsToRelease = new ArrayList<>();
     private IPartitioner partitioner;
@@ -179,7 +181,8 @@ public class SSTableReaderTest
                                                 .maxIndexInterval(4)
                                                 .bloomFilterFpChance(0.99),
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD_PASS_THROUGH_BLOOM_FILTER)
-                                                .bloomFilterFpChance(1));
+                                                .bloomFilterFpChance(1),
+                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD_NO_BLOOM_FILTER));
 
         // All tests in this class assume auto-compaction is disabled.
         CompactionManager.instance.disableAutoCompaction();
@@ -1749,6 +1752,72 @@ public class SSTableReaderTest
         DecoratedKey k3 = new BufferDecoratedKey(key.getToken(), direct);
         assertEquals(key, k3);
         checkMinimization(k3);
+    }
+
+    @Test
+    public void testComponentsRebuiltOnOpenAreAddedToTOCBig() throws Exception
+    {
+        testComponentsRebuiltOnOpenAreAddedToTOC(SSTableFormat.Type.BIG);
+    }
+
+    @Test
+    public void testComponentsRebuiltOnOpenAreAddedToTOCBti() throws Exception
+    {
+        testComponentsRebuiltOnOpenAreAddedToTOC(SSTableFormat.Type.BTI);
+    }
+
+    private void testComponentsRebuiltOnOpenAreAddedToTOC(SSTableFormat.Type format) throws Exception
+    {
+        ColumnFamilyStore store = discardSSTables(KEYSPACE1, CF_STANDARD_NO_BLOOM_FILTER);
+        SchemaTestUtil.announceTableUpdate(store.metadata().unbuild().bloomFilterFpChance(1.0).build());
+        String savedFormat = System.getProperty(SSTableFormat.FORMAT_DEFAULT_PROP);
+        System.setProperty(SSTableFormat.FORMAT_DEFAULT_PROP, format.name);
+        try
+        {
+            for (int j = 0; j < 10; j++)
+            {
+                new RowUpdateBuilder(store.metadata(), j, String.valueOf(j))
+                .clustering("0")
+                .add("val", ByteBufferUtil.EMPTY_BYTE_BUFFER)
+                .build()
+                .applyUnsafe();
+            }
+            store.forceBlockingFlush(UNIT_TESTS);
+        }
+        finally
+        {
+            if (savedFormat == null)
+                System.clearProperty(SSTableFormat.FORMAT_DEFAULT_PROP);
+            else
+                System.setProperty(SSTableFormat.FORMAT_DEFAULT_PROP, savedFormat);
+        }
+        Descriptor desc = store.getLiveSSTables().iterator().next().descriptor;
+        assertFalse(desc.fileFor(Component.FILTER).exists());
+
+        Set<Component> rebuilt = Sets.newHashSet(Component.FILTER);
+        if (format == SSTableFormat.Type.BIG)
+        {
+            // an sstable whose TOC does not list its summary
+            rebuilt.add(Component.SUMMARY);
+            desc.fileFor(Component.SUMMARY).delete();
+            SSTable.writeTOC(desc.fileFor(Component.TOC), Sets.difference(SSTable.readTOC(desc), rebuilt), File.WriteMode.OVERWRITE);
+        }
+
+        SchemaTestUtil.announceTableUpdate(store.metadata().unbuild().bloomFilterFpChance(0.01).build());
+        SSTableReader target = desc.getFormat().getReaderFactory().open(desc, store.metadata);
+        try
+        {
+            for (Component component : rebuilt)
+            {
+                assertTrue(desc.fileFor(component).exists());
+                assertTrue(target.components().contains(component));
+            }
+            assertTrue(SSTable.readTOC(desc).containsAll(rebuilt));
+        }
+        finally
+        {
+            target.selfRef().release();
+        }
     }
 
     private static void checkMinimization(DecoratedKey k2)

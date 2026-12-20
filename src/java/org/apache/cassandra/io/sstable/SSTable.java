@@ -48,6 +48,7 @@ import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.format.PartitionIndexIterator;
 import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
@@ -425,6 +426,38 @@ public abstract class SSTable
     {
         File tocFile = descriptor.fileFor(Component.TOC);
         writeTOC(tocFile, components, APPEND);
+    }
+
+    /**
+     * Returns the given components with a component saved while opening the sstable, which is also added to the TOC
+     * if the sstable has one that does not list it.
+     */
+    public static Set<Component> addGeneratedComponent(Descriptor descriptor, Set<Component> components, Component component)
+    {
+        File tocFile = descriptor.fileFor(Component.TOC);
+        if (tocFile.exists())
+        {
+            Set<Component> toc;
+            try
+            {
+                toc = readTOC(descriptor, false);
+            }
+            catch (IOException e)
+            {
+                throw new FSReadError(e, tocFile);
+            }
+            // written to a temporary file and moved, so the TOC is never partial and the file that snapshots and
+            // backups link to is left as it was
+            if (toc.add(component))
+            {
+                File tmpFile = descriptor.tmpFileFor(Component.TOC);
+                writeTOC(tmpFile, toc, OVERWRITE);
+                tmpFile.move(tocFile);
+            }
+        }
+        if (components.contains(component))
+            return components;
+        return ImmutableSet.<Component>builder().addAll(components).add(component).build();
     }
 
     /**
