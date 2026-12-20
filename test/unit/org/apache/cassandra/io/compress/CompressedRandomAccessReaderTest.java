@@ -45,6 +45,7 @@ import org.apache.cassandra.utils.SyncUtil;
 import org.assertj.core.api.Assertions;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
@@ -174,6 +175,84 @@ public class CompressedRandomAccessReaderTest
             File metadata = new File(filename + ".metadata");
             if (metadata.exists())
                 metadata.tryDelete();
+        }
+    }
+
+    @Test
+    public void testCorruptCompressionInfo() throws IOException
+    {
+        File file = FileUtils.createTempFile("corrupt_compression_info", "1");
+        File metadata = new File(file.absolutePath() + ".metadata");
+        try
+        {
+            writeSSTable(file, CompressionParams.snappy(16), 10);
+            CompressionMetadata.open(metadata, file.length(), true).close();
+            long offsetsPosition = chunkOffsetsPosition(metadata);
+
+            // data file shorter than the start of its last chunk
+            assertThatThrownBy(() -> CompressionMetadata.open(metadata, 1, true)).isInstanceOf(CorruptSSTableException.class);
+
+            try (RandomAccessFile raf = new RandomAccessFile(metadata.toJavaIOFile(), "rw"))
+            {
+                // first chunk not at offset 0
+                raf.seek(offsetsPosition);
+                raf.writeLong(1);
+                assertThatThrownBy(() -> CompressionMetadata.open(metadata, file.length(), true)).isInstanceOf(CorruptSSTableException.class);
+                raf.seek(offsetsPosition);
+                raf.writeLong(0);
+
+                // more bytes of data than the chunks can hold
+                raf.seek(offsetsPosition - 4 - 8);
+                long dataLength = raf.readLong();
+                raf.seek(offsetsPosition - 4 - 8);
+                raf.writeLong(Long.MAX_VALUE);
+                assertThatThrownBy(() -> CompressionMetadata.open(metadata, file.length(), true)).isInstanceOf(CorruptSSTableException.class);
+                // fewer bytes of data than the chunks hold
+                raf.seek(offsetsPosition - 4 - 8);
+                raf.writeLong(1);
+                assertThatThrownBy(() -> CompressionMetadata.open(metadata, file.length(), true)).isInstanceOf(CorruptSSTableException.class);
+                raf.seek(offsetsPosition - 4 - 8);
+                raf.writeLong(dataLength);
+
+                // second chunk at the offset of the first one
+                raf.seek(offsetsPosition + 8);
+                long secondOffset = raf.readLong();
+                raf.seek(offsetsPosition + 8);
+                raf.writeLong(0);
+                assertThatThrownBy(() -> CompressionMetadata.open(metadata, file.length(), true)).isInstanceOf(CorruptSSTableException.class);
+                raf.seek(offsetsPosition + 8);
+                raf.writeLong(secondOffset);
+
+                // negative option count
+                raf.seek(0);
+                raf.readUTF();
+                raf.writeInt(-1);
+                assertThatThrownBy(() -> CompressionMetadata.open(metadata, file.length(), true)).isInstanceOf(CorruptSSTableException.class);
+            }
+        }
+        finally
+        {
+            if (file.exists())
+                assertTrue(file.tryDelete());
+            if (metadata.exists())
+                metadata.tryDelete();
+        }
+    }
+
+    private static long chunkOffsetsPosition(File metadata) throws IOException
+    {
+        try (RandomAccessFile raf = new RandomAccessFile(metadata.toJavaIOFile(), "r"))
+        {
+            raf.readUTF();
+            int optionCount = raf.readInt();
+            for (int i = 0; i < optionCount; i++)
+            {
+                raf.readUTF();
+                raf.readUTF();
+            }
+            // chunk length, max compressed length, data length and chunk count
+            raf.skipBytes(4 + 4 + 8 + 4);
+            return raf.getFilePointer();
         }
     }
 
