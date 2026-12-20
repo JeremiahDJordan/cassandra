@@ -409,7 +409,7 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
         if (parsed instanceof String)
-            parsed = JsonUtils.decodeJson((String) parsed);
+            parsed = JsonUtils.decodeCqlJson((String) parsed);
 
         if (!(parsed instanceof List))
             throw new MarshalException(String.format(
