@@ -5692,6 +5692,38 @@ public class DatabaseDescriptor
         return conf.sai_sstable_indexes_per_query_warn_threshold;
     }
 
+    public static boolean isTrieReadPathEnabled()
+    {
+        return conf != null && conf.trie_read_path_enabled;
+    }
+
+    public static void setTrieReadPathEnabled(boolean enabled)
+    {
+        conf.trie_read_path_enabled = enabled;
+    }
+
+    public static int getTrieReadExactTombstoneBudget()
+    {
+        if (conf == null)
+            return 64;
+        int explicit = conf.trie_read_exact_tombstone_budget;
+        if (explicit > 0)
+            return explicit;
+        int warnThreshold = conf.tombstone_warn_threshold;
+        return warnThreshold > 0 ? Math.max(1, warnThreshold / 16) : 64;
+    }
+
+    public static void setTrieReadExactTombstoneBudget(int budget)
+    {
+        conf.trie_read_exact_tombstone_budget = budget;
+    }
+
+    public static int getTrieReadExactDeletionByteBudget()
+    {
+        int maxMut = getMaxMutationSize();
+        return Math.min(256 * 1024, Math.max(4096, maxMut / 64));
+    }
+
     public static int getSaiSSTableIndexesPerQueryFailThreshold()
     {
         return conf.sai_sstable_indexes_per_query_fail_threshold;

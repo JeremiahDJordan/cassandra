@@ -2523,6 +2523,14 @@ storage_compatibility_mode: HCD_1
 # Changes defaults considered production safest for HCD users
 # hcd_guardrail_defaults: false
 
+# Read partitions of tables with a trie memtable or trie sstables as tries, without converting them to rows, once every
+# replica of a read supports it. Reads the trie read path does not support use the other one. Defaults to false.
+# trie_read_path_enabled: false
+
+# How many deletion markers a read on the trie read path returns before the replica only returns a summary of the
+# deletions. The default, 0, derives it from tombstone_warn_threshold: a sixteenth of it, or 64 if that is disabled.
+# trie_read_exact_tombstone_budget: 0
+
 
 # Prevents preparing a repair session or beginning a repair streaming session if pending compactions is over
 # the given value.  Defaults to disabled.
