@@ -2030,19 +2030,33 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             if (!Gossiper.instance.isEnabled())
                 return;
 
-            String newStatus = JSONValue.toJSONString(states.entrySet().stream()
-                                                            .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().toString())));
-            statusPropagationExecutor.submit(() -> {
-                // schedule gossiper update asynchronously to avoid potential deadlock when another thread is holding
-                // gossiper taskLock.
-                VersionedValue value = StorageService.instance.valueFactory.indexStatus(newStatus);
-                Gossiper.instance.addLocalApplicationState(ApplicationState.INDEX_STATUS, value);
-            });
+            publishLocalIndexStatus(states);
         }
         catch (Throwable e)
         {
             logger.warn("Unable to propagate index status: {}", e.getMessage());
         }
+    }
+
+    public synchronized static void republishLocalIndexStatus()
+    {
+        Map<String, Index.Status> states = peerIndexStatus.get(FBUtilities.getBroadcastAddressAndPort());
+        if (states != null)
+            publishLocalIndexStatus(states);
+    }
+
+    private static void publishLocalIndexStatus(Map<String, Index.Status> states)
+    {
+        Map<String, String> statusNames = new HashMap<>();
+        for (Map.Entry<String, Index.Status> e : states.entrySet())
+            statusNames.put(e.getKey(), e.getValue().toString());
+        String newStatus = JSONValue.toJSONString(statusNames);
+        statusPropagationExecutor.submit(() -> {
+            // schedule gossiper update asynchronously to avoid potential deadlock when another thread is holding
+            // gossiper taskLock.
+            VersionedValue value = StorageService.instance.valueFactory.indexStatus(newStatus);
+            Gossiper.instance.addLocalApplicationState(ApplicationState.INDEX_STATUS, value);
+        });
     }
 
     private static String identifier(String keyspace, String index)
