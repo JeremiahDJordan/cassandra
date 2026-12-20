@@ -474,6 +474,9 @@ Upgrading
       one of the cluster. It could join under other datacenter or rack names than the nodes in its availability zone.
       The check covers all datacenters of the cluster, also those with another snitch.
       To start a refused node with the right scheme, clear its data and metadata directories first.
+    - INSERT JSON and from_json keep the scale and all digits of decimal values, also inside collections, tuples, user
+      types and vectors: 0.00 is stored as 0.00 instead of 0.0, and 1E+3 as 1E+3 instead of 1000.0. A decimal value
+      beyond the range of a double, such as 1e400, is stored instead of refused.
     - nodetool import refuses a source directory that is the data directory of a table of the node. From the directory
       of another table, it took the live SSTables of that table. Import from a copy of a snapshot or a backup instead.
       To load new SSTables from the data directory of the table itself, use nodetool refresh.
