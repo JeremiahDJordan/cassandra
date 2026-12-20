@@ -1117,10 +1117,12 @@ public class Paxos
             metrics.readMetrics.executionTimeMetrics.addNano(latency);
             metrics.casReadMetrics.executionTimeMetrics.addNano(latency);
             metrics.readMetricsForLevel(consistencyForConsensus).executionTimeMetrics.addNano(latency);
-            TableMetadata table = read.metadata();
-            ColumnFamilyStore cfs = Keyspace.open(table.keyspace).getColumnFamilyStore(table.name);
-            cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
-            cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(read.metadata());
+            if (cfs != null)
+            {
+                cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+                cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
             if (failedAttemptsDueToContention > 0)
                 metrics.casReadMetrics.contention.update(failedAttemptsDueToContention);
         }
