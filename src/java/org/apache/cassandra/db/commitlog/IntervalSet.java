@@ -72,6 +72,15 @@ public class IntervalSet<T extends Comparable<T>>
         return range != null && position.compareTo(range.getValue()) <= 0;
     }
 
+    /**
+     * Returns true if the position is in one of the intervals, treating each interval as {@code (start, end]}.
+     */
+    public boolean containsExcludingStart(T position)
+    {
+        Map.Entry<T, T> range = ranges.lowerEntry(position);
+        return range != null && position.compareTo(range.getValue()) <= 0;
+    }
+
     public boolean isEmpty()
     {
         return ranges.isEmpty();
