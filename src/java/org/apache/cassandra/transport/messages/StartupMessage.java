@@ -17,7 +17,10 @@
  */
 package org.apache.cassandra.transport.messages;
 
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import io.netty.buffer.ByteBuf;
@@ -49,6 +52,7 @@ public class StartupMessage extends Message.Request
     public static final String SERVER_VERSION = "SERVER_VERSION";
     public static final String PRODUCT_TYPE = "PRODUCT_TYPE";
     public static final String TRIE_FORMAT = "TRIE_FORMAT";
+    public static final List<String> SUPPORTED_TRIE_FORMATS = Collections.unmodifiableList(Arrays.asList("1", "2"));
 
     public static final Message.Codec<StartupMessage> codec = new Message.Codec<StartupMessage>()
     {
@@ -130,9 +134,12 @@ public class StartupMessage extends Message.Request
             ProtocolVersion negotiatedVersion = getSource() != null ? getSource().header.version : connection.getVersion();
             if (negotiatedVersion != null && !negotiatedVersion.isGreaterOrEqualTo(ProtocolVersion.V5))
                 throw new ProtocolException("TRIE_FORMAT requires native protocol version V5 or higher");
-            if (!"1".equals(trieFormat))
-                throw new ProtocolException(String.format("Unsupported TRIE_FORMAT value: %s (expected 1)", trieFormat));
-            clientState.setTrieFormatEnabled(true);
+            if ("1".equals(trieFormat))
+                clientState.setTrieFormatVersion(1);
+            else if ("2".equals(trieFormat))
+                clientState.setTrieFormatVersion(2);
+            else
+                throw new ProtocolException(String.format("Unsupported TRIE_FORMAT value: %s (expected 1 or 2)", trieFormat));
         }
         clientState.setClientOptions(options);
         String driverName = options.get(DRIVER_NAME);

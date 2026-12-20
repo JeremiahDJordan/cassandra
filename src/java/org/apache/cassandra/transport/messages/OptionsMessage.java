@@ -98,7 +98,7 @@ public class OptionsMessage extends Message.Request
         if (DatabaseDescriptor.isTrieNativeProtocolEnabled()
             && (getSource() == null || getSource().header.version.isGreaterOrEqualTo(ProtocolVersion.V5)))
         {
-            supported.put(StartupMessage.TRIE_FORMAT, Collections.singletonList("1"));
+            supported.put(StartupMessage.TRIE_FORMAT, StartupMessage.SUPPORTED_TRIE_FORMATS);
         }
 
         return new SupportedMessage(supported);

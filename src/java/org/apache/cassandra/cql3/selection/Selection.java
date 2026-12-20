@@ -504,7 +504,16 @@ public abstract class Selection
         @Override
         public List<ColumnMetadata> tryExtractPlainProjectedColumns()
         {
-            return isJson() ? null : getColumns();
+            if (isJson())
+                return null;
+            // Hidden ordering columns follow the projected ones and are not sent to the client.
+            List<ColumnMetadata> projected = getColumns().subList(0, getResultMetadata().getColumnCount());
+            for (int i = 0; i < projected.size(); i++)
+            {
+                if (projected.get(i).isSynthetic())
+                    return null;
+            }
+            return projected;
         }
 
         public Selectors newSelectors(QueryOptions options)
@@ -625,7 +634,7 @@ public abstract class Selection
         {
             if (isJson() || isAggregate())
                 return null;
-            int outCount = getResultMetadata().names.size();
+            int outCount = getResultMetadata().getColumnCount();
             if (outCount == 0 || factories.size() < outCount)
                 return null;
             List<ColumnMetadata> projected = new ArrayList<>(outCount);
@@ -640,7 +649,7 @@ public abstract class Selection
                 if (!(unwrapped instanceof SimpleSelector.SimpleSelectorFactory))
                     return null;
                 ColumnMetadata col = ((SimpleSelector.SimpleSelectorFactory) unwrapped).getColumn();
-                if (!col.type.equals(factory.getReturnType()))
+                if (col.isSynthetic() || !col.type.equals(factory.getReturnType()))
                     return null;
                 projected.add(col);
                 i++;
