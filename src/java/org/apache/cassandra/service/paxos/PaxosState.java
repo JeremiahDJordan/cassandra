@@ -26,6 +26,7 @@ import java.util.function.Consumer;
 import com.google.common.util.concurrent.Striped;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
@@ -98,7 +99,9 @@ public class PaxosState
         }
         finally
         {
-            Keyspace.open(toPrepare.update.metadata().keyspace).getColumnFamilyStore(toPrepare.update.metadata().id).metric.casPrepare.addNano(System.nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(toPrepare.update.metadata());
+            if (cfs != null)
+                cfs.metric.casPrepare.addNano(System.nanoTime() - start);
         }
 
     }
@@ -133,7 +136,9 @@ public class PaxosState
         }
         finally
         {
-            Keyspace.open(proposal.update.metadata().keyspace).getColumnFamilyStore(proposal.update.metadata().id).metric.casPropose.addNano(System.nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(proposal.update.metadata());
+            if (cfs != null)
+                cfs.metric.casPropose.addNano(System.nanoTime() - start);
         }
     }
 
@@ -165,7 +170,9 @@ public class PaxosState
         }
         finally
         {
-            Keyspace.open(proposal.update.metadata().keyspace).getColumnFamilyStore(proposal.update.metadata().id).metric.casCommit.addNano(System.nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(proposal.update.metadata());
+            if (cfs != null)
+                cfs.metric.casCommit.addNano(System.nanoTime() - start);
         }
     }
 

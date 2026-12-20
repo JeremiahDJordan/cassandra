@@ -19,6 +19,9 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 
@@ -26,6 +29,7 @@ import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Test;
 
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableFunction;
@@ -33,18 +37,21 @@ import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.metrics.LatencyMetrics;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.Schema;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_RSP;
+import static org.apache.cassandra.net.Verb.PAXOS_PROPOSE_REQ;
 import static org.apache.cassandra.net.Verb.RANGE_RSP;
 import static org.apache.cassandra.net.Verb.READ_RSP;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertTrue;
 
 /**
- * A request whose table or keyspace the coordinator drops while it waits for a replica returns its own result.
+ * A request whose table or keyspace a node drops while the request waits for it returns its own result.
  */
 public class ReadDuringDropTest extends TestBaseImpl
 {
@@ -101,9 +108,49 @@ public class ReadDuringDropTest extends TestBaseImpl
         }
     }
 
+    @Test
+    public void testCasProposedToReplicaThatDroppedTable() throws Exception
+    {
+        try (Cluster cluster = startCasCluster())
+        {
+            String name = KEYSPACE + ".cas_propose";
+            cluster.schemaChange("CREATE TABLE " + name + " (pk int PRIMARY KEY, v int)");
+            // node 2 needs the table to deserialize the commit, which only node 1 has to apply at ONE
+            cluster.filters().outbound().verbs(PAXOS_COMMIT_REQ.id).from(1).to(2).drop();
+            // and to deserialize the proposal, so hold it after it arrives
+            Object[][] rows = executeDuringDrop(cluster, PAXOS_PROPOSE_REQ, true, 1, 2, "INSERT INTO " + name + " (pk, v) VALUES (1, 1) IF NOT EXISTS", ConsistencyLevel.ONE,
+                                                () -> {}, "DROP TABLE " + name);
+            assertRows(rows, row(true));
+        }
+    }
+
+    @Test
+    public void testCasWithContentionDuringDropTable() throws Exception
+    {
+        try (Cluster cluster = startCasCluster())
+        {
+            String name = KEYSPACE + ".cas_contention";
+            cluster.schemaChange("CREATE TABLE " + name + " (pk int PRIMARY KEY, v int)");
+            promiseLaterBallot(cluster, 2, "cas_contention");
+            Object[][] rows = executeDuringDrop(cluster, PAXOS_COMMIT_RSP, "INSERT INTO " + name + " (pk, v) VALUES (1, 1) IF NOT EXISTS", ConsistencyLevel.QUORUM,
+                                                awaitLocalLatency(cluster, KEYSPACE, "cas_contention", m -> m.casCommit.tableOrKeyspaceMetric()), "DROP TABLE " + name);
+            assertRows(rows, row(true));
+        }
+    }
+
     private static Cluster startCluster() throws IOException
     {
         return init(Cluster.build(2).withConfig(c -> c.set("auto_snapshot", false)).start());
+    }
+
+    /**
+     * The drop runs while the CAS waits, so give it more time than the default timeouts.
+     */
+    private static Cluster startCasCluster() throws IOException
+    {
+        return init(Cluster.build(2).withConfig(c -> c.set("auto_snapshot", false)
+                                                     .set("write_request_timeout_in_ms", 20000)
+                                                     .set("cas_contention_timeout_in_ms", 20000)).start());
     }
 
     private static String createTable(Cluster cluster, String keyspace, String table)
@@ -132,13 +179,30 @@ public class ReadDuringDropTest extends TestBaseImpl
     }
 
     /**
-     * Runs the query on node 1 and holds node 2's response until node 1 has applied the drop.
+     * Makes the node promise a ballot a minute ahead for partition 1 of the table, so that the first prepare of a
+     * CAS on it is rejected there and the CAS counts a contention.
      */
+    private static void promiseLaterBallot(Cluster cluster, int node, String table)
+    {
+        UUID tableId = cluster.get(node).callOnInstance(() -> Schema.instance.getTableMetadata(KEYSPACE, table).id.asUUID());
+        String ballotTime = Instant.now().plusSeconds(60).truncatedTo(ChronoUnit.MILLIS).toString();
+        cluster.get(node).executeInternal("UPDATE system.paxos SET in_progress_ballot = system.maxTimeuuid('" + ballotTime + "') WHERE row_key = ? AND cf_id = ?",
+                                          Int32Type.instance.decompose(1), tableId);
+    }
+
     private static Object[][] executeDuringDrop(Cluster cluster, Verb heldResponse, String query, ConsistencyLevel consistencyLevel, Runnable beforeDrop, String drop) throws Exception
+    {
+        return executeDuringDrop(cluster, heldResponse, false, 2, 1, query, consistencyLevel, beforeDrop, drop);
+    }
+
+    /**
+     * Runs the query on node 1 and holds a message between the nodes until its receiver has applied the drop.
+     */
+    private static Object[][] executeDuringDrop(Cluster cluster, Verb heldMessage, boolean inbound, int fromNode, int toNode, String query, ConsistencyLevel consistencyLevel, Runnable beforeDrop, String drop) throws Exception
     {
         CountDownLatch held = new CountDownLatch(1);
         CountDownLatch dropped = new CountDownLatch(1);
-        IMessageFilters.Filter filter = cluster.filters().outbound().verbs(heldResponse.id).from(2).to(1).messagesMatching((from, to, msg) -> {
+        IMessageFilters.Filter filter = cluster.filters().inbound(inbound).verbs(heldMessage.id).from(fromNode).to(toNode).messagesMatching((from, to, msg) -> {
             held.countDown();
             Uninterruptibles.awaitUninterruptibly(dropped);
             return false;
@@ -148,7 +212,7 @@ public class ReadDuringDropTest extends TestBaseImpl
             CompletableFuture<Object[][]> result = CompletableFuture.supplyAsync(() -> cluster.coordinator(1).execute(query, consistencyLevel));
             assertTrue(held.await(1, MINUTES));
             beforeDrop.run();
-            cluster.get(1).schemaChangeInternal(drop);
+            cluster.get(toNode).schemaChangeInternal(drop);
             dropped.countDown();
             return result.get(1, MINUTES);
         }
