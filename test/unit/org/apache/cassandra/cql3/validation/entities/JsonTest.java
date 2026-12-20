@@ -562,8 +562,8 @@ public class JsonTest extends CQLTester
         assertInvalidMessage("Value 'xyzz' is not a valid representation of a varint value",
                 "INSERT INTO %s (k, varintval) VALUES (?, from_json(?))", 0, "\"xyzz\"");
 
-        assertInvalidMessage("Value '' is not a valid representation of a varint value",
-                "INSERT INTO %s (k, varintval) VALUES (?, from_json(?))", 0, "\"\"");
+        execute("INSERT INTO %s (k, varintval) VALUES (?, from_json(?))", 0, "\"\"");
+        assertRows(execute("SELECT JSON varintval FROM %s WHERE k = ?", 0), row("{\"varintval\": \"\"}"));
 
         assertInvalidMessage("Value 'true' is not a valid representation of a varint value",
                 "INSERT INTO %s (k, varintval) VALUES (?, from_json(?))", 0, "true");
@@ -1464,6 +1464,34 @@ public class JsonTest extends CQLTester
          assertRows(execute("SELECT JSON * FROM %s WHERE id = 3"),
                  row("{\"id\": 3, \"bytes\": null, \"name\": null, \"name_asc\": null}"));
      }
+
+    @Test
+    public void testInsertAndSelectJsonSyntaxWithEmptyBooleanVarintTupleAndUDT() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int, b text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, b boolean, v varint, t frozen<tuple<int, text>>, u frozen<" + type + ">)");
+
+        execute("INSERT INTO %s (k, b, v, u) VALUES (0, ?, ?, ?)",
+                ByteBufferUtil.EMPTY_BYTE_BUFFER, ByteBufferUtil.EMPTY_BYTE_BUFFER, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        assertRows(execute("SELECT JSON k, b, v, u FROM %s WHERE k = 0"),
+                   row("{\"k\": 0, \"b\": \"\", \"v\": \"\", \"u\": \"\"}"));
+        assertRows(execute("SELECT to_json(u) FROM %s WHERE k = 0"), row("\"\""));
+
+        execute("INSERT INTO %s JSON ?", "{\"k\": 1, \"v\": \"\", \"t\": \"\", \"u\": \"\"}");
+        assertEquals(ByteBufferUtil.EMPTY_BYTE_BUFFER, execute("SELECT t FROM %s WHERE k = 1").one().getBytes("t"));
+        assertRows(execute("SELECT JSON k, v, u FROM %s WHERE k = 1"),
+                   row("{\"k\": 1, \"v\": \"\", \"u\": \"\"}"));
+
+        execute("INSERT INTO %s (k, t, u) VALUES (2, from_json(?), from_json(?))", "\"\"", "\"\"");
+        UntypedResultSet.Row row = execute("SELECT t, u FROM %s WHERE k = 2").one();
+        assertEquals(ByteBufferUtil.EMPTY_BYTE_BUFFER, row.getBytes("t"));
+        assertEquals(ByteBufferUtil.EMPTY_BYTE_BUFFER, row.getBytes("u"));
+
+        // a user type value with null fields is not empty
+        execute("INSERT INTO %s JSON ?", "{\"k\": 3, \"u\": {\"a\": null, \"b\": null}}");
+        assertRows(execute("SELECT JSON k, u FROM %s WHERE k = 3"),
+                   row("{\"k\": 3, \"u\": {\"a\": null, \"b\": null}}"));
+    }
 
     @Test
     public void testJsonWithNaNAndInfinity() throws Throwable
