@@ -180,6 +180,8 @@ class RepairedDataInfo
     {
         class WithTracking extends Transformation<UnfilteredRowIterator>
         {
+            private UnfilteredRowIterator tracked;
+
             protected DecoratedKey applyToPartitionKey(DecoratedKey key)
             {
                 getPerPartitionDigest().update(key.getKey());
@@ -253,13 +255,19 @@ class RepairedDataInfo
                     perPartitionDigest = null;
                 }
                 isFullyPurged = true;
+
+                // overreads must not read from a partition that is closed
+                if (currentPartition == tracked)
+                    currentPartition = null;
             }
         }
 
         if (repairedCounter.isDone())
             return iterator;
 
-        UnfilteredRowIterator tracked = repairedCounter.applyTo(Transformation.apply(iterator, new WithTracking()));
+        WithTracking withTracking = new WithTracking();
+        UnfilteredRowIterator tracked = repairedCounter.applyTo(Transformation.apply(iterator, withTracking));
+        withTracking.tracked = tracked;
         onNewPartition(tracked);
         return tracked;
     }
