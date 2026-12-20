@@ -38,6 +38,7 @@ import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.serializers.TupleSerializer;
 import org.apache.cassandra.serializers.TypeSerializer;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
@@ -409,6 +410,9 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
     @Override
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
+        if (parsed instanceof String && ((String) parsed).isEmpty())
+            return Tuples.Value.fromSerialized(ByteBufferUtil.EMPTY_BYTE_BUFFER, this);
+
         if (parsed instanceof String)
             parsed = JsonUtils.decodeJson((String) parsed);
 
