@@ -139,11 +139,9 @@ public class CassandraOnHeapGraph<T> implements Accountable
     @VisibleForTesting
     public static boolean PARALLEL_FLUSH_WRITING = CassandraRelevantProperties.SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED.getBoolean();
 
-    // The graph writer SAI created last and the parallel writer settings it was given (used only by the parallel
-    // writer), set by recordGraphWriter, so tests can check what a flush, an index build or a compaction used.
+    // The class of the graph writer SAI created last, set by recordGraphWriter, so tests can check what a flush, an
+    // index build or a compaction used.
     public static volatile Class<?> lastGraphWriterClass;
-    public static volatile int lastParallelWriterThreads;
-    public static volatile boolean lastParallelWriterDirectBuffers;
 
     // We use the metable reference for easier tracing.
     private final String source;
@@ -774,14 +772,12 @@ public class CassandraOnHeapGraph<T> implements Accountable
             indexWriterBuilder.with(new FusedPQ(context.getIndexWriterConfig().getAnnMaxDegree(), (ProductQuantization) compressor));
 
         var writer = indexWriterBuilder.build();
-        recordGraphWriter(writer, parallelThreads, parallelDirectBuffers);
+        recordGraphWriter(writer);
         return writer;
     }
 
-    static void recordGraphWriter(RandomAccessOnDiskGraphIndexWriter writer, int parallelThreads, boolean parallelDirectBuffers)
+    static void recordGraphWriter(RandomAccessOnDiskGraphIndexWriter writer)
     {
-        lastParallelWriterThreads = parallelThreads;
-        lastParallelWriterDirectBuffers = parallelDirectBuffers;
         lastGraphWriterClass = writer.getClass();
     }
 
