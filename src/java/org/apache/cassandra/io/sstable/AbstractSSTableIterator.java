@@ -160,8 +160,8 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
                     }
                 }
 
-                String filePath = file.getPath();
-                if (shouldCloseFile)
+                String filePath = sstable.getFilename();
+                if (shouldCloseFile && file != null)
                 {
                     try
                     {
