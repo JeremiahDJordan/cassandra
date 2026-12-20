@@ -44,6 +44,11 @@ public abstract class AbstractMarker extends Term.NonTerminal
         boundNames.add(bindIndex, receiver);
     }
 
+    public int bindIndex()
+    {
+        return bindIndex;
+    }
+
     public boolean containsBindMarker()
     {
         return true;

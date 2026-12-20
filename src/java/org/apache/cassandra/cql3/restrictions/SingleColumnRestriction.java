@@ -180,6 +180,11 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             return true;
         }
 
+        Term term()
+        {
+            return term;
+        }
+
         @Override
         MultiColumnRestriction toMultiColumnRestriction()
         {

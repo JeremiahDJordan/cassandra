@@ -233,11 +233,11 @@ public class ExecuteMessage extends Message.Request
             QueryEvents.instance.notifyExecuteSuccess(prepared.statement, options, queryState,
                                                       requestStartMillisTime, response);
 
-            if (response instanceof ResultMessage.Rows)
+            if (response instanceof ResultMessage.Rows || response instanceof ResultMessage.TrieRows)
             {
-                ResultMessage.Rows rows = (ResultMessage.Rows) response;
-
-                ResultSet.ResultMetadata resultMetadata = rows.result.metadata;
+                ResultSet.ResultMetadata resultMetadata = response instanceof ResultMessage.Rows
+                                                          ? ((ResultMessage.Rows) response).result.metadata
+                                                          : ((ResultMessage.TrieRows) response).metadata;
 
                 if (options.getProtocolVersion().isGreaterOrEqualTo(ProtocolVersion.V5))
                 {

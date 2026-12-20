@@ -391,19 +391,24 @@ public class PagingState
 
         public static RowMark create(TableMetadata metadata, Row row, ProtocolVersion protocolVersion)
         {
+            return create(metadata, row.clustering(), protocolVersion);
+        }
+
+        public static RowMark create(TableMetadata metadata, Clustering<?> clustering, ProtocolVersion protocolVersion)
+        {
             ByteBuffer mark;
             if (protocolVersion.isSmallerOrEqualTo(ProtocolVersion.V3))
             {
                 // In order to be backwards compatible with 2.x, protocol version 3 writes a cell name and path into
                 // the mark. However, Cassandra 3.0 and later never read the cell information.
                 // Since we are no longer compatible with 2.x, it siffices to use an empty cell info.
-                mark = encodeCellName(metadata, row.clustering(), EMPTY_BYTE_BUFFER, null);
+                mark = encodeCellName(metadata, clustering, EMPTY_BYTE_BUFFER, null);
             }
             else
             {
                 // We froze the serialization version to 3.0 as we need to make sure this this doesn't change
                 //  It got bumped to 4.0 when 3.0 got dropped, knowing it didn't change
-                mark = Clustering.serializer.serialize(row.clustering(), MessagingService.VERSION_40, makeClusteringTypes(metadata));
+                mark = Clustering.serializer.serialize(clustering, MessagingService.VERSION_40, makeClusteringTypes(metadata));
             }
             return new RowMark(mark, protocolVersion);
         }

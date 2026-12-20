@@ -104,6 +104,20 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         this.dataSize = dataSize;
     }
 
+    /// Creates an immutable [TriePartitionUpdate] backed in place by an already-validated [OnDiskDeletionAwareTrie]
+    /// opened over an owned byte buffer slice (zero row reconstruction).
+    public static TriePartitionUpdate fromValidatedTrie(TableMetadata metadata,
+                                                        DecoratedKey key,
+                                                        RegularAndStaticColumns columns,
+                                                        EncodingStats stats,
+                                                        int rowCountIncludingStatic,
+                                                        int tombstoneCount,
+                                                        int dataSize,
+                                                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
+    {
+        return new TriePartitionUpdate(metadata, key, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, trie);
+    }
+
     /// This is extremely inefficient and is to be used by tests only.
     @Override
     public boolean equals(Object obj)

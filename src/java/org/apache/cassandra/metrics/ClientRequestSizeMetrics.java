@@ -43,18 +43,22 @@ public class ClientRequestSizeMetrics
 
     public static void recordReadResponseMetrics(ResultMessage.Rows rows, StatementRestrictions restrictions, Selection selection)
     {
+        recordReadResponseMetrics(rows.result.size(), restrictions, selection);
+    }
+
+    public static void recordReadResponseMetrics(int rowCount, StatementRestrictions restrictions, Selection selection)
+    {
         if (!DatabaseDescriptor.getClientRequestSizeMetricsEnabled())
             return;
 
-        int rowCount = rows.result.size();
         ClientRequestSizeMetrics.totalRowsRead.inc(rowCount);
-        
+
         int nonRestrictedColumns = selection.getColumns().size();
-        
+
         for (ColumnMetadata column : selection.getColumns())
             if (restrictions.isEqualityRestricted(column))
                 nonRestrictedColumns--;
-            
+
         long columnCount = (long) rowCount * nonRestrictedColumns;
         ClientRequestSizeMetrics.totalColumnsRead.inc(columnCount);
     }

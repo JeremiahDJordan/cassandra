@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.service.reads.range;
 
+import java.util.Iterator;
+
 import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,6 +34,7 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.QueryInfoTracker;
@@ -65,6 +68,17 @@ public class RangeCommands
                                        command.nowInSec(),
                                        command.selectsFullPartition(),
                                        command.metadata().enforceStrictLiveness());
+    }
+
+    public static Iterator<ReplicaPlan.ForRangeRead> rangePlans(PartitionRangeReadCommand command,
+                                                              ConsistencyLevel consistencyLevel)
+    {
+        Keyspace keyspace = Keyspace.open(command.metadata().keyspace);
+        ReplicaPlanIterator replicaPlans = new ReplicaPlanIterator(command.dataRange().keyRange(),
+                                                                   command.indexQueryPlan(),
+                                                                   keyspace,
+                                                                   consistencyLevel);
+        return new ReplicaPlanMerger(replicaPlans, keyspace, consistencyLevel);
     }
 
     @VisibleForTesting
