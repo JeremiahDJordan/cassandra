@@ -416,6 +416,29 @@ public class ZstdCompressionDictionaryTest
         .hasMessageContaining("checksum does not match");
     }
 
+    @Test
+    public void testDeserializeCorruptedLength() throws IOException
+    {
+        for (int length : new int[]{ -1, Integer.MAX_VALUE })
+        {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            DataOutputStream dos = new DataOutputStream(baos);
+
+            dos.writeByte(Kind.ZSTD.ordinal());
+            dos.writeLong(SAMPLE_DICT_ID.id);
+            dos.writeInt(length);
+            dos.write(SAMPLE_DICT_DATA);
+            dos.writeInt(dictionary.checksum());
+            dos.flush();
+
+            DataInputStream dis = new DataInputStream(new ByteArrayInputStream(baos.toByteArray()));
+
+            assertThatThrownBy(() -> CompressionDictionary.deserialize(dis, null))
+            .as("Should throw exception for dictionary length " + length)
+            .isInstanceOf(IOException.class);
+        }
+    }
+
     private static byte[] createSampleDictionaryData()
     {
         // Create sample dictionary data that could be used for compression

@@ -23,6 +23,7 @@ import java.io.DataOutput;
 import java.io.EOFException;
 import java.io.IOException;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Objects;
 
 import javax.annotation.Nullable;
@@ -299,8 +300,9 @@ public interface CompressionDictionary
     private static CompressionDictionary read(DictId dictId, DataInput input) throws IOException
     {
         int length = input.readInt();
-        byte[] dict = new byte[length];
-        input.readFully(dict);
+        if (length < 0)
+            throw new IOException("Invalid compression dictionary length: " + length);
+        byte[] dict = readDictionaryBytes(input, length);
         int checksum = input.readInt();
         int calculatedChecksum = calculateChecksum((byte) dictId.kind.ordinal(), dictId.id, dict);
         if (checksum != calculatedChecksum)
@@ -308,6 +310,23 @@ public interface CompressionDictionary
                                   "Expected: " + checksum + "; actual: " + calculatedChecksum);
 
         return dictId.kind.createDictionary(dictId, dict, checksum);
+    }
+
+    /**
+     * Reads the bytes of a dictionary in steps that double from 64 KiB, so that a corrupt length fails at the end of
+     * the input instead of allocating that length up front.
+     */
+    private static byte[] readDictionaryBytes(DataInput input, int length) throws IOException
+    {
+        byte[] bytes = new byte[Math.min(length, 1 << 16)];
+        input.readFully(bytes);
+        while (bytes.length < length)
+        {
+            int read = bytes.length;
+            bytes = Arrays.copyOf(bytes, (int) Math.min(length, 2L * read));
+            input.readFully(bytes, read, bytes.length - read);
+        }
+        return bytes;
     }
 
     static LightweightCompressionDictionary createFromRowLightweight(UntypedResultSet.Row row)
