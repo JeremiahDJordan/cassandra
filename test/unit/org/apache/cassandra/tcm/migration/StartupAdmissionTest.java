@@ -53,6 +53,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_6;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_8;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_2;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
@@ -560,8 +561,8 @@ public class StartupAdmissionTest
     @Test
     public void testDsePeersRefusedInEveryMode()
     {
-        StorageCompatibilityMode[] modes = { HCD_1, HCD_2, CASSANDRA_4, CASSANDRA_5, CASSANDRA_6, UPGRADING, NONE };
-        for (EndpointState dse : new EndpointState[]{ dse6(), dse51() })
+        StorageCompatibilityMode[] modes = { HCD_1, HCD_2, CASSANDRA_4, CASSANDRA_5, CASSANDRA_6, UPGRADING, NONE, DSE_6_8 };
+        for (EndpointState dse : new EndpointState[]{ dse6(), dse51(), dse6WithDseState() })
         {
             for (StorageCompatibilityMode mode : modes)
             {
@@ -572,18 +573,177 @@ public class StartupAdmissionTest
                 assertDseRefused(admission(mode).decide(booted(null), evidence().state(seed1, ring50()).state(peer, dse).build()));
             for (StorageCompatibilityMode mode : TARGET_MODES)
                 assertDseRefused(admission(mode).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, dse).build()));
+            // a node in a DSE mode runs next to them
+            assertEquals(Outcome.UPGRADE, admission(DSE_6_8).decide(booted(null), evidence().state(seed1, ring60()).state(peer, dse).build()).outcome);
         }
+    }
+
+    /**
+     * DataStax 5.0 nodes in a DSE mode: in DSE_6_8 with DSE's gossip state, or without it
+     * (-Dcassandra.storage_compatibility_mode.dse_version=none), and in DSE_5_1. Refused in every mode.
+     */
+    @Test
+    public void testDataStax50NodesInADseModeRefusedInEveryMode()
+    {
+        EndpointState[] inDseMode = { withDseState(ring(DIGEST, DseCompat.NET_VERSION_PUBLISHED, "5.0.10.0"), "6.8.1"),
+                                      ring(DIGEST, DseCompat.NET_VERSION_PUBLISHED, "5.0.10.0"),
+                                      withDseState(ring(DIGEST, MessagingService.VERSION_DS_22, "5.0.10.0"), "5.1.51") };
+        StorageCompatibilityMode[] modes = { HCD_1, HCD_2, CASSANDRA_4, CASSANDRA_5, CASSANDRA_6, UPGRADING, NONE, DSE_6_8 };
+        for (EndpointState dataStax50 : inDseMode)
+        {
+            for (StorageCompatibilityMode mode : modes)
+                assertDseRefused(admission(mode).decide(fresh(), evidence().state(seed1, ring50()).state(peer, dataStax50).build()));
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ HCD_2, HCD_1, CASSANDRA_5, CASSANDRA_4, DSE_6_8 })
+                assertDseRefused(admission(mode).decide(booted(null), evidence().state(seed1, ring50()).state(peer, dataStax50).build()));
+            for (StorageCompatibilityMode mode : TARGET_MODES)
+            {
+                assertDseRefused(admission(mode).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, dataStax50).build()));
+                assertDseRefused(admission(mode).decide(booted(DSE_6_8), evidence().state(seed1, ring60()).state(peer, dataStax50).build()));
+            }
+        }
+        // 12 from Apache Cassandra 4.x, or from Apache Cassandra 5.0 in CASSANDRA_4, is no DSE mode
+        for (String apache : new String[]{ "4.0.11", "5.0.9" })
+            assertRefused(Refusal.OLDER_PEERS, admission(NONE).decide(booted(HCD_2), evidence().state(seed1, ring60())
+                                                                                              .state(peer, ring(DIGEST, MessagingService.VERSION_40, apache))
+                                                                                              .build()));
+    }
+
+    /**
+     * Nodes of this release in a DSE 6 mode gossip 12, with or without DSE's gossip state, or the DSE version they sent
+     * their DSE peers at a drain: a node that upgrades from a DSE mode starts next to them in UPGRADING and NONE, as
+     * they are of this release, and a node in a DSE mode too. A node of another source, and a new node, doesn't.
+     */
+    @Test
+    public void testNodesInADseModeOfThisRelease()
+    {
+        EndpointState[] inDseMode = { dseMode6(), withDseState(dseMode6(), "6.8.1"), ring(DIGEST, DseCompat.DSE_681_VERSION, "6.0.0.0") };
+        for (EndpointState dseMode : inDseMode)
+        {
+            Evidence seen = evidence().state(seed1, ring60()).state(peer, dseMode).build();
+            for (StorageCompatibilityMode mode : TARGET_MODES)
+            {
+                Decision decision = admission(mode).decide(booted(DSE_6_8), seen);
+                assertEquals(decision.toString(), Outcome.UPGRADE, decision.outcome);
+                assertTrue(decision.skippedOlderPeers.isEmpty());
+                assertDseRefused(admission(mode).decide(booted(HCD_2), seen));
+            }
+            assertEquals(Outcome.UPGRADE, admission(DSE_6_8).decide(booted(null), seen).outcome);
+            assertDseRefused(admission(HCD_2).decide(booted(null), seen));
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ HCD_2, UPGRADING, NONE, DSE_6_8 })
+                assertDseRefused(admission(mode).decide(fresh(), seen));
+        }
+    }
+
+    @Test
+    public void testDseNodesNextToANodeThatUpgradesFromADseMode()
+    {
+        for (StorageCompatibilityMode mode : TARGET_MODES)
+        {
+            Decision decision = admission(mode).decide(booted(DSE_6_8), evidence().state(seed1, dseMode6()).state(peer, dse6()).build());
+            assertRefused(Refusal.DSE_PEERS, decision);
+            assertContains(decision, "Upgrade them to this release in storage_compatibility_mode DSE_6_8 first");
+            assertContains(decision, "start it again in UPGRADING");
+            assertFalse(decision.message, decision.message.contains(seed1.toString()));
+        }
+    }
+
+    /**
+     * The node a replacement replaces is not the replacement, at the same address or another, starting or resuming,
+     * also when the resumed start doesn't name the replaced address again. A resumed bootstrap or replacement, or a node
+     * that saved its host id before its bootstrap completed, starts next to DSE nodes, or nodes in a DSE mode, in no
+     * mode, as a new node.
+     */
+    @Test
+    public void testReplacementOfADseNode()
+    {
+        UUID dseHostId = UUID.randomUUID();
+        EndpointState dseAtSelf = withHostId(dse6(), dseHostId);
+        assertDseRefused(admission(HCD_2).decide(fresh(), evidence().state(seed1, ring50()).state(self, dseAtSelf).build()));
+        LocalState resumingSameAddress = new LocalState(LocalLog.NONE, dseHostId, true, null, self);
+        assertDseRefused(admission(HCD_2).decide(resumingSameAddress, evidence().state(seed1, ring50()).state(self, dseAtSelf).build()));
+        LocalState resumedWithoutTheAddress = new LocalState(LocalLog.NONE, dseHostId, true, null, null);
+        assertDseRefused(admission(HCD_2).decide(resumedWithoutTheAddress, evidence().state(seed1, ring50()).state(self, dseAtSelf).build()));
+        LocalState resumingOtherAddress = new LocalState(LocalLog.NONE, dseHostId, true, null, peer);
+        assertDseRefused(admission(HCD_2).decide(resumingOtherAddress, evidence().state(seed1, ring50()).state(peer, withHostId(dse6(), dseHostId)).build()));
+        assertDseRefused(admission(DSE_6_8).decide(resumingOtherAddress, evidence().state(seed1, ring50()).state(peer, withHostId(dse6(), dseHostId)).build()));
+        assertDseRefused(admission(DSE_6_8).decide(new LocalState(LocalLog.NONE, LOCAL_HOST_ID, true, null),
+                                                   evidence().state(seed1, ring60()).state(peer, dse6()).build()));
+        LocalState resumingFromADseMode = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, true, DSE_6_8, peer);
+        assertDseRefused(admission(UPGRADING).decide(resumingFromADseMode, evidence().state(seed1, ring60()).state(seed2, dseMode6()).build()));
+        LocalState notCompleted = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, false, DSE_6_8, null);
+        assertDseRefused(admission(DSE_6_8).decide(notCompleted, evidence().state(seed1, ring60()).state(peer, dse6()).build()));
+        assertDseRefused(admission(UPGRADING).decide(notCompleted, evidence().state(seed1, ring60()).state(seed2, dseMode6()).build()));
+        // a restart: the node's own state at its address
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(new LocalState(LocalLog.NONE, dseHostId, false, null),
+                                                              evidence().state(seed1, ring50()).state(self, dseAtSelf).build()).outcome);
     }
 
     @Test
     public void testStoredDsePeerRefused()
     {
         StoredPeer dse = new StoredPeer(peer, UUID.randomUUID(), "4.0.0.6865");
-        assertDseRefused(admission(HCD_2).decide(booted(null), evidence().state(seed1, ring50()).stored(dse).build()));
-        // a gossip state with the same host id supersedes the stored row
-        StoredPeer upgraded = new StoredPeer(peer, UUID.randomUUID(), "4.0.0.6865");
-        Evidence superseded = evidence().state(seed1, ring50()).state(peer, withHostId(ring50(), upgraded.hostId)).stored(upgraded).build();
+        Decision decision = admission(HCD_2).decide(booted(null), evidence().state(seed1, ring50()).stored(dse).build());
+        assertDseRefused(decision);
+        assertTrue(decision.fromStoredPeers);
+        assertContains(decision, peer + " (release 4.0.0.6865, host id " + dse.hostId + ", stored)");
+        assertContains(decision, "nodetool assassinate <address> on a live node whose nodetool gossipinfo shows a HOST_ID for that address");
+        assertContains(decision, "otherwise remove the stale row on this node: run that command on this node on the release it upgrades from");
+        // with a DSE node in gossip too, the refusal doesn't wait for more answers
+        decision = admission(HCD_2).decide(booted(null), evidence().state(seed1, ring50()).state(peer, dse6()).stored(dse).build());
+        assertDseRefused(decision);
+        assertFalse(decision.fromStoredPeers);
+        assertFalse(decision.message, decision.message.contains("nodetool assassinate"));
+
+        // a gossip state with the same host id that shows a version, or a removal, supersedes the stored row
+        Evidence superseded = evidence().state(seed1, ring50()).state(peer, withHostId(ring50(), dse.hostId)).stored(dse).build();
         assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), superseded).outcome);
+        EndpointState versionless = without(withHostId(ring50(), dse.hostId), ApplicationState.NET_VERSION, ApplicationState.RELEASE_VERSION, ApplicationState.SCHEMA);
+        EndpointState removed = withStatus(withGeneration(versionless, 1), vvf.removedNonlocal(dse.hostId, 0L));
+        Evidence gone = evidence().state(seed1, ring50()).state(peer, removed).stored(dse).build();
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), gone).outcome);
+        // one without a version, as the shadow round can return for a node that is down, doesn't, nor one with only the
+        // 12 that a node in a DSE 6 mode gossips too
+        assertDseRefused(admission(HCD_2).decide(booted(null), evidence().state(seed1, ring50()).state(peer, versionless).stored(dse).build()));
+        EndpointState at12 = without(withHostId(ring(DIGEST, DseCompat.NET_VERSION_PUBLISHED, "5.0.10.0"), dse.hostId), ApplicationState.RELEASE_VERSION);
+        assertDseRefused(admission(HCD_2).decide(booted(null), evidence().state(seed1, ring50()).state(peer, at12).stored(dse).build()));
+        // nor the state nodetool assassinate gives the address on a node that doesn't know the host id
+        Token token = DatabaseDescriptor.getPartitioner().getRandomToken();
+        EndpointState assassinated = withStatus(new EndpointState(new HeartBeatState(1, 9999)), vvf.left(Collections.singleton(token), 0L));
+        assertDseRefused(admission(HCD_2).decide(booted(null), evidence().state(seed1, ring50()).state(peer, assassinated).stored(dse).build()));
+    }
+
+    /** The DSE state of an earlier generation at the old address of a node that now runs another release elsewhere. */
+    @Test
+    public void testOldAddressOfAnUpgradedDseNode()
+    {
+        UUID hostId = UUID.randomUUID();
+        EndpointState oldAddress = withStatus(withHostId(dse6(), hostId), vvf.shutdown(true));
+        EndpointState newAddress = withGeneration(withHostId(ring50(), hostId), 2);
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), evidence().state(peer, oldAddress).state(seed2, newAddress).build()).outcome);
+        // the DSE state of a later generation, or a new address that doesn't show its release, still counts
+        assertDseRefused(admission(HCD_2).decide(booted(null), evidence().state(peer, withGeneration(oldAddress, 3)).state(seed2, newAddress).build()));
+        EndpointState versionless = without(newAddress, ApplicationState.NET_VERSION, ApplicationState.RELEASE_VERSION);
+        assertDseRefused(admission(HCD_2).decide(booted(null), evidence().state(peer, oldAddress).state(seed2, withGeneration(versionless, 2)).build()));
+    }
+
+    /** A refusal on stored rows alone waits for every peer's answer, or for the retry to run out, before it is final. */
+    @Test
+    public void testRefusalOnAStoredDseRowWaits()
+    {
+        StoredPeer dse = new StoredPeer(peer, UUID.randomUUID(), "4.0.0.6865");
+        StartupAdmission admission = admission(HCD_2);
+        assertFalse(Admission.isDecided(admission, booted(HCD_2), evidence().seed(seed1).stored(dse).build(), false));
+        assertFalse(Admission.isDecided(admission, booted(HCD_2), evidence().seed(seed1).answered(seed1).state(seed1, ring50()).stored(dse).build(), false));
+        // the peer answers with the version it now runs
+        Evidence upgraded = evidence().seed(seed1).answered(seed1).state(seed1, ring50()).state(peer, withHostId(ring50(), dse.hostId)).stored(dse).build();
+        assertTrue(Admission.isDecided(admission, booted(HCD_2), upgraded, false));
+        assertEquals(Outcome.UPGRADE, admission.decide(booted(HCD_2), upgraded).outcome);
+        // nothing supersedes the row once every peer answered, or the retry ran out
+        Evidence unresolved = evidence().seed(seed1).answered(seed1).state(seed1, ring50()).stored(dse).build();
+        assertTrue(Admission.isDecided(admission, booted(HCD_2), unresolved, true));
+        Evidence exhausted = evidence().seed(seed1).answered(seed1).state(seed1, ring50()).stored(dse).exhausted().build();
+        assertTrue(Admission.isDecided(admission, booted(HCD_2), exhausted, false));
+        assertDseRefused(admission.decide(booted(HCD_2), exhausted));
     }
 
     @Test
@@ -591,6 +751,20 @@ public class StartupAdmissionTest
     {
         EndpointState left = withStatus(dse6(), vvf.left(Collections.singleton(token()), 0L));
         assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), evidence().state(seed1, ring50()).state(peer, left).build()).outcome);
+    }
+
+    /** A node that upgrades from DSE can't go back to it after a start outside the DSE modes. */
+    @Test
+    public void testRefusalTextsOfADseSource()
+    {
+        Decision decision = admission(NONE).decide(booted(DSE_6_8), evidence().state(seed1, dseMode6()).state(peer, ring(DIGEST, MessagingService.VERSION_40, "4.0.11")).build());
+        assertRefused(Refusal.OLDER_PEERS, decision);
+        assertContains(decision, "Start it, for this start only, with -D");
+        assertFalse(decision.message, decision.message.contains("mode of the release the cluster upgrades from"));
+
+        decision = admission(HCD_2).checkLocal(booted(DSE_6_8));
+        assertRefused(Refusal.OTHER_SOURCE_MODE, decision);
+        assertContains(decision, "This node upgrades from DSE_6_8; start it in UPGRADING or NONE");
     }
 
     @Test
@@ -660,6 +834,24 @@ public class StartupAdmissionTest
     private static EndpointState dse6()
     {
         return ring(DIGEST, DseCompat.DSE_681_VERSION, "4.0.0.6865");
+    }
+
+    /** A DSE 6.8.65 node whose release and messaging version haven't arrived yet, only DSE's gossip state. */
+    private static EndpointState dse6WithDseState()
+    {
+        return withDseState(without(dse6(), ApplicationState.RELEASE_VERSION, ApplicationState.NET_VERSION), "6.8.65");
+    }
+
+    /** A node of this release in a DSE 6 mode, without DSE's gossip state. */
+    private static EndpointState dseMode6()
+    {
+        return ring(DIGEST, DseCompat.NET_VERSION_PUBLISHED, "6.0.0.0");
+    }
+
+    private static EndpointState withDseState(EndpointState state, String dseVersion)
+    {
+        state.addApplicationState(ApplicationState.X_11_PADDING, VersionedValue.unsafeMakeVersionedValue("{\"dse_version\":\"" + dseVersion + "\"}", 1));
+        return state;
     }
 
     /** A DSE 5.1.51 node, at the messaging version of 3.0.14. */

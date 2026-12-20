@@ -125,7 +125,9 @@ public final class Admission
         return new StartupAdmission.LocalState(log,
                                                hostId,
                                                SystemKeyspace.getBootstrapState() == SystemKeyspace.BootstrapState.IN_PROGRESS,
-                                               UpgradeSourceRecord.atStartup());
+                                               hostId != null && SystemKeyspace.bootstrapComplete(),
+                                               UpgradeSourceRecord.atStartup(),
+                                               SystemKeyspace.bootstrapComplete() ? null : DatabaseDescriptor.getReplaceAddress());
     }
 
     /**
@@ -277,6 +279,10 @@ public final class Admission
                                      "format, which Apache Cassandra %s can't read, so this node can't go back to that release; replace " +
                                      "it with the replacement procedure",
                                      DatabaseDescriptor.getStorageCompatibilityMode(), source == StorageCompatibilityMode.CASSANDRA_4 ? "4.x" : "5.0");
+        else if (rollback && StartupAdmission.isDseSource(local))
+            message += String.format(". This start wrote commit log segments in the %s format, which storage_compatibility_mode %s " +
+                                     "refuses, so this node can't go back to DSE; fix the cause and start it again in UPGRADING",
+                                     DatabaseDescriptor.getStorageCompatibilityMode(), source);
         else if (rollback && source == null)
             message += String.format(". This start wrote commit log segments in the %s format and may have flushed tables in that " +
                                      "format; a start in the mode of the release the node upgraded from replays and then removes " +

@@ -125,16 +125,36 @@ public class StartupAdmission
         @Nullable
         public final UUID hostId;
         public final boolean bootstrapInProgress;
+        /** Whether the bootstrap state is COMPLETED: a node can save its host id before it joins. */
+        public final boolean bootstrapCompleted;
         /** The mode recorded for the release this node upgrades from, if any. */
         @Nullable
         public final StorageCompatibilityMode sourceMode;
+        /** The address of the node this node replaces, until its bootstrap completes. */
+        @Nullable
+        public final InetAddressAndPort replacing;
 
         public LocalState(LocalLog log, @Nullable UUID hostId, boolean bootstrapInProgress, @Nullable StorageCompatibilityMode sourceMode)
+        {
+            this(log, hostId, bootstrapInProgress, sourceMode, null);
+        }
+
+        /** A node with a host id whose bootstrap isn't in progress completed it. */
+        public LocalState(LocalLog log, @Nullable UUID hostId, boolean bootstrapInProgress, @Nullable StorageCompatibilityMode sourceMode,
+                          @Nullable InetAddressAndPort replacing)
+        {
+            this(log, hostId, bootstrapInProgress, hostId != null && !bootstrapInProgress, sourceMode, replacing);
+        }
+
+        public LocalState(LocalLog log, @Nullable UUID hostId, boolean bootstrapInProgress, boolean bootstrapCompleted,
+                          @Nullable StorageCompatibilityMode sourceMode, @Nullable InetAddressAndPort replacing)
         {
             this.log = log;
             this.hostId = hostId;
             this.bootstrapInProgress = bootstrapInProgress;
+            this.bootstrapCompleted = bootstrapCompleted;
             this.sourceMode = sourceMode;
+            this.replacing = replacing;
         }
 
         public boolean bootedBefore()
@@ -292,7 +312,7 @@ public class StartupAdmission
                 return Decision.refused(Refusal.OTHER_SOURCE_MODE,
                                         "This node upgrades from %s; start it in %sUPGRADING or NONE",
                                         local.sourceMode,
-                                        isApacheSource(local) && mode.major > local.sourceMode.major ? "" : local.sourceMode + ", ");
+                                        isDseSource(local) || (isApacheSource(local) && mode.major > local.sourceMode.major) ? "" : local.sourceMode + ", ");
         }
         return null;
     }
@@ -303,13 +323,9 @@ public class StartupAdmission
         if (decision != null)
             return decision;
 
-        List<String> dsePeers = dsePeers(local, evidence);
-        if (!dsePeers.isEmpty())
-            return Decision.refused(Refusal.DSE_PEERS,
-                                    "DSE nodes, or nodes in a DSE storage_compatibility_mode, are in the cluster: %s; this " +
-                                    "release doesn't start next to them. DSE clusters upgrade to HCD 2.0 (DataStax 5.0) first, " +
-                                    "and from there to this release in storage_compatibility_mode HCD_2",
-                                    dsePeers);
+        Decision dsePeers = dsePeers(local, evidence);
+        if (dsePeers != null)
+            return dsePeers;
 
         Map<PeerKind, Map<InetAddressAndPort, EndpointState>> members = members(local, evidence);
         Map<InetAddressAndPort, EndpointState> initializing = members.get(PeerKind.INITIALIZING);
@@ -422,34 +438,112 @@ public class StartupAdmission
     }
 
     /**
-     * The DSE nodes among the peers' gossip states ({@link DsePeers#isDseNode}) that haven't left or been removed, and
-     * the stored peers of a DSE release that no gossip state shows.
+     * The refusal of a start next to DSE nodes ({@link DsePeers#isDseNode}) or nodes in a DSE mode
+     * ({@link DsePeers#isNodeInDseMode}), among the peers' gossip states that haven't left or been removed and the
+     * stored peers of a DSE release; null when the start may go on. A node whose bootstrap completed starts next to DSE
+     * nodes and nodes of this release in a DSE mode in a DSE mode, and next to nodes of this release in a DSE mode once
+     * it upgrades from one; a new node, a replacement and a node whose bootstrap isn't complete start next to neither,
+     * and no node next to nodes of an earlier release in a DSE mode. The state of the node a node replaces is not its
+     * own, whatever address or host id they share. A state is left out when a state of another node with its host id, a
+     * later generation and a release of neither kind is in the evidence: that is the node's old address. A stored row
+     * counts unless a gossip state with its host id (its address for a row without one) shows its release or that the
+     * node left or was removed.
      */
-    private List<String> dsePeers(LocalState local, Evidence evidence)
+    @Nullable
+    private Decision dsePeers(LocalState local, Evidence evidence)
     {
         List<String> dse = new ArrayList<>();
+        List<String> dseMode = new ArrayList<>();
+        List<String> earlierInDseMode = new ArrayList<>();
         Set<UUID> seenHostIds = new HashSet<>();
         Set<InetAddressAndPort> seenEndpoints = new HashSet<>();
+        Map<UUID, Integer> otherGenerations = new HashMap<>();
+        for (EndpointState state : evidence.states.values())
+        {
+            UUID hostId = hostId(state);
+            if (hostId != null && showsRelease(state) && !hasLeft(state) && !DsePeers.isDseNode(state) && !DsePeers.isNodeInDseMode(state))
+                otherGenerations.merge(hostId, state.getHeartBeatState().getGeneration(), Math::max);
+        }
         for (Map.Entry<InetAddressAndPort, EndpointState> entry : evidence.states.entrySet())
         {
             EndpointState state = entry.getValue();
             UUID hostId = hostId(state);
-            seenEndpoints.add(entry.getKey());
-            if (hostId != null)
-                seenHostIds.add(hostId);
-            if (!isSelf(entry.getKey(), hostId, local) && !hasLeft(state) && DsePeers.isDseNode(state))
+            if (hasLeft(state) || showsRelease(state))
+            {
+                seenEndpoints.add(entry.getKey());
+                if (hostId != null)
+                    seenHostIds.add(hostId);
+            }
+            Integer otherGeneration = hostId == null ? null : otherGenerations.get(hostId);
+            boolean oldAddress = otherGeneration != null && otherGeneration > state.getHeartBeatState().getGeneration();
+            if (isOwnState(entry.getKey(), hostId, local) || hasLeft(state) || oldAddress)
+                continue;
+            if (DsePeers.isDseNode(state))
                 dse.add(describe(entry.getKey(), state));
+            else if (DsePeers.isNodeInDseMode(state))
+                (isOlder(state) ? earlierInDseMode : dseMode).add(describe(entry.getKey(), state));
         }
+        List<String> stored = new ArrayList<>();
         for (StoredPeer peer : evidence.storedPeers)
         {
-            if (isSelf(peer.endpoint, peer.hostId, local)
+            if (isOwnState(peer.endpoint, peer.hostId, local)
                 || (peer.hostId != null ? seenHostIds.contains(peer.hostId) : seenEndpoints.contains(peer.endpoint)))
                 continue;
             CassandraVersion release = releaseVersion(peer.releaseVersion);
             if (DseCompat.isDse6ReleaseVersion(release) || DseCompat.isDse51ReleaseVersion(release))
-                dse.add(String.format("%s (release %s, stored)", peer.endpoint, peer.releaseVersion));
+                stored.add(peer.hostId == null ? String.format("%s (release %s, stored)", peer.endpoint, peer.releaseVersion)
+                                               : String.format("%s (release %s, host id %s, stored)", peer.endpoint, peer.releaseVersion, peer.hostId));
         }
-        return dse;
+
+        boolean booted = local.bootstrapCompleted && local.replacing == null;
+        List<String> refused = new ArrayList<>(earlierInDseMode);
+        if (!booted || !mode.isDse())
+        {
+            refused.addAll(dse);
+            if (!booted || !isDseSource(local))
+                refused.addAll(dseMode);
+            refused.addAll(stored);
+        }
+        if (refused.isEmpty())
+            return null;
+        // a refusal on stored rows alone waits, as a start from the stored peers does, for answers that supersede them
+        boolean fromStoredPeers = !stored.isEmpty() && refused.size() == stored.size();
+        String message;
+        if (booted && isDseSource(local) && refused.size() > earlierInDseMode.size())
+            message = String.format("DSE nodes are in the cluster: %s. Upgrade them to this release in storage_compatibility_mode " +
+                                    "%s first; this node can't go back to DSE after this start, so start it again in UPGRADING " +
+                                    "once they run this release",
+                                    refused, local.sourceMode);
+        else
+            message = String.format("DSE nodes, or nodes in a DSE storage_compatibility_mode, are in the cluster: %s; this " +
+                                    "release doesn't start next to them. DSE clusters upgrade to HCD 2.0 (DataStax 5.0) first, " +
+                                    "and from there to this release in storage_compatibility_mode HCD_2",
+                                    refused);
+        if (fromStoredPeers)
+            message += ". A stored node that is gone for good is removed with nodetool assassinate <address> on a live node whose " +
+                       "nodetool gossipinfo shows a HOST_ID for that address; otherwise remove the stale row on this node: run " +
+                       "that command on this node on the release it upgrades from, while the cluster can still roll back to it, " +
+                       "then start it on this release again";
+        return new Decision(Outcome.REFUSED, Refusal.DSE_PEERS, message, Collections.emptyList(), fromStoredPeers);
+    }
+
+    /**
+     * Whether the gossip state or stored row is this node's own: never that of the node it replaces, or before its
+     * bootstrap completes.
+     */
+    private boolean isOwnState(InetAddressAndPort endpoint, @Nullable UUID hostId, LocalState local)
+    {
+        return local.bootstrapCompleted && !endpoint.equals(local.replacing) && isSelf(endpoint, hostId, local);
+    }
+
+    /**
+     * Whether the state shows its node's release: a release, or a messaging version other than the 12 that Apache
+     * releases and the DataStax releases in a DSE 6 mode both gossip.
+     */
+    private static boolean showsRelease(EndpointState state)
+    {
+        Integer messagingVersion = messagingVersion(state);
+        return releaseVersion(state) != null || (messagingVersion != null && messagingVersion != DseCompat.NET_VERSION_PUBLISHED);
     }
 
     private static boolean hasApache50Peer(Collection<EndpointState> states)
@@ -473,7 +567,7 @@ public class StartupAdmission
                                 String.format("Nodes of an earlier release are in the cluster: %s; this node can't start with " +
                                               "storage_compatibility_mode: %s until they are upgraded. Start it%s for this start only, " +
                                               "with -D%s=true",
-                                              older, mode, isApacheSource(local) ? "," : " in the mode of the release the cluster upgrades from, or,",
+                                              older, mode, isApacheSource(local) || isDseSource(local) ? "," : " in the mode of the release the cluster upgrades from, or,",
                                               CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK.getKey()),
                                 Collections.emptyList(),
                                 fromStoredPeers || storedOlder.size() == older.size());
@@ -483,6 +577,12 @@ public class StartupAdmission
     private static boolean isApacheSource(LocalState local)
     {
         return local.sourceMode == CASSANDRA_4 || local.sourceMode == CASSANDRA_5;
+    }
+
+    /** Whether the node upgrades from DSE: the files of a start outside the DSE modes are refused by them. */
+    static boolean isDseSource(LocalState local)
+    {
+        return local.sourceMode != null && local.sourceMode.isDse();
     }
 
     private static Decision unknown(Map<InetAddressAndPort, EndpointState> unknown)
@@ -596,8 +696,10 @@ public class StartupAdmission
         Integer messagingVersion = messagingVersion(state);
         if (messagingVersion != null)
         {
-            // A node still in CASSANDRA_5 announces 13 throughout the roll to UPGRADING.
-            if (messagingVersion == MessagingService.VERSION_50)
+            // A node still in CASSANDRA_5 announces 13 throughout the roll to UPGRADING, one still in a DSE 6 mode 12, or
+            // the DSE version it sent its DSE peers when it drained.
+            if (messagingVersion == MessagingService.VERSION_50 || messagingVersion == MessagingService.VERSION_40
+                || MessagingService.isDseHandshakeVersion(messagingVersion))
             {
                 CassandraVersion release = releaseVersion(state);
                 return release == null || release.major < MAJOR_6;

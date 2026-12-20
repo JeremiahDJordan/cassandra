@@ -16,6 +16,7 @@
 package org.apache.cassandra.tcm.migration;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -44,6 +45,7 @@ import org.apache.cassandra.gms.NewGossiper;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SeedProvider;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
@@ -57,6 +59,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_8;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_2;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
@@ -187,6 +190,49 @@ public class AdmissionTest
         .hasMessageContaining("HCD_1 from DataStax 4.0); a node that upgraded from Apache Cassandra can't go back to that release")
         .hasMessageContaining("a start in the mode of the release the node upgraded from replays and then removes the segments")
         .hasMessageNotContaining("start the node once in");
+    }
+
+    /** A node that upgrades from DSE refuses to run in DSE's mode on the files of a start in another one. */
+    @Test
+    public void testRefusalOfANodeThatUpgradesFromDse()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(HCD_2);
+        assertThat(Admission.refusal(admission(HCD_2, false).decide(booted(DSE_6_8), evidence()), booted(DSE_6_8)))
+        .hasMessageContaining("This node upgrades from DSE_6_8; start it in UPGRADING or NONE")
+        .hasMessageContaining("This start wrote commit log segments in the HCD_2 format, which storage_compatibility_mode DSE_6_8 " +
+                              "refuses, so this node can't go back to DSE; fix the cause and start it again in UPGRADING")
+        .hasMessageNotContaining("start the node once in");
+    }
+
+    /**
+     * A node that saved its host id without completing its bootstrap doesn't restart: the DSE state at its address
+     * with its host id is not its own, as it is once the bootstrap completed.
+     */
+    @Test
+    public void testOwnStateOnlyAfterACompletedBootstrap()
+    {
+        EndpointState dseAtSelf = ring("4.0.0.6865", DseCompat.DSE_681_VERSION);
+        dseAtSelf.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(LOCAL_HOST_ID));
+        Map<InetAddressAndPort, EndpointState> states = new HashMap<>();
+        states.put(FBUtilities.getBroadcastAddressAndPort(), dseAtSelf);
+        states.put(peer, ring("5.0.4", MessagingService.VERSION_DS_22));
+        StartupAdmission.Evidence evidence = new StartupAdmission.Evidence(states, Collections.singleton(seed), Collections.singleton(seed),
+                                                                           Collections.emptySet(), Collections.emptyList(), false);
+        SystemKeyspace.BootstrapState bootstrapState = SystemKeyspace.getBootstrapState();
+        try
+        {
+            SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.NEEDS_BOOTSTRAP);
+            StartupAdmission.Decision decision = admission(HCD_2, false).decide(Admission.localState(StartupAdmission.LocalLog.NONE), evidence);
+            assertEquals(StartupAdmission.Refusal.DSE_PEERS, decision.refusal);
+
+            SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.COMPLETED);
+            decision = admission(HCD_2, false).decide(Admission.localState(StartupAdmission.LocalLog.NONE), evidence);
+            assertEquals(StartupAdmission.Outcome.UPGRADE, decision.outcome);
+        }
+        finally
+        {
+            SystemKeyspace.setBootstrapState(bootstrapState);
+        }
     }
 
     @Test

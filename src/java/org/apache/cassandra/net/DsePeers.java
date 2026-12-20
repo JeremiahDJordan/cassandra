@@ -390,20 +390,37 @@ public final class DsePeers
     }
 
     /**
-     * True when {@code state} is a DSE node's, or a node's in a DSE mode: it gossips a DSE messaging version
-     * ({@link #isDseVersion}), a DSE release, or DSE's {@code DSE_GOSSIP_STATE} ({@link #gossipedDseRelease}).
+     * True when {@code state} is a DSE node's, the same in every mode: it gossips a DSE release, or, without a release
+     * of 5.0 or later (a node of this software, see {@link #isNodeInDseMode}), a messaging version below 4.0, DSE's own
+     * (256 or more), or DSE's {@code DSE_GOSSIP_STATE} ({@link #gossipedDseRelease}).
      */
     public static boolean isDseNode(@Nullable EndpointState state)
     {
-        if (state == null)
+        if (state == null || gossipsRelease50OrLater(state))
+            return false;
+        CassandraVersion release = gossipedRelease(state);
+        if (DseCompat.isDse6ReleaseVersion(release) || DseCompat.isDse51ReleaseVersion(release))
+            return true;
+        int version = gossipedNetVersion(state);
+        return (version >= 0 && version < MessagingService.VERSION_40) || version >= DseCompat.DSE_HANDSHAKE_MIN
+               || gossipedDseRelease(state) != null;
+    }
+
+    /**
+     * True when {@code state} is the state of a node of this software in a DSE mode: a release of 5.0 or later that
+     * gossips DSE's {@code DSE_GOSSIP_STATE}, or a DSE version it sent its DSE peers at a drain
+     * ({@link #sendDseVersionBeforeShutdown}), or the 12 of a DSE 6 mode ({@link DseCompat#NET_VERSION_PUBLISHED}) with
+     * a release of four numbers: no other mode of this software gossips 12, and the Apache releases that do (4.x, and
+     * 5.0 and 6.0 in their CASSANDRA_4 mode) have three.
+     */
+    public static boolean isNodeInDseMode(@Nullable EndpointState state)
+    {
+        CassandraVersion release = state == null ? null : gossipedRelease(state);
+        if (release == null || release.major < 5)
             return false;
         int version = gossipedNetVersion(state);
-        if (version >= 0 && isDseVersion(version, state))
-            return true;
-        VersionedValue release = state.getApplicationState(ApplicationState.RELEASE_VERSION);
-        CassandraVersion parsed = release == null ? null : parseRelease(release.value);
-        return DseCompat.isDse6ReleaseVersion(parsed) || DseCompat.isDse51ReleaseVersion(parsed)
-               || gossipedDseRelease(state) != null;
+        return gossipedDseRelease(state) != null || version >= DseCompat.DSE_HANDSHAKE_MIN
+               || (version == DseCompat.NET_VERSION_PUBLISHED && release.hotfix >= 0);
     }
 
     /**
@@ -412,9 +429,16 @@ public final class DsePeers
      */
     static boolean gossipsRelease50OrLater(@Nullable EndpointState state)
     {
-        VersionedValue release = state == null ? null : state.getApplicationState(ApplicationState.RELEASE_VERSION);
-        CassandraVersion parsed = release == null ? null : parseRelease(release.value);
+        CassandraVersion parsed = state == null ? null : gossipedRelease(state);
         return parsed != null && parsed.major >= 5;
+    }
+
+    /** The {@code RELEASE_VERSION} {@code state} gossips, or null when it has none or one that does not parse. */
+    @Nullable
+    private static CassandraVersion gossipedRelease(EndpointState state)
+    {
+        VersionedValue release = state.getApplicationState(ApplicationState.RELEASE_VERSION);
+        return release == null ? null : parseRelease(release.value);
     }
 
     /**

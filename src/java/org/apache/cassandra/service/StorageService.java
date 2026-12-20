@@ -2541,7 +2541,12 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         }
         try
         {
-            MessagingService.instance().versions.set(endpoint, Integer.parseInt(value.value));
+            int version = Integer.parseInt(value.value);
+            // while the nodes leave the DSE 6 mode, a node still in it gossips 12
+            if (DseDialectVersions.isPublishedVersionOfDseModePeer(endpoint, version))
+                MessagingService.instance().versions.setUnlessHigher(endpoint, version);
+            else
+                MessagingService.instance().versions.set(endpoint, version);
         }
         catch (NumberFormatException e)
         {

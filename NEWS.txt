@@ -518,11 +518,12 @@ Upgrading
       5.0 (DSE_6_8, DSE_6_9 and DSE_5_1) and doesn't run next to DSE nodes. Upgrade a DSE 5.1, 6.8 or 6.9 cluster to
       DataStax 5.0 (HCD 2.0) and finish that upgrade first, then upgrade from DataStax 5.0 as above, in HCD_2. A node
       refuses to start when its storage_compatibility_mode is a DSE mode ("storage_compatibility_mode DSE_6_8 is not
-      supported by this release: ..."), or when DSE nodes are in the cluster. It also refuses to start while its
-      metadata directory holds the DSE upgrade marker (dse-upgrade-in-progress) of a start in a DSE mode
-      ("storage_compatibility_mode is HCD_2 but the DSE upgrade marker ... exists"): delete the marker once every node
-      has left the DSE modes. -Dcassandra.storage_compatibility_mode.ignore_dse_peers=true skips this check alone, and
-      a marker whose presence can't be determined only logs a warning.
+      supported by this release: ..."), or when DSE nodes, or DataStax 5.0 nodes still in a DSE mode (also those
+      started with -Dcassandra.storage_compatibility_mode.dse_version=none), are in the cluster.
+      It also refuses to start while its metadata directory holds the DSE upgrade marker (dse-upgrade-in-progress) of
+      a start in a DSE mode ("storage_compatibility_mode is HCD_2 but the DSE upgrade marker ... exists"): delete the
+      marker once every node has left the DSE modes. -Dcassandra.storage_compatibility_mode.ignore_dse_peers=true skips
+      this check alone, and a marker whose presence can't be determined only logs a warning.
     - Upgrading from Apache Cassandra 5.0. Finish the Apache upgrade first, with every node in
       storage_compatibility_mode NONE. Use Apache Cassandra 5.0.9 or later. A node in CASSANDRA_5 refuses to start
       beside a node at messaging version 12 (Apache Cassandra 4.x, or 5.0 in CASSANDRA_4). Check schema agreement and
