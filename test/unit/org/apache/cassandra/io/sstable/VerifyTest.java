@@ -22,6 +22,7 @@ import java.io.BufferedWriter;
 import java.io.IOException;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
@@ -69,6 +70,8 @@ import org.apache.cassandra.io.sstable.format.SortedTableVerifier.RangeOwnHelper
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.indexsummary.IndexSummary;
+import org.apache.cassandra.io.sstable.indexsummary.IndexSummarySupport;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.io.util.FileUtils;
@@ -119,6 +122,7 @@ public class VerifyTest
     public static final String CORRUPT_CF3 = "Corrupt3";
     public static final String CORRUPT_COMPRESSED_CF = "CorruptCompressed";
     public static final int CORRUPT_COMPRESSED_CF_CHUNK_LENGTH = 4096;
+    public static final String CORRUPT_SUMMARY_CF = "CorruptSummary";
     public static final String CORRUPTCOUNTER_CF = "CounterCorrupt1";
     public static final String CORRUPTCOUNTER_CF2 = "CounterCorrupt2";
 
@@ -145,6 +149,7 @@ public class VerifyTest
                        standardCFMD(KEYSPACE, CORRUPT_CF2),
                        standardCFMD(KEYSPACE, CORRUPT_CF3),
                        standardCFMD(KEYSPACE, CORRUPT_COMPRESSED_CF).compression(CompressionParams.lz4(CORRUPT_COMPRESSED_CF_CHUNK_LENGTH)),
+                       standardCFMD(KEYSPACE, CORRUPT_SUMMARY_CF),
                        counterCFMD(KEYSPACE, COUNTER_CF).compression(compressionParameters),
                        counterCFMD(KEYSPACE, COUNTER_CF2).compression(compressionParameters),
                        counterCFMD(KEYSPACE, COUNTER_CF3),
@@ -720,6 +725,41 @@ public class VerifyTest
     {
         Assume.assumeTrue(BigFormat.isSelected());
         testBrokenComponentHelper(Components.SUMMARY);
+    }
+
+    @Test
+    public void testVerifyIndexSummaryEntryNotInIndex() throws IOException
+    {
+        Assume.assumeTrue(BigFormat.isSelected());
+        CompactionManager.instance.disableAutoCompaction();
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CORRUPT_SUMMARY_CF);
+
+        fillCF(cfs, 300);
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        IndexSummary summary = ((IndexSummarySupport<?>) sstable).getIndexSummary();
+        assertTrue(summary.size() > 2);
+
+        // move the index position of the second entry, the 8 bytes before the third entry, to the next byte of the
+        // primary index, which is not the start of an entry
+        try (FileChannel fileChannel = sstable.descriptor.fileFor(Components.SUMMARY).newReadWriteChannel())
+        {
+            long position = 24 + 4L * summary.size() + summary.getPositionInSummary(2) - 8;
+            ByteBuffer buffer = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+            buffer.putLong(0, summary.getPosition(1) + 1);
+            assertEquals(8, fileChannel.write(buffer, position));
+        }
+
+        try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().invokeDiskFailurePolicy(true).build()))
+        {
+            verifier.verify();
+            fail("should throw exception");
+        }
+        catch (CorruptSSTableException e)
+        {
+            //expected
+        }
     }
 
     private void testBrokenComponentHelper(Component componentToBreak) throws IOException

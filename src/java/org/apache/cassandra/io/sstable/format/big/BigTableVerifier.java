@@ -18,6 +18,7 @@
 package org.apache.cassandra.io.sstable.format.big;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.NoSuchFileException;
 import java.time.Instant;
 import java.util.concurrent.TimeUnit;
@@ -29,10 +30,14 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.IVerifier;
+import org.apache.cassandra.io.sstable.format.IndexComponent;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SortedTableVerifier;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
-import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.sstable.indexsummary.IndexSummary;
+import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.OutputHandler;
 
 public class BigTableVerifier extends SortedTableVerifier<BigTableReader> implements IVerifier
@@ -129,6 +134,21 @@ public class BigTableVerifier extends SortedTableVerifier<BigTableReader> implem
         IndexSummaryComponent summaryComponent = IndexSummaryComponent.load(sstable.descriptor.fileFor(Components.SUMMARY), sstable.metadata());
         if (summaryComponent == null)
             throw new NoSuchFileException("Index summary component of sstable " + sstable.descriptor + " is missing");
-        FileUtils.closeQuietly(summaryComponent.indexSummary);
+
+        try (IndexSummary summary = summaryComponent.indexSummary;
+             FileHandle indexFile = IndexComponent.fileBuilder(Components.PRIMARY_INDEX, sstable).complete();
+             RandomAccessReader indexReader = indexFile.createReader())
+        {
+            summaryComponent.validate(sstable.getFirst(), sstable.getLast(), indexFile.dataLength());
+
+            // each entry is the key of the primary index entry at its position
+            for (int i = 0; i < summary.size(); i++)
+            {
+                indexReader.seek(summary.getPosition(i));
+                ByteBuffer key = ByteBufferUtil.readWithShortLength(indexReader);
+                if (!key.equals(ByteBuffer.wrap(summary.getKey(i))))
+                    throw new IOException(String.format("Index summary entry %d does not match the primary index entry at position %d", i, summary.getPosition(i)));
+            }
+        }
     }
 }

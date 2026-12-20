@@ -44,6 +44,7 @@ import org.apache.cassandra.io.sstable.keycache.KeyCache;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
 import org.apache.cassandra.io.util.DiskOptimizationStrategy;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.metrics.TableMetrics;
@@ -99,7 +100,7 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
             boolean summaryNeeded = true;
             if (summaryNeeded)
             {
-                IndexSummaryComponent summaryComponent = loadSummary();
+                IndexSummaryComponent summaryComponent = loadSummary(online, builder.getFirst(), builder.getLast());
                 if (summaryComponent != null)
                 {
                     if (builder.getFirst() == null || builder.getLast() == null)
@@ -264,23 +265,40 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
     /**
      * Load index summary, first key and last key from Summary.db file if it exists.
      * <p>
-     * if loaded index summary has different index interval from current value stored in schema,
-     * then Summary.db file will be deleted and need to be rebuilt.
+     * if loaded index summary has different index interval from current value stored in schema, or is corrupted,
+     * then it needs to be rebuilt, and the Summary.db file is deleted when the sstable is opened online.
+     *
+     * @param first the first key of the sstable from its statistics, or null if they do not have it
+     * @param last the last key of the sstable from its statistics, or null if they do not have it
      */
-    private IndexSummaryComponent loadSummary()
+    private IndexSummaryComponent loadSummary(boolean online, DecoratedKey first, DecoratedKey last)
     {
+        File summaryFile = descriptor.fileFor(Components.SUMMARY);
         IndexSummaryComponent summaryComponent = null;
         try
         {
             if (components.contains(Components.SUMMARY))
-                summaryComponent = IndexSummaryComponent.loadOrDeleteCorrupted(descriptor.fileFor(Components.SUMMARY), tableMetadataRef.get());
+            {
+                summaryComponent = IndexSummaryComponent.load(summaryFile, tableMetadataRef.get());
+                if (summaryComponent != null)
+                {
+                    long indexLength = components.contains(Components.PRIMARY_INDEX) ? descriptor.fileFor(Components.PRIMARY_INDEX).length() : Long.MAX_VALUE;
+                    summaryComponent.validate(first, last, indexLength);
+                }
+            }
 
             if (summaryComponent == null)
-                logger.debug("Index summary file is missing: {}", descriptor.fileFor(Components.SUMMARY));
+                logger.debug("Index summary file is missing: {}", summaryFile);
         }
         catch (IOException ex)
         {
-            logger.debug("Index summary file is corrupted: " + descriptor.fileFor(Components.SUMMARY), ex);
+            if (summaryComponent != null)
+                summaryComponent.indexSummary.close();
+            summaryComponent = null;
+
+            if (online)
+                summaryFile.deleteIfExists();
+            logger.debug("Index summary file is corrupted: " + summaryFile, ex);
         }
 
         return summaryComponent;
