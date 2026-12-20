@@ -92,6 +92,9 @@ public class StaticPredicateOrderByTest extends VectorTester
                 assertOrdered("SELECT pk, ck FROM %s WHERE s = 2 " + ordering, row(2, 1), row(2, 2));
                 assertOrdered("SELECT pk, ck FROM %s WHERE pk = 1 AND s = 1 " + ordering, row(1, 2), row(1, 1));
                 assertOrdered("SELECT pk, ck FROM %s WHERE s = 7 " + ordering);
+                for (String plan : PLANS)
+                    assertRows(execute("SELECT pk, ck FROM %s WHERE s >= 1 " + ordering + " PER PARTITION LIMIT 1 LIMIT 10" + plan),
+                               row(1, 2), row(2, 1));
             }
             assertOrdered("SELECT pk, ck FROM %s WHERE s >= 1 ORDER BY n DESC", row(2, 2), row(1, 1), row(2, 1), row(1, 2));
         });
