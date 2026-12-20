@@ -109,7 +109,8 @@ public class BooleanType extends AbstractType<Boolean>
     @Override
     public String toJSONString(ByteBuffer buffer, ProtocolVersion protocolVersion)
     {
-        return getSerializer().deserialize(buffer).toString();
+        Boolean value = getSerializer().deserialize(buffer);
+        return value == null ? "\"\"" : value.toString();
     }
 
     public CQL3Type asCQL3Type()

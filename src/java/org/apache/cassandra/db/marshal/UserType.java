@@ -200,6 +200,9 @@ public class UserType extends TupleType implements SchemaElement
     @Override
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
+        if (!isMultiCell() && parsed instanceof String && ((String) parsed).isEmpty())
+            return UserTypes.Value.fromSerialized(ByteBufferUtil.EMPTY_BYTE_BUFFER, this);
+
         if (parsed instanceof String)
             parsed = Json.decodeJson((String) parsed);
 
@@ -248,6 +251,9 @@ public class UserType extends TupleType implements SchemaElement
     @Override
     public String toJSONString(ByteBuffer buffer, ProtocolVersion protocolVersion)
     {
+        if (!buffer.hasRemaining())
+            return "\"\"";
+
         ByteBuffer[] buffers = split(ByteBufferAccessor.instance, buffer);
         StringBuilder sb = new StringBuilder("{");
         for (int i = 0; i < size(); i++)
