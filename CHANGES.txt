@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Validate Summary.db when it is loaded and check its entries against Index.db in verify (CASSANDRA-XXXXX)
  * Validate CompressionInfo.db chunk offsets and header lengths when opening an sstable (CASSANDRA-XXXXX)
  * Validate SAI metadata lengths before allocating them (CASSANDRA-XXXXX)
  * Fix repaired data tracking failing GROUP BY queries on SAI indexes (CASSANDRA-XXXXX)
