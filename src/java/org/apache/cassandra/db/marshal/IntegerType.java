@@ -473,6 +473,9 @@ public final class IntegerType extends NumberType<BigInteger>
     @Override
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
+        if (parsed instanceof String && ((String) parsed).isEmpty())
+            return new Constants.Value(ByteBufferUtil.EMPTY_BYTE_BUFFER);
+
         try
         {
             return new Constants.Value(getSerializer().serialize(new BigInteger(parsed.toString())));
