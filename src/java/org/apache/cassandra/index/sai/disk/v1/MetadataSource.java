@@ -18,11 +18,13 @@
 package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
+import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.ByteArrayDataInput;
 import org.apache.lucene.store.ChecksumIndexInput;
 import org.apache.lucene.store.DataInput;
@@ -62,6 +64,9 @@ public class MetadataSource
         {
             SAICodecUtils.checkHeader(input);
             final int num = input.readInt();
+            // each component has at least a 1 byte name length and a 4 byte payload length
+            if (num < 0 || num * 5L > input.length() - input.getFilePointer())
+                throw new CorruptIndexException("Invalid component count " + num, input);
 
             for (int x = 0; x < num; x++)
             {
@@ -71,8 +76,14 @@ public class MetadataSource
                     throw new IllegalStateException("Unexpected EOF in " + input);
                 }
 
-                final String name = input.readString();
+                final int nameLength = input.readVInt();
+                checkLength(input, nameLength, "component name");
+                final byte[] nameBytes = new byte[nameLength];
+                input.readBytes(nameBytes, 0, nameLength);
+                final String name = new String(nameBytes, StandardCharsets.UTF_8);
+
                 final int length = input.readInt();
+                checkLength(input, length, "component " + name);
                 final byte[] bytes = new byte[length];
                 input.readBytes(bytes, 0, length);
 
@@ -83,6 +94,13 @@ public class MetadataSource
         }
 
         return new MetadataSource(components);
+    }
+
+    private static void checkLength(IndexInput input, int length, String what) throws CorruptIndexException
+    {
+        long remaining = input.length() - input.getFilePointer();
+        if (length < 0 || length > remaining)
+            throw new CorruptIndexException("Invalid length " + length + " of " + what + ", " + remaining + " bytes remaining", input);
     }
 
     public DataInput get(String name)
