@@ -21,15 +21,28 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BooleanType;
+import org.apache.cassandra.db.marshal.ByteType;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.DoubleType;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.InetAddressType;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.IntegerType;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.MultiCellCapableType;
 import org.apache.cassandra.db.marshal.ReversedType;
+import org.apache.cassandra.db.marshal.ShortType;
+import org.apache.cassandra.db.marshal.SimpleDateType;
+import org.apache.cassandra.db.marshal.TimeType;
+import org.apache.cassandra.db.marshal.TimeUUIDType;
+import org.apache.cassandra.db.marshal.TimestampType;
 import org.apache.cassandra.db.marshal.TupleType;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -134,27 +147,63 @@ public final class TrieReadEligibility
         return false;
     }
 
+    /// Returns `true` only when the table currently writes into an active [TrieMemtable] (not merely because
+    /// historical `TrieTable` SSTables exist on disk).
+    public static boolean isWriteTableEligible(TableMetadata metadata)
+    {
+        if (metadata.isCounter() || metadata.isVirtual() || metadata.enforceStrictLiveness())
+            return false;
+        Keyspace ks = Schema.instance.getKeyspaceInstance(metadata.keyspace);
+        if (ks != null)
+        {
+            ColumnFamilyStore cfs = ks.getColumnFamilyStore(metadata.id);
+            if (cfs != null)
+                return cfs.getTracker().getView().getCurrentMemtable() instanceof TrieMemtable;
+        }
+        return false;
+    }
+
     public static boolean hasExactOss50KeyTypes(TableMetadata metadata)
     {
         for (ColumnMetadata pk : metadata.partitionKeyColumns())
         {
-            if (canonicalizesInOss50(pk.type))
+            if (!isExactOss50KeyType(pk.type))
                 return false;
         }
         for (ColumnMetadata ck : metadata.clusteringColumns())
         {
-            if (canonicalizesInOss50(ck.type))
+            if (!isExactOss50KeyType(ck.type))
                 return false;
         }
         for (ColumnMetadata col : metadata.regularAndStaticColumns())
         {
             if (col.isComplex() && col.type instanceof MultiCellCapableType)
             {
-                if (canonicalizesInOss50(((MultiCellCapableType<?>) col.type).nameComparator()))
+                if (!isExactOss50KeyType(((MultiCellCapableType<?>) col.type).nameComparator()))
                     return false;
             }
         }
         return true;
+    }
+
+    private static boolean isExactOss50KeyType(AbstractType<?> type)
+    {
+        AbstractType<?> t = type instanceof ReversedType ? ((ReversedType<?>) type).baseType : type;
+        if (canonicalizesInOss50(t))
+            return false;
+        return t instanceof AsciiType
+               || t instanceof UTF8Type
+               || t instanceof BytesType
+               || t instanceof Int32Type
+               || t instanceof LongType
+               || t instanceof ShortType
+               || t instanceof ByteType
+               || t instanceof TimestampType
+               || t instanceof SimpleDateType
+               || t instanceof TimeType
+               || t instanceof UUIDType
+               || t instanceof TimeUUIDType
+               || t instanceof InetAddressType;
     }
 
     private static boolean canonicalizesInOss50(AbstractType<?> type)

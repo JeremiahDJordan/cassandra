@@ -95,6 +95,11 @@ public class OptionsMessage extends Message.Request
         supported.put(StartupMessage.PAGE_UNIT, supportedPageUnits);
         supported.put(StartupMessage.SERVER_VERSION, Collections.singletonList(FBUtilities.getReleaseVersionString()));
         supported.put(StartupMessage.PRODUCT_TYPE, Collections.singletonList(ProductType.getProduct().toString()));
+        if (DatabaseDescriptor.isTrieNativeProtocolEnabled()
+            && (getSource() == null || getSource().header.version.isGreaterOrEqualTo(ProtocolVersion.V5)))
+        {
+            supported.put(StartupMessage.TRIE_FORMAT, Collections.singletonList("1"));
+        }
 
         return new SupportedMessage(supported);
     }

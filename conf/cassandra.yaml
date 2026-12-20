@@ -2378,3 +2378,7 @@ storage_compatibility_mode: HCD_1
 
 # Changes defaults considered production safest for HCD users
 # hcd_guardrail_defaults: false
+
+# Enable native protocol v5 TRIE_FORMAT=1 negotiation (TRIE_ROWS responses, PREPARE write templates, and
+# TRIE_MUTATION requests). Requires trie_read_path_enabled: true for TRIE_ROWS. Defaults to false.
+# trie_native_protocol_enabled: false
