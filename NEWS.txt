@@ -703,6 +703,8 @@ Upgrading
       rows, whichever was written first, so they miss a partition whose rows were written before its static row and were
       all removed by a range deletion before the flush, and a partition whose static row was written before its rows if
       the static columns were dropped before the flush, until the sstable is compacted or its index rebuilt.
+    - Filter-then-sort ANN queries no longer skip a matching row when the lookup of an earlier key that an sstable
+      doesn't have lands on the static row of the matching row's partition.
     - Breaking change in CQL LIKE patterns: every '%' is now a wildcard wherever it appears (previously only the
       leading and trailing ones), '_' is now a single-character wildcard (previously a literal character), and a
       pattern without wildcards matches only equal values. Queries whose pattern contains '_' or an inner '%' may
