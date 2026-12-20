@@ -73,6 +73,7 @@ import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.service.reads.range.TokenUpdater;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.OutputHandler;
@@ -117,6 +118,7 @@ public class VerifyTest
     public static final String CF_UUID = "UUIDKeys";
     public static final String BF_ALWAYS_PRESENT = "BfAlwaysPresent";
     public static final String CF_CHUNK_ALIGNED = "ChunkAligned";
+    public static final String INDEX_INTERVAL_CF = "IndexInterval1";
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
@@ -143,7 +145,8 @@ public class VerifyTest
                        counterCFMD(KEYSPACE, CORRUPTCOUNTER_CF2),
                        standardCFMD(KEYSPACE, CF_UUID, 0, UUIDType.instance),
                        standardCFMD(KEYSPACE, BF_ALWAYS_PRESENT).bloomFilterFpChance(1.0),
-                       standardCFMD(KEYSPACE, CF_CHUNK_ALIGNED).compression(CompressionParams.lz4(16384)));
+                       standardCFMD(KEYSPACE, CF_CHUNK_ALIGNED).compression(CompressionParams.lz4(16384)),
+                       standardCFMD(KEYSPACE, INDEX_INTERVAL_CF));
     }
 
     protected IVerifier getVerifier(SSTableReader sstable, ColumnFamilyStore cfs, IVerifier.Options.Builder verifierOptions)
@@ -618,6 +621,26 @@ public class VerifyTest
     {
         Assume.assumeTrue(BigFormat.isSelected());
         testBrokenComponentHelper(Components.SUMMARY);
+    }
+
+    @Test
+    public void testVerifyIndexSummaryAfterIndexIntervalChange()
+    {
+        Assume.assumeTrue(BigFormat.isSelected());
+        CompactionManager.instance.disableAutoCompaction();
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(INDEX_INTERVAL_CF);
+
+        fillCF(cfs, 2);
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        // the live summary keeps the min_index_interval of 128, above the new max_index_interval
+        SchemaTestUtil.announceTableUpdate(cfs.metadata().unbuild().minIndexInterval(64).maxIndexInterval(64).build());
+
+        try (IVerifier verifier = getVerifier(sstable, cfs, IVerifier.options().invokeDiskFailurePolicy(true)))
+        {
+            verifier.verify();
+        }
     }
 
     private void testBrokenComponentHelper(Component componentToBreak) throws IOException
