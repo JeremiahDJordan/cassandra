@@ -119,6 +119,9 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
                     IFilter filter = filterAndSummary.left;
                     IndexSummaryComponent summaryComponent = filterAndSummary.right;
 
+                    if (filter != null)
+                        builder.setFilter(filter);
+
                     if (summaryComponent != null)
                     {
                         builder.setFirst(summaryComponent.first);
@@ -126,15 +129,16 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
                         builder.setIndexSummary(summaryComponent.indexSummary);
 
                         if (online)
+                        {
                             summaryComponent.save(descriptor.fileFor(Components.SUMMARY), false);
+                            addGeneratedComponent(builder, Components.SUMMARY);
+                        }
                     }
 
-                    if (filter != null)
+                    if (filter != null && online)
                     {
-                        builder.setFilter(filter);
-
-                        if (online)
-                            FilterComponent.save(filter, descriptor, false);
+                        FilterComponent.save(filter, descriptor, false);
+                        addGeneratedComponent(builder, Components.FILTER);
                     }
                 }
             }
