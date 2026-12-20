@@ -741,11 +741,9 @@ public class StorageProxy implements StorageProxyMBean
             return;
 
         casMetrics.contention.update(contentions);
-        Keyspace.open(table.keyspace)
-                .getColumnFamilyStore(table.name)
-                .metric
-                .topCasPartitionContention
-                .addSample(key.getKey(), contentions);
+        ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(table);
+        if (cfs != null)
+            cfs.metric.topCasPartitionContention.addSample(key.getKey(), contentions);
     }
 
     /**
