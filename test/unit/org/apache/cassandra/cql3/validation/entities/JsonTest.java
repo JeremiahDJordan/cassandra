@@ -713,6 +713,38 @@ public class JsonTest extends CQLTester
     }
 
     @Test
+    public void testInsertJsonAndFromJsonWithDecimalScaleAndPrecision() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, d decimal, l list<decimal>, t frozen<tuple<decimal, double, float>>, s smallint)");
+
+        int k = 0;
+        for (String value : new String[]{ "0.00", "1E+3", "1.2345678901234567890123456789", "-0.0", "0.5", "1e400" })
+        {
+            BigDecimal decimal = new BigDecimal(value);
+            Object[] expected = row(decimal, list(decimal), tuple(decimal, Double.parseDouble(value), Float.parseFloat(value)));
+
+            execute("INSERT INTO %s JSON ?", String.format("{\"k\": %d, \"d\": %s, \"l\": \"[%2$s]\", \"t\": [%2$s, %2$s, %2$s]}", k, value));
+            assertRows(execute("SELECT d, l, t FROM %s WHERE k = ?", k), expected);
+            assertRows(execute("SELECT JSON d FROM %s WHERE k = ?", k), row("{\"d\": " + decimal + "}"));
+
+            execute("INSERT INTO %s (k, d, l, t) VALUES (?, from_json(?), from_json(?), from_json(?))",
+                    k + 1, value, '[' + value + ']', String.format("[%1$s, %1$s, %1$s]", value));
+            assertRows(execute("SELECT d, l, t FROM %s WHERE k = ?", k + 1), expected);
+
+            k += 2;
+        }
+
+        // a float value is rounded through double
+        execute("INSERT INTO %s JSON ?", "{\"k\": 100, \"t\": [0, 0, 1.0000000596046447753906251]}");
+        assertRows(execute("SELECT t FROM %s WHERE k = 100"), row(tuple(BigDecimal.ZERO, 0d, 1.0f)));
+
+        execute("INSERT INTO %s JSON ?", "{\"k\": 101, \"t\": [0, 1e10000000000, -1e-10000000000]}");
+        assertRows(execute("SELECT t FROM %s WHERE k = 101"), row(tuple(BigDecimal.ZERO, Double.POSITIVE_INFINITY, -0.0f)));
+
+        assertInvalidMessage("Unable to make short from '1.0'", "INSERT INTO %s JSON ?", "{\"k\": 102, \"s\": 1e0}");
+    }
+
+    @Test
     public void testToJsonFct() throws Throwable
     {
         String typeName = createType("CREATE TYPE %s (a int, b uuid, c set<text>)");

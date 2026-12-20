@@ -21,6 +21,7 @@ package org.apache.cassandra.utils;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -29,9 +30,14 @@ import java.util.List;
 import java.util.Map;
 
 import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.util.BufferRecyclers;
+import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
+import com.fasterxml.jackson.databind.deser.std.StdDeserializer;
+import com.fasterxml.jackson.databind.module.SimpleModule;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.fasterxml.jackson.datatype.jsr310.ser.InstantSerializer;
 
@@ -48,6 +54,12 @@ public final class JsonUtils
     public static final ObjectMapper JSON_OBJECT_MAPPER = new ObjectMapper(new JsonFactory()); // checkstyle: permit this instantiation
     public static final ObjectWriter JSON_OBJECT_PRETTY_WRITER;
 
+    /**
+     * Reads CQL values. A number with a fraction or an exponent is read as a {@link Double} if that keeps its digits
+     * and scale, and as a {@link BigDecimal} otherwise, so that decimal values keep them.
+     */
+    public static final ObjectMapper CQL_JSON_OBJECT_MAPPER = new ObjectMapper(new JsonFactory()); // checkstyle: permit this instantiation
+
     private static class GlobalInstantSerializer extends InstantSerializer
     {
         private GlobalInstantSerializer()
@@ -63,6 +75,8 @@ public final class JsonUtils
     {
         JSON_OBJECT_MAPPER.registerModule(new JavaTimeModule().addSerializer(Instant.class, new GlobalInstantSerializer()));
         JSON_OBJECT_PRETTY_WRITER = JSON_OBJECT_MAPPER.writerWithDefaultPrettyPrinter();
+
+        CQL_JSON_OBJECT_MAPPER.registerModule(new SimpleModule().addDeserializer(Number.class, new CqlNumberDeserializer()));
     }
 
     private JsonUtils()
@@ -95,6 +109,21 @@ public final class JsonUtils
         try
         {
             return JSON_OBJECT_MAPPER.readValue(json, Object.class);
+        }
+        catch (IOException ex)
+        {
+            throw new MarshalException("Error decoding JSON string: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * Decodes a CQL value with {@link #CQL_JSON_OBJECT_MAPPER}.
+     */
+    public static Object decodeCqlJson(String json)
+    {
+        try
+        {
+            return CQL_JSON_OBJECT_MAPPER.readValue(json, Object.class);
         }
         catch (IOException ex)
         {
@@ -258,6 +287,38 @@ public final class JsonUtils
             String lowered = toLowerCaseLocalized(mapKey);
             if (!mapKey.equals(lowered))
                 valueMap.put(lowered, valueMap.remove(mapKey));
+        }
+    }
+
+    private static final class CqlNumberDeserializer extends StdDeserializer<Number>
+    {
+        private CqlNumberDeserializer()
+        {
+            super(Number.class);
+        }
+
+        @Override
+        public Number deserialize(JsonParser parser, DeserializationContext context) throws IOException
+        {
+            if (parser.currentToken() != JsonToken.VALUE_NUMBER_FLOAT)
+                return parser.getNumberValue();
+
+            double value = parser.getDoubleValue();
+            BigDecimal decimal;
+            try
+            {
+                decimal = new BigDecimal(parser.getText());
+            }
+            catch (NumberFormatException e)
+            {
+                // the exponent is out of the range of BigDecimal
+                return value;
+            }
+            // a BigDecimal can't hold -0.0
+            if ((Double.isFinite(value) && BigDecimal.valueOf(value).equals(decimal))
+                || (decimal.signum() == 0 && Double.compare(value, -0.0d) == 0))
+                return value;
+            return decimal;
         }
     }
 }
