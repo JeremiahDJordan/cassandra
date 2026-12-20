@@ -432,7 +432,7 @@ public class CommitLogReader
 
             // Only count this as a processed mutation if it is after our min as we suppress reading of mutations that
             // are before this mark.
-            if (mutationPosition >= minPosition.position)
+            if (desc.id > minPosition.segmentId || mutationPosition >= minPosition.position)
                 statusTracker.addProcessedMutation();
         }
     }
@@ -457,7 +457,7 @@ public class CommitLogReader
     {
         // For now, we need to go through the motions of deserializing the mutation to determine its size and move
         // the file pointer forward accordingly, even if we're behind the requested minPosition within this SyncSegment.
-        boolean shouldReplay = entryLocation > minPosition.position;
+        boolean shouldReplay = desc.id > minPosition.segmentId || entryLocation > minPosition.position;
 
         final Mutation mutation;
         try (RebufferingInputStream bufIn = new DataInputBuffer(inputBuffer, 0, size))
