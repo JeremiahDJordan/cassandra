@@ -490,12 +490,15 @@ public class Verifier implements Closeable
     {
         File file = sstable.descriptor.fileFor(Component.SUMMARY);
         TableMetadata metadata = sstable.metadata();
+        // A live summary is kept when the table's index intervals change until it is resampled, so check the file
+        // against the intervals of the summary in use rather than those of the table.
+        int maxIndexInterval = Math.max(metadata.params.maxIndexInterval, (int) Math.ceil(sstable.getEffectiveIndexInterval()));
         try (DataInputStream iStream = new DataInputStream(Files.newInputStream(file.toPath())))
         {
             try (IndexSummary indexSummary = IndexSummary.serializer.deserialize(iStream,
                                                                                  sstable.getPartitioner(),
-                                                                                 metadata.params.minIndexInterval,
-                                                                                 metadata.params.maxIndexInterval))
+                                                                                 sstable.getMinIndexInterval(),
+                                                                                 maxIndexInterval))
             {
                 ByteBufferUtil.readWithLength(iStream);
                 ByteBufferUtil.readWithLength(iStream);
