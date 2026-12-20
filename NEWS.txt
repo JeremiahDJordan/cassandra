@@ -81,6 +81,16 @@ not materialized during reads, `tombstone_warn_threshold`,
 `tombstone_failure_threshold`, and read tombstone metrics count only tombstones
 actually visited by the read.
 
+Internode trie read digests use logical XXH3-128 hashes over canonical live
+entries, the deletion summary mode, and (in `EXACT` mode) the deletion summary
+contents on `VERSION_DS_23` and newer when `trie_read_path_enabled: true`.
+Legacy read digests, repair Merkle trees, and SSTable checksums are unchanged.
+
+When `file_cache_enabled: false`, compressed `trie` SSTables cache hopped-out
+internal partition-index chunks in a bounded heap cache derived from
+`file_cache_size` and max heap (capped at 32 MiB; set `file_cache_size: 0MiB`
+to disable).
+
 TRIE NATIVE PROTOCOL NOTICE
 ---------------------------
 An opt-in trie native protocol extension (`trie_native_protocol_enabled`,

@@ -152,7 +152,7 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
     @Nullable
     public static RangeTrie<TrieTombstoneMarker> partitionDeletionBranch(DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie)
     {
-        if (partitionTrie == null)
+        if (partitionTrie == null || !partitionTrie.hasDeletionBranchAtRoot())
             return null;
         boolean hasBranch;
         try (DeletionAwareCursor<Object, TrieTombstoneMarker> probe = partitionTrie.cursor(Direction.FORWARD))

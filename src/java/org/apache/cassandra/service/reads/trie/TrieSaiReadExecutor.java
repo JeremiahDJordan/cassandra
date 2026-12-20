@@ -190,7 +190,17 @@ public final class TrieSaiReadExecutor
                                                        Clustering<?> clustering,
                                                        Row staticRow)
         {
-            TrieLocalReadExecutor.CandidateRow row = partition.row(clustering);
+            return matchingRow(partition, clustering, staticRow, false, -1);
+        }
+
+        @Nullable
+        TrieLocalReadExecutor.CandidateRow matchingRow(TrieLocalReadExecutor.CandidatePartition partition,
+                                                       Clustering<?> clustering,
+                                                       Row staticRow,
+                                                       boolean collectForEmit,
+                                                       int skipValueCopyColIdx)
+        {
+            TrieLocalReadExecutor.CandidateRow row = partition.row(clustering, collectForEmit, skipValueCopyColIdx);
             if (!row.isLive())
                 return null;
             queryContext.addRowsFetched(1);
@@ -322,41 +332,43 @@ public final class TrieSaiReadExecutor
             ClusteringIndexFilter filter = query.clusteringIndexFilter(partitionKeys);
             DecoratedKey key = partitionKeys.get(0).partitionKey();
             queryContext.addKeysFetched(partitionKeys.size());
-            TrieLocalReadExecutor.CandidatePartition partition = session.open(key, filter.getSlices(metadata));
-            if (partition.isEmpty())
-                return;
-            queryContext.addPartitionsFetched(1);
-
-            Row staticRow = staticRow(partition);
-            Iterable<Clustering<?>> clusterings = filter instanceof ClusteringIndexNamesFilter
-                                                  ? (filter.isReversed()
-                                                     ? ((ClusteringIndexNamesFilter) filter).requestedRows().descendingSet()
-                                                     : ((ClusteringIndexNamesFilter) filter).requestedRows())
-                                                  : partition.rowClusterings(filter);
-            int remainingLimit = command.limits().count();
-            int perPartLimit = command.limits().perPartitionCount();
-            int maxForPartition = remainingLimit == DataLimits.NO_LIMIT
-                                  ? perPartLimit
-                                  : (perPartLimit == DataLimits.NO_LIMIT
-                                     ? Math.max(1, remainingLimit - session.rowCount())
-                                     : Math.min(Math.max(1, remainingLimit - session.rowCount()), perPartLimit));
-            BTreeSet.Builder<Clustering<?>> accepted = BTreeSet.builder(metadata.comparator);
-            int acceptedCount = 0;
-            for (Clustering<?> clustering : clusterings)
+            try (TrieLocalReadExecutor.CandidatePartition partition = session.open(key, filter.getSlices(metadata)))
             {
-                queryContext.checkpoint();
-                if (matchingRow(partition, clustering, staticRow) != null)
+                if (partition.isEmpty())
+                    return;
+                queryContext.addPartitionsFetched(1);
+
+                Row staticRow = staticRow(partition);
+                Iterable<Clustering<?>> clusterings = filter instanceof ClusteringIndexNamesFilter
+                                                      ? (filter.isReversed()
+                                                         ? ((ClusteringIndexNamesFilter) filter).requestedRows().descendingSet()
+                                                         : ((ClusteringIndexNamesFilter) filter).requestedRows())
+                                                      : partition.rowClusterings(filter);
+                int remainingLimit = command.limits().count();
+                int perPartLimit = command.limits().perPartitionCount();
+                int maxForPartition = remainingLimit == DataLimits.NO_LIMIT
+                                      ? perPartLimit
+                                      : (perPartLimit == DataLimits.NO_LIMIT
+                                         ? Math.max(1, remainingLimit - session.rowCount())
+                                         : Math.min(Math.max(1, remainingLimit - session.rowCount()), perPartLimit));
+                BTreeSet.Builder<Clustering<?>> accepted = BTreeSet.builder(metadata.comparator);
+                int acceptedCount = 0;
+                for (Clustering<?> clustering : clusterings)
                 {
-                    accepted.add(clustering);
-                    acceptedCount++;
-                    if (maxForPartition != DataLimits.NO_LIMIT && acceptedCount >= maxForPartition)
-                        break;
+                    queryContext.checkpoint();
+                    if (matchingRow(partition, clustering, staticRow) != null)
+                    {
+                        accepted.add(clustering);
+                        acceptedCount++;
+                        if (maxForPartition != DataLimits.NO_LIMIT && acceptedCount >= maxForPartition)
+                            break;
+                    }
                 }
+                if (acceptedCount == 0 && (!command.selectsFullPartition() || staticRow.isEmpty() || !filterTree.isSatisfiedBy(key, staticRow, staticRow)))
+                    return;
+                if (partition.emit(new ClusteringIndexNamesFilter(accepted.build(), filter.isReversed())) > 0)
+                    queryContext.addPartitionsReturned(1);
             }
-            if (acceptedCount == 0 && (!command.selectsFullPartition() || staticRow.isEmpty() || !filterTree.isSatisfiedBy(key, staticRow, staticRow)))
-                return;
-            if (partition.emit(new ClusteringIndexNamesFilter(accepted.build(), filter.isReversed())) > 0)
-                queryContext.addPartitionsReturned(1);
         }
 
         /// Top-k read whose plan returns keys in primary key order: every matching row is scored and the best are
@@ -388,42 +400,49 @@ public final class TrieSaiReadExecutor
                 ClusteringIndexFilter filter = query.clusteringIndexFilter(partitionKeys);
                 DecoratedKey key = partitionKeys.get(0).partitionKey();
                 TrieLocalReadExecutor.CandidatePartition partition = session.open(key, filter.getSlices(metadata));
-                if (partition.isEmpty())
-                    continue;
-                Row staticRow = staticRow(partition);
-                boolean isNamesFilter = filter instanceof ClusteringIndexNamesFilter;
-                Iterable<Clustering<?>> clusterings = isNamesFilter
-                                                      ? ((ClusteringIndexNamesFilter) filter).requestedRows()
-                                                      : partition.rowClusterings(filter);
-                boolean anyChecked = false;
-                for (Clustering<?> clustering : clusterings)
+                try
                 {
-                    queryContext.checkpoint();
-                    anyChecked = true;
-                    TrieLocalReadExecutor.CandidateRow row = matchingRow(partition, clustering, staticRow);
-                    CellData<?, ?> cell = row == null ? null : row.cell(sortColumn);
-                    if (cell == null || !cell.isLive(nowInSec))
-                    {
-                        partition.emitDeletions(namesFilter(metadata, clustering, false));
+                    if (partition.isEmpty())
                         continue;
-                    }
-                    ByteBuffer value = cell.buffer();
-                    float score = orderer.isANN() ? orderer.score(value) : 0f;
-                    Scored candidate = new Scored(partition, clustering, value, score, cell.timestamp());
-                    if (limit <= 0)
-                        continue;
-                    if (topK.size() < limit)
+                    Row staticRow = staticRow(partition);
+                    boolean isNamesFilter = filter instanceof ClusteringIndexNamesFilter;
+                    Iterable<Clustering<?>> clusterings = isNamesFilter
+                                                          ? ((ClusteringIndexNamesFilter) filter).requestedRows()
+                                                          : partition.rowClusterings(filter);
+                    boolean anyChecked = false;
+                    for (Clustering<?> clustering : clusterings)
                     {
-                        topK.add(candidate);
+                        queryContext.checkpoint();
+                        anyChecked = true;
+                        TrieLocalReadExecutor.CandidateRow row = matchingRow(partition, clustering, staticRow);
+                        CellData<?, ?> cell = row == null ? null : row.cell(sortColumn);
+                        if (cell == null || !cell.isLive(nowInSec))
+                        {
+                            partition.emitDeletions(namesFilter(metadata, clustering, false));
+                            continue;
+                        }
+                        ByteBuffer value = cell.buffer();
+                        float score = orderer.isANN() ? orderer.score(value) : 0f;
+                        Scored candidate = new Scored(partition, clustering, value, score, cell.timestamp());
+                        if (limit <= 0)
+                            continue;
+                        if (topK.size() < limit)
+                        {
+                            topK.add(candidate);
+                        }
+                        else if (bestFirst.compare(candidate, topK.peek()) < 0)
+                        {
+                            topK.poll();
+                            topK.add(candidate);
+                        }
                     }
-                    else if (bestFirst.compare(candidate, topK.peek()) < 0)
-                    {
-                        topK.poll();
-                        topK.add(candidate);
-                    }
+                    if (!isNamesFilter && !anyChecked)
+                        partition.emitDeletions(filter);
                 }
-                if (!isNamesFilter && !anyChecked)
-                    partition.emitDeletions(filter);
+                finally
+                {
+                    partition.close();
+                }
                 queryContext.checkpoint();
             }
 
@@ -595,79 +614,101 @@ public final class TrieSaiReadExecutor
             ClusteringIndexFilter readFilter = hasExactClustering
                                                ? namesFilter(metadata, clustering, false)
                                                : command.clusteringIndexFilter(partitionKey);
-            TrieLocalReadExecutor.CandidatePartition partition = session.open(partitionKey, readFilter.getSlices(metadata));
-            if (partition.isEmpty())
-                return 0;
-            queryContext.addPartitionsFetched(1);
-
-            Row staticRow = staticRow(partition);
-            if (hasExactClustering)
+            try (TrieLocalReadExecutor.CandidatePartition partition = session.open(partitionKey, readFilter.getSlices(metadata)))
             {
-                TrieLocalReadExecutor.CandidateRow row = matchingRow(partition, clustering, staticRow);
-                if (row == null)
+                if (partition.isEmpty())
+                    return 0;
+                queryContext.addPartitionsFetched(1);
+
+                Row staticRow = staticRow(partition);
+                if (hasExactClustering)
                 {
+                    int skipValueCopyColIdx = -1;
+                    if (partition.isSingleSource() && orderOnlySortColumn != null && allExactScoreKeys(sourceKeys))
+                    {
+                        int sortColIdx = session.columnIndex(sortColumn);
+                        if (sortColIdx >= 0 && !session.isRegularColumnQueried(sortColIdx))
+                            skipValueCopyColIdx = sortColIdx;
+                    }
+                    TrieLocalReadExecutor.CandidateRow row = matchingRow(partition, clustering, staticRow, true, skipValueCopyColIdx);
+                    if (row == null)
+                    {
+                        partition.emitDeletions(readFilter);
+                        return 0;
+                    }
+                    CellData<?, ?> cell = row.cell(sortColumn);
+                    PrimaryKeyWithSortKey validKey = cell == null ? null : validSourceKey(partition, row, cell, sourceKeys);
+                    if (validKey == null)
+                    {
+                        partition.emitDeletions(namesFilter(metadata, row.clustering, false));
+                        return 0;
+                    }
+                    processedKeys.add(key);
+                    if (partition.emitCollectedOrFallback(row, namesFilter(metadata, row.clustering, false)) > 0)
+                    {
+                        scores.add(session, exactScore(validKey, cell), cell.timestamp());
+                        if (returnedPartitions.add(partitionKey))
+                            queryContext.addPartitionsReturned(1);
+                        return 1;
+                    }
+                    return 0;
+                }
+
+                // Partition-only index key (e.g. non-row-aware index): scan all matching clusterings in readFilter,
+                // deduplicating validated rows per (partitionKey, clustering) without suppressing unvalidated rows.
+                Iterable<Clustering<?>> clusterings = readFilter instanceof ClusteringIndexNamesFilter
+                                                      ? ((ClusteringIndexNamesFilter) readFilter).requestedRows()
+                                                      : partition.rowClusterings(readFilter);
+                int emittedCount = 0;
+                boolean anyChecked = false;
+                for (Clustering<?> c : clusterings)
+                {
+                    queryContext.checkpoint();
+                    anyChecked = true;
+                    PrimaryKey rowKey = query.primaryKeyFactory().create(partitionKey, c);
+                    if (processedKeys.contains(rowKey))
+                        continue;
+                    TrieLocalReadExecutor.CandidateRow row = matchingRow(partition, c, staticRow);
+                    if (row == null)
+                    {
+                        partition.emitDeletions(namesFilter(metadata, c, false));
+                        continue;
+                    }
+                    CellData<?, ?> cell = row.cell(sortColumn);
+                    PrimaryKeyWithSortKey validKey = cell == null ? null : validSourceKey(partition, row, cell, sourceKeys);
+                    if (validKey == null)
+                    {
+                        partition.emitDeletions(namesFilter(metadata, row.clustering, false));
+                        continue;
+                    }
+                    processedKeys.add(rowKey);
+                    if (partition.emit(namesFilter(metadata, row.clustering, false)) > 0)
+                    {
+                        scores.add(session, exactScore(validKey, cell), cell.timestamp());
+                        if (returnedPartitions.add(partitionKey))
+                            queryContext.addPartitionsReturned(1);
+                        emittedCount++;
+                        if (emittedCount >= remaining)
+                            break;
+                    }
+                }
+                if (!anyChecked)
                     partition.emitDeletions(readFilter);
-                    return 0;
-                }
-                CellData<?, ?> cell = row.cell(sortColumn);
-                PrimaryKeyWithSortKey validKey = cell == null ? null : validSourceKey(partition, row, cell, sourceKeys);
-                if (validKey == null)
-                {
-                    partition.emitDeletions(namesFilter(metadata, row.clustering, false));
-                    return 0;
-                }
-                processedKeys.add(key);
-                if (partition.emit(namesFilter(metadata, row.clustering, false)) > 0)
-                {
-                    scores.add(session, exactScore(validKey, cell), cell.timestamp());
-                    if (returnedPartitions.add(partitionKey))
-                        queryContext.addPartitionsReturned(1);
-                    return 1;
-                }
-                return 0;
+                return emittedCount;
             }
+        }
 
-            // Partition-only index key (e.g. non-row-aware index): scan all matching clusterings in readFilter,
-            // deduplicating validated rows per (partitionKey, clustering) without suppressing unvalidated rows.
-            Iterable<Clustering<?>> clusterings = readFilter instanceof ClusteringIndexNamesFilter
-                                                  ? ((ClusteringIndexNamesFilter) readFilter).requestedRows()
-                                                  : partition.rowClusterings(readFilter);
-            int emittedCount = 0;
-            boolean anyChecked = false;
-            for (Clustering<?> c : clusterings)
+        private static boolean allExactScoreKeys(List<PrimaryKeyWithSortKey> sourceKeys)
+        {
+            if (sourceKeys.isEmpty())
+                return false;
+            for (int i = 0; i < sourceKeys.size(); i++)
             {
-                queryContext.checkpoint();
-                anyChecked = true;
-                PrimaryKey rowKey = query.primaryKeyFactory().create(partitionKey, c);
-                if (processedKeys.contains(rowKey))
-                    continue;
-                TrieLocalReadExecutor.CandidateRow row = matchingRow(partition, c, staticRow);
-                if (row == null)
-                {
-                    partition.emitDeletions(namesFilter(metadata, c, false));
-                    continue;
-                }
-                CellData<?, ?> cell = row.cell(sortColumn);
-                PrimaryKeyWithSortKey validKey = cell == null ? null : validSourceKey(partition, row, cell, sourceKeys);
-                if (validKey == null)
-                {
-                    partition.emitDeletions(namesFilter(metadata, row.clustering, false));
-                    continue;
-                }
-                processedKeys.add(rowKey);
-                if (partition.emit(namesFilter(metadata, row.clustering, false)) > 0)
-                {
-                    scores.add(session, exactScore(validKey, cell), cell.timestamp());
-                    if (returnedPartitions.add(partitionKey))
-                        queryContext.addPartitionsReturned(1);
-                    emittedCount++;
-                    if (emittedCount >= remaining)
-                        break;
-                }
+                PrimaryKeyWithSortKey k = sourceKeys.get(i);
+                if (!(k instanceof PrimaryKeyWithScore) || ((PrimaryKeyWithScore) k).isScoreApproximate)
+                    return false;
             }
-            if (!anyChecked)
-                partition.emitDeletions(readFilter);
-            return emittedCount;
+            return true;
         }
 
         @Nullable

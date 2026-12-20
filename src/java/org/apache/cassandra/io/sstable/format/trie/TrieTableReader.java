@@ -53,6 +53,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.transform.Transformation;
+import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
@@ -79,6 +80,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.ObjectSizes;
@@ -95,6 +97,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 public class TrieTableReader extends SSTableReaderWithFilter
 {
     private final TrieTableFooter footer;
+    private final RebuffererFactory trieRebufferer;
     @Nullable
     private final OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> rawTrie;
     @Nullable
@@ -105,10 +108,24 @@ public class TrieTableReader extends SSTableReaderWithFilter
     {
         super(builder, owner);
         this.footer = checkNotNull(builder.getFooter(), "TrieTableFooter must be set");
-        this.rawTrie = openRawTrie(dfile, footer, header, metadata(), descriptor.version.correspondingMessagingVersion(), false);
-        this.streamingRawTrie = openRawTrie(dfile, footer, header, metadata(), descriptor.version.correspondingMessagingVersion(), true);
+        this.trieRebufferer = TrieIndexChunkCache.maybeWrap(dfile);
+        this.rawTrie = openRawTrie(trieRebufferer, footer, header, metadata(), descriptor.version.correspondingMessagingVersion(), false);
+        this.streamingRawTrie = openRawTrie(trieRebufferer, footer, header, metadata(), descriptor.version.correspondingMessagingVersion(), true);
         this.reverseOrderPositions = detectReverseOrderPositions(rawTrie, getFirst(), getLast());
         this.approximateBloomFilterMemorySize = isBloomFilterLoaded() ? filter.offHeapSize() : computeExpectedBloomFilterMemorySize();
+    }
+
+    @Override
+    protected List<AutoCloseable> setupInstance(boolean trackHotness)
+    {
+        List<AutoCloseable> closeables = super.setupInstance(trackHotness);
+        AutoCloseable cacheEvictor = TrieIndexChunkCache.evictionCloseable(trieRebufferer);
+        if (cacheEvictor == null)
+            return closeables;
+        List<AutoCloseable> result = new ArrayList<>(closeables.size() + 1);
+        result.addAll(closeables);
+        result.add(cacheEvictor);
+        return result;
     }
 
     private static boolean detectReverseOrderPositions(@Nullable OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> trie,
@@ -160,7 +177,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
     }
 
     @Nullable
-    private static OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> openRawTrie(FileHandle dataFile,
+    private static OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> openRawTrie(RebuffererFactory rebuffererFactory,
                                                                                     TrieTableFooter footer,
                                                                                     SerializationHeader header,
                                                                                     TableMetadata metadata,
@@ -172,7 +189,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         DeserializationHelper desHelper = new DeserializationHelper(metadata, messagingVersion, DeserializationHelper.Flag.LOCAL);
         TrieTableSerDe.ContentSerDe contentSerDe = new TrieTableSerDe.ContentSerDe(header, desHelper, metadata.isCounter(), zeroCopyValueSlices);
         TrieTableSerDe.MarkerSerDe markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
-        return OnDiskDeletionAwareTrie.open(dataFile.rebuffererFactory(),
+        return OnDiskDeletionAwareTrie.open(rebuffererFactory,
                                             contentSerDe,
                                             markerSerDe,
                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
@@ -242,21 +259,114 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return normalizedPartitionTrie(key, targetMetadata, true);
     }
 
-    @Nullable
-    private DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedPartitionTrie(DecoratedKey key,
-                                                                                   TableMetadata targetMetadata,
-                                                                                   boolean zeroCopyValueSlices)
+    /// Single-descent partition lookup result holding the normalized partition trie, its root metadata content, and
+    /// an optional still-positioned cursor whose active buffer can be reused directly for a forward scan.
+    public static final class OpenedPartition implements AutoCloseable
     {
-        boolean useZeroCopy = zeroCopyValueSlices && !needsSchemaNormalization(targetMetadata);
+        public final DeletionAwareTrie<Object, TrieTombstoneMarker> trie;
+        @Nullable
+        public final Object rootContent;
+        @Nullable
+        private OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positionedTail;
+
+        OpenedPartition(DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                        @Nullable Object rootContent,
+                        @Nullable OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positionedTail)
+        {
+            this.trie = trie;
+            this.rootContent = rootContent;
+            this.positionedTail = positionedTail;
+        }
+
+        @Nullable
+        public DeletionAwareCursor<Object, TrieTombstoneMarker> claimForwardCursor()
+        {
+            OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> tail = this.positionedTail;
+            if (tail == null)
+                return null;
+            this.positionedTail = null;
+            return tail.claimForwardCursor();
+        }
+
+        @Override
+        public void close()
+        {
+            OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> tail = this.positionedTail;
+            if (tail != null)
+            {
+                this.positionedTail = null;
+                tail.close();
+            }
+        }
+    }
+
+    /// Descends once to `key`, recording internal partition-index chunks in [TrieIndexChunkCache] when active, and
+    /// returns both the partition trie, its root content, and an optional reusable forward cursor.
+    /// Callers must close the returned [OpenedPartition] (unless its cursor was claimed and closed separately).
+    @Nullable
+    public OpenedPartition openPartitionForRead(DecoratedKey key,
+                                                TableMetadata targetMetadata,
+                                                boolean zeroCopyValueSlices)
+    {
+        boolean needsNorm = needsSchemaNormalization(targetMetadata);
+        boolean useZeroCopy = zeroCopyValueSlices && !needsNorm;
         OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> base = useZeroCopy ? streamingRawTrie : rawTrie;
         if (base == null)
             return null;
         if (filterFirst() && getFirst() != null && key.compareTo(getFirst()) < 0)
             return null;
-        DeletionAwareTrie<Object, TrieTombstoneMarker> tail = base.tailTrie(key);
-        if (tail == null)
+
+        boolean prevRecording = TrieIndexChunkCache.beginIndexDescent();
+        OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positioned = null;
+        try
+        {
+            positioned = base.openTailForRead(key);
+        }
+        finally
+        {
+            TrieIndexChunkCache.endIndexDescent(prevRecording, positioned != null ? positioned.activeRebufferer() : null);
+        }
+        if (positioned == null)
             return null;
-        return useZeroCopy ? tail : normalizePartitionTrie(tail, targetMetadata);
+        if (!needsNorm)
+            return new OpenedPartition(positioned.tailTrie, positioned.rootContent, positioned);
+
+        try
+        {
+            DeletionAwareTrie<Object, TrieTombstoneMarker> norm = normalizePartitionTrie(positioned.tailTrie, targetMetadata);
+            return new OpenedPartition(norm, norm.get(ByteComparable.EMPTY), null);
+        }
+        finally
+        {
+            positioned.close();
+        }
+    }
+
+    @Nullable
+    private DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedPartitionTrie(DecoratedKey key,
+                                                                                   TableMetadata targetMetadata,
+                                                                                   boolean zeroCopyValueSlices)
+    {
+        boolean needsNorm = needsSchemaNormalization(targetMetadata);
+        boolean useZeroCopy = zeroCopyValueSlices && !needsNorm;
+        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> base = useZeroCopy ? streamingRawTrie : rawTrie;
+        if (base == null)
+            return null;
+        if (filterFirst() && getFirst() != null && key.compareTo(getFirst()) < 0)
+            return null;
+        boolean prevRecording = TrieIndexChunkCache.beginIndexDescent();
+        DeletionAwareTrie<Object, TrieTombstoneMarker> partTrie;
+        try
+        {
+            partTrie = base.tailTrie(key);
+        }
+        finally
+        {
+            TrieIndexChunkCache.endIndexDescent(prevRecording, null);
+        }
+        if (partTrie == null)
+            return null;
+        return needsNorm ? normalizePartitionTrie(partTrie, targetMetadata) : partTrie;
     }
 
     public boolean mayContain(DecoratedKey key)
@@ -914,7 +1024,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                              TableMetadata metadata,
                                              int messagingVersion)
     {
-        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> trie = openRawTrie(ownedDataFile, footer, header, metadata, messagingVersion, false);
+        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> trie = openRawTrie(ownedDataFile.rebuffererFactory(), footer, header, metadata, messagingVersion, false);
         return new TrieKeyReader(trie, metadata, null, ownedDataFile);
     }
 

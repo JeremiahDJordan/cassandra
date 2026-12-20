@@ -852,4 +852,70 @@ public class TrieSaiReadTest extends SAITester
             // expected
         }
     }
+
+    @Test
+    public void testSinglePassCandidateRowAndFallbackPaths() throws Throwable
+    {
+        // Covers single-pass CandidatePartition row read + emitCollectedOrFallback across:
+        // unprojected vector (skipValueCopyColIdx), projected vector, complex columns, tombstones, and multi-source fallback.
+        createTable("CREATE TABLE %s (pk int, ck int, v vector<float, 2>, score int, meta text, tags map<text, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(score) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (pk, ck, v, score, meta, tags) VALUES (1, 1, [1.0, 0.0], 100, 'm1', {'a': 1, 'b': 2})");
+        execute("INSERT INTO %s (pk, ck, v, score, meta, tags) VALUES (1, 2, [0.9, 0.1], 80, 'm2', {'c': 3})");
+        execute("INSERT INTO %s (pk, ck, v, score, meta, tags) VALUES (2, 1, [0.8, 0.2], 90, 'm3', {'d': 4})");
+        execute("INSERT INTO %s (pk, ck, v, score, meta, tags) VALUES (2, 2, [0.1, 0.9], 70, 'm4', {'e': 5})");
+        flush();
+
+        // Single-source SSTable: unprojected vector, projected vector, complex column projection, and ORDER BY scalar.
+        long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+        assertTopKParity("SELECT pk, ck, meta FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 3", 3);
+        assertTopKParity("SELECT pk, ck, v, meta FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 3", 3);
+        assertTopKParity("SELECT pk, ck, score, meta FROM %s ORDER BY score DESC LIMIT 3", 3);
+        assertComplexTopKParity("SELECT pk, ck, meta, tags FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 3", 3);
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+
+        // Add memtable overlay (cell tombstone + updated score + map entry) so partitions become multi-source with deletions.
+        execute("DELETE meta FROM %s WHERE pk = 1 AND ck = 1");
+        execute("UPDATE %s SET score = 95, tags['z'] = 9 WHERE pk = 2 AND ck = 2");
+
+        assertTopKParity("SELECT pk, ck, meta FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 3", 3);
+        assertComplexTopKParity("SELECT pk, ck, meta, tags FROM %s ORDER BY score DESC LIMIT 4", 4);
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+    }
+
+    private void assertComplexTopKParity(String query, int limit) throws Throwable
+    {
+        DatabaseDescriptor.setTrieReadPathEnabled(false);
+        List<List<Object>> expected = new ArrayList<>();
+        for (com.datastax.driver.core.Row r : executeNet(query))
+            expected.add(Arrays.asList(r.getInt("pk"), r.getInt("ck"), r.getString("meta"), r.getMap("tags", String.class, Integer.class)));
+        assertEquals(query, limit, expected.size());
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        try
+        {
+            List<List<Object>> actual = new ArrayList<>();
+            for (com.datastax.driver.core.Row r : executeNet(query))
+                actual.add(Arrays.asList(r.getInt("pk"), r.getInt("ck"), r.getString("meta"), r.getMap("tags", String.class, Integer.class)));
+            assertEquals(query, expected, actual);
+
+            ResultMessage<?> ordered = executeCql(trieState(2), query, PageSize.NONE, null);
+            assertTrue(query, ordered instanceof ResultMessage.TrieRows);
+            ResultMessage.TrieRows trieRows = (ResultMessage.TrieRows) ordered;
+            assertEquals(1, trieRows.segments.size());
+            assertTrue(trieRows.segments.get(0).hasRowOrder());
+            List<List<Integer>> expectedKeys = new ArrayList<>(expected.size());
+            for (List<Object> r : expected)
+                expectedKeys.add(Arrays.asList((Integer) r.get(0), (Integer) r.get(1)));
+            assertEquals(query, expectedKeys, trieRowsKeys(trieRows, query));
+        }
+        finally
+        {
+            releaseTrackedResponses();
+            DatabaseDescriptor.setTrieReadPathEnabled(false);
+        }
+    }
 }
