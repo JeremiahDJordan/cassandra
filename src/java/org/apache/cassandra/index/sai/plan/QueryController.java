@@ -111,6 +111,7 @@ import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -597,7 +598,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (orderer == null || whereKeysPlan == planFactory.everything)
             return plan;
 
-        switch (optimizerOptions.hybridSortOrder())
+        // A vector in the partition key of a table with clustering columns that has static columns, or had them when an
+        // sstable was written, is indexed under the key of the partition's static row, the keys of its rows, or both (an
+        // index flushed by an earlier release has one or the other), so sorting the keys of the predicate can miss the
+        // partition. The ordered scan finds any of its keys, and each gives the partition, but a selective predicate can
+        // make it read many more partitions.
+        boolean forceSortThenFilter = orderer.context.getDefinition().isPartitionKey()
+                                      && cfs.metadata().hasClustering()
+                                      && (cfs.metadata().hasStaticColumns() || hasDroppedStaticColumns());
+        OptimizerOptions.HybridSortOrder hybridSortOrder = forceSortThenFilter
+                                                           ? OptimizerOptions.HybridSortOrder.SORT_THEN_FILTER
+                                                           : optimizerOptions.hybridSortOrder();
+
+        switch (hybridSortOrder)
         {
             case SORT_THEN_FILTER:
             {
@@ -607,7 +620,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     return plan; // already sort-then-filter; nothing to do
                 Plan.KeysSort keysSort = keySorts.get(0);
                 Plan.RowsIteration overridden = (Plan.RowsIteration) plan.removeRestriction(keysSort.id);
-                Tracing.logAndTrace(logger, "sai_hybrid_sort_order=sort_then_filter: forcing sort-then-filter, replacing filter-then-sort plan");
+                Tracing.logAndTrace(logger, forceSortThenFilter
+                                            ? "ordering by a vector in the partition key of a table with current or dropped static columns: forcing sort-then-filter, replacing filter-then-sort plan"
+                                            : "sai_hybrid_sort_order=sort_then_filter: forcing sort-then-filter, replacing filter-then-sort plan");
                 return overridden;
             }
             case FILTER_THEN_SORT:
@@ -633,6 +648,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             default:
                 return plan;
         }
+    }
+
+    private boolean hasDroppedStaticColumns()
+    {
+        for (DroppedColumn dropped : cfs.metadata().droppedColumns.values())
+        {
+            if (dropped.column.isStatic())
+                return true;
+        }
+        return false;
     }
 
     private static boolean isOrderedScan(Plan.Leaf leaf)
