@@ -2202,6 +2202,32 @@ public class AggregationTest extends CQLTester
     }
 
     @Test
+    public void testNanAndInfinityAfterOverflow() throws Throwable
+    {
+        createTable("create table %s (pk int, c1 int, c2 int, v double, primary key (pk, c1, c2))");
+
+        Object[][] groups = { { Double.NaN, 1d },
+                              { Double.POSITIVE_INFINITY, 1d },
+                              { Double.NEGATIVE_INFINITY, 1d },
+                              { Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY },
+                              { } };
+        for (int c1 = 0; c1 < groups.length; c1++)
+        {
+            execute("insert into %s (pk, c1, c2, v) values (0, ?, 0, ?)", c1, Double.MAX_VALUE);
+            execute("insert into %s (pk, c1, c2, v) values (0, ?, 1, ?)", c1, Double.MAX_VALUE);
+            for (int c2 = 0; c2 < groups[c1].length; c2++)
+                execute("insert into %s (pk, c1, c2, v) values (0, ?, ?, ?)", c1, c2 + 2, groups[c1][c2]);
+        }
+
+        assertRows(execute("select c1, avg(v) from %s where pk = 0 group by c1"),
+                   row(0, Double.NaN),
+                   row(1, Double.POSITIVE_INFINITY),
+                   row(2, Double.NEGATIVE_INFINITY),
+                   row(3, Double.NaN),
+                   row(4, Double.MAX_VALUE));
+    }
+
+    @Test
     public void testSumPrecision() throws Throwable
     {
         createTable("create table %s (bucket int primary key, v1 float, v2 double, v3 decimal)");
