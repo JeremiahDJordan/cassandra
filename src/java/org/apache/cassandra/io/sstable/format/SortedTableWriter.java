@@ -207,11 +207,13 @@ public abstract class SortedTableWriter extends SSTableWriter
     public void mark()
     {
         dataMark = dataFile.mark();
+        metadataCollector.mark();
     }
 
     public void resetAndTruncate()
     {
         dataFile.resetAndTruncate(dataMark);
+        metadataCollector.resetToMark();
     }
 
     protected boolean startPartitionMetadata(DecoratedKey key, DeletionTime partitionLevelDeletion) throws IOException
