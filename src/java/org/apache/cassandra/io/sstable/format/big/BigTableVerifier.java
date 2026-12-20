@@ -40,7 +40,10 @@ import org.apache.cassandra.io.sstable.IndexInfo;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SortedTableVerifier;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
-import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.sstable.indexsummary.IndexSummary;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.OutputHandler;
 
 public class BigTableVerifier extends SortedTableVerifier<BigTableReader> implements IVerifier
@@ -206,6 +209,21 @@ public class BigTableVerifier extends SortedTableVerifier<BigTableReader> implem
         IndexSummaryComponent summaryComponent = IndexSummaryComponent.load(sstable.descriptor.fileFor(Components.SUMMARY), cfs.metadata());
         if (summaryComponent == null)
             throw new NoSuchFileException("Index summary component of sstable " + sstable.descriptor + " is missing");
-        FileUtils.closeQuietly(summaryComponent.indexSummary);
+
+        File indexFile = sstable.descriptor.fileFor(Components.PRIMARY_INDEX);
+        try (IndexSummary summary = summaryComponent.indexSummary;
+             RandomAccessReader indexReader = RandomAccessReader.open(indexFile))
+        {
+            summaryComponent.validate(sstable.getFirst(), sstable.getLast(), indexFile.length());
+
+            // each entry is the key of the primary index entry at its position
+            for (int i = 0; i < summary.size(); i++)
+            {
+                indexReader.seek(summary.getPosition(i));
+                ByteBuffer key = ByteBufferUtil.readWithShortLength(indexReader);
+                if (!key.equals(ByteBuffer.wrap(summary.getKey(i))))
+                    throw new IOException(String.format("Index summary entry %d does not match the primary index entry at position %d", i, summary.getPosition(i)));
+            }
+        }
     }
 }
