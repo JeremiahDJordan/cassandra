@@ -19,6 +19,7 @@
 package org.apache.cassandra.io.sstable.format;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.Set;
 
 import com.google.common.collect.ImmutableSet;
@@ -113,6 +114,21 @@ public abstract class SSTableReaderLoadingBuilder<R extends SSTableReader, B ext
     }
 
     public abstract KeyReader buildKeyReader(TableMetrics tableMetrics) throws IOException;
+
+    /**
+     * Adds a component saved while opening the sstable to the components of the reader, and to its TOC if it has one
+     * that does not list it.
+     */
+    protected void addGeneratedComponent(SSTable.Builder<?, ?> builder, Component component) throws IOException
+    {
+        if (descriptor.fileFor(Components.TOC).exists())
+        {
+            Set<Component> toc = TOCComponent.loadTOC(descriptor, false);
+            if (toc.add(component))
+                TOCComponent.replaceTOC(descriptor, toc);
+        }
+        builder.addComponents(Collections.singleton(component));
+    }
 
     protected abstract void openComponents(B builder, SSTable.Owner owner, boolean validate, boolean online) throws IOException;
 
