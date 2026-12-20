@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.db.marshal;
 
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 
 import org.apache.commons.lang3.mutable.MutableFloat;
@@ -99,8 +100,11 @@ public class FloatType extends NumberType<Float>
     {
         try
         {
+            // a BigDecimal is rounded through double, as the Double of the same JSON number is
             if (parsed instanceof String)
                 return new Constants.Value(fromString((String) parsed));
+            else if (parsed instanceof BigDecimal)
+                return new Constants.Value(getSerializer().serialize((float) ((BigDecimal) parsed).doubleValue()));
             else
                 return new Constants.Value(getSerializer().serialize(((Number) parsed).floatValue()));
         }
