@@ -300,6 +300,9 @@ abstract class LegacyAbstractCompactionStrategy extends AbstractCompactionStrate
             || CompactionController.NEVER_PURGE_TOMBSTONES_PROPERTY_VALUE
             || realm.getNeverPurgeTombstones())
             return false;
+        // compaction keeps the tombstones of unrepaired sstables when only_purge_repaired_tombstones is set
+        if (realm.onlyPurgeRepairedTombstones() && !sstable.isRepaired())
+            return false;
         // since we use estimations to calculate, there is a chance that compaction will not drop tombstones actually.
         // if that happens we will end up in infinite compaction loop, so first we check enough if enough time has
         // elapsed since SSTable created.
