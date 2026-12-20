@@ -1080,23 +1080,39 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
     {
         logger.info("Closing cluster {}", this.clusterId);
         FBUtilities.closeQuietly(instanceInitializer);
-        FBUtilities.waitOnFutures(instances.stream()
-                                           .filter(i -> !i.isShutdown())
-                                           .map(IInstance::shutdown)
-                                           .collect(Collectors.toList()),
-                                  1L, TimeUnit.MINUTES);
+        try
+        {
+            FBUtilities.waitOnFutures(instances.stream()
+                                               .filter(i -> !i.isShutdown())
+                                               .map(IInstance::shutdown)
+                                               .collect(Collectors.toList()),
+                                      1L, TimeUnit.MINUTES);
 
-        instances.clear();
-        instanceMap.clear();
-        PathUtils.setDeletionListener(ignore -> {});
-        // Make sure to only delete directory when threads are stopped
-        if (Files.exists(root))
-            PathUtils.deleteRecursive(root);
-        Thread.setDefaultUncaughtExceptionHandler(previousHandler);
-        previousHandler = null;
-        checkAndResetUncaughtExceptions();
-        //checkForThreadLeaks();
-        //withThreadLeakCheck(futures);
+            instances.clear();
+            instanceMap.clear();
+            PathUtils.setDeletionListener(ignore -> {});
+            // Make sure to only delete directory when threads are stopped
+            if (Files.exists(root))
+                PathUtils.deleteRecursive(root);
+            Thread.setDefaultUncaughtExceptionHandler(previousHandler);
+            previousHandler = null;
+            checkAndResetUncaughtExceptions();
+            //checkForThreadLeaks();
+            //withThreadLeakCheck(futures);
+        }
+        finally
+        {
+            // before JDK 19, until destroyed, the thread group stays in its parent and keeps the cluster and its nodes'
+            // classes reachable; a thread still running in a node's group fails the destroy, but only after the node
+            // groups are detached from it
+            try
+            {
+                clusterThreadGroup.destroy();
+            }
+            catch (IllegalThreadStateException ignore)
+            {
+            }
+        }
     }
 
     @Override
