@@ -45,6 +45,7 @@ import org.apache.cassandra.io.sstable.SSTableZeroCopyWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
@@ -110,6 +111,7 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
             throw new IOException("Table " + tableId + " was dropped during streaming");
         }
         refuseWhatDseDoesNotRead();
+        refuseIncompatibleTrieTable();
 
         ComponentManifest manifest = header.componentManifest;
         long totalSize = manifest.totalSize();
@@ -275,6 +277,17 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
                       " does not read";
         throw new IOException(DseCompatRefusals.refuse(what, DseCompatRefusals.Reason.ROLLBACK_UNREADABLE, found) +
                               "; set stream_entire_sstables: false on the nodes outside the mode");
+    }
+
+    private void refuseIncompatibleTrieTable() throws IOException
+    {
+        if (header.version.format instanceof TrieTableFormat
+            && StorageCompatibilityMode.onDisk() != StorageCompatibilityMode.NONE)
+        {
+            throw new IOException("Cannot receive entire-sstable stream of trie format (" + header.version.toFormatAndVersionString()
+                                  + ") from " + session.peer + " while storage_compatibility_mode is " + StorageCompatibilityMode.onDisk()
+                                  + "; trie format requires storage_compatibility_mode=NONE");
+        }
     }
 
     private File getDataDir(ColumnFamilyStore cfs, long totalSize) throws IOException

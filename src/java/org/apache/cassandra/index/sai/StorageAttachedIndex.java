@@ -123,6 +123,8 @@ import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableStreamRebuildState;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
@@ -456,6 +458,19 @@ public class StorageAttachedIndex implements Index
     {
         this.baseCfs = baseCfs;
         this.config = config;
+        if (DatabaseDescriptor.getSelectedSSTableFormat() instanceof TrieTableFormat)
+        {
+            throw new ConfigurationException(
+                "Storage-attached indexes (SAI) are not supported with the trie SSTable format on " + baseCfs.metadata());
+        }
+        for (SSTableReader sstable : baseCfs.getLiveSSTables())
+        {
+            if (sstable instanceof TrieTableReader)
+            {
+                throw new ConfigurationException(
+                    "Storage-attached indexes (SAI) are not supported on tables with existing trie SSTables: " + baseCfs.metadata());
+            }
+        }
         TableMetadata tableMetadata = baseCfs.metadata();
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(tableMetadata, config);
         this.indexContext = new IndexContext(tableMetadata.keyspace,
@@ -563,6 +578,23 @@ public class StorageAttachedIndex implements Index
         if (ILLEGAL_PARTITIONERS.contains(metadata.partitioner.getClass()))
         {
             throw new InvalidRequestException("Storage-attached index does not support the following IPartitioner implementations: " + ILLEGAL_PARTITIONERS);
+        }
+
+        if (DatabaseDescriptor.getSelectedSSTableFormat() instanceof TrieTableFormat)
+        {
+            throw new InvalidRequestException("Storage-attached indexes (SAI) are not supported with the trie SSTable format");
+        }
+        ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(metadata.id);
+        if (cfs != null)
+        {
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+            {
+                if (sstable instanceof TrieTableReader)
+                {
+                    throw new InvalidRequestException(
+                        "Storage-attached indexes (SAI) are not supported on tables with existing trie SSTables");
+                }
+            }
         }
 
         String targetColumn = options.get(IndexTarget.TARGET_OPTION_NAME);

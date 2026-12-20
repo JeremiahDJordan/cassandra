@@ -24,6 +24,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.SchemaCompatibility;
@@ -108,7 +109,8 @@ public final class Cassandra5ModeChecks
             refused.add(String.format("-D%s=%s", SAI_VERSION_SELECTOR_CLASS.getKey(), SAI_VERSION_SELECTOR_CLASS.getString()));
         for (SSTableFormat<?, ?> format : DatabaseDescriptor.getSSTableFormats().values())
         {
-            if (!(format instanceof BigFormat || format instanceof BtiFormat))
+            // The trie format can only be selected in mode NONE, see StorageCompatibilityMode.validateSstableFormat
+            if (!(format instanceof BigFormat || format instanceof BtiFormat || format instanceof TrieTableFormat))
                 refused.add("sstable format " + format.name() + " of " + format.getClass().getName());
         }
         if (NODES_PERSISTENCE_CLASS.isPresent() && !NODES_PERSISTENCE.equals(NODES_PERSISTENCE_CLASS.getString()))

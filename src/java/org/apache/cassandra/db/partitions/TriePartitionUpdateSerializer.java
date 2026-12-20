@@ -913,8 +913,8 @@ public class TriePartitionUpdateSerializer
     {
         static
         {
-            // MarkerSerDe records the level marker as one boolean, so it can only encode ROW. A second constant needs a format change.
-            assert TrieTombstoneMarker.LevelMarker.values().length == 1 : "MarkerSerDe encodes only the ROW level marker";
+            // MarkerSerDe records the level marker as one boolean for ROW; on-disk-only markers (e.g. COLUMN) are rejected at write time.
+            assert TrieTombstoneMarker.LevelMarker.ROW.ordinal() == 0 : "MarkerSerDe expects ROW to be ordinal 0";
         }
 
         private final SerializationHeader header;
@@ -962,9 +962,10 @@ public class TriePartitionUpdateSerializer
             }
             else
             {
+                int kindCode = kindCode(covering.deletionKind());
                 out.writeBoolean(true);
                 header.writeDeletionTime(covering, out);
-                out.writeByte(kindCode(covering.deletionKind()));
+                out.writeByte(kindCode);
             }
         }
 
@@ -982,7 +983,7 @@ public class TriePartitionUpdateSerializer
                 if (KINDS_BY_CODE[code] == kind)
                     return code;
             }
-            throw new IllegalArgumentException("No code for deletion kind " + kind);
+            throw new IllegalArgumentException("Deletion kind " + kind + " is not written in partition updates");
         }
 
         /**
@@ -1006,6 +1007,8 @@ public class TriePartitionUpdateSerializer
          */
         private void serializeTrieTombstoneMarker(TrieTombstoneMarker marker, DataOutputPlus out) throws IOException
         {
+            if (marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN))
+                throw new IllegalArgumentException("On-disk COLUMN level marker cannot be serialized in VERSION_DS_21 wire format");
             serializeCovering(marker.leftDeletion(), out);
             serializeCovering(marker.rightDeletion(), out);
             serializeCovering(marker.pointDeletion(), out);

@@ -39,6 +39,7 @@ public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TrieP
     private V next;
     private boolean gotNext;
     private boolean started;
+    private boolean closed;
 
     TrieTailsIterator(C cursor, Predicate<? super T> predicate)
     {
@@ -95,8 +96,18 @@ public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TrieP
     {
         gotNext = true;
         next = null;
-        cursor.close();     // exhausted; a file-backed cursor holds a buffer until closed
+        close();
         return false;
+    }
+
+    @Override
+    public void close()
+    {
+        if (!closed)
+        {
+            closed = true;
+            cursor.close();     // release any file-backed cursor buffer
+        }
     }
 
     public V next()
@@ -107,13 +118,6 @@ public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TrieP
         V v = next;
         next = null;
         return v;
-    }
-
-    /// Release the cursor of an iterator that is not run to its end, which does so itself.
-    @Override
-    public void close()
-    {
-        cursor.close();
     }
 
     void skipPreparedNextIf(Predicate<V> shouldSkipPreparedNext)

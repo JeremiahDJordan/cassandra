@@ -52,6 +52,18 @@ and if you need access to java.lang.System for existing UDFs, set:
 GENERAL UPGRADING ADVICE FOR ANY VERSION
 ========================================
 
+TRIE SSTABLE FORMAT NOTICE
+--------------------------
+An opt-in trie SSTable format (`trie`, version `aa`) is available when
+`storage_compatibility_mode: NONE`. Older releases and nodes running in any
+other storage compatibility mode cannot read `trie` SSTables; once `trie`
+SSTables are written, rolling back to a version that does not support `trie`
+is not possible without first compacting back to `bti` or `big`.
+Storage-attached indexes (SAI/SASI) are not supported with the `trie` SSTable
+format. As with previous messaging-version increments, repair and schema pushes
+wait until all nodes in a rolling upgrade reach the new messaging version
+(`VERSION_DS_23`).
+
 Snapshotting is fast (especially if you have JNA installed) and takes
 effectively zero disk space until you start compacting the live data
 files again.  Thus, best practice is to ALWAYS snapshot before any

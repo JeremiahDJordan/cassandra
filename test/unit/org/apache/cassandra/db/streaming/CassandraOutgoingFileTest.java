@@ -142,7 +142,7 @@ public class CassandraOutgoingFileTest
         for (CassandraOutgoingFile.BtiDaReceiver receiver : new CassandraOutgoingFile.BtiDaReceiver[]{ CassandraOutgoingFile.BtiDaReceiver.ENTIRE, CassandraOutgoingFile.BtiDaReceiver.PARTITIONS })
         {
             CassandraOutgoingFile cof = new CassandraOutgoingFile(StreamOperation.BOOTSTRAP, sstable.ref(), sections,
-                                                                  requestedRanges, sstable.estimatedKeys(), receiver);
+                                                                  requestedRanges, sstable.estimatedKeys(), receiver, true);
             try
             {
                 assertEquals(receiver.entire, cof.computeShouldStreamEntireSSTables());

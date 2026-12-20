@@ -74,8 +74,24 @@ public class TrieBackedPartition implements Partition
 {
     public static final ByteComparable.Version BYTE_COMPARABLE_VERSION = ByteComparable.Version.OSS50;
 
+    /** Leading byte of STATIC_CLUSTERING in BYTE_COMPARABLE_VERSION. */
+    public static final int STATIC_CLUSTERING_BYTE = ClusteringPrefix.Kind.STATIC_CLUSTERING.asByteComparableValue(BYTE_COMPARABLE_VERSION);
+
     /** Pre-made path for STATIC_CLUSTERING, to avoid creating path object when querying static path. */
     public static final ByteComparable STATIC_CLUSTERING_PATH = v -> ByteSource.oneByte(ClusteringPrefix.Kind.STATIC_CLUSTERING.asByteComparableValue(v));
+
+    /// Returns true if the byte-comparable clustering-or-cell path at `pathBytes[offset..offset+length)` starts with
+    /// the static clustering marker byte.
+    public static boolean isStaticClusteringPath(byte[] pathBytes, int offset, int length)
+    {
+        return length >= 1 && (pathBytes[offset] & 0xFF) == STATIC_CLUSTERING_BYTE;
+    }
+
+    /// Returns true if `pathBytes[offset..offset+length)` is exactly the static clustering path.
+    public static boolean isExactStaticClusteringPath(byte[] pathBytes, int offset, int length)
+    {
+        return length == 1 && (pathBytes[offset] & 0xFF) == STATIC_CLUSTERING_BYTE;
+    }
     /** Pre-made path for BOTTOM, to avoid creating path object when iterating rows. */
     public static final ByteComparable BOTTOM_PATH = v -> ByteSource.oneByte(ClusteringPrefix.Kind.INCL_START_BOUND.asByteComparableValue(v));
 
@@ -269,7 +285,9 @@ public class TrieBackedPartition implements Partition
                                        Row untypedRow)
     {
         TrieBackedRow row;
-        if (untypedRow instanceof TrieBackedRow && ((TrieBackedRow) untypedRow).usesColumnIdsOf(metadata))
+        if (untypedRow instanceof TrieBackedRow
+            && ((TrieBackedRow) untypedRow).usesColumnIdsOf(metadata)
+            && !((TrieBackedRow) untypedRow).hasOnDiskCellOrColumnMarkers())
             row = (TrieBackedRow) untypedRow;
         else
             row = TrieBackedRow.from(metadata, untypedRow);

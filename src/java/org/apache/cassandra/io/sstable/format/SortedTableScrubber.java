@@ -889,8 +889,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
      * <p>
      * This is to recover entries with overflowed localExpirationTime due to CASSANDRA-14092
      */
-    @VisibleForTesting
-    static final class FixNegativeLocalDeletionTimeIterator extends AbstractIterator<Unfiltered> implements WrappingUnfilteredRowIterator
+    public static final class FixNegativeLocalDeletionTimeIterator extends AbstractIterator<Unfiltered> implements WrappingUnfilteredRowIterator
     {
         /**
          * The decorated iterator.
@@ -1005,13 +1004,13 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
     }
 
     @VisibleForTesting
-    static class NegativeLocalDeletionInfoMetrics
+    public static class NegativeLocalDeletionInfoMetrics
     {
         public volatile int fixedRows = 0;
         public volatile int droppedRows = 0;
     }
 
-    protected static class OverwrittenTTLInfoMetrics
+    public static class OverwrittenTTLInfoMetrics
     {
         private volatile int noTTLOverwrittenRows = 0;
 

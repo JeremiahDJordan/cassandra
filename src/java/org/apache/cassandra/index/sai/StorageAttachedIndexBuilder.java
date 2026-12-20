@@ -78,6 +78,7 @@ import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.schema.DroppedColumn;
@@ -467,6 +468,12 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 validateIndexes(dropped, sstable.descriptor);
             if (indexes.isEmpty())
                 return false;
+
+            if (sstable instanceof TrieTableReader)
+            {
+                throw new UnsupportedOperationException(
+                    "Storage-attached indexes (SAI) cannot be built on trie format SSTable " + sstable.descriptor);
+            }
 
             try (RandomAccessReader dataFile = sstable.openDataReaderForScan();
                  LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.INDEX_BUILD, sstable))

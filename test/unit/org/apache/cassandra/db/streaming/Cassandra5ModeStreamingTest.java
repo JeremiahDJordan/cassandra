@@ -320,7 +320,7 @@ public class Cassandra5ModeStreamingTest extends SAITester
     private static CassandraOutgoingFile outgoingFile(SSTableReader sstable, List<Range<Token>> ranges, CassandraOutgoingFile.BtiDaReceiver receiver)
     {
         return new CassandraOutgoingFile(StreamOperation.OTHER, sstable.ref(), sstable.getPositionsForRanges(ranges), ranges,
-                                         sstable.estimatedKeysForRanges(ranges), receiver);
+                                         sstable.estimatedKeysForRanges(ranges), receiver, true);
     }
 
     private static void release(CassandraOutgoingFile stream)

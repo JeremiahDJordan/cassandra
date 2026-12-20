@@ -33,7 +33,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 /// [BasicRangeCursor] and [BasicDeletionAwareCursor].
 ///
 /// @param <T> The content type of the trie.
-interface BasicCursor<T> extends Closeable
+public interface BasicCursor<T> extends Closeable
 {
     /// Returns the cursor's current position encoded as a long. This combines the depth and incoming transition as well
     /// as other flags that are part of the state. Use the static methods in [Cursor] to compare, manipulate, decode or
