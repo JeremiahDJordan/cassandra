@@ -17,9 +17,12 @@
 package org.apache.cassandra.transport.messages;
 
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.After;
@@ -52,12 +55,14 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.transport.Connection;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.Message;
 import org.apache.cassandra.transport.ProtocolException;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -72,6 +77,7 @@ public class TrieNativeProtocolReadTest extends CQLTester
     private boolean prevTrieNativeProtocol;
     private DataStorageSpec.LongBytesBound prevCoordWarn;
     private DataStorageSpec.LongBytesBound prevCoordFail;
+    private final List<Message.Response> responsesToRelease = new ArrayList<>();
 
     @BeforeClass
     public static void setupNetwork()
@@ -91,10 +97,18 @@ public class TrieNativeProtocolReadTest extends CQLTester
     @After
     public void restoreFlags()
     {
+        releaseTrackedResponses();
         DatabaseDescriptor.setTrieReadPathEnabled(prevTrieReadPath);
         DatabaseDescriptor.setTrieNativeProtocolEnabled(prevTrieNativeProtocol);
         DatabaseDescriptor.setCoordinatorReadSizeWarnThreshold(prevCoordWarn);
         DatabaseDescriptor.setCoordinatorReadSizeFailThreshold(prevCoordFail);
+    }
+
+    private void releaseTrackedResponses()
+    {
+        for (int i = 0; i < responsesToRelease.size(); i++)
+            responsesToRelease.get(i).release();
+        responsesToRelease.clear();
     }
 
     @Test
@@ -271,14 +285,14 @@ public class TrieNativeProtocolReadTest extends CQLTester
             assertArrayEquals(new int[]{ 0 }, d1.staticTrieColIds);
             assertArrayEquals(new int[]{ 0, 2 }, d1.regularTrieColIds);
             assertEquals(128L, d1.liveTrieRootPos);
-            assertArrayEquals(new byte[]{ 1, 2, 3, 4, 5 }, d1.liveTrieBytes);
+            assertArrayEquals(new byte[]{ 1, 2, 3, 4, 5 }, d1.liveTrieBytesCopy());
 
             ResultMessage.TrieRows.Segment d2 = decoded.segments.get(1);
             assertFalse(d2.isSinglePartition());
             assertTrue(d2.isReversed());
             assertNull(d2.singlePartitionKey);
             assertEquals(64L, d2.liveTrieRootPos);
-            assertArrayEquals(new byte[]{ 9, 8, 7 }, d2.liveTrieBytes);
+            assertArrayEquals(new byte[]{ 9, 8, 7 }, d2.liveTrieBytesCopy());
         }
         finally
         {
@@ -325,6 +339,7 @@ public class TrieNativeProtocolReadTest extends CQLTester
         DatabaseDescriptor.setTrieReadPathEnabled(true);
         DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
 
+        long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
         QueryState trieState = trieQueryState();
         QueryState legacyState = legacyQueryState();
 
@@ -355,6 +370,7 @@ public class TrieNativeProtocolReadTest extends CQLTester
         Message.Response qmResp = new QueryMessage(formatQuery("SELECT pk, ck, v FROM %s WHERE pk = 1"), skipMetaOpts)
                                   .execute(trieState, Dispatcher.RequestTime.forImmediateExecution())
                                   .syncUninterruptibly().getNow();
+        responsesToRelease.add(qmResp);
         assertTrue(qmResp instanceof ResultMessage.TrieRows);
         assertTrue(((ResultMessage.TrieRows) qmResp).metadata.getFlags().contains(ResultSet.Flag.NO_METADATA));
 
@@ -455,6 +471,51 @@ public class TrieNativeProtocolReadTest extends CQLTester
         }
         ResultMessage<?> singleRowOk = executeCql(trieState, formatQuery("SELECT pk, ck, s, v, m FROM %s WHERE pk = 1 AND ck = 1"), PageSize.NONE, null);
         assertTrue("Single-row response must still succeed above threshold", singleRowOk instanceof ResultMessage.TrieRows);
+        releaseTrackedResponses();
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+    }
+
+    @Test
+    public void testMultiPartitionReadAbortReleasesAccumulatedSegments() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        byte[] small = new byte[64];
+        byte[] large = new byte[4096];
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, ?)", ByteBuffer.wrap(small));
+        execute("INSERT INTO %s (pk, ck, v) VALUES (2, 1, ?)", ByteBuffer.wrap(small));
+        execute("INSERT INTO %s (pk, ck, v) VALUES (3, 1, ?)", ByteBuffer.wrap(large));
+        execute("INSERT INTO %s (pk, ck, v) VALUES (3, 2, ?)", ByteBuffer.wrap(large));
+        flush();
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+
+        QueryState trieState = trieQueryState();
+        long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+        ResultMessage<?> sanity = executeCql(trieState, formatQuery("SELECT pk, ck, v FROM %s WHERE pk = 1"), PageSize.NONE, null);
+        assertTrue("Expected TrieRows on negotiated connection", sanity instanceof ResultMessage.TrieRows);
+        releaseTrackedResponses();
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+
+        DataStorageSpec.LongBytesBound prevLocalFail = DatabaseDescriptor.getLocalReadSizeFailThreshold();
+        DatabaseDescriptor.setLocalReadSizeFailThreshold(new DataStorageSpec.LongBytesBound(1024));
+        try
+        {
+            try
+            {
+                executeCql(trieState, formatQuery("SELECT pk, ck, v FROM %s WHERE pk IN (1, 2, 3)"), PageSize.NONE, null);
+                fail("Expected ReadSizeAbortException on third partition");
+            }
+            catch (ReadSizeAbortException expected)
+            {
+                // expected
+            }
+            assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+        }
+        finally
+        {
+            DatabaseDescriptor.setLocalReadSizeFailThreshold(prevLocalFail);
+        }
     }
 
     private static QueryState trieQueryState()
@@ -471,12 +532,12 @@ public class TrieNativeProtocolReadTest extends CQLTester
         return new QueryState(cs);
     }
 
-    private static ResultMessage<?> executeCql(QueryState state, String cql, PageSize pageSize, PagingState pagingState)
+    private ResultMessage<?> executeCql(QueryState state, String cql, PageSize pageSize, PagingState pagingState)
     {
         return executeCql(state, cql, ConsistencyLevel.ONE, pageSize, pagingState);
     }
 
-    private static ResultMessage<?> executeCql(QueryState state, String cql, ConsistencyLevel cl, PageSize pageSize, PagingState pagingState)
+    private ResultMessage<?> executeCql(QueryState state, String cql, ConsistencyLevel cl, PageSize pageSize, PagingState pagingState)
     {
         CQLStatement stmt = QueryProcessor.parseStatement(cql, state.getClientState());
         QueryOptions opts = QueryOptions.create(cl,
@@ -487,6 +548,17 @@ public class TrieNativeProtocolReadTest extends CQLTester
                                                 null,
                                                 ProtocolVersion.V5,
                                                 null);
-        return QueryProcessor.instance.processStatement(stmt, state, opts, Dispatcher.RequestTime.forImmediateExecution());
+        CoordinatorWarnings.init();
+        try
+        {
+            ResultMessage<?> res = QueryProcessor.instance.processStatement(stmt, state, opts, Dispatcher.RequestTime.forImmediateExecution());
+            if (res != null)
+                responsesToRelease.add(res);
+            return res;
+        }
+        finally
+        {
+            CoordinatorWarnings.reset();
+        }
     }
 }

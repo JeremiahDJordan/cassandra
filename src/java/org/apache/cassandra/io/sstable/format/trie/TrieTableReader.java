@@ -94,13 +94,16 @@ public class TrieTableReader extends SSTableReaderWithFilter
     private final TrieTableFooter footer;
     @Nullable
     private final OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> rawTrie;
+    @Nullable
+    private final OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> streamingRawTrie;
     private final boolean reverseOrderPositions;
 
     public TrieTableReader(Builder builder, SSTable.Owner owner)
     {
         super(builder, owner);
         this.footer = checkNotNull(builder.getFooter(), "TrieTableFooter must be set");
-        this.rawTrie = openRawTrie(dfile, footer, header, metadata(), descriptor.version.correspondingMessagingVersion());
+        this.rawTrie = openRawTrie(dfile, footer, header, metadata(), descriptor.version.correspondingMessagingVersion(), false);
+        this.streamingRawTrie = openRawTrie(dfile, footer, header, metadata(), descriptor.version.correspondingMessagingVersion(), true);
         this.reverseOrderPositions = detectReverseOrderPositions(rawTrie, getFirst(), getLast());
         this.approximateBloomFilterMemorySize = isBloomFilterLoaded() ? filter.offHeapSize() : computeExpectedBloomFilterMemorySize();
     }
@@ -158,12 +161,13 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                                                                     TrieTableFooter footer,
                                                                                     SerializationHeader header,
                                                                                     TableMetadata metadata,
-                                                                                    int messagingVersion)
+                                                                                    int messagingVersion,
+                                                                                    boolean zeroCopyValueSlices)
     {
         if (footer.rootPosition <= 0)
             return null;
         DeserializationHelper desHelper = new DeserializationHelper(metadata, messagingVersion, DeserializationHelper.Flag.LOCAL);
-        TrieTableSerDe.ContentSerDe contentSerDe = new TrieTableSerDe.ContentSerDe(header, desHelper, metadata.isCounter());
+        TrieTableSerDe.ContentSerDe contentSerDe = new TrieTableSerDe.ContentSerDe(header, desHelper, metadata.isCounter(), zeroCopyValueSlices);
         TrieTableSerDe.MarkerSerDe markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
         return OnDiskDeletionAwareTrie.open(dataFile.rebuffererFactory(),
                                             contentSerDe,
@@ -224,14 +228,32 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Nullable
     public DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedPartitionTrie(DecoratedKey key, TableMetadata targetMetadata)
     {
-        if (rawTrie == null)
+        return normalizedPartitionTrie(key, targetMetadata, false);
+    }
+
+    /// Variant of [#normalizedPartitionTrie] whose cell values are zero-copy off-heap slices when no schema
+    /// normalization is needed. Safe only for single-pass streaming readers.
+    @Nullable
+    public DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedPartitionTrieForStreamingRead(DecoratedKey key, TableMetadata targetMetadata)
+    {
+        return normalizedPartitionTrie(key, targetMetadata, true);
+    }
+
+    @Nullable
+    private DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedPartitionTrie(DecoratedKey key,
+                                                                                   TableMetadata targetMetadata,
+                                                                                   boolean zeroCopyValueSlices)
+    {
+        boolean useZeroCopy = zeroCopyValueSlices && !needsSchemaNormalization(targetMetadata);
+        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> base = useZeroCopy ? streamingRawTrie : rawTrie;
+        if (base == null)
             return null;
         if (filterFirst() && getFirst() != null && key.compareTo(getFirst()) < 0)
             return null;
-        DeletionAwareTrie<Object, TrieTombstoneMarker> tail = rawTrie.tailTrie(key);
+        DeletionAwareTrie<Object, TrieTombstoneMarker> tail = base.tailTrie(key);
         if (tail == null)
             return null;
-        return normalizePartitionTrie(tail, targetMetadata);
+        return useZeroCopy ? tail : normalizePartitionTrie(tail, targetMetadata);
     }
 
     public boolean mayContain(DecoratedKey key)
@@ -248,7 +270,25 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Nullable
     public DeletionAwareTrie<Object, TrieTombstoneMarker> subtrieForKeyRange(AbstractBounds<PartitionPosition> keyRange)
     {
-        if (rawTrie == null)
+        return subtrieForKeyRange(keyRange, rawTrie);
+    }
+
+    /// Variant of [#subtrieForKeyRange] whose cell values are zero-copy off-heap slices when no schema normalization
+    /// is needed. Safe only for single-pass streaming readers.
+    @Nullable
+    public DeletionAwareTrie<Object, TrieTombstoneMarker> subtrieForKeyRangeForStreamingRead(AbstractBounds<PartitionPosition> keyRange,
+                                                                                             TableMetadata targetMetadata)
+    {
+        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> base =
+            !needsSchemaNormalization(targetMetadata) ? streamingRawTrie : rawTrie;
+        return subtrieForKeyRange(keyRange, base);
+    }
+
+    @Nullable
+    private DeletionAwareTrie<Object, TrieTombstoneMarker> subtrieForKeyRange(AbstractBounds<PartitionPosition> keyRange,
+                                                                              @Nullable OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> base)
+    {
+        if (base == null)
             return null;
         PartitionPosition left = keyRange.left;
         PartitionPosition right = keyRange.right;
@@ -269,7 +309,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             return null;
         ByteComparable leftBound = left.isMinimum() ? null : left.asComparableBound(inclusiveLeft);
         ByteComparable rightBound = (right == null || right.isMinimum()) ? null : right.asComparableBound(!inclusiveRight);
-        return rawTrie.subtrie(leftBound, rightBound);
+        return base.subtrie(leftBound, rightBound);
     }
 
     public boolean filterFirst()
@@ -871,7 +911,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                              TableMetadata metadata,
                                              int messagingVersion)
     {
-        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> trie = openRawTrie(ownedDataFile, footer, header, metadata, messagingVersion);
+        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> trie = openRawTrie(ownedDataFile, footer, header, metadata, messagingVersion, false);
         return new TrieKeyReader(trie, metadata, null, ownedDataFile);
     }
 

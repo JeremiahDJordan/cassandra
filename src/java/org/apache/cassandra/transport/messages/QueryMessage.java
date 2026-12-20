@@ -180,9 +180,10 @@ public class QueryMessage extends Message.Request
 
     private Response handleRequest(QueryState queryState, QueryHandler queryHandler, Dispatcher.RequestTime requestTime, CQLStatement statement, long requestStartMillisTime)
     {
+        Response response = null;
         try
         {
-            Response response = queryHandler.process(statement, queryState, options, getCustomPayload(), requestTime);
+            response = queryHandler.process(statement, queryState, options, getCustomPayload(), requestTime);
             QueryEvents.instance.notifyQuerySuccess(statement, query, options, queryState, requestStartMillisTime, response);
 
             if (options.skipMetadata())
@@ -197,7 +198,15 @@ public class QueryMessage extends Message.Request
         }
         catch (Exception ex)
         {
+            if (response != null)
+                response.release();
             return handleException(queryState, statement, ex);
+        }
+        catch (Throwable t)
+        {
+            if (response != null)
+                response.release();
+            throw t;
         }
         finally
         {

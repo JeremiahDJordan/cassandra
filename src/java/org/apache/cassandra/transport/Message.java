@@ -402,6 +402,11 @@ public abstract class Message
         {
             return warnings;
         }
+
+        /// Releases any pooled off-heap resources held by this response once it has been encoded or discarded.
+        public void release()
+        {
+        }
     }
 
     public Envelope encode(ProtocolVersion version)
