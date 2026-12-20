@@ -19,6 +19,7 @@
 package org.apache.cassandra.io.sstable.format.big;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,6 +32,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
 public class IndexSummaryComponent
@@ -66,8 +68,8 @@ public class IndexSummaryComponent
     /**
      * Load index summary, first key and last key from Summary.db file if it exists.
      * <p>
-     * if loaded index summary has different index interval from current value stored in schema,
-     * then Summary.db file will be deleted and need to be rebuilt.
+     * Throws an {@link IOException} if loaded index summary has different index interval from current value stored in
+     * schema, or if the file is corrupted; the summary then needs to be rebuilt.
      */
     public static IndexSummaryComponent load(File summaryFile, TableMetadata metadata) throws IOException
     {
@@ -81,12 +83,29 @@ public class IndexSummaryComponent
         IndexSummary summary = null;
         try (FileInputStreamPlus iStream = summaryFile.newInputStream())
         {
+            long length = summaryFile.length();
             summary = IndexSummary.serializer.deserialize(iStream,
                                                           metadata.partitioner,
                                                           metadata.params.minIndexInterval,
-                                                          metadata.params.maxIndexInterval);
-            DecoratedKey first = metadata.partitioner.decorateKey(ByteBufferUtil.readWithLength(iStream));
-            DecoratedKey last = metadata.partitioner.decorateKey(ByteBufferUtil.readWithLength(iStream));
+                                                          metadata.params.maxIndexInterval,
+                                                          length);
+            DecoratedKey first = metadata.partitioner.decorateKey(readKey(iStream));
+            DecoratedKey last = metadata.partitioner.decorateKey(readKey(iStream));
+            if (iStream.read() != -1)
+                throw new IOException("Unexpected bytes after the last key");
+
+            // the first entry is the first partition
+            if (summary.size() > 0 && !ByteBuffer.wrap(summary.getKey(0)).equals(first.getKey()))
+                throw new IOException("The first entry does not match the first key");
+            try
+            {
+                if (summary.size() > 0 && last.compareTo(metadata.partitioner.decorateKey(ByteBuffer.wrap(summary.getKey(summary.size() - 1)))) < 0)
+                    throw new IOException("The last key is before the last entry");
+            }
+            catch (RuntimeException | AssertionError e)
+            {
+                throw new IOException("Unreadable last key", e);
+            }
 
             return new IndexSummaryComponent(summary, first, last);
         }
@@ -99,17 +118,30 @@ public class IndexSummaryComponent
         }
     }
 
-    public static IndexSummaryComponent loadOrDeleteCorrupted(File summaryFile, TableMetadata metadata) throws IOException
+    private static ByteBuffer readKey(FileInputStreamPlus in) throws IOException
     {
-        try
-        {
-            return load(summaryFile, metadata);
-        }
-        catch (IOException ex)
-        {
-            summaryFile.deleteIfExists();
-            throw ex;
-        }
+        int length = in.readInt();
+        if (length < 0 || length > FBUtilities.MAX_UNSIGNED_SHORT)
+            throw new IOException("Invalid key length " + length);
+        return ByteBufferUtil.read(in, length);
+    }
+
+    /**
+     * Checks the first and last keys against the ones of the sstable statistics, and the index position of the last
+     * entry against the length of the primary index.
+     *
+     * @param first the first key of the sstable, or null if it is not known
+     * @param last the last key of the sstable, or null if it is not known
+     * @param indexLength the length of the primary index
+     */
+    public void validate(DecoratedKey first, DecoratedKey last, long indexLength) throws IOException
+    {
+        if (first != null && !first.equals(this.first) || last != null && !last.equals(this.last))
+            throw new IOException("The first and last keys do not match the ones of the sstable");
+
+        int size = indexSummary.size();
+        if (size > 0 && indexSummary.getPosition(size - 1) >= indexLength)
+            throw new IOException(String.format("The last entry is at index position %d of %d", indexSummary.getPosition(size - 1), indexLength));
     }
 
     /**
