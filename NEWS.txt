@@ -621,6 +621,10 @@ Upgrading
       columns: at a consistency level that needs reconciliation, a = 1 OR b = 2 ALLOW FILTERING used to warn, or fail
       with intersect_filtering_query_enabled: false, and now runs. A conjunction inside a branch, or around the OR,
       still counts.
+    - SAI ORDER BY queries (ANN, BM25 and generic ORDER BY) with a predicate on an indexed static column or partition
+      key component return every matching row when they filter first; earlier releases failed or missed rows. Those
+      that filter first on another column no longer miss rows of a partition whose static row is the first row of an
+      index segment.
     - Breaking change in CQL LIKE patterns: every '%' is now a wildcard wherever it appears (previously only the
       leading and trailing ones), '_' is now a single-character wildcard (previously a literal character), and a
       pattern without wildcards matches only equal values. Queries whose pattern contains '_' or an inner '%' may
