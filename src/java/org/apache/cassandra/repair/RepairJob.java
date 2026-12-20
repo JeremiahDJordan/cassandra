@@ -175,8 +175,10 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
         Epoch repairStartingEpoch = ClusterMetadata.current().epoch;
 
         Preconditions.checkArgument(session.repairData || session.repairPaxos || session.repairAccord);
+        // a Paxos-only repair also runs with Paxos v1, whose other repairs leave Paxos alone
+        boolean paxosOnly = !session.repairData && !session.repairAccord;
         boolean doPaxosRepair = paxosRepairEnabled()
-                                && ((useV2() || isMetadataKeyspace()) && session.repairPaxos)
+                                && (((useV2() || isMetadataKeyspace()) && session.repairPaxos) || paxosOnly)
                                 && metadata.supportsPaxosOperations();
         boolean doAccordRepair = metadata.requiresAccordSupport() && session.repairAccord;
 

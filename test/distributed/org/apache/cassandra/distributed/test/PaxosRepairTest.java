@@ -338,6 +338,30 @@ public class PaxosRepairTest extends TestBaseImpl
     }
 
     @Test
+    public void paxosOnlyRepairWithPaxosV1() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3).withConfig(cfg -> cfg.with(Feature.NETWORK, Feature.GOSSIP).set("paxos_variant", "v1")).start()))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + '.' + TABLE + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+            cluster.verbs(PAXOS_COMMIT_REQ).drop();
+            try
+            {
+                cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + '.' + TABLE + " (pk, ck, v) VALUES (1, 1, 1) IF NOT EXISTS", ConsistencyLevel.QUORUM);
+                Assert.fail("expected write timeout");
+            }
+            catch (RuntimeException e)
+            {
+                // exception expected
+            }
+            cluster.filters().reset();
+
+            cluster.get(1).nodetoolResult("repair", "--paxos-only", KEYSPACE).asserts().success();
+            for (int i = 1 ; i <= 3 ; ++i)
+                assertRows(cluster.get(i).executeInternal("SELECT * FROM " + KEYSPACE + '.' + TABLE + " WHERE pk = 1"), row(1, 1, 1));
+        }
+    }
+
+    @Test
     public void paxosCleanupWithReproposal() throws Throwable
     {
         // TODO: fails with vnode enabled
