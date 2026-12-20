@@ -45,7 +45,9 @@ public abstract class AbstractPaxosVerbHandler implements IVerbHandler<Commit>
         if (isOutOfRangeCommit(commit.update.metadata().keyspace, key))
         {
             StorageService.instance.incOutOfRangeOperationCount();
-            Keyspace.open(commit.update.metadata().keyspace).metric.outOfRangeTokenPaxosRequests.inc();
+            Keyspace keyspace = Keyspace.openIfExists(commit.update.metadata().keyspace);
+            if (keyspace != null)
+                keyspace.metric.outOfRangeTokenPaxosRequests.inc();
 
             // Log at most 1 message per second
                 NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.SECONDS, logMessageTemplate, message.from(), key.getToken(), commit.update.metadata().keyspace);

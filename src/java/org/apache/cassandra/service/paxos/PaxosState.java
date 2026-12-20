@@ -39,6 +39,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
@@ -737,7 +738,9 @@ public class PaxosState implements PaxosOperationLock
         }
         finally
         {
-            Keyspace.openAndGetStore(commit.update.metadata()).metric.casCommit.addNano(nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.openAndGetStoreIfExists(commit.update.metadata());
+            if (cfs != null)
+                cfs.metric.casCommit.addNano(nanoTime() - start);
         }
     }
 
@@ -781,7 +784,9 @@ public class PaxosState implements PaxosOperationLock
         }
         finally
         {
-            Keyspace.openAndGetStore(toPrepare.update.metadata()).metric.casPrepare.addNano(nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.openAndGetStoreIfExists(toPrepare.update.metadata());
+            if (cfs != null)
+                cfs.metric.casPrepare.addNano(nanoTime() - start);
         }
     }
 
@@ -827,7 +832,9 @@ public class PaxosState implements PaxosOperationLock
         }
         finally
         {
-            Keyspace.openAndGetStore(proposal.update.metadata()).metric.casPropose.addNano(nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.openAndGetStoreIfExists(proposal.update.metadata());
+            if (cfs != null)
+                cfs.metric.casPropose.addNano(nanoTime() - start);
         }
     }
 
