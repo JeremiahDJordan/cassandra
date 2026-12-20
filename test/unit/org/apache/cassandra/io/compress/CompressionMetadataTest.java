@@ -39,6 +39,7 @@ import org.junit.Test;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.compress.CompressionMetadata.Chunk;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader.PartitionPositionBounds;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.Memory;
@@ -69,6 +70,27 @@ public class CompressionMetadataTest
         CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_TYPE.reset();
         CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_MMAP_SEGMENT_SIZE.reset();
         CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_FACTORY.reset();
+    }
+
+    @Test
+    public void testCorruptOffsetReadLazily() throws IOException
+    {
+        for (String type : new String[]{ "mmap", "block_cache" })
+        {
+            CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_TYPE.setString(type);
+            CassandraRelevantProperties.COMPRESSION_CHUNK_OFFSETS_BLOCK_CACHE_SIZE.setString("100MiB");
+            File f = generateMetaDataFile(64, 0, 16, 16, 48);
+            try (CompressionMetadata metadata = new CompressionMetadata(f, 64, true))
+            {
+                assertThatThrownBy(() -> metadata.chunkFor(16)).isInstanceOf(CorruptSSTableException.class);
+            }
+
+            f = generateMetaDataFile(64, 0, 1L << 32, (1L << 32) + 16, (1L << 32) + 32);
+            try (CompressionMetadata metadata = new CompressionMetadata(f, 64, true))
+            {
+                assertThatThrownBy(() -> metadata.chunkFor(0)).isInstanceOf(CorruptSSTableException.class);
+            }
+        }
     }
 
     private File generateMetaDataFile(long dataLength, long... offsets) throws IOException
