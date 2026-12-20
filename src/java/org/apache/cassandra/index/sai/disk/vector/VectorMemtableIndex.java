@@ -104,7 +104,9 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     // (minimum, maximum) of the indexed keys, replaced as a whole by updateKeyBounds(); null until a key is indexed
     private volatile KeyBounds keyBounds;
 
-    private final NavigableSet<PrimaryKey> primaryKeys = new ConcurrentSkipListSet<>();
+    // With a vector in a partition key column the static row and the rows of a partition are all indexed: keep their
+    // keys apart (a static key compares equal to the row keys of its partition)
+    private final NavigableSet<PrimaryKey> primaryKeys = new ConcurrentSkipListSet<>(PrimaryKey.STATIC_BEFORE_ROWS);
     private final VectorType.VectorSerializer serializer;
 
     public VectorMemtableIndex(IndexContext indexContext, Memtable mt, Version version)
