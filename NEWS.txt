@@ -432,6 +432,10 @@ New features
       ('index_analyzer', 'case_sensitive': false, 'normalize': true or 'ascii': true) don't serve these restrictions.
       No index rebuild, new index version or messaging change is needed, except for the zero-byte values of DESC
       clustering columns (see Upgrading).
+    - SAI ORDER BY queries (ANN, BM25 and generic ORDER BY) accept restrictions on clustering columns without an index
+      when the partition key is fully restricted and the clustering restrictions are equalities, IN or slices that
+      don't need filtering, e.g. WHERE pk = 3 AND c > 4 ORDER BY v ANN OF [1, 1] LIMIT 1. Earlier releases rejected
+      them. Apache Cassandra 5.0 accepts such ANN queries (CASSANDRA-19544).
 
 Upgrading
 ---------
