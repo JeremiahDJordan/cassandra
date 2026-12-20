@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.tcm.migration;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -35,12 +36,17 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.NewGossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.tcm.discovery.Discovery;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -127,20 +133,43 @@ public final class Admission
                                                SystemKeyspace.getBootstrapState() == SystemKeyspace.BootstrapState.IN_PROGRESS,
                                                hostId != null && SystemKeyspace.bootstrapComplete(),
                                                UpgradeSourceRecord.atStartup(),
-                                               SystemKeyspace.bootstrapComplete() ? null : DatabaseDescriptor.getReplaceAddress());
+                                               SystemKeyspace.bootstrapComplete() ? null : DatabaseDescriptor.getReplaceAddress(),
+                                               localReleaseVersion());
+    }
+
+    @Nullable
+    private static String localReleaseVersion()
+    {
+        CassandraVersion release = Nodes.local().get().getReleaseVersion();
+        return release == null ? null : release.toString();
     }
 
     /**
-     * The rows of {@code system.peers_v2}, read as they are stored.
+     * The rows of {@code system.peers_v2}, read as they are stored, or, while that table is empty, those of the legacy
+     * {@code system.peers}, which {@code SystemKeyspaceMigrator41} copies to it after the start's admission: the only
+     * stored peers of a node upgraded from DSE 5.1.
      */
     public static List<StartupAdmission.StoredPeer> storedPeers()
     {
-        return Nodes.peers()
-                    .get()
-                    .map(peer -> new StartupAdmission.StoredPeer(peer.getPeerAddressAndPort(),
-                                                                 peer.getHostId(),
-                                                                 peer.getReleaseVersion() == null ? null : peer.getReleaseVersion().toString()))
-                    .collect(Collectors.toList());
+        List<StartupAdmission.StoredPeer> stored = new ArrayList<>(Nodes.peers()
+                                                                        .get()
+                                                                        .map(peer -> new StartupAdmission.StoredPeer(peer.getPeerAddressAndPort(),
+                                                                                                                     peer.getHostId(),
+                                                                                                                     peer.getReleaseVersion() == null ? null : peer.getReleaseVersion().toString()))
+                                                                        .collect(Collectors.toList()));
+        if (!Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.PEERS_V2).isEmpty())
+            return stored;
+        String legacy = String.format("SELECT peer, host_id, release_version FROM %s.%s",
+                                      SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.LEGACY_PEERS);
+        for (UntypedResultSet.Row row : QueryProcessor.executeInternal(legacy))
+        {
+            InetAddressAndPort endpoint = InetAddressAndPort.getByAddressOverrideDefaults(row.getInetAddress("peer"),
+                                                                                         DatabaseDescriptor.getStoragePort());
+            stored.add(new StartupAdmission.StoredPeer(endpoint,
+                                                       row.has("host_id") ? row.getUUID("host_id") : null,
+                                                       row.has("release_version") ? row.getString("release_version") : null));
+        }
+        return stored;
     }
 
     /**

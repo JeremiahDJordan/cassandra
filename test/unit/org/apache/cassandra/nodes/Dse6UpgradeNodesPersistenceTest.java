@@ -47,8 +47,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Which import {@link Nodes} takes for a {@code nodes} directory ({@link Nodes#nodesDirectoryImport()}), and that the
  * import of {@link Dse6UpgradeNodesPersistence} outside the DSE 6 compatibility mode flushes nothing and archives the
- * directory inline, as {@link CC4UpgradeNodesPersistence} does. The import of DSE's files in the DSE 6 compatibility
- * mode is tested by {@link CC4NodesFileReaderDseTest}.
+ * directory once the start is admitted, as {@link CC4UpgradeNodesPersistence} does. The import of DSE's files in the
+ * DSE 6 compatibility mode is tested by {@link CC4NodesFileReaderDseTest}.
  */
 public class Dse6UpgradeNodesPersistenceTest extends CQLTester
 {
@@ -82,6 +82,7 @@ public class Dse6UpgradeNodesPersistenceTest extends CQLTester
         }
         finally
         {
+            CC4UpgradeNodesPersistence.resetForTesting();
             DatabaseDescriptor.setMetadataDirectory(originalMetadataDir);
             DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
             new File(tempDir).deleteRecursive();
@@ -177,7 +178,7 @@ public class Dse6UpgradeNodesPersistenceTest extends CQLTester
     }
 
     @Test
-    public void withTheFlagDroppedTheLoadsNeverFlushAndArchiveInline() throws Exception
+    public void withTheFlagDroppedTheLoadsNeverFlushAndArchiveOnceAdmitted() throws Exception
     {
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         // a marker that no longer matches the files (DSE ran after the import), then the flag dropped
@@ -187,16 +188,14 @@ public class Dse6UpgradeNodesPersistenceTest extends CQLTester
         assertThat(Dse6UpgradeNodesPersistence.importState(false)).isEqualTo(ImportState.STALE);
 
         // the loads run while Nodes is initialised, when no flush can end: with the flag dropped they flush nothing
-        // at all and archive the directory themselves, as the CC4 import does
+        // at all, and leave the directory to a refused start
         DeferredSyncPersistence persistence = new DeferredSyncPersistence(() -> false);
         try
         {
             assertThat(persistence.loadLocal().getHostId()).isEqualTo(HOST_6926);
-            assertThat(Files.isDirectory(nodes)).isTrue();
             assertThat(persistence.loadPeers().map(PeerInfo::getPeerAddressAndPort))
                 .containsExactly(address("127.0.0.2", 7000));
-            assertThat(Files.exists(nodes)).isFalse();
-            assertThat(Files.exists(tempDir.resolve("nodes.migrated").resolve("local"))).isTrue();
+            assertThat(Files.isDirectory(nodes)).isTrue();
         }
         finally
         {
@@ -206,6 +205,38 @@ public class Dse6UpgradeNodesPersistenceTest extends CQLTester
         // have run
         Dse6UpgradeNodesPersistence.awaitPendingCompletion();
         assertThat(persistence.flushes).isEmpty();
+        assertArchivedOnceAdmitted(nodes);
+    }
+
+    /** A marker that matches the files: the rows of the earlier import are kept, and the directory archived once admitted. */
+    @Test
+    public void withTheFlagDroppedAMatchingMarkerArchivesOnceAdmitted() throws Exception
+    {
+        Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
+        Dse6UpgradeNodesPersistence.refreshImportMarker();
+        DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
+        // the import that wrote these rows, in the mode: here it imports the files again for the test node's identity
+        Dse6UpgradeNodesPersistence imported = new Dse6UpgradeNodesPersistence();
+        assertThat(imported.loadLocal().getHostId()).isEqualTo(HOST_6926);
+        imported.loadPeers().close();
+        CC4UpgradeNodesPersistence.resetForTesting();
+        assertThat(Dse6UpgradeNodesPersistence.importState(true)).isEqualTo(ImportState.DONE);
+
+        Dse6UpgradeNodesPersistence persistence = new Dse6UpgradeNodesPersistence();
+        assertThat(persistence.loadLocal().getHostId()).isEqualTo(HOST_6926);
+        assertThat(persistence.loadPeers().map(PeerInfo::getPeerAddressAndPort))
+            .containsExactly(address("127.0.0.2", 7000));
+        assertThat(Files.isDirectory(nodes)).isTrue();
+        assertArchivedOnceAdmitted(nodes);
+    }
+
+    /** The directory is archived once the start is admitted. */
+    private void assertArchivedOnceAdmitted(Path nodes)
+    {
+        CC4UpgradeNodesPersistence.archiveIfDue();
+        assertThat(Files.exists(nodes)).isFalse();
+        assertThat(Files.exists(tempDir.resolve("nodes.migrated").resolve("local"))).isTrue();
+        assertThat(new NodesPersistence().loadLocal().getHostId()).isEqualTo(HOST_6926);
     }
 
     private static InetAddressAndPort address(String host, int port) throws Exception

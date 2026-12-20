@@ -62,7 +62,8 @@ import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFac
  * and CRC32, and a start whose files do not match imports them again (DSE's files are authoritative). The marker is
  * written by a completion scheduled by {@link #loadPeers()} after a flush of the imported rows, which cannot run while
  * {@link Nodes} is initialised; the next load waits for it and rethrows its failure. Without the mode a start with a
- * matching marker archives the directory to {@code nodes.migrated}.
+ * marker archives the directory to {@code nodes.migrated} once it is admitted and the imported rows are flushed
+ * ({@link CC4UpgradeNodesPersistence#archiveIfDue}), so that a refused start leaves it in place.
  */
 public class Dse6UpgradeNodesPersistence extends NodesPersistence
 {
@@ -146,10 +147,9 @@ public class Dse6UpgradeNodesPersistence extends NodesPersistence
         localImported = false;
         if (state == ImportState.DONE)
         {
-            // the node has left the mode after an import done in the DSE 6 mode: archive now, as a CC4 import
-            // would have
+            // the node has left the mode after an import done in the DSE 6 mode: archive, as a CC4 import does
             if (!DseCompat.isDse6())
-                CC4NodesFileReader.archiveCC4NodesDirectory();
+                CC4UpgradeNodesPersistence.archiveOnceAdmitted();
             return super.loadPeers();
         }
 
@@ -171,7 +171,7 @@ public class Dse6UpgradeNodesPersistence extends NodesPersistence
         if (DseCompat.isDse6())
             scheduleMarker(flushLocal, written);
         else
-            CC4NodesFileReader.archiveCC4NodesDirectory();
+            CC4UpgradeNodesPersistence.archiveOnceAdmitted();
 
         if (migrated.isEmpty())
         {

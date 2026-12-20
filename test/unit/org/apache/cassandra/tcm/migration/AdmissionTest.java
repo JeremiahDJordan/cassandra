@@ -32,6 +32,9 @@ import org.junit.Test;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
@@ -50,6 +53,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
@@ -67,6 +71,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class AdmissionTest
@@ -202,6 +207,69 @@ public class AdmissionTest
         .hasMessageContaining("This start wrote commit log segments in the HCD_2 format, which storage_compatibility_mode DSE_6_8 " +
                               "refuses, so this node can't go back to DSE; fix the cause and start it again in UPGRADING")
         .hasMessageNotContaining("start the node once in");
+    }
+
+    /**
+     * The peers of a node upgraded from DSE 5.1 are only in the legacy system.peers until the start is admitted: they
+     * are stored peers while system.peers_v2 is empty.
+     */
+    @Test
+    public void testLegacyPeersWhilePeersV2IsEmpty()
+    {
+        ColumnFamilyStore peersV2 = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.PEERS_V2);
+        peersV2.truncateBlocking();
+        UUID hostId = UUID.randomUUID();
+        QueryProcessor.executeInternal("INSERT INTO system.peers (peer, host_id, release_version) VALUES (?, ?, ?)",
+                                       peer.getAddress(), hostId, "3.11.3.5151");
+        try
+        {
+            assertThat(Admission.storedPeers()).hasSize(1);
+            StartupAdmission.StoredPeer stored = Admission.storedPeers().get(0);
+            assertEquals(peer, stored.endpoint);
+            assertEquals(hostId, stored.hostId);
+            assertEquals("3.11.3.5151", stored.releaseVersion);
+            DatabaseDescriptor.setStorageCompatibilityMode(HCD_2);
+            assertThatThrownBy(() -> Admission.admit(admission(HCD_2, false), booted(HCD_2)))
+            .isInstanceOf(StartupException.class)
+            .hasMessageContaining("are in the cluster: [" + peer + " (release 3.11.3.5151, host id " + hostId + ", stored)]");
+
+            // the rows of system.peers_v2 take precedence
+            storePeer("6.0.0");
+            assertThat(Admission.storedPeers()).extracting(p -> p.releaseVersion).containsExactly("6.0.0");
+        }
+        finally
+        {
+            QueryProcessor.executeInternal("DELETE FROM system.peers WHERE peer = ?", peer.getAddress());
+        }
+    }
+
+    /**
+     * The local state a start reads from the system tables: the release system.local names, which refuses a start on
+     * the data of a DSE node, and the address the node replaces until its bootstrap completes.
+     */
+    @Test
+    public void testLocalStateFromTheSystemTables()
+    {
+        CassandraVersion release = Nodes.local().get().getReleaseVersion();
+        SystemKeyspace.BootstrapState bootstrapState = SystemKeyspace.getBootstrapState();
+        try (WithProperties replacing = new WithProperties().set(CassandraRelevantProperties.REPLACE_ADDRESS, "127.0.0.3"))
+        {
+            Nodes.local().update(local -> local.setReleaseVersion(new CassandraVersion("4.0.0.6865")), true);
+            SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.IN_PROGRESS);
+            StartupAdmission.LocalState local = Admission.localState(StartupAdmission.LocalLog.NONE);
+            assertEquals(peer, local.replacing);
+            assertThatThrownBy(() -> Admission.checkLocal(admission(HCD_2, false), local))
+            .isInstanceOf(StartupException.class)
+            .hasMessageContaining("system.local names DSE release 4.0.0.6865");
+
+            SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.COMPLETED);
+            assertNull(Admission.localState(StartupAdmission.LocalLog.NONE).replacing);
+        }
+        finally
+        {
+            Nodes.local().update(local -> local.setReleaseVersion(release), true);
+            SystemKeyspace.setBootstrapState(bootstrapState);
+        }
     }
 
     /**

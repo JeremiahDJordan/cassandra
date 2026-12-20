@@ -105,6 +105,7 @@ public class CC4NodesFileReaderDseTest extends CQLTester
         }
         finally
         {
+            CC4UpgradeNodesPersistence.resetForTesting();
             DatabaseDescriptor.setMetadataDirectory(originalMetadataDir);
             DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
             new File(tempDir).deleteRecursive();
@@ -879,12 +880,15 @@ public class CC4NodesFileReaderDseTest extends CQLTester
         Dse6UpgradeNodesPersistence persistence = new Dse6UpgradeNodesPersistence();
         persistence.saveLocal(persistence.loadLocal().setRack("rack-hcd"));
 
-        // the flag is dropped: the import is not repeated, the directory moves to nodes.migrated with its marker
+        // the flag is dropped: the import is not repeated, the directory moves to nodes.migrated with its marker once
+        // the start is admitted
         DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
         NodesPersistence flagDropped = Nodes.nodesDirectoryImport();
         assertThat(flagDropped).isExactlyInstanceOf(Dse6UpgradeNodesPersistence.class);
         assertThat(flagDropped.loadLocal().getRack()).isEqualTo("rack-hcd");
         assertThat(flagDropped.loadPeers().map(PeerInfo::getPeerAddressAndPort)).containsExactly(address("127.0.0.2", 7000));
+        assertThat(Files.exists(tempDir.resolve("nodes"))).isTrue();
+        CC4UpgradeNodesPersistence.archiveIfDue();
         assertThat(Files.exists(tempDir.resolve("nodes"))).isFalse();
         Path migrated = tempDir.resolve("nodes.migrated");
         assertThat(Files.exists(migrated.resolve("local"))).isTrue();
@@ -910,6 +914,7 @@ public class CC4NodesFileReaderDseTest extends CQLTester
         // DSE's files are authoritative again: the peer learnt after the import is gone, and the directory is archived
         assertThat(flagDropped.loadPeers().map(PeerInfo::getPeerAddressAndPort)).containsExactly(address("127.0.0.2", 7000));
         assertThat(new NodesPersistence().loadPeers().map(PeerInfo::getPeerAddressAndPort)).containsExactly(address("127.0.0.2", 7000));
+        CC4UpgradeNodesPersistence.archiveIfDue();
         assertThat(Files.exists(nodes)).isFalse();
         assertThat(Files.exists(tempDir.resolve("nodes.migrated").resolve("local"))).isTrue();
     }

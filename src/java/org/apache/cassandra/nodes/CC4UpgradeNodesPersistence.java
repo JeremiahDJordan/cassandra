@@ -121,6 +121,12 @@ public class CC4UpgradeNodesPersistence extends NodesPersistence
         archiveDue = false;
     }
 
+    /** Archives the nodes directory once the start is admitted and the imported rows are flushed ({@link #archiveIfDue}). */
+    static void archiveOnceAdmitted()
+    {
+        archiveDue = true;
+    }
+
     @VisibleForTesting
     static void resetForTesting()
     {

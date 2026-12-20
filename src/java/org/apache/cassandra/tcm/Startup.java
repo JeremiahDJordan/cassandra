@@ -654,11 +654,12 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 {
                     // the replay may have changed the node information, whose peers the shadow round contacts
                     Nodes.getInstance().reload();
+                    StartupAdmission.LocalState replayed = Admission.localState(StartupAdmission.LocalLog.NONE);
                     Admission.Admitted admitted;
                     if (SystemKeyspace.loadHostIds().keySet().equals(storedPeers))
-                        admitted = Admission.reclassify(admission, local, beforeReplay);
+                        admitted = Admission.reclassify(admission, replayed, beforeReplay);
                     else
-                        admitted = Admission.admit(admission, local);
+                        admitted = Admission.admit(admission, replayed);
                     if (admitted.decision.fromStoredPeers)
                         GossipTopologyDriver.checkStartFromStoredPeers();
                     CC4UpgradeNodesPersistence.archiveIfDue();

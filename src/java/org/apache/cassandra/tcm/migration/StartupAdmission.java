@@ -29,6 +29,7 @@ import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.commitlog.CommitLogDescriptor;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.VersionedValue;
@@ -102,7 +103,8 @@ public class StartupAdmission
         FRESH_INTO_GOSSIP_RING,
         FRESH_UPGRADING_CLUSTER,
         NO_SEEDS,
-        DSE_PEERS
+        DSE_PEERS,
+        DSE_DATA
     }
 
     /**
@@ -133,21 +135,24 @@ public class StartupAdmission
         /** The address of the node this node replaces, until its bootstrap completes. */
         @Nullable
         public final InetAddressAndPort replacing;
+        /** The release {@code system.local} names: the one the node ran before this start. */
+        @Nullable
+        public final String releaseVersion;
 
         public LocalState(LocalLog log, @Nullable UUID hostId, boolean bootstrapInProgress, @Nullable StorageCompatibilityMode sourceMode)
         {
-            this(log, hostId, bootstrapInProgress, sourceMode, null);
+            this(log, hostId, bootstrapInProgress, sourceMode, null, null);
         }
 
         /** A node with a host id whose bootstrap isn't in progress completed it. */
         public LocalState(LocalLog log, @Nullable UUID hostId, boolean bootstrapInProgress, @Nullable StorageCompatibilityMode sourceMode,
-                          @Nullable InetAddressAndPort replacing)
+                          @Nullable InetAddressAndPort replacing, @Nullable String releaseVersion)
         {
-            this(log, hostId, bootstrapInProgress, hostId != null && !bootstrapInProgress, sourceMode, replacing);
+            this(log, hostId, bootstrapInProgress, hostId != null && !bootstrapInProgress, sourceMode, replacing, releaseVersion);
         }
 
         public LocalState(LocalLog log, @Nullable UUID hostId, boolean bootstrapInProgress, boolean bootstrapCompleted,
-                          @Nullable StorageCompatibilityMode sourceMode, @Nullable InetAddressAndPort replacing)
+                          @Nullable StorageCompatibilityMode sourceMode, @Nullable InetAddressAndPort replacing, @Nullable String releaseVersion)
         {
             this.log = log;
             this.hostId = hostId;
@@ -155,6 +160,7 @@ public class StartupAdmission
             this.bootstrapCompleted = bootstrapCompleted;
             this.sourceMode = sourceMode;
             this.replacing = replacing;
+            this.releaseVersion = releaseVersion;
         }
 
         public boolean bootedBefore()
@@ -290,6 +296,23 @@ public class StartupAdmission
                                         "This node has a cluster metadata log, so it can't start with storage_compatibility_mode: %s; set it to NONE or, when upgrading from Apache Cassandra 6.0, CASSANDRA_6",
                                         mode);
             return Decision.of(Outcome.NORMAL);
+        }
+        CassandraVersion release = releaseVersion(local.releaseVersion);
+        if (!mode.isDse() && (DseCompat.isDse6ReleaseVersion(release) || DseCompat.isDse51ReleaseVersion(release)))
+        {
+            // HCD 2.0 in a DSE mode replays only the commit log versions of DSE and of the 4.0 line
+            int segmentVersion = CommitLogDescriptor.storageVersion(mode);
+            String segments = segmentVersion > CommitLogDescriptor.VERSION_40
+                              ? String.format("; it refuses the commit log segments of version %d this start wrote " +
+                                              "(CommitLog-%d-<id>.log), so remove only those before starting it on this " +
+                                              "node, and keep DSE's, which hold writes not replayed yet",
+                                              segmentVersion, segmentVersion)
+                              : "; keep the commit log segments, which hold DSE's writes not replayed yet";
+            return Decision.refused(Refusal.DSE_DATA,
+                                    "system.local names DSE release %s: this release doesn't start on the data of a DSE node " +
+                                    "in storage_compatibility_mode %s. DSE clusters upgrade to HCD 2.0 (DataStax 5.0) first, and " +
+                                    "from there to this release in storage_compatibility_mode HCD_2%s",
+                                    local.releaseVersion, mode, segments);
         }
         if (local.bootedBefore())
         {

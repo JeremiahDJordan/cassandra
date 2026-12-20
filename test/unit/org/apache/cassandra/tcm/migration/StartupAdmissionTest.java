@@ -137,6 +137,34 @@ public class StartupAdmissionTest
         assertRefused(Refusal.OTHER_SOURCE_MODE, admission(HCD_2).decide(booted(HCD_1), evidence().state(seed1, ring50()).build()));
     }
 
+    /** The data of a DSE node, which system.local shows until a start of this release, starts in a DSE mode only. */
+    @Test
+    public void testDseDataRefusedOutsideTheDseModes()
+    {
+        for (String dse : new String[]{ "4.0.0.6865", "3.11.3.5151" })
+        {
+            for (LocalState local : new LocalState[]{ new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, dse),
+                                                      new LocalState(LocalLog.NONE, null, false, null, null, dse) })
+            {
+                for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ HCD_2, HCD_1, CASSANDRA_4, CASSANDRA_5, UPGRADING, NONE })
+                {
+                    Decision decision = admission(mode).checkLocal(local);
+                    assertRefused(Refusal.DSE_DATA, decision);
+                    assertContains(decision, "system.local names DSE release " + dse);
+                    assertContains(decision, "HCD 2.0");
+                }
+                assertNull(admission(DSE_6_8).checkLocal(local));
+            }
+        }
+        assertNull(admission(HCD_2).checkLocal(new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, "5.0.10.0")));
+
+        // the segments of the refused start that HCD 2.0 refuses in a DSE mode (above the 4.0 line) are named
+        LocalState dseData = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, "4.0.0.6865");
+        assertContains(admission(HCD_2).checkLocal(dseData), "remove only those");
+        assertContains(admission(HCD_2).checkLocal(dseData), "(CommitLog-110-<id>.log)");
+        assertContains(admission(HCD_1).checkLocal(dseData), "keep the commit log segments");
+    }
+
     @Test
     public void testBootedInGossipRing()
     {
@@ -659,18 +687,18 @@ public class StartupAdmissionTest
         UUID dseHostId = UUID.randomUUID();
         EndpointState dseAtSelf = withHostId(dse6(), dseHostId);
         assertDseRefused(admission(HCD_2).decide(fresh(), evidence().state(seed1, ring50()).state(self, dseAtSelf).build()));
-        LocalState resumingSameAddress = new LocalState(LocalLog.NONE, dseHostId, true, null, self);
+        LocalState resumingSameAddress = new LocalState(LocalLog.NONE, dseHostId, true, null, self, null);
         assertDseRefused(admission(HCD_2).decide(resumingSameAddress, evidence().state(seed1, ring50()).state(self, dseAtSelf).build()));
-        LocalState resumedWithoutTheAddress = new LocalState(LocalLog.NONE, dseHostId, true, null, null);
+        LocalState resumedWithoutTheAddress = new LocalState(LocalLog.NONE, dseHostId, true, null, null, null);
         assertDseRefused(admission(HCD_2).decide(resumedWithoutTheAddress, evidence().state(seed1, ring50()).state(self, dseAtSelf).build()));
-        LocalState resumingOtherAddress = new LocalState(LocalLog.NONE, dseHostId, true, null, peer);
+        LocalState resumingOtherAddress = new LocalState(LocalLog.NONE, dseHostId, true, null, peer, null);
         assertDseRefused(admission(HCD_2).decide(resumingOtherAddress, evidence().state(seed1, ring50()).state(peer, withHostId(dse6(), dseHostId)).build()));
         assertDseRefused(admission(DSE_6_8).decide(resumingOtherAddress, evidence().state(seed1, ring50()).state(peer, withHostId(dse6(), dseHostId)).build()));
         assertDseRefused(admission(DSE_6_8).decide(new LocalState(LocalLog.NONE, LOCAL_HOST_ID, true, null),
                                                    evidence().state(seed1, ring60()).state(peer, dse6()).build()));
-        LocalState resumingFromADseMode = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, true, DSE_6_8, peer);
+        LocalState resumingFromADseMode = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, true, DSE_6_8, peer, null);
         assertDseRefused(admission(UPGRADING).decide(resumingFromADseMode, evidence().state(seed1, ring60()).state(seed2, dseMode6()).build()));
-        LocalState notCompleted = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, false, DSE_6_8, null);
+        LocalState notCompleted = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, false, DSE_6_8, null, null);
         assertDseRefused(admission(DSE_6_8).decide(notCompleted, evidence().state(seed1, ring60()).state(peer, dse6()).build()));
         assertDseRefused(admission(UPGRADING).decide(notCompleted, evidence().state(seed1, ring60()).state(seed2, dseMode6()).build()));
         // a restart: the node's own state at its address

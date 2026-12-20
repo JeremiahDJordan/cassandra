@@ -111,7 +111,13 @@ public class CommitLogDescriptor
      */
     public static int currentStorageVersion()
     {
-        return currentVersion(StorageCompatibilityMode.current().commitLogMessagingVersion());
+        return storageVersion(StorageCompatibilityMode.current());
+    }
+
+    /** The commit log version of the new segments of a node in {@code mode}. */
+    public static int storageVersion(StorageCompatibilityMode mode)
+    {
+        return currentVersion(mode.commitLogMessagingVersion());
     }
 
     public static void writeHeader(ByteBuffer out, CommitLogDescriptor descriptor)
