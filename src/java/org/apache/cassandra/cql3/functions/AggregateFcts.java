@@ -639,6 +639,8 @@ public abstract class AggregateFcts
 
         private BigDecimal bigSum = null;
         private boolean overflow = false;
+        // NaN and infinite inputs after the overflow, which BigDecimal can't hold
+        private double nonFiniteSum;
 
         public void reset()
         {
@@ -649,6 +651,7 @@ public abstract class AggregateFcts
             count = 0;
             bigSum = null;
             overflow = false;
+            nonFiniteSum = 0;
         }
 
         public double computeInternal()
@@ -658,6 +661,9 @@ public abstract class AggregateFcts
 
             if (overflow)
             {
+                if (nonFiniteSum != 0)
+                    return nonFiniteSum;
+
                 return bigSum.divide(BigDecimal.valueOf(count), RoundingMode.HALF_EVEN).doubleValue();
             }
             else
@@ -688,7 +694,10 @@ public abstract class AggregateFcts
 
             if (overflow)
             {
-                bigSum = bigSum.add(BigDecimal.valueOf(d));
+                if (Double.isNaN(d) || Double.isInfinite(d))
+                    nonFiniteSum += d;
+                else
+                    bigSum = bigSum.add(BigDecimal.valueOf(d));
             }
             else
             {
