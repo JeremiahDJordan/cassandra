@@ -167,6 +167,24 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - A SELECT prepared or parsed before a change to its table (ALTER TABLE, DROP TABLE, DROP INDEX, ALTER TYPE, ...)
+      is no longer resent until the request times out when replicas reject its reads. The same holds for a list
+      update that reads before writing (setting or deleting a list element by index, or removing elements by value
+      as in `SET l = l - ?`). Clients see instead:
+        - an UNPREPARED error for a prepared statement, where they used to get a read timeout, or a server error
+          after DROP TABLE. Drivers prepare the statement again and execute it against the current schema. After
+          DROP TABLE, preparing it again fails validation.
+        - for a statement sent unprepared in a QUERY message, one more parse and execution against the current
+          schema, where they used to get a read timeout. If the schema changed again in the meantime, the request
+          fails with an INVALID error.
+        - the same for a stale statement whose read is served by the coordinator alone, where it used to read with
+          the old schema.
+        - the same for a conditional update or batch (IF ...) and for a transaction, including one that only writes,
+          where they used to run with the old schema.
+        - for a BATCH message with such a list update or a condition, an UNPREPARED error, where they used to get a
+          read timeout or have it applied with the old schema, or an INVALID error if none of its stale statements was
+          prepared. Nothing of the batch is applied.
+      (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
