@@ -30,6 +30,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
+import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.InMemoryRangeTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.RangeTrie;
@@ -48,6 +49,9 @@ import static org.junit.Assert.assertTrue;
 
 public class TrieReadMessagesTest
 {
+    /// A live trie holding only a partition marker at its root.
+    private static final byte[] LIVE_TRIE = partitionMarkerTrie();
+
     @BeforeClass
     public static void setupDD()
     {
@@ -122,8 +126,8 @@ public class TrieReadMessagesTest
                 new int[0],
                 new ByteBuffer[]{ ByteBufferUtil.bytes("v") },
                 new int[]{ 0 },
-                new byte[]{ 1, 2, 3, 4 },
-                4L,
+                LIVE_TRIE,
+                LIVE_TRIE.length,
                 TrieReadResponse.DeletionSummary.exact(delStats, delTrieBytes1, delRoot1, omittedBytes1));
 
             TrieReadResponse.TrieDataResponse rsp2 = new TrieReadResponse.TrieDataResponse(
@@ -142,8 +146,8 @@ public class TrieReadMessagesTest
                 new int[0],
                 new ByteBuffer[]{ ByteBufferUtil.bytes("v") },
                 new int[]{ 0 },
-                new byte[]{ 1, 2, 3, 4 },
-                4L,
+                LIVE_TRIE,
+                LIVE_TRIE.length,
                 TrieReadResponse.DeletionSummary.exact(delStats2, delTrieBytes2, delRoot2, omittedBytes2));
 
             assertEquals("Canonical digests must match across differing tombstone localDeletionTime and deletion EncodingStats",
@@ -166,8 +170,8 @@ public class TrieReadMessagesTest
                 new int[0],
                 new ByteBuffer[]{ ByteBufferUtil.bytes("v") },
                 new int[]{ 0 },
-                new byte[]{ 1, 2, 3, 4 },
-                4L,
+                LIVE_TRIE,
+                LIVE_TRIE.length,
                 TrieReadResponse.DeletionSummary.exact(delStats, delTrieBytes1, delRoot1, omittedBytes1));
             assertNotEquals("Differing schema version must change canonical digest", rsp1.digest(), rspDiffSchema.digest());
 
@@ -203,8 +207,8 @@ public class TrieReadMessagesTest
                 new int[]{ 0 },
                 new ByteBuffer[]{ ByteBufferUtil.bytes("v") },
                 new int[]{ 0 },
-                new byte[]{ 5, 6, 7 },
-                3L,
+                LIVE_TRIE,
+                LIVE_TRIE.length,
                 TrieReadResponse.DeletionSummary.summarized(Collections.singletonList(
                     new TrieReadResponse.PotentiallyDeletedSpan(new byte[]{ 0x10 },
                                                                 new byte[]{ 0x20 },
@@ -307,6 +311,21 @@ public class TrieReadMessagesTest
         try (DataInputBuffer in = new DataInputBuffer(bytes))
         {
             return TrieReadResponse.serializer.deserialize(in, version);
+        }
+    }
+
+    private static byte[] partitionMarkerTrie()
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            ForwardOnDiskTrieWriter<Object> writer = new ForwardOnDiskTrieWriter<>(out, (o, v) -> o.writeByte(TrieTableSerDe.TYPE_PARTITION_MARKER));
+            writer.add(new byte[0], 0, TrieBackedPartition.PARTITION_MARKER);
+            writer.finish();
+            return out.toByteArray();
+        }
+        catch (IOException e)
+        {
+            throw new AssertionError(e);
         }
     }
 }

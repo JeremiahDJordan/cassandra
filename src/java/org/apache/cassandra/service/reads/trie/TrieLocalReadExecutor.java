@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.UUID;
@@ -79,8 +80,10 @@ import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.InMemoryRangeTrie;
 import org.apache.cassandra.db.tries.InMemoryTrie;
+import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.RangeTrie;
@@ -104,6 +107,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
@@ -128,29 +132,39 @@ public final class TrieLocalReadExecutor
     {
     }
 
+    /// Executes `command`, answering a digest query with a [TrieReadResponse.TrieDigestResponse] whose digest is
+    /// computed as the live entries are read, without serializing them.
     public static TrieReadResponse execute(ReadCommand command,
                                            ColumnFamilyStore cfs,
                                            ReadExecutionController controller)
     {
-        TrieReadResponse.TrieDataResponse data = executeData(command, cfs, controller);
-        return command.isDigestQuery() ? data.toDigestResponse() : data;
+        return execute(command, cfs, controller, command.isDigestQuery());
     }
 
     public static TrieReadResponse.TrieDataResponse executeData(ReadCommand command,
                                                                 ColumnFamilyStore cfs,
                                                                 ReadExecutionController controller)
     {
+        return (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, false);
+    }
+
+    private static TrieReadResponse execute(ReadCommand command,
+                                            ColumnFamilyStore cfs,
+                                            ReadExecutionController controller,
+                                            boolean digestOnly)
+    {
         assert controller != null;
         if (command instanceof SinglePartitionReadCommand)
-            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller);
+            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly);
         if (command instanceof PartitionRangeReadCommand)
-            return executeRange((PartitionRangeReadCommand) command, cfs, controller);
+            return executeRange((PartitionRangeReadCommand) command, cfs, controller, digestOnly);
         throw new UnsupportedOperationException("Unsupported read command for trie read path: " + command.getClass().getName());
     }
 
-    private static TrieReadResponse.TrieDataResponse executeSinglePartition(SinglePartitionReadCommand command,
-                                                                            ColumnFamilyStore cfs,
-                                                                            ReadExecutionController controller)
+    private static TrieReadResponse executeSinglePartition(SinglePartitionReadCommand command,
+                                                           ColumnFamilyStore cfs,
+                                                           ReadExecutionController controller,
+                                                           boolean digestOnly)
     {
         DecoratedKey key = command.partitionKey();
         TableMetadata currentMeta = cfs.metadata();
@@ -160,7 +174,7 @@ public final class TrieLocalReadExecutor
             long tokenBefore = TrieReadMergeResolver.computeViewToken(cfs, view, key);
             long truncGen = cfs.getTrieTruncateGeneration();
             ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                        true, key, view);
+                                                        true, key, view, digestOnly);
             try
             {
                 List<PartitionSource> sources = collectSinglePartitionSources(key, command, view, currentMeta, ctx);
@@ -182,9 +196,10 @@ public final class TrieLocalReadExecutor
         }
     }
 
-    private static TrieReadResponse.TrieDataResponse executeRange(PartitionRangeReadCommand command,
-                                                                  ColumnFamilyStore cfs,
-                                                                  ReadExecutionController controller)
+    private static TrieReadResponse executeRange(PartitionRangeReadCommand command,
+                                                 ColumnFamilyStore cfs,
+                                                 ReadExecutionController controller,
+                                                 boolean digestOnly)
     {
         DataRange dataRange = command.dataRange();
         AbstractBounds<PartitionPosition> keyRange = dataRange.keyRange();
@@ -195,7 +210,7 @@ public final class TrieLocalReadExecutor
             long tokenBefore = TrieReadMergeResolver.computeViewToken(cfs, view, null);
             long truncGen = cfs.getTrieTruncateGeneration();
             ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                        false, null, view);
+                                                        false, null, view, digestOnly);
             List<RangeSourceCursor> cursors = openRangeSourceCursors(command, keyRange, view, currentMeta, ctx);
             Throwable closeError = null;
             try
@@ -801,7 +816,23 @@ public final class TrieLocalReadExecutor
         final ByteBuffer[] regularColNames;
         final int[] regularColIndexes;
 
-        final InMemoryTrie<Object> liveOutTrie;
+        // The live entries go to exactly one of the following. A forward read streams them in key order to
+        // liveDigest for a digest query, or to forwardWriter, encoded against lower bounds of the timestamps and
+        // deletion times of the sources read (streamingStats); an entry below those bounds moves what was written so
+        // far and the rest of the entries to liveOutTrie, which a reversed read uses from the start.
+        final boolean digestOnly;
+        @Nullable
+        final TrieReadResponse.LiveDigestAccumulator liveDigest;
+        @Nullable
+        ForwardOnDiskTrieWriter<Object> forwardWriter;
+        @Nullable
+        DataOutputBuffer forwardOut;
+        @Nullable
+        TrieTableSerDe.ContentSerDe forwardSerDe;
+        final EncodingStats streamingStats;
+        @Nullable
+        InMemoryTrie<Object> liveOutTrie;
+        byte[] streamKeyBuf = new byte[128];
         final ReusableKeyByteComparable reusableKey = new ReusableKeyByteComparable();
         final int[] colEndScratch = new int[1];
         byte[] curRowCkBuf = new byte[128];
@@ -815,8 +846,8 @@ public final class TrieLocalReadExecutor
         boolean stopAll;
         @Nullable
         DecoratedKey lastPartitionKey;
-        @Nullable
-        byte[] lastClusteringPath;
+        byte[] lastCkBuf = new byte[128];
+        int lastCkLen;
         final List<TrieReadResponse.TruncatedPartition> truncatedPartitions = new ArrayList<>();
 
         // Deletion summary tracking (starts EXACT, switches losslessly to SUMMARIZED on budget breach).
@@ -847,7 +878,8 @@ public final class TrieLocalReadExecutor
                          long truncGen,
                          boolean singlePartition,
                          @Nullable DecoratedKey singlePartitionKey,
-                         ColumnFamilyStore.ViewFragment view)
+                         ColumnFamilyStore.ViewFragment view,
+                         boolean digestOnly)
         {
             this.command = command;
             this.cfs = cfs;
@@ -935,7 +967,53 @@ public final class TrieLocalReadExecutor
                 }
             }
 
-            this.liveOutTrie = InMemoryTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+            this.digestOnly = digestOnly;
+            boolean streaming = !command.isReversed();
+            this.liveDigest = digestOnly && streaming ? new TrieReadResponse.LiveDigestAccumulator(FBUtilities.newMessageDigest("MD5")) : null;
+            this.streamingStats = streaming && !digestOnly ? streamingStatsLowerBound(view) : EncodingStats.NO_STATS;
+            if (streaming && !digestOnly)
+            {
+                SerializationHeader header = new SerializationHeader(false, currentMeta, currentMeta.regularAndStaticColumns(), streamingStats);
+                this.forwardSerDe = new TrieTableSerDe.ContentSerDe(header);
+                this.forwardOut = new DataOutputBuffer();
+                this.forwardWriter = new ForwardOnDiskTrieWriter<>(forwardOut, forwardSerDe);
+            }
+            else if (!streaming)
+            {
+                this.liveOutTrie = InMemoryTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+            }
+        }
+
+        /// Lower bounds of the timestamps and local deletion times of everything the sources of `view` hold, from the
+        /// minimums their stats track. TTLs are bounded by 0.
+        private static EncodingStats streamingStatsLowerBound(ColumnFamilyStore.ViewFragment view)
+        {
+            EncodingStats.Collector collector = new EncodingStats.Collector();
+            for (Memtable m : view.memtables)
+            {
+                long minTimestamp = m.getMinTimestamp();
+                if (minTimestamp != Memtable.NO_MIN_TIMESTAMP)
+                    collector.updateTimestamp(minTimestamp);
+                long minLocalDeletionTime = m.getMinLocalDeletionTime();
+                if (minLocalDeletionTime != Long.MAX_VALUE)
+                    collector.updateLocalDeletionTime(minLocalDeletionTime);
+            }
+            for (SSTableReader s : view.sstables)
+            {
+                EncodingStats stats = s.stats();
+                if (stats.minTimestamp != EncodingStats.NO_STATS.minTimestamp)
+                    collector.updateTimestamp(stats.minTimestamp);
+                if (stats.minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
+                    collector.updateLocalDeletionTime(stats.minLocalDeletionTime);
+            }
+            EncodingStats stats = collector.get();
+            return new EncodingStats(stats.minTimestamp, stats.minLocalDeletionTime, 0);
+        }
+
+        /// Whether the live entries are kept as objects until the response is built.
+        boolean retainsLiveEntries()
+        {
+            return liveOutTrie != null;
         }
 
         private static long computeOldestUnrepaired(ColumnFamilyStore cfs, ColumnFamilyStore.ViewFragment view)
@@ -1083,7 +1161,7 @@ public final class TrieLocalReadExecutor
             if (trackLocalReadSize)
                 addLocalReadSize(ObjectSizes.sizeOnHeapOf(dk.getKey()));
             int rowsInPartition = 0;
-            byte[] lastClusteringInPartition = null;
+            boolean hasRowInPartition = false;
             boolean truncatedByLimit = false;
             int perPartitionAllowed = limits.perPartitionRemainingFor(dk);
             boolean isContinuation = limits.isContinuationPartition(dk);
@@ -1139,13 +1217,11 @@ public final class TrieLocalReadExecutor
                     : merged.intersect(TrieSet.ranges(TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                                       TrieReadMergeResolver.slicesToBounds(currentMeta, slices)));
 
-                List<PendingCell> rowCells = new ArrayList<>();
-                long[] bytesAcc = new long[1];
-
                 if (dir == Direction.FORWARD)
                 {
-                    // Single-pass forward cursor over the partition trie: avoids per-row snapshotTailTrie()
-                    // and per-row OnDiskCursor/ChunkCache opens while streaming live rows straight into liveOutTrie.
+                    // Single-pass forward cursor over the partition trie: avoids per-row snapshotTailTrie() and per-row
+                    // OnDiskCursor/ChunkCache opens, and gives the live entries in key order. A row without live
+                    // primary key liveness is emitted from its first live cell on.
                     try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = sliced.cursor(Direction.FORWARD))
                     {
                         TriePathReconstructor path = new TriePathReconstructor();
@@ -1168,116 +1244,21 @@ public final class TrieLocalReadExecutor
                                 boolean stopRowLoop = false;
                                 if (curRowStreaming)
                                 {
-                                    int ckLen = curRowCkLen;
-                                    long ckSize = bytesLimit != DataLimits.NO_LIMIT
-                                                  ? currentMeta.comparator.clusteringFromByteComparable(
-                                                      ByteBufferAccessor.instance,
-                                                      v -> ByteSource.preencoded(curRowCkBuf, 0, ckLen),
-                                                      TrieBackedPartition.BYTE_COMPARABLE_VERSION).dataSize()
-                                                  : ckLen;
-                                    long rowLogicalBytes = ckSize + curRowEmittedLiveness.dataSize() + curRowCellBytes;
+                                    long rowLogicalBytes = clusteringDataSize(curRowCkBuf, curRowCkLen) + curRowEmittedLiveness.dataSize() + curRowCellBytes;
                                     rowCount++;
                                     rowsInPartition++;
                                     logicalLiveDataSize += rowLogicalBytes;
                                     addLocalReadSize(rowLogicalBytes);
-                                    byte[] ckCopy = Arrays.copyOf(curRowCkBuf, curRowCkLen);
-                                    lastPartitionKey = dk;
-                                    lastClusteringPath = ckCopy;
-                                    lastClusteringInPartition = ckCopy;
-                                    if (isGlobalLimitReached())
-                                    {
-                                        hasMoreData = true;
-                                        stopAll = true;
-                                        truncatedByLimit = true;
-                                        stopRowLoop = true;
-                                    }
-                                    else if (rowsInPartition >= perPartitionAllowed)
+                                    setLastClustering(dk, curRowCkBuf, curRowCkLen);
+                                    hasRowInPartition = true;
+                                    if (limitReachedAfterRow(dk, rowsInPartition, perPartitionAllowed))
                                     {
                                         truncatedByLimit = true;
-                                        if (singlePartition)
-                                        {
-                                            hasMoreData = true;
-                                            stopAll = true;
-                                        }
-                                        else
-                                        {
-                                            truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), lastClusteringInPartition));
-                                        }
                                         stopRowLoop = true;
-                                    }
-                                }
-                                else if (!rowCells.isEmpty())
-                                {
-                                    if (isGlobalLimitReached())
-                                    {
-                                        hasMoreData = true;
-                                        stopAll = true;
-                                        stopRowLoop = true;
-                                    }
-                                    else if (rowsInPartition >= perPartitionAllowed)
-                                    {
-                                        if (singlePartition)
-                                        {
-                                            hasMoreData = true;
-                                            stopAll = true;
-                                        }
-                                        else if (lastClusteringInPartition != null)
-                                        {
-                                            truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), lastClusteringInPartition));
-                                        }
-                                        stopRowLoop = true;
-                                    }
-                                    else
-                                    {
-                                        byte[] ckCopy = Arrays.copyOf(curRowCkBuf, curRowCkLen);
-                                        byte[] rowFullPrefix = singlePartition ? ckCopy : TrieReadMergeResolver.concat(pkPrefix, ckCopy);
-                                        if (!emittedPartitionMarker)
-                                        {
-                                            putLiveEntry(pkPrefix, TrieBackedPartition.PARTITION_MARKER);
-                                            emittedPartitionMarker = true;
-                                        }
-                                        putLiveEntry(rowFullPrefix, LivenessInfo.EMPTY);
-                                        emitPendingCells(rowFullPrefix, rowCells);
-                                        long ckSize = bytesLimit != DataLimits.NO_LIMIT
-                                                      ? currentMeta.comparator.clusteringFromByteComparable(
-                                                          ByteBufferAccessor.instance,
-                                                          v -> ByteSource.preencoded(ckCopy, 0, ckCopy.length),
-                                                          TrieBackedPartition.BYTE_COMPARABLE_VERSION).dataSize()
-                                                      : ckCopy.length;
-                                        long rowLogicalBytes = ckSize + LivenessInfo.EMPTY.dataSize() + curRowCellBytes;
-                                        rowCount++;
-                                        rowsInPartition++;
-                                        logicalLiveDataSize += rowLogicalBytes;
-                                        addLocalReadSize(rowLogicalBytes);
-                                        lastPartitionKey = dk;
-                                        lastClusteringPath = ckCopy;
-                                        lastClusteringInPartition = ckCopy;
-                                        if (isGlobalLimitReached())
-                                        {
-                                            hasMoreData = true;
-                                            stopAll = true;
-                                            truncatedByLimit = true;
-                                            stopRowLoop = true;
-                                        }
-                                        else if (rowsInPartition >= perPartitionAllowed)
-                                        {
-                                            truncatedByLimit = true;
-                                            if (singlePartition)
-                                            {
-                                                hasMoreData = true;
-                                                stopAll = true;
-                                            }
-                                            else
-                                            {
-                                                truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), lastClusteringInPartition));
-                                            }
-                                            stopRowLoop = true;
-                                        }
                                     }
                                 }
                                 curRowDepth = -1;
                                 curRowStreaming = false;
-                                rowCells.clear();
                                 if (stopRowLoop)
                                     break;
                             }
@@ -1317,7 +1298,6 @@ public final class TrieLocalReadExecutor
                                 lastComplexColIdx = -1;
                                 activeTesterColIdx = -1;
                                 activeTester = null;
-                                rowCells.clear();
 
                                 LivenessInfo liveness = (LivenessInfo) content;
                                 curRowEmittedLiveness = LivenessInfo.EMPTY;
@@ -1347,24 +1327,8 @@ public final class TrieLocalReadExecutor
 
                                 if (!curRowEmittedLiveness.isEmpty())
                                 {
-                                    if (isGlobalLimitReached())
+                                    if (!admitsRow(dk, rowsInPartition, perPartitionAllowed, hasRowInPartition))
                                     {
-                                        hasMoreData = true;
-                                        stopAll = true;
-                                        curRowDepth = -1;
-                                        break;
-                                    }
-                                    if (rowsInPartition >= perPartitionAllowed)
-                                    {
-                                        if (singlePartition)
-                                        {
-                                            hasMoreData = true;
-                                            stopAll = true;
-                                        }
-                                        else if (lastClusteringInPartition != null)
-                                        {
-                                            truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), lastClusteringInPartition));
-                                        }
                                         curRowDepth = -1;
                                         break;
                                     }
@@ -1413,27 +1377,35 @@ public final class TrieLocalReadExecutor
                                         CellData<?, ?> cell = (CellData<?, ?>) content;
                                         if (cell.isLive(nowInSec))
                                         {
+                                            if (!curRowStreaming)
+                                            {
+                                                if (!admitsRow(dk, rowsInPartition, perPartitionAllowed, hasRowInPartition))
+                                                {
+                                                    curRowDepth = -1;
+                                                    break;
+                                                }
+                                                if (!emittedPartitionMarker)
+                                                {
+                                                    putLiveEntry(pkPrefix, TrieBackedPartition.PARTITION_MARKER);
+                                                    emittedPartitionMarker = true;
+                                                }
+                                                putLiveEntryMaybePrefixed(pkPrefix, curRowCkBuf, curRowCkLen, LivenessInfo.EMPTY);
+                                                curRowStreaming = true;
+                                            }
+                                            // Memtable cells only need a copy when the live entries are kept as objects.
+                                            boolean cloneCell = hasMemtableSource && retainsLiveEntries();
                                             CellData<?, ?> toEmit = cellQueried
-                                                                   ? (hasMemtableSource ? cell.clone(HeapCloner.instance) : cell)
-                                                                   : (hasMemtableSource ? cell.withSkippedValue().clone(HeapCloner.instance) : cell.withSkippedValue());
+                                                                   ? (cloneCell ? cell.clone(HeapCloner.instance) : cell)
+                                                                   : (cloneCell ? cell.withSkippedValue().clone(HeapCloner.instance) : cell.withSkippedValue());
                                             long pathBytes = decodedCellPath != null ? decodedCellPath.dataSize() : 0L;
                                             curRowCellBytes += toEmit.dataSizeWithoutPath() + pathBytes;
-                                            if (curRowStreaming)
+                                            if (col.isComplex() && colIdx != lastComplexColIdx)
                                             {
-                                                if (col.isComplex() && colIdx != lastComplexColIdx)
-                                                {
-                                                    putLiveEntryMaybePrefixed(pkPrefix, path.keyBytes, colEndScratch[0], TrieBackedRow.COMPLEX_COLUMN_MARKER);
-                                                    lastComplexColIdx = colIdx;
-                                                }
-                                                putLiveEntryMaybePrefixed(pkPrefix, path.keyBytes, path.keyPos, toEmit);
-                                                liveStats.update(toEmit);
+                                                putLiveEntryMaybePrefixed(pkPrefix, path.keyBytes, colEndScratch[0], TrieBackedRow.COMPLEX_COLUMN_MARKER);
+                                                lastComplexColIdx = colIdx;
                                             }
-                                            else
-                                            {
-                                                byte[] relPath = Arrays.copyOfRange(path.keyBytes, curRowDepth, path.keyPos);
-                                                byte[] complexPath = col.isComplex() ? Arrays.copyOfRange(path.keyBytes, curRowDepth, colEndScratch[0]) : null;
-                                                rowCells.add(new PendingCell(relPath, toEmit, complexPath));
-                                            }
+                                            putLiveEntryMaybePrefixed(pkPrefix, path.keyBytes, path.keyPos, toEmit);
+                                            liveStats.update(toEmit);
                                         }
                                         else
                                         {
@@ -1477,116 +1449,24 @@ public final class TrieLocalReadExecutor
                             pos = next;
                         }
 
-                        if (curRowDepth >= 0)
+                        if (curRowDepth >= 0 && curRowStreaming)
                         {
-                            if (curRowStreaming)
-                            {
-                                int ckLen = curRowCkLen;
-                                long ckSize = bytesLimit != DataLimits.NO_LIMIT
-                                              ? currentMeta.comparator.clusteringFromByteComparable(
-                                                  ByteBufferAccessor.instance,
-                                                  v -> ByteSource.preencoded(curRowCkBuf, 0, ckLen),
-                                                  TrieBackedPartition.BYTE_COMPARABLE_VERSION).dataSize()
-                                              : ckLen;
-                                long rowLogicalBytes = ckSize + curRowEmittedLiveness.dataSize() + curRowCellBytes;
-                                rowCount++;
-                                rowsInPartition++;
-                                logicalLiveDataSize += rowLogicalBytes;
-                                addLocalReadSize(rowLogicalBytes);
-                                byte[] ckCopy = Arrays.copyOf(curRowCkBuf, curRowCkLen);
-                                lastPartitionKey = dk;
-                                lastClusteringPath = ckCopy;
-                                lastClusteringInPartition = ckCopy;
-                                if (isGlobalLimitReached())
-                                {
-                                    hasMoreData = true;
-                                    stopAll = true;
-                                    truncatedByLimit = true;
-                                }
-                                else if (rowsInPartition >= perPartitionAllowed)
-                                {
-                                    truncatedByLimit = true;
-                                    if (singlePartition)
-                                    {
-                                        hasMoreData = true;
-                                        stopAll = true;
-                                    }
-                                    else
-                                    {
-                                        truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), lastClusteringInPartition));
-                                    }
-                                }
-                            }
-                            else if (!rowCells.isEmpty())
-                            {
-                                if (isGlobalLimitReached())
-                                {
-                                    hasMoreData = true;
-                                    stopAll = true;
-                                }
-                                else if (rowsInPartition >= perPartitionAllowed)
-                                {
-                                    if (singlePartition)
-                                    {
-                                        hasMoreData = true;
-                                        stopAll = true;
-                                    }
-                                    else if (lastClusteringInPartition != null)
-                                    {
-                                        truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), lastClusteringInPartition));
-                                    }
-                                }
-                                else
-                                {
-                                    byte[] ckCopy = Arrays.copyOf(curRowCkBuf, curRowCkLen);
-                                    byte[] rowFullPrefix = singlePartition ? ckCopy : TrieReadMergeResolver.concat(pkPrefix, ckCopy);
-                                    if (!emittedPartitionMarker)
-                                    {
-                                        putLiveEntry(pkPrefix, TrieBackedPartition.PARTITION_MARKER);
-                                        emittedPartitionMarker = true;
-                                    }
-                                    putLiveEntry(rowFullPrefix, LivenessInfo.EMPTY);
-                                    emitPendingCells(rowFullPrefix, rowCells);
-                                    long ckSize = bytesLimit != DataLimits.NO_LIMIT
-                                                  ? currentMeta.comparator.clusteringFromByteComparable(
-                                                      ByteBufferAccessor.instance,
-                                                      v -> ByteSource.preencoded(ckCopy, 0, ckCopy.length),
-                                                      TrieBackedPartition.BYTE_COMPARABLE_VERSION).dataSize()
-                                                  : ckCopy.length;
-                                    long rowLogicalBytes = ckSize + LivenessInfo.EMPTY.dataSize() + curRowCellBytes;
-                                    rowCount++;
-                                    rowsInPartition++;
-                                    logicalLiveDataSize += rowLogicalBytes;
-                                    addLocalReadSize(rowLogicalBytes);
-                                    lastPartitionKey = dk;
-                                    lastClusteringPath = ckCopy;
-                                    lastClusteringInPartition = ckCopy;
-                                    if (isGlobalLimitReached())
-                                    {
-                                        hasMoreData = true;
-                                        stopAll = true;
-                                        truncatedByLimit = true;
-                                    }
-                                    else if (rowsInPartition >= perPartitionAllowed)
-                                    {
-                                        truncatedByLimit = true;
-                                        if (singlePartition)
-                                        {
-                                            hasMoreData = true;
-                                            stopAll = true;
-                                        }
-                                        else
-                                        {
-                                            truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), lastClusteringInPartition));
-                                        }
-                                    }
-                                }
-                            }
+                            long rowLogicalBytes = clusteringDataSize(curRowCkBuf, curRowCkLen) + curRowEmittedLiveness.dataSize() + curRowCellBytes;
+                            rowCount++;
+                            rowsInPartition++;
+                            logicalLiveDataSize += rowLogicalBytes;
+                            addLocalReadSize(rowLogicalBytes);
+                            setLastClustering(dk, curRowCkBuf, curRowCkLen);
+                            hasRowInPartition = true;
+                            if (limitReachedAfterRow(dk, rowsInPartition, perPartitionAllowed))
+                                truncatedByLimit = true;
                         }
                     }
                 }
                 else
                 {
+                    List<PendingCell> rowCells = new ArrayList<>();
+                    long[] bytesAcc = new long[1];
                     try (TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<Object, TrieTombstoneMarker, RowEntry> rowIter =
                              new TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<>(sliced, dir, content -> content instanceof LivenessInfo)
                              {
@@ -1643,25 +1523,8 @@ public final class TrieLocalReadExecutor
                                 continue;
 
                             // This row is live. Check limits before emitting.
-                            if (isGlobalLimitReached())
-                            {
-                                hasMoreData = true;
-                                stopAll = true;
+                            if (!admitsRow(dk, rowsInPartition, perPartitionAllowed, hasRowInPartition))
                                 break;
-                            }
-                            if (rowsInPartition >= perPartitionAllowed)
-                            {
-                                if (singlePartition)
-                                {
-                                    hasMoreData = true;
-                                    stopAll = true;
-                                }
-                                else if (lastClusteringInPartition != null)
-                                {
-                                    truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), lastClusteringInPartition));
-                                }
-                                break;
-                            }
 
                             if (!emittedPartitionMarker)
                             {
@@ -1673,40 +1536,17 @@ public final class TrieLocalReadExecutor
                                 liveStats.update(emittedLiveness);
                             emitPendingCells(rowFullPrefix, rowCells);
 
-                            long clusteringSize = bytesLimit != DataLimits.NO_LIMIT
-                                                  ? currentMeta.comparator.clusteringFromByteComparable(
-                                                      ByteBufferAccessor.instance,
-                                                      v -> ByteSource.preencoded(entry.clusteringBytes, 0, entry.clusteringBytes.length),
-                                                      TrieBackedPartition.BYTE_COMPARABLE_VERSION).dataSize()
-                                                  : entry.clusteringBytes.length;
-                            long rowLogicalBytes = clusteringSize + emittedLiveness.dataSize() + bytesAcc[0];
+                            long rowLogicalBytes = clusteringDataSize(entry.clusteringBytes, entry.clusteringBytes.length) + emittedLiveness.dataSize() + bytesAcc[0];
                             rowCount++;
                             rowsInPartition++;
                             logicalLiveDataSize += rowLogicalBytes;
                             addLocalReadSize(rowLogicalBytes);
-                            lastPartitionKey = dk;
-                            lastClusteringPath = entry.clusteringBytes;
-                            lastClusteringInPartition = entry.clusteringBytes;
+                            setLastClustering(dk, entry.clusteringBytes, entry.clusteringBytes.length);
+                            hasRowInPartition = true;
 
-                            if (isGlobalLimitReached())
-                            {
-                                hasMoreData = true;
-                                stopAll = true;
-                                truncatedByLimit = true;
-                                break;
-                            }
-                            if (rowsInPartition >= perPartitionAllowed)
+                            if (limitReachedAfterRow(dk, rowsInPartition, perPartitionAllowed))
                             {
                                 truncatedByLimit = true;
-                                if (singlePartition)
-                                {
-                                    hasMoreData = true;
-                                    stopAll = true;
-                                }
-                                else
-                                {
-                                    truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), lastClusteringInPartition));
-                                }
                                 break;
                             }
                         }
@@ -1727,8 +1567,7 @@ public final class TrieLocalReadExecutor
                     rowCount++;
                     rowsInPartition++;
                     logicalLiveDataSize += staticRowLogicalBytes;
-                    lastPartitionKey = dk;
-                    lastClusteringPath = STATIC_CLUSTERING_BYTES;
+                    setLastClustering(dk, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length);
                     if (isGlobalLimitReached())
                     {
                         hasMoreData = true;
@@ -1739,9 +1578,9 @@ public final class TrieLocalReadExecutor
 
             // Step F: Record deletion summary for this partition (always record lightweight span for lossless fallback).
             Slices delSlices = slices;
-            if (truncatedByLimit && lastClusteringInPartition != null && currentMeta.comparator.size() > 0)
+            if (truncatedByLimit && hasRowInPartition && currentMeta.comparator.size() > 0)
             {
-                final byte[] lastCkBytes = lastClusteringInPartition;
+                final byte[] lastCkBytes = Arrays.copyOf(lastCkBuf, lastCkLen);
                 Clustering<?> lastCk = currentMeta.comparator.clusteringFromByteComparable(
                     ByteBufferAccessor.instance,
                     v -> ByteSource.preencoded(lastCkBytes, 0, lastCkBytes.length),
@@ -1754,6 +1593,75 @@ public final class TrieLocalReadExecutor
         private boolean isGlobalLimitReached()
         {
             return rowCount >= rowLimit || (bytesLimit != DataLimits.NO_LIMIT && logicalLiveDataSize >= bytesLimit);
+        }
+
+        /// Whether the limits admit another live row of partition `dk`. If not, records where the read stops.
+        private boolean admitsRow(DecoratedKey dk, int rowsInPartition, int perPartitionAllowed, boolean hasRowInPartition)
+        {
+            if (isGlobalLimitReached())
+            {
+                hasMoreData = true;
+                stopAll = true;
+                return false;
+            }
+            if (rowsInPartition >= perPartitionAllowed)
+            {
+                if (singlePartition)
+                {
+                    hasMoreData = true;
+                    stopAll = true;
+                }
+                else if (hasRowInPartition)
+                {
+                    truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), Arrays.copyOf(lastCkBuf, lastCkLen)));
+                }
+                return false;
+            }
+            return true;
+        }
+
+        /// Whether the row just counted for partition `dk` reached a limit, in which case this records where the read
+        /// stops.
+        private boolean limitReachedAfterRow(DecoratedKey dk, int rowsInPartition, int perPartitionAllowed)
+        {
+            if (isGlobalLimitReached())
+            {
+                hasMoreData = true;
+                stopAll = true;
+                return true;
+            }
+            if (rowsInPartition >= perPartitionAllowed)
+            {
+                if (singlePartition)
+                {
+                    hasMoreData = true;
+                    stopAll = true;
+                }
+                else
+                {
+                    truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(dk.getKey(), Arrays.copyOf(lastCkBuf, lastCkLen)));
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private void setLastClustering(DecoratedKey dk, byte[] clustering, int length)
+        {
+            lastPartitionKey = dk;
+            if (lastCkBuf.length < length)
+                lastCkBuf = new byte[Math.max(length, lastCkBuf.length * 2)];
+            System.arraycopy(clustering, 0, lastCkBuf, 0, length);
+            lastCkLen = length;
+        }
+
+        private long clusteringDataSize(byte[] clustering, int length)
+        {
+            if (bytesLimit == DataLimits.NO_LIMIT)
+                return length;
+            return currentMeta.comparator.clusteringFromByteComparable(ByteBufferAccessor.instance,
+                                                                       v -> ByteSource.preencoded(clustering, 0, length),
+                                                                       TrieBackedPartition.BYTE_COMPARABLE_VERSION).dataSize();
         }
 
         private void collectRowCells(DeletionAwareTrie<Object, TrieTombstoneMarker> rowTailTrie,
@@ -1887,6 +1795,23 @@ public final class TrieLocalReadExecutor
         private void putLiveEntrySlice(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value)
         {
             hasAnyLiveOutput = true;
+            if (liveDigest != null)
+            {
+                liveDigest.add(prefix, keyBytes, keyLen, value);
+                return;
+            }
+            if (forwardWriter != null)
+            {
+                if (fitsStreamingStats(value))
+                {
+                    writeForward(prefix, keyBytes, keyLen, value);
+                    return;
+                }
+                moveStreamedEntriesToTrie();
+                // The caller did not copy a memtable cell for a writer that serializes it at once.
+                if (value instanceof CellData)
+                    value = ((CellData<?, ?>) value).clone(HeapCloner.instance);
+            }
             reusableKey.reset(prefix, keyBytes, keyLen);
             try
             {
@@ -1896,6 +1821,89 @@ public final class TrieLocalReadExecutor
             {
                 throw new IllegalStateException("Live trie response exceeded in-memory trie capacity", e);
             }
+        }
+
+        private void writeForward(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value)
+        {
+            byte[] key = keyBytes;
+            int length = keyLen;
+            if (prefix != null && prefix.length > 0)
+            {
+                length = prefix.length + keyLen;
+                if (streamKeyBuf.length < length)
+                    streamKeyBuf = new byte[Math.max(length, streamKeyBuf.length * 2)];
+                System.arraycopy(prefix, 0, streamKeyBuf, 0, prefix.length);
+                System.arraycopy(keyBytes, 0, streamKeyBuf, prefix.length, keyLen);
+                key = streamKeyBuf;
+            }
+            try
+            {
+                forwardWriter.add(key, length, value);
+            }
+            catch (IOException e)
+            {
+                throw new IllegalStateException("Failed to serialize live trie response", e);
+            }
+        }
+
+        private boolean fitsStreamingStats(Object value)
+        {
+            if (value instanceof CellData)
+            {
+                CellData<?, ?> cell = (CellData<?, ?>) value;
+                if (cell.timestamp() < streamingStats.minTimestamp)
+                    return false;
+                if (cell.isExpiring() || cell.isTombstone())
+                    return fitsStreamingDeletionTime(cell.localDeletionTime());
+                return true;
+            }
+            if (value instanceof LivenessInfo)
+            {
+                LivenessInfo info = (LivenessInfo) value;
+                if (info.isEmpty())
+                    return true;
+                if (info.timestamp() < streamingStats.minTimestamp)
+                    return false;
+                return !info.isExpiring() || fitsStreamingDeletionTime(info.localExpirationTime());
+            }
+            return true;
+        }
+
+        private boolean fitsStreamingDeletionTime(long localDeletionTime)
+        {
+            long delta = localDeletionTime - streamingStats.minLocalDeletionTime;
+            return delta >= 0 && delta <= Integer.MAX_VALUE;
+        }
+
+        /// Moves the entries written by [#forwardWriter] to [#liveOutTrie], which takes the rest of the entries.
+        private void moveStreamedEntriesToTrie()
+        {
+            ForwardOnDiskTrieWriter<Object> writer = forwardWriter;
+            forwardWriter = null;
+            liveOutTrie = InMemoryTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+            try
+            {
+                long root = writer.finish();
+                if (root > 0)
+                {
+                    OnDiskTrie<Object> written = OnDiskTrie.open(ByteBuffer.wrap(forwardOut.getData(), 0, forwardOut.getLength()),
+                                                                 forwardSerDe,
+                                                                 TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                                 false,
+                                                                 root);
+                    for (Map.Entry<ByteComparable.Preencoded, Object> entry : written.entrySet())
+                        liveOutTrie.putSingleton(entry.getKey(), entry.getValue(), (a, b) -> b);
+                }
+            }
+            catch (IOException e)
+            {
+                throw new IllegalStateException("Failed to serialize live trie response", e);
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new IllegalStateException("Live trie response exceeded in-memory trie capacity", e);
+            }
+            forwardOut = null;
         }
 
         private static final class ReusableKeyByteComparable implements ByteComparable, ByteSource
@@ -2349,7 +2357,7 @@ public final class TrieLocalReadExecutor
             return c.localDeletionTime() < purgeBefore ? null : c;
         }
 
-        TrieReadResponse.TrieDataResponse buildResponse()
+        TrieReadResponse buildResponse()
         {
             // Record read metrics for live rows and actually-visited tombstones.
             cfs.metric.liveScannedHistogram.update(rowCount);
@@ -2362,11 +2370,30 @@ public final class TrieLocalReadExecutor
                             rowCount, visitedTombstones, command.toCQLString(Redaction.REDACT));
             }
 
+            if (digestOnly)
+                return buildDigestResponse();
+
             EncodingStats liveEncodingStats = hasAnyLiveOutput ? liveStats.get() : EncodingStats.NO_STATS;
             byte[] liveTrieBytes = EMPTY_BYTES;
             long liveTrieRoot = 0L;
 
-            if (hasAnyLiveOutput)
+            if (forwardWriter != null)
+            {
+                if (hasAnyLiveOutput)
+                {
+                    liveEncodingStats = streamingStats;
+                    try
+                    {
+                        liveTrieRoot = forwardWriter.finish();
+                    }
+                    catch (IOException e)
+                    {
+                        throw new IllegalStateException("Failed to serialize live trie response", e);
+                    }
+                    liveTrieBytes = forwardOut.toByteArray();
+                }
+            }
+            else if (hasAnyLiveOutput)
             {
                 SerializationHeader liveHeader = new SerializationHeader(false,
                                                                          currentMeta,
@@ -2407,7 +2434,7 @@ public final class TrieLocalReadExecutor
                 logicalLiveDataSize,
                 singlePartition && singlePartitionKey != null ? singlePartitionKey.getKey() : null,
                 !singlePartition && rowCount > 0 && lastPartitionKey != null ? lastPartitionKey.getKey() : null,
-                rowCount > 0 ? lastClusteringPath : null,
+                rowCount > 0 ? Arrays.copyOf(lastCkBuf, lastCkLen) : null,
                 truncatedPartitions,
                 liveEncodingStats,
                 staticColNames,
@@ -2417,6 +2444,33 @@ public final class TrieLocalReadExecutor
                 liveTrieBytes,
                 liveTrieRoot,
                 summary);
+        }
+
+        private TrieReadResponse.TrieDigestResponse buildDigestResponse()
+        {
+            TrieReadResponse.LiveDigestAccumulator digest = liveDigest;
+            if (digest == null)
+            {
+                digest = new TrieReadResponse.LiveDigestAccumulator(FBUtilities.newMessageDigest("MD5"));
+                if (hasAnyLiveOutput)
+                {
+                    for (Map.Entry<ByteComparable.Preencoded, Object> entry : liveOutTrie.entrySet())
+                    {
+                        byte[] key = entry.getKey().asByteComparableArray(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+                        digest.add(null, key, key.length, entry.getValue());
+                    }
+                }
+            }
+            TrieReadResponse.DeletionSummary summary = buildDeletionSummary();
+            ByteBuffer digestBytes = digest.finish(TrieReadMergeResolver.tableSchemaVersion(currentMeta),
+                                                   hasMoreData,
+                                                   rowCount,
+                                                   staticColNames,
+                                                   staticColIndexes,
+                                                   regularColNames,
+                                                   regularColIndexes,
+                                                   summary);
+            return new TrieReadResponse.TrieDigestResponse(summary.mode, hasMoreData, digestBytes);
         }
 
         private TrieReadResponse.DeletionSummary buildDeletionSummary()
