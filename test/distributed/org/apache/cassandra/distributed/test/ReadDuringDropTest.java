@@ -28,6 +28,7 @@ import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.Test;
 
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
@@ -39,7 +40,10 @@ import org.apache.cassandra.schema.Schema;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.net.Verb.MUTATION_RSP;
 import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_RSP;
+import static org.apache.cassandra.net.Verb.RANGE_RSP;
+import static org.apache.cassandra.net.Verb.READ_RSP;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertTrue;
 
@@ -64,6 +68,53 @@ public class ReadDuringDropTest extends TestBaseImpl
     public void testCasWithContentionDuringDropKeyspace() throws Exception
     {
         testCasWithContentionDuringDrop("v2", "dropped_ks", "DROP KEYSPACE dropped_ks");
+    }
+
+    @Test
+    public void testWriteDuringDropKeyspace() throws Exception
+    {
+        // the drop runs while the write waits, so give it more time than the default timeout
+        try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.set("auto_snapshot", false)
+                                                                      .set("write_request_timeout", "20s")).start()))
+        {
+            cluster.schemaChange("CREATE KEYSPACE dropped_write_ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+            cluster.schemaChange("CREATE TABLE dropped_write_ks.tbl (pk int PRIMARY KEY, v int)");
+            executeDuringDrop(cluster, MUTATION_RSP, "INSERT INTO dropped_write_ks.tbl (pk, v) VALUES (1, 1)", ConsistencyLevel.ALL,
+                              () -> await().until(() -> cluster.get(1).callOnInstance(() -> Keyspace.open("dropped_write_ks").getColumnFamilyStore("tbl").metric.writeLatency.tableOrKeyspaceMetric().latency.getCount()) > 0),
+                              "DROP KEYSPACE dropped_write_ks");
+        }
+    }
+
+    @Test
+    public void testReadDuringDropKeyspace() throws Exception
+    {
+        testReadDuringDropKeyspace(READ_RSP, "SELECT * FROM dropped_read_ks.tbl WHERE pk = 1");
+    }
+
+    @Test
+    public void testRangeReadDuringDropKeyspace() throws Exception
+    {
+        testReadDuringDropKeyspace(RANGE_RSP, "SELECT * FROM dropped_read_ks.tbl");
+    }
+
+    private static void testReadDuringDropKeyspace(Verb heldResponse, String select) throws Exception
+    {
+        // the drop runs while the read waits, so give it more time than the default timeouts
+        try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.set("auto_snapshot", false)
+                                                                      .set("read_request_timeout", "20s")
+                                                                      .set("range_request_timeout", "20s")).start()))
+        {
+            cluster.schemaChange("CREATE KEYSPACE dropped_read_ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+            cluster.schemaChange("CREATE TABLE dropped_read_ks.tbl (pk int PRIMARY KEY, v int)");
+            cluster.coordinator(1).execute("INSERT INTO dropped_read_ks.tbl (pk, v) VALUES (1, 1)", ConsistencyLevel.ALL);
+            Object[][] rows = executeDuringDrop(cluster, heldResponse, select, ConsistencyLevel.ALL,
+                                                () -> await().until(() -> cluster.get(1).callOnInstance(() -> {
+                                                    ColumnFamilyStore store = Keyspace.open("dropped_read_ks").getColumnFamilyStore("tbl");
+                                                    return store.metric.readLatency.tableOrKeyspaceMetric().latency.getCount() + store.metric.rangeLatency.tableOrKeyspaceMetric().latency.getCount();
+                                                }) > 0),
+                                                "DROP KEYSPACE dropped_read_ks");
+            assertRows(rows, row(1, 1));
+        }
     }
 
     private static void testCasWithContentionDuringDrop(String paxosVariant, String keyspace, String drop) throws Exception

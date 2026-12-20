@@ -64,6 +64,7 @@ import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusManager;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.reads.AlwaysSpeculativeRetryPolicy;
@@ -568,10 +569,12 @@ public class ReplicaPlans
 
     public static ReplicaPlan.ForWrite forReadRepair(ReplicaPlan<?, ?> forRead, ClusterMetadata metadata, Keyspace keyspace, TableId tableId, ConsistencyLevel consistencyLevel, Token token, Predicate<Replica> isAlive, ReadCoordinator coordinator) throws UnavailableException
     {
-        AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
+        // the keyspace may have been dropped since the read was planned
+        KeyspaceMetadata keyspaceMetadata = metadata.schema.getKeyspaceMetadata(keyspace.getName());
+        AbstractReplicationStrategy replicationStrategy = keyspaceMetadata.replicationStrategy;
         Selector selector = writeReadRepair(forRead);
 
-        ReplicaLayout.ForTokenWrite liveAndDown = ReplicaLayout.forTokenWriteLiveAndDown(metadata, keyspace, token);
+        ReplicaLayout.ForTokenWrite liveAndDown = ReplicaLayout.forTokenWriteLiveAndDown(metadata, keyspaceMetadata, token);
         ReplicaLayout.ForTokenWrite live = liveAndDown.filter(isAlive);
 
         EndpointsForToken contacts = selector.select(metadata.locator, consistencyLevel, liveAndDown, live);
@@ -1144,7 +1147,7 @@ public class ReplicaPlans
                                             (self, token) -> {
                                                 // It might happen that the ring has moved forward since the operation has started, but because we'll be recomputing a quorum
                                                 // after the operation is complete, we will catch inconsistencies either way.
-                                                return forReadRepair(self, ClusterMetadata.current(), keyspace, tableId, consistencyLevel, token, FailureDetector.isReplicaAlive, ReadCoordinator.DEFAULT);
+                                                return forReadRepair(self, metadata, keyspace, tableId, consistencyLevel, token, FailureDetector.isReplicaAlive, ReadCoordinator.DEFAULT);
                                             },
                                             left.metadata);
     }

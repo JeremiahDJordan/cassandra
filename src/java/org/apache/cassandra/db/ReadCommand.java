@@ -108,6 +108,7 @@ import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaProvider;
@@ -1497,7 +1498,9 @@ public abstract class ReadCommand extends AbstractReadQuery
      */
     boolean hasTransientReplicas()
     {
-        return Keyspace.open(metadata().keyspace).getReplicationStrategy().hasTransientReplicas();
+        // null if the keyspace was dropped during the read
+        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(metadata().keyspace);
+        return keyspace != null && keyspace.replicationStrategy.hasTransientReplicas();
     }
 
     static UnfilteredPartitionIterator withDigestedRows(UnfilteredPartitionIterator data, Function<Row, Row> digestedRow)
