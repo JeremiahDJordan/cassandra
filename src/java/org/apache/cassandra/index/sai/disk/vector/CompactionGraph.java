@@ -277,7 +277,7 @@ public class CompactionGraph implements Closeable, Accountable
         if (JVectorVersionUtil.shouldWriteFused(version))
             writerBuilder.with(new FusedPQ(context.getIndexWriterConfig().getAnnMaxDegree(), compressor));
         var writer = writerBuilder.build();
-        CassandraOnHeapGraph.recordGraphWriter(writer, PARALLEL_ENCODING_WRITING_NUM_THREADS, PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS);
+        CassandraOnHeapGraph.recordGraphWriter(writer);
         return writer;
     }
 
