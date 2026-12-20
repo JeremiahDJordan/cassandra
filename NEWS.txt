@@ -987,7 +987,9 @@ Upgrading
       Cassandra, but write the versions of the mode -Dcassandra.client.storage_compatibility_mode sets, else the mode
       of their configuration, else HCD_2. The property accepts the modes of this release but the DSE modes: HCD_1 (bti
       "cc", big "nb" and expirations limited to 2038), CASSANDRA_4 (big "nb", expirations limited to 2038, and big
-      selected), HCD_2 or CASSANDRA_5 (bti "da", big "oa"), CASSANDRA_6, UPGRADING or NONE (bti "ea", big "pa").
+      selected), HCD_2 or CASSANDRA_5 (bti "da", big "oa"), UPGRADING (bti "ea", big "pa", expirations limited to
+      2038), CASSANDRA_6 or NONE (bti "ea", big "pa"). In CASSANDRA_4 and UPGRADING too, a client writes as an offline
+      tool does.
       sstableloader takes storage_compatibility_mode from the property, else from its --conf-path file, else HCD_2,
       and that mode also decides the stream_entire_sstables of the file (below). In CASSANDRA_5 it streams
       big "pa" sstables by partitions. In CASSANDRA_6 it can read big "pa" and bti "ea".
