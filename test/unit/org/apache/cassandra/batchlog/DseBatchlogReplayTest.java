@@ -274,7 +274,9 @@ public class DseBatchlogReplayTest extends CQLTester
      * A batch this node receives is stored under the storage messaging version of the mode, in the form serialization
      * at that version gives, whatever the version it arrived at, and replayed: at a version without extended deletion
      * times (12, in the modes before 5.0) with the LIVE complex deletion in the form 32-bit readers such as DSE read
-     * ({@link #STORED_DSE}), otherwise as {@link #STORED}.
+     * ({@link #STORED_DSE}), otherwise as {@link #STORED}. At 111 the bytes also depend on the class of the update (a
+     * trie partition update is written in the trie encoding), so where the storage version is 111 the stored mutation
+     * is checked encoded again at 110.
      */
     @Test
     public void aReceivedBatchIsStoredAtTheStorageVersionAndReplayedInEveryMode() throws Throwable
@@ -307,8 +309,11 @@ public class DseBatchlogReplayTest extends CQLTester
                 assertEquals(what, storage, row.getInt("version"));
                 List<ByteBuffer> mutations = row.getList("mutations", BytesType.instance);
                 assertEquals(what, 1, mutations.size());
+                ByteBuffer stored = mutations.get(0);
+                if (storage == MessagingService.VERSION_DS_21)
+                    stored = ByteBuffer.wrap(serializedAt(deserializedAt(stored, storage), MessagingService.VERSION_DS_20));
                 assertEquals(what, expected.replace("KKKKKKKK", String.format("%08x", k)),
-                             ByteBufferUtil.bytesToHex(mutations.get(0)));
+                             ByteBufferUtil.bytesToHex(stored));
             }
 
             BatchlogManager.instance.resetLastReplayedUuid();
@@ -392,6 +397,23 @@ public class DseBatchlogReplayTest extends CQLTester
     private void assertReceivedBatchReplayed(int k) throws Throwable
     {
         assertRows(execute("SELECT s1, s2 FROM rb.t WHERE k = ? AND c = 1", k), row(set(1), set(2)));
+    }
+
+    private static Mutation deserializedAt(ByteBuffer bytes, int version) throws IOException
+    {
+        try (DataInputBuffer in = new DataInputBuffer(bytes, true))
+        {
+            return Mutation.serializer.deserialize(in, version);
+        }
+    }
+
+    private static byte[] serializedAt(Mutation mutation, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Mutation.serializer.serialize(mutation, out, version);
+            return out.toByteArray();
+        }
     }
 
     /** {@code batch} serialized at {@code version} and deserialized as this node receives it. */

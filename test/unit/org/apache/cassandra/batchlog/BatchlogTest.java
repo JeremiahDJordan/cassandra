@@ -149,10 +149,10 @@ public class BatchlogTest
     }
 
     /**
-     * {@link Mutation#serializer} writes the same bytes at 12 and at the current version for these mutations, none of
-     * which has a LIVE complex deletion next to another complex column of its kind (see {@link #testStoreAsReceived}).
-     * In the storage compatibility modes HCD_1 and CASSANDRA_4 the batchlog stores the mutations of a batch received at
-     * the current version under the version 12, keeping the bytes such mutations arrived in.
+     * {@link Mutation#serializer} writes the same bytes at 12 and at DS 22 for these mutations, none of which has a
+     * LIVE complex deletion next to another complex column of its kind (see {@link #testStoreAsReceived}). In the
+     * storage compatibility modes HCD_1 and CASSANDRA_4 the batchlog stores the mutations of a batch received at DS 22
+     * under the version 12, keeping the bytes such mutations arrived in.
      */
     @Test
     public void testMutationBytesDoNotDependOnTheVersion() throws IOException
@@ -186,12 +186,12 @@ public class BatchlogTest
 
         for (Mutation mutation : corpus)
         {
-            // when: it is serialized at 12 and at the current version
+            // when: it is serialized at 12 and at DS_22
             byte[] at12 = serialized(mutation, MessagingService.VERSION_40);
-            byte[] atCurrent = serialized(mutation, MessagingService.current_version);
+            byte[] atDS22 = serialized(mutation, MessagingService.VERSION_DS_22);
 
             // then: the bytes are the same
-            assertArrayEquals(mutation.toString(), at12, atCurrent);
+            assertArrayEquals(mutation.toString(), at12, atDS22);
         }
     }
 
@@ -320,13 +320,13 @@ public class BatchlogTest
                                            .add(new RowUpdateBuilder(ints, FBUtilities.timestampMicros(), 0).add("v", 0).buildUpdate())
                                            .add(setsUpdate)
                                            .build();
-            Batch batch = receive(Collections.singletonList(standardMutation), MessagingService.current_version);
-            assertEquals(Collections.singletonList(serialize(standardMutation, MessagingService.current_version)), batch.getEncodedMutations());
+            Batch batch = receive(Collections.singletonList(standardMutation), MessagingService.VERSION_DS_22);
+            assertEquals(Collections.singletonList(serialize(standardMutation, MessagingService.VERSION_DS_22)), batch.getEncodedMutations());
             assertEquals(Collections.emptyList(), batch.getDecodedMutations());
 
             int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
-            batch = receive(Arrays.asList(standardMutation, intsAndSetsMutation), MessagingService.current_version);
-            assertEquals(Arrays.asList(serialize(standardMutation, MessagingService.current_version), serialize(intsAndSetsMutation, storageVersion)),
+            batch = receive(Arrays.asList(standardMutation, intsAndSetsMutation), MessagingService.VERSION_DS_22);
+            assertEquals(Arrays.asList(serialize(standardMutation, MessagingService.VERSION_DS_22), serialize(intsAndSetsMutation, storageVersion)),
                          batch.getEncodedMutations());
             assertEquals(Collections.emptyList(), batch.getDecodedMutations());
 
@@ -335,15 +335,15 @@ public class BatchlogTest
                                                  .addRegularColumn("v", Int32Type.instance)
                                                  .build();
             Mutation unknownMutation = new RowUpdateBuilder(unknown, FBUtilities.timestampMicros(), 0).add("v", 0).build();
-            batch = receive(Collections.singletonList(unknownMutation), MessagingService.current_version);
-            assertEquals(Collections.singletonList(serialize(unknownMutation, MessagingService.current_version)), batch.getEncodedMutations());
+            batch = receive(Collections.singletonList(unknownMutation), MessagingService.VERSION_DS_22);
+            assertEquals(Collections.singletonList(serialize(unknownMutation, MessagingService.VERSION_DS_22)), batch.getEncodedMutations());
             TableMetadata setsWithColumn = sets.unbuild().addRegularColumn("v", Int32Type.instance).build();
             Mutation unknownColumnMutation = new RowUpdateBuilder(setsWithColumn, FBUtilities.timestampMicros(), 0).add("v", 0).build();
-            batch = receive(Collections.singletonList(unknownColumnMutation), MessagingService.current_version);
-            assertEquals(Collections.singletonList(serialize(unknownColumnMutation, MessagingService.current_version)), batch.getEncodedMutations());
+            batch = receive(Collections.singletonList(unknownColumnMutation), MessagingService.VERSION_DS_22);
+            assertEquals(Collections.singletonList(serialize(unknownColumnMutation, MessagingService.VERSION_DS_22)), batch.getEncodedMutations());
 
-            batch = receive(Arrays.asList(setsMutation, standardMutation), MessagingService.current_version);
-            assertEquals(Arrays.asList(serialize(setsMutation, storageVersion), serialize(standardMutation, MessagingService.current_version)),
+            batch = receive(Arrays.asList(setsMutation, standardMutation), MessagingService.VERSION_DS_22);
+            assertEquals(Arrays.asList(serialize(setsMutation, storageVersion), serialize(standardMutation, MessagingService.VERSION_DS_22)),
                          batch.getEncodedMutations());
             BatchlogManager.store(batch);
 

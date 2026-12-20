@@ -1701,7 +1701,7 @@ A node's first start in `UPGRADING` is its point of no return: from then on it r
   not in the ring with every other file whose name starts with that host id (its `.crc32` and `-Statistics.hints`
   companions). Then delete `<metadata_directory>/dse-upgrade-in-progress`; `systemctl start hcd`. `compatstatus` must
   say `Storage compatibility mode   : UPGRADING`, every node `UN`, table counts at ALL equal as at section 3b step 7,
-  monitoring green. At this first start the node writes commit log segments of version 110 and new sstables of the
+  monitoring green. At this first start the node writes commit log segments of version 111 and new sstables of the
   default versions (trie `da`), adds to the replicated system keyspaces the tables DSE lacks (in `system_auth`, empty:
   `resource_role_permissons_index` when DSE's schema lacks it, `network_permissions`, `cidr_permissions`, `cidr_groups`,
   `identity_to_role`), and reads and writes the `memtable` option of the schema in the form of HCD 2.0. A few seconds of
@@ -2040,7 +2040,7 @@ expected only with the fallback of section 3b step 6b. With `partition_denylist_
   switch to `UPGRADING` (F3). If `<metadata_directory>/nodes/local` is missing, that start also moved DSE's node
   metadata to `nodes.migrated`; section 4 step 5 puts back the copy of section 3b step 1. A node set back to the DSE 6
   mode after its start in `UPGRADING` (section 5) gets this refusal, its list holding commit log segments
-  `CommitLog-110-…` and/or `da` sstables: start it in `UPGRADING` again; the way back is closed (F2).
+  `CommitLog-111-…` and/or `da` sstables: start it in `UPGRADING` again; the way back is closed (F2).
 * `storage_compatibility_mode is <value> but the DSE upgrade marker <path> exists: delete it once every node runs this
   software, or set -Dcassandra.storage_compatibility_mode.ignore_dse_peers=true` — the node refuses before it writes
   anything: before the switch to `UPGRADING`, set the DSE 6 mode back; at the switch to `UPGRADING`, check F1 and delete

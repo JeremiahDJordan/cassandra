@@ -1525,10 +1525,9 @@ public class V11SerializationAuditTest extends CQLTester
     /**
      * The rows of {@code system.paxos} and {@code system.batches}, stored at 12, which DSE reads after a rollback in
      * place: the LIVE complex deletion of a row that also has a complex deletion has the form a 32-bit reader takes for
-     * LIVE, in a Paxos proposal and commit and in a batch this node stores. In the DSE 6 modes also in one it receives
-     * at the current version (decoded and encoded again). In the other modes ({@code DSE_5_1} and {@code HCD_1} here) a
-     * batch received at the current version is stored with this mutation, of a table with two complex columns,
-     * serialized again at 12. One received at 12, their storage version, is kept as it arrived.
+     * LIVE, in a Paxos proposal and commit and in a batch this node stores, also in one it receives at the current
+     * version, which is decoded and encoded again at 12, as the current version serializes a mutation with a format
+     * byte. One received at 12, their storage version, is kept as it arrived.
      */
     @Test
     public void paxosAndBatchRowsHaveTheLiveFormOfA32BitReader() throws Throwable
@@ -1540,7 +1539,6 @@ public class V11SerializationAuditTest extends CQLTester
                                                                              StorageCompatibilityMode.HCD_1 })
         {
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
-            boolean dse6 = mode.isDse6();
             int storage = mode.storageMessagingVersion();
             assertEquals(MessagingService.VERSION_40, storage);
             long nowInSec = FBUtilities.nowInSeconds();
@@ -1559,19 +1557,14 @@ public class V11SerializationAuditTest extends CQLTester
             BatchlogManager.store(Batch.createLocal(id, FBUtilities.timestampMicros(), List.of(mutation)));
             assertEquals(mode.name(), expected, storedBatchDeletionTimes(metadata, update, id, storage));
 
-            // a batch received at the current version: decoded in the DSE 6 modes, its mutations serialized again one by
-            // one in the others
+            // a batch received at the current version: decoded and encoded again, as the storage version is 12
             Batch received = receivedBatch(mutation, MessagingService.current_version);
-            assertEquals(mode.name(), dse6, received.isLocal());
-            if (dse6)
-            {
-                TimeUUID receivedId = TimeUUID.Generator.nextTimeUUID();
-                BatchlogManager.store(receivedBatch(Batch.createLocal(receivedId, FBUtilities.timestampMicros(),
-                                                                      List.of(mutation)),
-                                                    MessagingService.current_version));
-                assertEquals(mode.name(), expected,
-                             storedBatchDeletionTimes(metadata, update, receivedId, storage));
-            }
+            assertTrue(mode.name(), received.isLocal());
+            TimeUUID receivedId = TimeUUID.Generator.nextTimeUUID();
+            BatchlogManager.store(receivedBatch(Batch.createLocal(receivedId, FBUtilities.timestampMicros(),
+                                                                  List.of(mutation)),
+                                                MessagingService.current_version));
+            assertEquals(mode.name(), expected, storedBatchDeletionTimes(metadata, update, receivedId, storage));
             // one received at 12 is kept as it arrived
             assertFalse(mode.name(), receivedBatch(mutation, storage).isLocal());
 

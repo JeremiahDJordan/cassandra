@@ -392,14 +392,19 @@ Upgrading
       selected the skip-list memtable (SkipListMemtable) before. A node that keeps its earlier cassandra.yaml keeps
       the memtable that file selects. To keep the skip-list memtable with the new file, change the `default`
       configuration to `inherits: skiplist`.
-    - This release speaks messaging version DS 22 (112), which tells the other nodes that it supports LIKE and blob
-      indexes, and serializes everything as DS 20 (110), the version of the earlier 5.0 releases: reads, writes,
-      repair, hints, batches, streaming, commit logs and Paxos state work across an upgrade and a downgrade. Upgrade
-      from an earlier 5.0 release in two rolling restarts: first start 5.0.10 with -Dds.current_messaging_version=110,
-      then, once every node runs 5.0.10, remove the option. A node started with the option speaks DS 20, so schema
-      changes reach every node during the upgrade; without it, the earlier releases neither pull schema from 5.0.10
-      nodes nor push schema to them. LIKE and blob indexes stay unavailable until the option is removed: a node
-      started with it counts as a node that supports neither.
+    - This release speaks messaging version DS 23 (113), which tells the other nodes that it supports LIKE and blob
+      indexes, trie sstables and trie reads, and serializes partition updates as DS 21 (111), which can hold them in the
+      trie encoding. It serializes everything as DS 20 (110) to the nodes of the earlier 5.0 releases. Upgrade from an
+      earlier 5.0 release in two rolling restarts:
+      * first start 5.0.10 with -Dds.current_messaging_version=110. These nodes speak DS 20, so schema changes and
+        repairs work with the earlier releases, and a node can be rolled back. LIKE and blob indexes, trie reads and
+        whole trie sstables in streams stay unavailable, as a node started with the option counts as one that doesn't
+        support them;
+      * then, once every node runs 5.0.10, remove the option. Until every node is restarted without it, make no schema
+        changes and run no repairs. Nodes with it, or with it set to 112, and nodes without it neither exchange schema
+        nor repair with each other. A node in UPGRADING or NONE that is started without it writes commit logs, hints,
+        the batchlog and Paxos state at DS 21, which the earlier 5.0 releases can't read, so it can't be rolled back to
+        one. The nodes in the other modes don't write them at DS 21.
     - The sstable versions written by default follow storage_compatibility_mode. In CASSANDRA_4, UPGRADING and NONE,
       the modes of Apache Cassandra 5.0, a node and its offline tools write what Apache Cassandra 5.0 writes: big "nb"
       in CASSANDRA_4 and "oa" in the others, and bti "da" (in CASSANDRA_4, where bti can't be the selected format, for
@@ -512,14 +517,14 @@ Upgrading
       for that node. Queries that only run locally at another consistency level than NODE_LOCAL, such as internal
       queries on non-system keyspaces, are rejected too.
     - LIKE restrictions, whether an index serves them or not, are rejected while the query can contact a node on a
-      messaging version below DS 22 (the messaging version of 5.0.10), counted as for the DataStax-only SELECT
+      messaging version below DS 22 (5.0.10 speaks DS 23), counted as for the DataStax-only SELECT
       features above, including nodes of this release started with -Dds.current_messaging_version=110, but not the
       DSE nodes of a DSE mode, where the coordinator refuses the patterns they filter differently (see below). Apache
       Cassandra 5.0 nodes, and DataStax 5.0 nodes before 5.0.10, filter a pattern without wildcards or with inner
       wildcards as a plain "contains" (LIKE 'abc' returns 'xabcx'). The new_feature_peer_version_check setting in
       cassandra.yaml can turn this check off. (CASSANDRA-17198)
     - CREATE INDEX of a storage-attached index on blob values (see New features) is rejected while any node, in any
-      datacenter, is on a messaging version below DS 22 (the messaging version of 5.0.10), as the schema reaches every
+      datacenter, is on a messaging version below DS 22 (5.0.10 speaks DS 23), as the schema reaches every
       node and every node builds the index. A node whose messaging version isn't known counts even when it's down (or
       unknown to system.peers): after a restart of the coordinator, wait for all the nodes to be up. Before
       downgrading to Apache Cassandra 5.0 or to a version without blob indexes, drop them. (CASSANDRA-20012)

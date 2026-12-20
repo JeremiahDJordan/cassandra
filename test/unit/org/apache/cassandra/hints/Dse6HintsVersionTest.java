@@ -87,8 +87,8 @@ public class Dse6HintsVersionTest extends CQLTester
         expected.put(StorageCompatibilityMode.DSE_6_9, List.of(11, 1));
         expected.put(StorageCompatibilityMode.DSE_5_1, List.of(11, 1));
         expected.put(StorageCompatibilityMode.CASSANDRA_5, List.of(13, 3));
-        expected.put(StorageCompatibilityMode.UPGRADING, List.of(110, 110));
-        expected.put(StorageCompatibilityMode.NONE, List.of(110, 110));
+        expected.put(StorageCompatibilityMode.UPGRADING, List.of(111, 111));
+        expected.put(StorageCompatibilityMode.NONE, List.of(111, 111));
         assertThat(expected).hasSize(StorageCompatibilityMode.values().length);
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {

@@ -36,6 +36,6 @@ public class Cassandra5ModeClientTest
         DatabaseDescriptor.clientInitialization(true, () -> config);
 
         assertEquals(StorageCompatibilityMode.CASSANDRA_5, StorageCompatibilityMode.onDisk());
-        assertEquals(MessagingService.VERSION_DS_22, MessagingService.current_version);
+        assertEquals(MessagingService.VERSION_DS_23, MessagingService.current_version);
     }
 }

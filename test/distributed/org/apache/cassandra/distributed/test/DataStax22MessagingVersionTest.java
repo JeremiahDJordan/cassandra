@@ -46,7 +46,8 @@ public class DataStax22MessagingVersionTest extends TestBaseImpl
     public void testMixedVersions() throws Throwable
     {
         try (Cluster cluster = init(Cluster.build(3)
-                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(VERSION_DS_20, 3))
+                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(VERSION_DS_20, 3)
+                                                                         .andThen(SAIUtil.pinMessagingVersion(VERSION_DS_22, 1, 2)))
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                                            .start()))
         {

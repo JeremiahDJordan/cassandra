@@ -37,7 +37,7 @@ which DSE 5.1 reads, so any upgraded node can be rolled back on its own (section
 When every node runs HCD 2.0, a rolling restart sets `storage_compatibility_mode: UPGRADING`, the *switch to
 `UPGRADING`* (section 5): each node's upgrade marker `dse-upgrade-in-progress` is deleted right before the node's first
 start in `UPGRADING` (`dse51-resource-index-fill-owed` stays, section 5, F2), and that start, which writes commit log
-segments of version 110, is the node's point of no return. A later rolling restart sets `NONE`.
+segments of version 111, is the node's point of no return. A later rolling restart sets `NONE`.
 
 1. **Prepare the cluster, on DSE 5.1** (section 1, "Security first", appendices B and C): DSE 5.1 on every node, on a
    Java 8 build that reads file times to the millisecond; `system_auth` and `dse_security` with replicas in every data
@@ -974,7 +974,7 @@ than the time limit of this section.
 `UPGRADING` is a rolling restart that sets `storage_compatibility_mode: UPGRADING`. The upgrade marker, which keeps a
 node from starting outside the DSE modes, is deleted by hand while the node is stopped, before its start in `UPGRADING`
 (F2), which the marker would refuse. A node's point of no return is its first start in `UPGRADING`: it writes commit log
-segments of version 110, which a start in the DSE 5.1 mode refuses (appendix A.2), so it cannot be rolled back. Later,
+segments of version 111, which a start in the DSE 5.1 mode refuses (appendix A.2), so it cannot be rolled back. Later,
 one more rolling restart sets `NONE` (below).
 
 - <a id="s5-f1"></a>F1. Refuse unless all of these hold: `systemctl is-active dse` is inactive on every node; P1 on
@@ -998,7 +998,7 @@ one more rolling restart sets `NONE` (below).
   `<timestamp>-upgrade-<numbers>-<release>` of `system` and `system_schema`: remove it with `nodetool clearsnapshot -t
   <tag>` once the node is in `NONE`. A release of numbers only logs no upgrade and takes no snapshot. From now on the
   node writes big `oa` sstables (the `me` sstables already on disk stay until compacted or rewritten), commit log
-  segments of version 110 and hints files of the current version, and no rollback is possible; the first start adds to
+  segments of version 111 and hints files of the current version, and no rollback is possible; the first start adds to
   the replicated system keyspaces the tables DSE 5.1 lacks, as [RUNBOOK-DSE6.md F2](RUNBOOK-DSE6.md#s5-f2) lists them. A
   counter write whose counter leader has just started in `UPGRADING` can fail with `UnavailableException` at `QUORUM`: a
   client retry covers it. If the start fails: look the text up in appendix A, fix the cause and start the node again in
@@ -1179,7 +1179,7 @@ forces uuid_sstable_identifiers_enabled off: DSE 5.1 only parses numeric sstable
   another format than `big`, big sstables newer than `oa`, non-numeric generations, commit log segments above version
   7): the node ran HCD 2.0, or an offline tool, without the mode. Before the switch to `UPGRADING`: stop and report; the
   restore of the node from the snapshot of section 3b step 1 is the upgrade owner's decision. After a start in
-  `UPGRADING` (commit log segments `CommitLog-110-…` in the list): the return to the DSE 5.1 mode is not offered; set
+  `UPGRADING` (commit log segments `CommitLog-111-…` in the list): the return to the DSE 5.1 mode is not offered; set
   `storage_compatibility_mode: UPGRADING` again and start the node (section 5).
 * `storage_compatibility_mode is <mode> but the DSE upgrade marker <path> exists: delete it once every node runs this
   software, or set -Dcassandra.storage_compatibility_mode.ignore_dse_peers=true` (a start outside the DSE modes; the

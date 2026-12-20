@@ -30,7 +30,9 @@ import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.StartupChecksOptions;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -87,7 +89,7 @@ public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
      * Rolls the nodes of {@code cluster}, all in {@code dseMode}, to UPGRADING (each stopped, its files of the upgrade
      * named by {@code upgradeFiles} deleted, started in UPGRADING), then to NONE. Once node 1 runs UPGRADING, before
      * the other nodes move, the startup check of {@code dseMode} refuses the files of node 1: a commit log segment of
-     * version 110 and, unless null, a {@code system.local} data file matching {@code systemLocalData}.
+     * version 111 and, unless null, a {@code system.local} data file matching {@code systemLocalData}.
      */
     static void rollToUpgradingThenNone(Cluster cluster, SerializableCallable<List<String>> upgradeFiles,
                                         String dseMode, String systemLocalData)
@@ -172,11 +174,15 @@ public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
             finally
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(storageBefore);
+                // What the node writes meanwhile is logged in the encoding of the DSE mode, which a replay can't read. The
+                // writes that have started may not have taken their space in the log yet, so wait for them first.
+                Keyspace.writeOrder.awaitNewBarrier();
+                CommitLog.instance.forceRecycleAllSegments();
             }
         });
         assertThat(refusal).startsWith("cannot enter storage_compatibility_mode " + storage + ": the node already " +
                                        "ran without it")
-                           .contains("/CommitLog-110-");
+                           .contains("/CommitLog-111-");
         if (systemLocalData != null)
             assertThat(refusal).containsPattern("/system/local-[0-9a-f]+/" + systemLocalData);
     }

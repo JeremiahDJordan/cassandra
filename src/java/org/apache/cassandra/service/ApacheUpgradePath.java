@@ -162,7 +162,7 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
 
     /**
      * Whether this node exchanges schema and repairs with {@code endpoint}, which speaks {@code version}, across
-     * messaging versions 13 and 110 (see {@link #bridgesVersion}): at 13, the peer runs in CASSANDRA_5, or is an Apache
+     * messaging versions 13 and 110 or 111 (see {@link #bridgesVersion}): at 13, the peer runs in CASSANDRA_5, or is an Apache
      * Cassandra 5.0 node, without modes in gossip and of a 5.x release; above 13, it runs in UPGRADING after
      * CASSANDRA_5.
      */
@@ -182,19 +182,21 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Whether a message at {@code version} crosses messaging versions 13 and 110 while the path is active on this
-     * node. Schema mutations and repair messages serialize alike at both.
+     * Whether a message at {@code version} crosses messaging version 13 and the serialization of 110 or 111 while the
+     * path is active on this node. Schema mutations and repair messages are exchanged at 13, and repair messages
+     * serialize alike at all three.
      */
     public static boolean bridgesVersion(int version)
     {
         int local = MessagingService.serializationVersion(MessagingService.current_version);
         int remote = MessagingService.serializationVersion(version);
-        return isActive() && local != remote && isBridgedVersion(local) && isBridgedVersion(remote);
+        return isActive() && (local == MessagingService.VERSION_50 ? isBridgedVersion(remote)
+                                                                   : remote == MessagingService.VERSION_50 && isBridgedVersion(local));
     }
 
     private static boolean isBridgedVersion(int version)
     {
-        return version == MessagingService.VERSION_50 || version == MessagingService.VERSION_DS_20;
+        return version == MessagingService.VERSION_DS_20 || version == MessagingService.VERSION_DS_21;
     }
 
     /**

@@ -28,15 +28,16 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.dcAndRack;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.networkTopology;
+import static org.apache.cassandra.distributed.test.sai.DataStaxOnlyRowFilterDistributedTest.restartAndAwaitVersions;
 import static org.apache.cassandra.distributed.test.sai.LikeFilteringDistributedTest.REJECTION;
 import static org.apache.cassandra.distributed.test.sai.LikeFilteringDistributedTest.keys;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * LIKE during an upgrade done one datacenter at a time: dc1 is on messaging version DS 22, dc2 on DS 20. A query
- * accepts LIKE while the nodes it can contact are on DS 22, so dc1 coordinators accept it at the LOCAL_* consistency
- * levels, and reject it at the others, which can reach dc2.
+ * LIKE during an upgrade done one datacenter at a time: dc1 has been restarted on the current messaging version, dc2
+ * is still pinned to DS 20. A query accepts LIKE while the nodes it can contact are on DS 22 or later, so dc1
+ * coordinators accept it at the LOCAL_* consistency levels, and reject it at the others, which can reach dc2.
  * Blob indexes need every node of the ring.
  */
 public class LikeAcrossDatacentersTest extends TestBaseImpl
@@ -51,7 +52,10 @@ public class LikeAcrossDatacentersTest extends TestBaseImpl
     {
         try (Cluster cluster = Cluster.build(4)
                                       .withNodeIdTopology(networkTopology(4, node -> node <= 2 ? dcAndRack("dc1", "rack1") : dcAndRack("dc2", "rack1")))
-                                      .withInstanceInitializer(SAIUtil.pinMessagingVersion(MessagingService.VERSION_DS_20, 3, 4))
+                                      .withInstanceInitializer((classLoader, threadGroup, node, generation) -> {
+                                          if (node > 2 || generation == 0)
+                                              SAIUtil.pinMessagingVersion(MessagingService.VERSION_DS_20, 1, 2, 3, 4).accept(classLoader, node);
+                                      })
                                       .withConfig(config -> config.with(GOSSIP).with(NETWORK)
                                                                   .set("read_request_timeout", "60s")
                                                                   .set("range_request_timeout", "60s"))
@@ -65,6 +69,10 @@ public class LikeAcrossDatacentersTest extends TestBaseImpl
             for (int k = 1; k <= values.length; k++)
                 cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, v, u) VALUES (?, ?, ?)"), ConsistencyLevel.ALL,
                                                k, values[k - 1], values[k - 1]);
+
+            restartAndAwaitVersions(cluster, 1);
+            restartAndAwaitVersions(cluster, 2);
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
 
             for (int node : new int[]{ 1, 2 })
             {

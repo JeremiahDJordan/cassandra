@@ -238,10 +238,19 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
     }
 
     /**
-     * Restarts the given node, without its pinned messaging version, and waits until it and the other nodes see each
-     * other alive with their versions, and its indexes are queryable.
+     * Restarts the given node, without its pinned messaging version, and waits until its indexes are queryable.
      */
     private static void restart(Cluster cluster, int node) throws Exception
+    {
+        restartAndAwaitVersions(cluster, node);
+        for (String index : Arrays.asList("n_idx", "v_idx", "a_idx", "u_idx", "m_idx", "vec_idx"))
+            SAIUtil.waitForIndexQueryable(cluster, KEYSPACE, index, node);
+    }
+
+    /**
+     * Restarts the given node, and waits until it and the other nodes see each other alive with their versions.
+     */
+    static void restartAndAwaitVersions(Cluster cluster, int node) throws Exception
     {
         cluster.get(node).shutdown().get();
         cluster.get(node).startup();
@@ -253,8 +262,6 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
                 awaitKnown(cluster.get(node), other);
             }
         }
-        for (String index : Arrays.asList("n_idx", "v_idx", "a_idx", "u_idx", "m_idx", "vec_idx"))
-            SAIUtil.waitForIndexQueryable(cluster, KEYSPACE, index, node);
     }
 
     /** Waits until the given observer sees the given node alive, with its messaging version capped to the observer's. */

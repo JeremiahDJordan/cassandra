@@ -73,8 +73,8 @@ public class Dse6CommitLogVersionTest extends CQLTester
         expected.put(StorageCompatibilityMode.DSE_6_9, List.of(11, 6));
         expected.put(StorageCompatibilityMode.DSE_5_1, List.of(12, 7));
         expected.put(StorageCompatibilityMode.CASSANDRA_5, List.of(13, 8));
-        expected.put(StorageCompatibilityMode.UPGRADING, List.of(110, 110));
-        expected.put(StorageCompatibilityMode.NONE, List.of(110, 110));
+        expected.put(StorageCompatibilityMode.UPGRADING, List.of(111, 111));
+        expected.put(StorageCompatibilityMode.NONE, List.of(111, 111));
         assertThat(expected).hasSize(StorageCompatibilityMode.values().length);
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {

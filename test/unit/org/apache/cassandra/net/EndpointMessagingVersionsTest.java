@@ -25,6 +25,12 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.locator.InetAddressAndPort;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
+import static org.apache.cassandra.net.MessagingService.VERSION_DSE_68;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_23;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
 import static org.apache.cassandra.net.MessagingService.current_version;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -65,5 +71,17 @@ public class EndpointMessagingVersionsTest
         versions.set(peer, VERSION_40);
         assertThat(versions.getRaw(peer)).isEqualTo(VERSION_40);
         assertThat(versions.minClusterVersion).isEqualTo(VERSION_40);
+    }
+
+    @Test
+    public void testExchangeTrieReads()
+    {
+        for (int version : new int[]{ MessagingService.VERSION_50, VERSION_DS_20, VERSION_DS_21, VERSION_DS_22, VERSION_DS_30, VERSION_DSE_68 })
+        {
+            assertThat(MessagingService.exchangeTrieReads(version, VERSION_DS_23)).as("peer at %s", version).isFalse();
+            assertThat(MessagingService.exchangeTrieReads(VERSION_DS_23, version)).as("this node at %s", version).isFalse();
+        }
+        assertThat(MessagingService.exchangeTrieReads(null, VERSION_DS_23)).as("unknown peer").isFalse();
+        assertThat(MessagingService.exchangeTrieReads(VERSION_DS_23, VERSION_DS_23)).isTrue();
     }
 }

@@ -365,7 +365,7 @@ public class CommitLogDescriptorTest
         {
             int commitLogVersion = CommitLogDescriptor.currentVersion(messagingVersion.value);
 
-            // VERSION_DS_22 serializes as VERSION_DS_20
+            // VERSION_DS_22 serializes as VERSION_DS_20, and VERSION_DS_23 as VERSION_DS_21
             int expectedMessagingVersion = MessagingService.serializationVersion(messagingVersion.value);
             // special case for MessagingService.VERSION_3014
             if (MessagingService.Version.VERSION_3014 == messagingVersion)

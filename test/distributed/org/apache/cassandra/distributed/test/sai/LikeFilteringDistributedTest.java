@@ -29,6 +29,7 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.test.sai.DataStaxOnlyRowFilterDistributedTest.restartAndAwaitVersions;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -78,17 +79,23 @@ public class LikeFilteringDistributedTest extends TestBaseImpl
     }
 
     /**
-     * A DataStax 5.0 node before 5.0.10, or a node of this release pinned to its messaging version, DS 20.
+     * An upgrade from a DataStax 5.0 release before 5.0.10, whose messaging version is DS 20. Node 1 is still pinned to
+     * that version, and node 2 has been restarted without the pin.
      */
     @Test
     public void testLikeWithOlderDataStaxNode() throws Throwable
     {
         try (Cluster cluster = init(Cluster.build(2)
-                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(VERSION_DS_20, 1))
+                                           .withInstanceInitializer((classLoader, threadGroup, node, generation) -> {
+                                               if (node == 1 || generation == 0)
+                                                   SAIUtil.pinMessagingVersion(VERSION_DS_20, 1, 2).accept(classLoader, node);
+                                           })
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                                            .start(), 2))
         {
             createSchema(cluster);
+            restartAndAwaitVersions(cluster, 2);
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
             assertRejected(cluster, 1, 2);
         }
     }
