@@ -737,7 +737,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
 
     private Ballot getLowBoundForKey()
     {
-        ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(request.table.id);
+        ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(request.table);
         return cfs != null ? cfs.getPaxosRepairLowBound(request.partitionKey) : Ballot.none();
     }
 
@@ -1148,7 +1148,9 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
             }
             finally
             {
-                Keyspace.openAndGetStore(request.table).metric.casPrepare.addNano(nanoTime() - start);
+                ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(request.table);
+                if (cfs != null)
+                    cfs.metric.casPrepare.addNano(nanoTime() - start);
             }
         }
 
@@ -1219,8 +1221,8 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
                     Accepted acceptedButNotCommitted = result.after.accepted;
                     Committed committed = result.after.committed;
 
-                    ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(request.table.id);
-                    long lowBound = cfs.getPaxosRepairLowBound(request.partitionKey).uuidTimestamp();
+                    ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(request.table);
+                    long lowBound = (cfs != null ? cfs.getPaxosRepairLowBound(request.partitionKey) : Ballot.none()).uuidTimestamp();
                     return new Permitted(result.outcome, lowBound, acceptedButNotCommitted, committed, readResponse, hasProposalStability, hasProposalStabilityIfEmptyDecided, gossipInfo, supersededBy);
 
                 case REJECT:
