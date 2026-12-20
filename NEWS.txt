@@ -519,7 +519,8 @@ Upgrading
       DataStax 5.0 (HCD 2.0) and finish that upgrade first, then upgrade from DataStax 5.0 as above, in HCD_2. A node
       refuses to start when its storage_compatibility_mode is a DSE mode ("storage_compatibility_mode DSE_6_8 is not
       supported by this release: ..."), or when DSE nodes, or DataStax 5.0 nodes still in a DSE mode (also those
-      started with -Dcassandra.storage_compatibility_mode.dse_version=none), are in the cluster.
+      started with -Dcassandra.storage_compatibility_mode.dse_version=none), are in the cluster. A gossip state of such
+      a node that reaches a node later is ignored, with an error ("Ignoring the gossip state of ...").
       It also refuses to start while its metadata directory holds the DSE upgrade marker (dse-upgrade-in-progress) of
       a start in a DSE mode ("storage_compatibility_mode is HCD_2 but the DSE upgrade marker ... exists"): delete the
       marker once every node has left the DSE modes. -Dcassandra.storage_compatibility_mode.ignore_dse_peers=true skips

@@ -57,6 +57,7 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.NewGossiper;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
@@ -706,6 +707,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         Map<InetAddressAndPort, EndpointState> epStates = admitted.decision.fromStoredPeers
                                                           ? GossipHelper.storedEpstate(generation)
                                                           : new HashMap<>(admitted.round.states);
+        epStates = DsePeers.withoutIgnoredGossipStates(epStates);
         InetAddressAndPort switchIp = null;
         if (!epStates.containsKey(getBroadcastAddressAndPort()))
         {

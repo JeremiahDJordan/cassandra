@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -60,6 +61,7 @@ import org.apache.cassandra.gms.VersionedValue.VersionedValueFactory;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SeedProvider;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.MockMessagingService;
@@ -192,6 +194,74 @@ public class GossiperTest
             // clean up the gossip states
             Gossiper.instance.endpointStateMap.clear();
         }
+    }
+
+    /**
+     * Outside the DSE modes, gossip doesn't apply the states of DSE nodes and of nodes of an earlier release in a DSE
+     * mode, whatever their status; it applies those of Apache releases at messaging version 12 and of this release in
+     * a DSE 6 mode. A node whose state it applied keeps that state when it later gossips a DSE version, in the same
+     * generation, a new one or a shutdown message.
+     */
+    @Test
+    public void testDseStatesAreNotApplied() throws UnknownHostException
+    {
+        try
+        {
+            // DSE 6.8.65, a DSE node that left, and DataStax 5.0 in DSE_6_8 with and without DSE's gossip state, and in DSE_5_1
+            String[] ignored = { gossip("127.0.0.3", "4.0.0.6865", DseCompat.DSE_681_VERSION, null, false),
+                                 gossip("127.0.0.4", "4.0.0.6865", DseCompat.DSE_681_VERSION, null, true),
+                                 gossip("127.0.0.5", "5.0.10.0", DseCompat.NET_VERSION_PUBLISHED, "6.8.1", false),
+                                 gossip("127.0.0.6", "5.0.10.0", DseCompat.NET_VERSION_PUBLISHED, null, false),
+                                 gossip("127.0.0.7", "5.0.10.0", MessagingService.VERSION_DS_22, "5.1.51", false) };
+            // Apache Cassandra 4.0, Apache Cassandra 5.0 in CASSANDRA_4, and this release in a DSE 6 mode
+            String apache40 = gossip("127.0.0.8", "4.0.11", MessagingService.VERSION_40, null, false);
+            String[] applied = { apache40,
+                                 gossip("127.0.0.9", "5.0.9", MessagingService.VERSION_40, null, false),
+                                 gossip("127.0.0.10", "6.0.0.0", DseCompat.NET_VERSION_PUBLISHED, "6.8.1", false) };
+            for (String address : ignored)
+                assertNull(address, Gossiper.instance.getEndpointStateForEndpoint(InetAddressAndPort.getByName(address)));
+            for (String address : applied)
+                assertNotNull(address, Gossiper.instance.getEndpointStateForEndpoint(InetAddressAndPort.getByName(address)));
+
+            InetAddressAndPort member = InetAddressAndPort.getByName(apache40);
+            EndpointState delta = new EndpointState(new HeartBeatState(1, 2));
+            delta.addApplicationState(ApplicationState.NET_VERSION, factory.networkVersion(DseCompat.DSE_681_VERSION));
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(member, delta));
+            EndpointState restarted = new EndpointState(new HeartBeatState(2, 1));
+            restarted.addApplicationState(ApplicationState.RELEASE_VERSION, factory.releaseVersion("4.0.0.6865"));
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(member, restarted));
+            EndpointState shutdown = new EndpointState(new HeartBeatState(2, 2));
+            shutdown.addApplicationState(ApplicationState.RELEASE_VERSION, factory.releaseVersion("4.0.0.6865"));
+            shutdown.addApplicationState(ApplicationState.STATUS_WITH_PORT, factory.shutdown(true));
+            Gossiper.instance.markAsShutdown(member, shutdown);
+            EndpointState kept = Gossiper.instance.getEndpointStateForEndpoint(member);
+            assertEquals(1, kept.getHeartBeatState().getGeneration());
+            assertEquals(String.valueOf(MessagingService.VERSION_40), kept.getApplicationState(ApplicationState.NET_VERSION).value);
+            assertEquals("4.0.11", kept.getApplicationState(ApplicationState.RELEASE_VERSION).value);
+            assertEquals(VersionedValue.STATUS_NORMAL, kept.getStatus());
+        }
+        finally
+        {
+            // clean up the gossip states
+            Gossiper.instance.endpointStateMap.clear();
+        }
+    }
+
+    /** Gives gossip a node's state in generation 1, normal or left, as another node relays it. */
+    private String gossip(String address, String release, int netVersion, String dseVersion, boolean left) throws UnknownHostException
+    {
+        VersionedValueFactory values = new VersionedValueFactory(partitioner);
+        Collection<Token> tokens = Collections.singleton(partitioner.getRandomToken());
+        EndpointState state = new EndpointState(new HeartBeatState(1, 1));
+        state.addApplicationState(ApplicationState.RELEASE_VERSION, values.releaseVersion(release));
+        state.addApplicationState(ApplicationState.NET_VERSION, values.networkVersion(netVersion));
+        state.addApplicationState(ApplicationState.HOST_ID, values.hostId(UUID.randomUUID()));
+        state.addApplicationState(ApplicationState.TOKENS, values.tokens(tokens));
+        state.addApplicationState(ApplicationState.STATUS_WITH_PORT, left ? values.left(tokens, Gossiper.computeExpireTime()) : values.normal(tokens));
+        if (dseVersion != null)
+            state.addApplicationState(ApplicationState.X_11_PADDING, values.dseState(dseVersion));
+        Gossiper.instance.applyStateLocally(ImmutableMap.of(InetAddressAndPort.getByName(address), state));
+        return address;
     }
 
     int stateChangedNum = 0;

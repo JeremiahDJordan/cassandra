@@ -58,6 +58,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
@@ -660,12 +661,14 @@ public final class GossipTopologyDriver
 
     /**
      * Gives a new node that joins a gossip-mode ring the cluster metadata derived from the gossip states its shadow
-     * round got, and gossip these states, instead of the vote for a metadata service.
+     * round got, and gossip these states, instead of the vote for a metadata service; not those that gossip ignores
+     * ({@link DsePeers#ignoresGossipState}).
      */
-    public static void initializeForGossipJoin(Map<InetAddressAndPort, EndpointState> states)
+    public static void initializeForGossipJoin(Map<InetAddressAndPort, EndpointState> shadowRoundStates)
     {
+        Map<InetAddressAndPort, EndpointState> states = DsePeers.withoutIgnoredGossipStates(shadowRoundStates);
         InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
-        EndpointState previous = states.get(self);
+        EndpointState previous = shadowRoundStates.get(self);
         if (previous != null && !StorageService.isReplacingSameAddress() && isAddressTaken(previous))
             throw new IllegalStateException(String.format("A node with address %s already exists, cancelling join. Use cassandra.replace_address if you want to replace this node.", self));
         ClusterMetadata schemaOnly = GossipHelper.emptyWithSchemaFromSystemTables().forceEpoch(Epoch.UPGRADE_GOSSIP);

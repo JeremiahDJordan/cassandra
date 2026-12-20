@@ -79,6 +79,7 @@ import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.DseDialectVersions;
+import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
@@ -651,7 +652,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     {
         checkProperThreadForStateMutation();
         EndpointState epState = endpointStateMap.get(endpoint);
-        if (epState == null || epState.isStateEmpty())
+        if (epState == null || epState.isStateEmpty() || DsePeers.ignoresGossipState(endpoint, null, remoteState))
             return;
         if (!VersionedValue.SHUTDOWN.equals(remoteState.getStatus()))
             throw new AssertionError("Remote shutdown sent but was not with a shutdown status?  " + remoteState);
@@ -1441,6 +1442,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             int remoteGeneration = remoteEndpointState.getHeartBeatState().getGeneration();
             if (remoteGeneration > localGeneration)
             {
+                if (DsePeers.ignoresGossipState(endpoint, null, remoteEndpointState))
+                    return;
                 localEndpointState.updateTimestamp();
                 // this node was dead and the generation changed, this indicates a reboot, or possibly a takeover
                 // we will clean the fd intervals for it and relearn them
@@ -1457,7 +1460,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             {
                 int localVersion = getMaxEndpointStateVersion(localEndpointState);
                 int remoteVersion = remoteEndpointState.getHeartBeatState().getHeartBeatVersion();
-                if (remoteVersion > localVersion)
+                if (remoteVersion > localVersion && !DsePeers.ignoresGossipState(endpoint, localEndpointState, remoteEndpointState))
                 {
                     localEndpointState.updateTimestamp();
                     // just a version change, report to the fd
@@ -1794,10 +1797,13 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                     if (logger.isTraceEnabled())
                         logger.trace("Updating heartbeat state generation to {} from {} for {}", remoteGeneration, localGeneration, ep);
                     // major state change will handle the update by inserting the remote state directly
-                    handleMajorStateChange(ep, remoteState);
+                    if (!DsePeers.ignoresGossipState(ep, null, remoteState))
+                        handleMajorStateChange(ep, remoteState);
                 }
                 else if (remoteGeneration == localGeneration) // generation has not changed, apply new states
                 {
+                    if (DsePeers.ignoresGossipState(ep, localEpStatePtr, remoteState))
+                        continue;
                     /* find maximum state */
                     int localMaxVersion = getMaxEndpointStateVersion(localEpStatePtr);
                     int remoteMaxVersion = getMaxEndpointStateVersion(remoteState);
@@ -1828,6 +1834,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             }
             else
             {
+                if (DsePeers.ignoresGossipState(ep, null, remoteState))
+                    continue;
                 // this is a new node, report it to the FD in case it is the first time we are seeing it AND it's not alive
                 IFailureDetector.instance.report(ep);
                 handleMajorStateChange(ep, remoteState);

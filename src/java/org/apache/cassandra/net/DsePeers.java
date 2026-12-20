@@ -17,6 +17,7 @@
 package org.apache.cassandra.net;
 
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -45,6 +46,7 @@ import org.apache.cassandra.service.DseUpgradeMarker;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger.NoDuplicateSpamLogStatement;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
@@ -60,6 +62,11 @@ public final class DsePeers
     private static final Set<InetAddressAndPort> WARNED_PRE40 = ConcurrentHashMap.newKeySet();
     /** Set when a draining node is about to send a DSE version: from then on it makes no pre-4.0 handshake. */
     private static volatile boolean refusingPre40Handshakes;
+    private static final NoDuplicateSpamLogStatement IGNORED_GOSSIP_STATE =
+        new NoDuplicateSpamLogStatement(logger, "Ignoring the gossip state of {} (release {}, messaging version {}, " +
+                                                "dse_version {}): it is a DSE node, or a node of an earlier release in a " +
+                                                "DSE storage_compatibility_mode, next to which this release doesn't run",
+                                        1, TimeUnit.MINUTES);
 
     /** The {@code dse_version} entry of the JSON DSE gossips as {@code DSE_GOSSIP_STATE}. */
     private static final Pattern DSE_VERSION_IN_GOSSIP_STATE = Pattern.compile("\"dse_version\"\\s*:\\s*\"([^\"]+)\"");
@@ -421,6 +428,56 @@ public final class DsePeers
         int version = gossipedNetVersion(state);
         return gossipedDseRelease(state) != null || version >= DseCompat.DSE_HANDSHAKE_MIN
                || (version == DseCompat.NET_VERSION_PUBLISHED && release.hotfix >= 0);
+    }
+
+    /**
+     * True when this node, outside the DSE modes, doesn't apply {@code remote} to the gossip state of {@code endpoint}
+     * nor report it to the failure detector: added to {@code local}, the state it has (null for a new endpoint or a new
+     * generation), it shows a DSE node ({@link #isDseNode}) or a node of an earlier release in a DSE mode
+     * ({@link #isNodeInDseMode}), next to which this release doesn't start, whatever its status. The endpoint keeps the
+     * state it has; an error is logged.
+     */
+    public static boolean ignoresGossipState(InetAddressAndPort endpoint, @Nullable EndpointState local, EndpointState remote)
+    {
+        if (DseCompat.enabled())
+            return false;
+        EndpointState state = remote;
+        if (local != null)
+        {
+            // only these states show a DSE node, and the state the endpoint has shows none
+            if (remote.getApplicationState(ApplicationState.RELEASE_VERSION) == null
+                && remote.getApplicationState(ApplicationState.NET_VERSION) == null
+                && remote.getApplicationState(ApplicationState.X_11_PADDING) == null)
+                return false;
+            state = new EndpointState(local);
+            for (Map.Entry<ApplicationState, VersionedValue> entry : remote.states())
+            {
+                VersionedValue current = local.getApplicationState(entry.getKey());
+                if (current == null || current.version < entry.getValue().version)
+                    state.addApplicationState(entry.getKey(), entry.getValue());
+            }
+        }
+        if (!isDseNode(state) && !(isNodeInDseMode(state) && gossipedRelease(state).major < 6))
+            return false;
+        VersionedValue release = state.getApplicationState(ApplicationState.RELEASE_VERSION);
+        IGNORED_GOSSIP_STATE.error(endpoint.hashCode(), endpoint, release == null ? null : release.value, gossipedNetVersion(state),
+                                   gossipedDseRelease(state));
+        return true;
+    }
+
+    /**
+     * The states without those this node doesn't apply to gossip ({@link #ignoresGossipState}), the one peers have at
+     * this node's address too.
+     */
+    public static Map<InetAddressAndPort, EndpointState> withoutIgnoredGossipStates(Map<InetAddressAndPort, EndpointState> states)
+    {
+        Map<InetAddressAndPort, EndpointState> kept = new HashMap<>(states);
+        for (Map.Entry<InetAddressAndPort, EndpointState> entry : states.entrySet())
+        {
+            if (ignoresGossipState(entry.getKey(), null, entry.getValue()))
+                kept.remove(entry.getKey());
+        }
+        return kept;
     }
 
     /**
