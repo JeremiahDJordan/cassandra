@@ -68,6 +68,7 @@ import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.io.util.FileUtils;
@@ -589,6 +590,51 @@ public class VerifyTest
         catch (CorruptSSTableException err) { fail("wrong exception thrown"); }
         catch (RuntimeException err)
         {}
+    }
+
+    @Test
+    public void testVerifyBrokenCompactionMetadata() throws IOException
+    {
+        CompactionManager.instance.disableAutoCompaction();
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CORRUPT_CF2);
+        cfs.truncateBlocking();
+        fillCF(cfs, 2);
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        File statsFile = sstable.descriptor.fileFor(Component.STATS);
+        int compactionOffset = -1;
+        try (FileInputStreamPlus in = statsFile.newInputStream())
+        {
+            int count = in.readInt();
+            in.readInt(); // checksum of the count
+            for (int i = 0; i < count; i++)
+            {
+                int type = in.readInt();
+                int offset = in.readInt();
+                if (type == MetadataType.COMPACTION.ordinal())
+                    compactionOffset = offset;
+            }
+        }
+        assertTrue(compactionOffset > 0);
+
+        try (FileChannel file = statsFile.newReadWriteChannel())
+        {
+            ByteBuffer firstByte = ByteBuffer.allocate(1);
+            file.read(firstByte, compactionOffset);
+            firstByte.put(0, (byte) ~firstByte.get(0));
+            firstByte.rewind();
+            file.write(firstByte, compactionOffset);
+        }
+
+        try (Verifier verifier = new Verifier(cfs, sstable, false, Verifier.options().invokeDiskFailurePolicy(true).build()))
+        {
+            verifier.verify();
+            fail("Expected a CorruptSSTableException to be thrown");
+        }
+        catch (CorruptSSTableException err)
+        {}
+        cfs.truncateBlocking();
     }
 
     @Test

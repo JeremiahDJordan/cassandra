@@ -166,7 +166,7 @@ public class Verifier implements Closeable
         outputHandler.output(String.format("Deserializing sstable metadata for %s ", sstable));
         try
         {
-            EnumSet<MetadataType> types = EnumSet.of(MetadataType.VALIDATION, MetadataType.STATS, MetadataType.HEADER);
+            EnumSet<MetadataType> types = EnumSet.allOf(MetadataType.class);
             Map<MetadataType, MetadataComponent> sstableMetadata = sstable.descriptor.getMetadataSerializer().deserialize(sstable.descriptor, types);
             if (sstableMetadata.containsKey(MetadataType.VALIDATION) &&
                 !((ValidationMetadata)sstableMetadata.get(MetadataType.VALIDATION)).partitioner.equals(sstable.getPartitioner().getClass().getCanonicalName()))
