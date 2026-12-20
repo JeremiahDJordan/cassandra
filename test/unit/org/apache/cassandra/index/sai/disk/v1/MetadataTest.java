@@ -37,6 +37,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
+import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.SaiRandomizedTest;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
@@ -110,6 +111,73 @@ public class MetadataTest extends SaiRandomizedTest
 
         expectedException.expect(CorruptIndexException.class);
         expectedException.expectMessage("codec header mismatch");
+        MetadataSource.loadMetadata(components);
+    }
+
+    @Test
+    public void shouldFailWhenComponentCountIsNegative() throws IOException
+    {
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        try (IndexOutputWriter out = components.addOrGet(IndexComponentType.META).openOutput())
+        {
+            SAICodecUtils.writeHeader(out);
+            out.writeInt(-1);
+            SAICodecUtils.writeFooter(out);
+        }
+
+        expectedException.expect(CorruptIndexException.class);
+        expectedException.expectMessage("Invalid component count -1");
+        MetadataSource.loadMetadata(components);
+    }
+
+    @Test
+    public void shouldFailWhenComponentCountIsTooLarge() throws IOException
+    {
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        try (IndexOutputWriter out = components.addOrGet(IndexComponentType.META).openOutput())
+        {
+            SAICodecUtils.writeHeader(out);
+            out.writeInt(4);
+            SAICodecUtils.writeFooter(out);
+        }
+
+        expectedException.expect(CorruptIndexException.class);
+        expectedException.expectMessage("Invalid component count 4");
+        MetadataSource.loadMetadata(components);
+    }
+
+    @Test
+    public void shouldFailWhenComponentNameLengthIsCorrupted() throws IOException
+    {
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        try (IndexOutputWriter out = components.addOrGet(IndexComponentType.META).openOutput())
+        {
+            SAICodecUtils.writeHeader(out);
+            out.writeInt(1);
+            out.writeVInt(Integer.MAX_VALUE);
+            SAICodecUtils.writeFooter(out);
+        }
+
+        expectedException.expect(CorruptIndexException.class);
+        expectedException.expectMessage("Invalid length " + Integer.MAX_VALUE);
+        MetadataSource.loadMetadata(components);
+    }
+
+    @Test
+    public void shouldFailWhenComponentLengthIsCorrupted() throws IOException
+    {
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        try (IndexOutputWriter out = components.addOrGet(IndexComponentType.META).openOutput())
+        {
+            SAICodecUtils.writeHeader(out);
+            out.writeInt(1);
+            out.writeString("name");
+            out.writeInt(Integer.MAX_VALUE);
+            SAICodecUtils.writeFooter(out);
+        }
+
+        expectedException.expect(CorruptIndexException.class);
+        expectedException.expectMessage("Invalid length " + Integer.MAX_VALUE);
         MetadataSource.loadMetadata(components);
     }
 
