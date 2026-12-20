@@ -58,6 +58,7 @@ public class Dse51TransactionLogsPreflightTest
     @BeforeClass
     public static void initialise()
     {
+        DseFixtures.assumeDsePreflightShipped();
         DatabaseDescriptor.clientInitialization();
         assertThat(DatabaseDescriptor.getOnDiskStorageCompatibilityMode()).isEqualTo(DatabaseDescriptor.getDefaultStorageCompatibilityMode());
     }

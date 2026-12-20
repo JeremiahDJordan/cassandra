@@ -1016,11 +1016,11 @@
     </target>
 
     <!--
-        dsepreflight build file; its tests are in test/unit and test/distributed
+        dsepreflight build file; its tests are in test/unit and test/distributed. The tool is left out of the jar
+        target and the packages (tools/bin, debian, redhat) until this release runs the DSE modes.
         -->
     <property name="dsepreflight.build.src" value="${basedir}/tools/dsepreflight/src" />
     <property name="dsepreflight.build.classes" value="${build.classes}/dsepreflight" />
-    <property name="dsepreflight.manifest" value="${dsepreflight.build.classes}/MANIFEST.MF" />
 
     <target name="dsepreflight-build" depends="build" description="build dsepreflight">
         <antcall target="_dsepreflight_build"/>
@@ -1173,19 +1173,6 @@
         </jar>
     </target>
 
-    <target name="dsepreflight-jar"
-            depends="dsepreflight-build"
-            description="Assemble the dsepreflight JAR file">
-        <manifest file="${dsepreflight.manifest}">
-            <attribute name="Main-Class" value="org.apache.cassandra.tools.dsepreflight.DsePreflight"/>
-        </manifest>
-        <mkdir dir="${dsepreflight.build.classes}/META-INF" />
-        <mkdir dir="${build.dir}/tools/lib/" />
-        <jar destfile="${build.dir}/tools/lib/dsepreflight.jar" manifest="${dsepreflight.manifest}">
-            <fileset dir="${dsepreflight.build.classes}"/>
-        </jar>
-    </target>
-
     <target name="simulator-jars"
             depends="simulator-asm-build,simulator-bootstrap-build"
             description="Assemble DSE DB JAR files">
@@ -1222,7 +1209,7 @@
     </target>
 
     <target name="jar"
-            depends="_main-jar,build-test,stress-jar,fqltool-jar,dsepreflight-jar,simulator-jars,sstableloader-jar,write-poms,gen-autocomplete"
+            depends="_main-jar,build-test,stress-jar,fqltool-jar,simulator-jars,sstableloader-jar,write-poms,gen-autocomplete"
             description="Assemble DSE DB JAR files">
     </target>
 

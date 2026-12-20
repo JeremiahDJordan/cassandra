@@ -133,6 +133,7 @@ public class DsePreflightTest
     @BeforeClass
     public static void initialise()
     {
+        DseFixtures.assumeDsePreflightShipped();
         // the sstables the tests add next to DSE's are written in DSE 6's trie version, as an upgraded node writes them
         try (WithProperties properties = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, "bb"))
         {

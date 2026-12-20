@@ -53,6 +53,7 @@ import org.junit.runner.RunWith;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.nodes.Dse6TruncationRecords;
 import org.apache.cassandra.nodes.NodesPersistence;
 import org.apache.cassandra.nodes.TruncationRecord;
@@ -97,6 +98,7 @@ public class TruncationRecordsRepairTest
     @BeforeClass
     public static void initialise()
     {
+        DseFixtures.assumeDsePreflightShipped();
         try (WithProperties properties = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, "bb"))
         {
             DatabaseDescriptor.clientInitialization();

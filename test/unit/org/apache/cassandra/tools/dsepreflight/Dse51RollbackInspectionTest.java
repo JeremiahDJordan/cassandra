@@ -107,6 +107,7 @@ public class Dse51RollbackInspectionTest
     @BeforeClass
     public static void initialise() throws IOException
     {
+        DseFixtures.assumeDsePreflightShipped();
         DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         // the sstables written here are big me, as a client in the DSE 5.1 mode writes them
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)

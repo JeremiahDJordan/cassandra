@@ -162,6 +162,7 @@ public class PaxosRollbackTest
     @BeforeClass
     public static void initialise()
     {
+        DseFixtures.assumeDsePreflightShipped();
         // the sstables are written in DSE 6's trie version, as DSE 6.8 and a node upgraded from it write them
         try (WithProperties properties = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, "bb"))
         {

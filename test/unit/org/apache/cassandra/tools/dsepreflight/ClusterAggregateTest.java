@@ -63,6 +63,7 @@ public class ClusterAggregateTest
     @BeforeClass
     public static void initialise()
     {
+        DseFixtures.assumeDsePreflightShipped();
         try (WithProperties properties = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, "bb"))
         {
             DatabaseDescriptor.clientInitialization();

@@ -39,6 +39,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
+import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.tools.dsepreflight.DsePreflight;
 
@@ -71,6 +72,7 @@ public class PaxosRollbackReadsTest extends TestBaseImpl
     @BeforeClass
     public static void beforeClass() throws Throwable
     {
+        DseFixtures.assumeDsePreflightShipped();
         PAXOS_USE_SELF_EXECUTION.setBoolean(false);
         TestBaseImpl.beforeClass();
     }

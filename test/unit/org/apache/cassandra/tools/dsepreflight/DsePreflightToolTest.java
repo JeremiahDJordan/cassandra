@@ -23,11 +23,13 @@ import java.util.Map;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 
+import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import org.apache.cassandra.dsecompat.Dse51Fixtures;
+import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.tools.OfflineToolUtils;
 import org.apache.cassandra.tools.ToolRunner;
 import org.apache.cassandra.tools.ToolRunner.ToolResult;
@@ -47,6 +49,12 @@ public class DsePreflightToolTest extends OfflineToolUtils
                                                        "OptionalTasks:[1-9]", "ForkJoinPool.commonPool-worker-[0-9]+",
                                                        "process reaper", "ObjectCleanerThread", "Strong-Reference-Leak-Detector:[1-9]",
                                                        "LocalPool-Cleaner(-networking|-chunk-cache)", "JNA Cleaner", "Attach Listener" };
+
+    @BeforeClass
+    public static void assumeShipped()
+    {
+        DseFixtures.assumeDsePreflightShipped();
+    }
 
     @Rule
     public TemporaryFolder temporaryFolder = new TemporaryFolder();

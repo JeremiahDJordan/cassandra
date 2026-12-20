@@ -127,9 +127,6 @@ cp -p %{_get_dist_dir}/tools/lib/fqltool.jar %{buildroot}/usr/share/%{username}/
 # copy sstableloader jar
 cp -p %{_get_dist_dir}/tools/lib/sstableloader.jar %{buildroot}/usr/share/%{username}/
 
-# copy dsepreflight jar
-cp -p %{_get_dist_dir}/tools/lib/dsepreflight.jar %{buildroot}/usr/share/%{username}/
-
 # copy binaries
 mv bin/cassandra %{buildroot}/usr/sbin/
 cp -p bin/* %{buildroot}/usr/bin/
@@ -163,7 +160,6 @@ exit 0
 %attr(755,root,root) %{_bindir}/cqlsh
 %attr(755,root,root) %{_bindir}/cqlsh.py
 %attr(755,root,root) %{_bindir}/debug-cql
-%attr(755,root,root) %{_bindir}/dsepreflight
 %attr(755,root,root) %{_bindir}/fqltool
 %attr(755,root,root) %{_bindir}/generatetokens
 %attr(755,root,root) %{_bindir}/nodetool
