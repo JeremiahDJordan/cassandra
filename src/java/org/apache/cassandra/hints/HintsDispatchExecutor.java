@@ -395,6 +395,17 @@ final class HintsDispatchExecutor
                 }
                 catch (FSReadError e)
                 {
+                    // DSE's file (version -1, loaded only in the DSE 6 mode) stays as written, read again at the next
+                    // start, never sent to the disk failure policy
+                    if (descriptor.version == HintsDescriptor.VERSION_DSE_6)
+                    {
+                        logger.warn("Marked DSE 6 hints file {} as corrupt, left in place: {}", descriptor.fileName(),
+                                    String.valueOf(e.getCause()));
+                        logger.debug("Read error on DSE 6 hints file {}", descriptor.fileName(), e);
+                        store.cleanUp(descriptor);
+                        store.markCorrupted(descriptor);
+                        continue;
+                    }
                     logger.error(String.format("Failed to dispatch hints file %s: file is corrupted", descriptor.fileName()), e);
                     store.cleanUp(descriptor);
                     store.markCorrupted(descriptor);
@@ -459,6 +470,12 @@ final class HintsDispatchExecutor
 
         private void dropOrConvert(HintsDescriptor descriptor)
         {
+            // a DSE 6 file for a host not in the ring stays as DSE wrote it
+            if (descriptor.version == HintsDescriptor.VERSION_DSE_6)
+            {
+                store.cleanUp(descriptor);
+                return;
+            }
             if (SKIP_REWRITING_HINTS_ON_HOST_LEFT.getBoolean())
             {
                 logger.debug("Host {} is no longer a member of cluster, dropping hints", descriptor.hostId);
@@ -519,6 +536,17 @@ final class HintsDispatchExecutor
                 {
                     if (dispatcher.dispatch())
                     {
+                        long damaged = firstHintFailingItsChecksum(dispatcher, descriptor);
+                        if (damaged >= 0)
+                        {
+                            // as a damaged DSE 6 file: the file and its companions stay, read again at the next start
+                            logger.warn("Marked DSE 6 hints file {} as corrupt, left in place: the hint at byte {} " +
+                                        "failed its checksum and was skipped, the rest of the file was dispatched",
+                                        descriptor.fileName(), damaged);
+                            store.cleanUp(descriptor);
+                            store.markCorrupted(descriptor);
+                            return true;
+                        }
                         store.delete(descriptor);
                         store.cleanUp(descriptor);
                         logger.info("Finished hinted handoff of file {} to destination {}: {}", descriptor.fileName(), dispatcher.destination(), hostId);
@@ -541,8 +569,24 @@ final class HintsDispatchExecutor
             }
         }
 
+        /**
+         * @return for a DSE 6 file, the position of the first hint skipped as failing its checksum by this dispatch
+         * or by the dispatches it resumes from; -1 if none, or for a file of this software (its damaged hints dropped)
+         */
+        private long firstHintFailingItsChecksum(HintsDispatcher dispatcher, HintsDescriptor descriptor)
+        {
+            if (descriptor.version != HintsDescriptor.VERSION_DSE_6)
+                return -1;
+            long earlier = store.firstHintFailingItsChecksum(descriptor);
+            long now = dispatcher.firstHintFailingItsChecksum();
+            return earlier < 0 ? now : now < 0 ? earlier : Math.min(earlier, now);
+        }
+
         private void handleDispatchFailure(HintsDispatcher dispatcher, HintsDescriptor descriptor, InetAddressAndPort address)
         {
+            long damaged = firstHintFailingItsChecksum(dispatcher, descriptor);
+            if (damaged >= 0)
+                store.markHintFailingItsChecksum(descriptor, damaged);
             store.markDispatchOffset(descriptor, dispatcher.dispatchPosition());
             store.offerFirst(descriptor);
             logger.info("Finished hinted handoff of file {} to destination {}: {}, partially", descriptor.fileName(), dispatcher.destination(), hostId);

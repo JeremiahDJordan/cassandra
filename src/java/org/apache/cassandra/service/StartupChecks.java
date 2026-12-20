@@ -146,6 +146,8 @@ public class StartupChecks
                                                                       checkReadAheadKbSetting,
                                                                       checkDataDirs,
                                                                       checkDirectIOSupport,
+                                                                      DseStartupChecks.checkDseArtefacts,
+                                                                      DseStartupChecks.checkGossipedDseVersion,
                                                                       checkSSTablesFormat,
                                                                       checkSystemKeyspaceState,
                                                                       checkLegacyAuthTables,
@@ -231,6 +233,12 @@ public class StartupChecks
     {
         preFlightChecks.add(test);
         return this;
+    }
+
+    @VisibleForTesting
+    List<StartupCheck> getPreFlightChecks()
+    {
+        return ImmutableList.copyOf(preFlightChecks);
     }
 
     /**

@@ -110,6 +110,7 @@ import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
@@ -294,13 +295,13 @@ public class RowFilter
 
     private static boolean carriesNegationFlag(int version)
     {
-        return version >= MessagingService.VERSION_DS_30 && version != MessagingService.VERSION_DSE_68;
+        return MessagingService.isDataStax(version) && version >= MessagingService.VERSION_DS_30;
     }
 
     private static String unsupportedFeatureError(int version)
     {
-        return version < MessagingService.VERSION_DS_10 ? DATASTAX_ONLY_FEATURE_ERROR
-                                                        : DATASTAX_50_UNSUPPORTED_FEATURE_ERROR;
+        return MessagingService.isDataStax(version) ? DATASTAX_50_UNSUPPORTED_FEATURE_ERROR
+                                                    : DATASTAX_ONLY_FEATURE_ERROR;
     }
 
     /**
@@ -2970,6 +2971,12 @@ public class RowFilter
             return kind() == Kind.USER;
         }
 
+        /** The code of this expression's kind on the wire: below 100 the kinds of Cassandra 3.0, from 100 DS-only ones. */
+        public int kindCode()
+        {
+            return kind().getVal();
+        }
+
         public ColumnMetadata column()
         {
             return column;
@@ -3297,7 +3304,11 @@ public class RowFilter
                 }
 
                 if (kind == Kind.USER)
+                {
+                    if (DseCompat.isDse51() && DseCompat.isPre40Layout(version))
+                        throw DseCompat.refuseDse51RlacRead();
                     return UserExpression.deserialize(in, version, metadata);
+                }
 
                 ByteBuffer name = ByteBufferUtil.readWithShortLength(in);
                 Operator operator = Operator.readFrom(in, version);

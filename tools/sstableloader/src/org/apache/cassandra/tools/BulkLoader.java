@@ -62,10 +62,13 @@ public class BulkLoader
 
     public static void load(LoaderOptions options) throws BulkLoadException
     {
-        // the storage compatibility mode of --conf-path decides the versions written, as for any client
+        // the mode of cassandra.client.storage_compatibility_mode, else of --conf-path, or else the node's default,
+        // decides the versions written
         DatabaseDescriptor.clientInitialization(true, () -> {
             Config config = new Config();
-            config.storage_compatibility_mode = options.storageCompatibilityMode;
+            config.storage_compatibility_mode = options.storageCompatibilityMode != null
+                                                ? options.storageCompatibilityMode
+                                                : DatabaseDescriptor.getDefaultStorageCompatibilityMode();
             return config;
         });
         OutputHandler handler = new OutputHandler.SystemOutput(options.verbose, options.debug);
@@ -86,8 +89,8 @@ public class BulkLoader
         DatabaseDescriptor.setEntireSSTableStreamThroughputOutboundMebibytesPerSec(options.entireSSTableThrottleMebibytes);
         DatabaseDescriptor.setEntireSSTableInterDCStreamThroughputOutboundMebibytesPerSec(options.entireSSTableInterDcThrottleMebibytes);
         // as in Apache Cassandra, a --conf-path file in one of its modes doesn't set the loader's stream_entire_sstables
-        if (DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.HCD_1
-            || DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.HCD_2)
+        if (StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.HCD_1
+            || StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.HCD_2)
             DatabaseDescriptor.setStreamEntireSSTables(options.streamEntireSSTables);
         StreamResultFuture future;
 

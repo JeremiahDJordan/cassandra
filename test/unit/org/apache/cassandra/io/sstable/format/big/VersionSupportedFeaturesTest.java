@@ -45,6 +45,9 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
         {
             for (StorageCompatibilityMode compatibilityMode : StorageCompatibilityMode.values())
             {
+                // the DSE modes write the versions of their DSE release (DseCompatibilityConfig)
+                if (compatibilityMode.isDse())
+                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
                 BigFormat format = new BigFormat(null);
                 String expected = compatibilityMode.isBefore(6) ? BigFormat.storageCompatibilityVersion(compatibilityMode) : "pa";

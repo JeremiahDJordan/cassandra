@@ -424,7 +424,7 @@ public final class TableParams
                .newLine();
 
         // Use map format for CC4 compatibility, string format otherwise
-        if (compatibilityMode == StorageCompatibilityMode.HCD_1)
+        if (compatibilityMode.storesMemtableAsMap())
             builder.append("AND memtable = ").append(memtable.toMapForCC4());
         else
             builder.append("AND memtable = ").appendWithSingleQuotes(memtable.configurationKey());

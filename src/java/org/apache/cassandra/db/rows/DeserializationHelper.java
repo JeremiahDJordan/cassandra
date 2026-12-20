@@ -24,6 +24,7 @@ import java.util.Map;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.Dse51SystemTables;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.context.CounterContext;
@@ -31,6 +32,7 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.TrackedDataInputPlus;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.TableMetadata;
@@ -63,6 +65,7 @@ public class DeserializationHelper
     private final boolean hasDroppedColumns;
     private final boolean mayHaveDroppedColumnsNewerThanDrop;
     private final Map<ByteBuffer, DroppedColumn> droppedColumns;
+    private final boolean hasDse51Columns;
     private DroppedColumn currentDroppedComplex;
 
     // reusable fields to avoid extra allocation during cells processing
@@ -92,6 +95,7 @@ public class DeserializationHelper
         this.columnsToFetch = columnsToFetch;
         this.droppedColumns = metadata.droppedColumns;
         this.hasDroppedColumns = droppedColumns.size() > 0;
+        this.hasDse51Columns = Dse51SystemTables.hasDse51Columns(metadata);
         this.mayHaveDroppedColumnsNewerThanDrop = hasDroppedColumns && mayHaveDroppedColumnsNewerThanDrop;
     }
 
@@ -145,10 +149,14 @@ public class DeserializationHelper
     /**
      * Whether a row liveness info proves that its row exists for good, so that the cells of fetched but not queried
      * columns that are older than it can be dropped: a live liveness info that can't expire, unless the filter keeps
-     * those cells (see {@link ColumnFilter#withOlderNotQueriedCellsKept}).
+     * those cells (see {@link ColumnFilter#withOlderNotQueriedCellsKept}). In the DSE modes, any liveness info, whatever
+     * the filter, as DSE replicas drop them, so that responses and their digests are those of the DSE replicas (which
+     * keep the cells of a not queried complex column, see BTreeComplexColumn#filter).
      */
     public static boolean dropsOlderNotQueriedCells(ColumnFilter filter, LivenessInfo rowLiveness)
     {
+        if (DseCompat.enabled())
+            return !rowLiveness.isEmpty();
         return !filter.keepsOlderNotQueriedCells() && !rowLiveness.isEmpty() && !rowLiveness.isExpiring();
     }
 
@@ -215,10 +223,15 @@ public class DeserializationHelper
      */
     public boolean isDropped(ColumnMetadata column, long timestamp, boolean isComplex)
     {
-        if (!hasDroppedColumns)
-            return false;
-
-        return isDroppedAt(timestamp, isComplex ? currentDroppedComplex : droppedColumns.get(column.name.bytes));
+        if (hasDroppedColumns)
+        {
+            DroppedColumn dropped = isComplex ? currentDroppedComplex : droppedColumns.get(column.name.bytes);
+            if (dropped != null)
+                return isDroppedAt(timestamp, dropped);
+        }
+        // a column of system.local or system.peers dropped without a record of the table is one of the columns DSE 5.1
+        // adds to those tables (Dse51SystemTables#droppedColumn), dropped after any timestamp
+        return hasDse51Columns && column != null && column.isDropped();
     }
 
     public boolean hasDroppedColumns()

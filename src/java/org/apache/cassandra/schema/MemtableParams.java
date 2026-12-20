@@ -483,7 +483,7 @@ public final class MemtableParams
      */
     Map<String, String> asSchemaValueMap(StorageCompatibilityMode mode)
     {
-        if (mode != StorageCompatibilityMode.HCD_1)
+        if (!mode.storesMemtableAsMap())
             throw new IllegalStateException("The map value is only for the HCD_1 schema layout, not " + mode + "; use asSchemaValueText(mode)");
 
         // CC4 writes empty map {} for "default" configuration
@@ -492,7 +492,7 @@ public final class MemtableParams
 
         // Validate and map the configuration key to CC4 class name
         // This also validates CC4 compatibility (rejects classes CC4 doesn't have, unknown configs)
-        String className = mapCC5KeyToCC4ClassName(configurationKey);
+        String className = mapCC5KeyToCC4ClassName(configurationKey, mode);
 
         // Get the configuration definition to access parameters
         ParameterizedClass definition = CONFIGURATION_DEFINITIONS.get(configurationKey);
@@ -532,7 +532,7 @@ public final class MemtableParams
      */
     String asSchemaValueText(StorageCompatibilityMode mode)
     {
-        if (mode == StorageCompatibilityMode.HCD_1)
+        if (mode.storesMemtableAsMap())
             throw new IllegalStateException("The text value is not for the HCD_1 schema layout; use asSchemaValueMap(mode)");
 
         return configurationKey;
@@ -543,10 +543,11 @@ public final class MemtableParams
      * This method combines validation and mapping for use in CC4 compatibility mode.
      *
      * @param configKey The CC5 configuration key (e.g., "trie", "skiplist")
+     * @param mode The storage compatibility mode the refusal of a sharded type names
      * @return The corresponding CC4 class name (e.g., "TrieMemtable")
      * @throws ConfigurationException if the configuration is not compatible with CC4
      */
-    private static String mapCC5KeyToCC4ClassName(String configKey)
+    private static String mapCC5KeyToCC4ClassName(String configKey, StorageCompatibilityMode mode)
     {
         if (configKey == null || configKey.isEmpty())
             throw new ConfigurationException("Configuration key cannot be null or empty");

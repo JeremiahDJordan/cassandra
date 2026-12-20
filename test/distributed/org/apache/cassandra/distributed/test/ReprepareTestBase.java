@@ -202,7 +202,7 @@ public class ReprepareTestBase extends TestBaseImpl
                                .intercept(MethodDelegation.to(PrepareBehaviour.class))
                                .make()
                                .load(cl, ClassLoadingStrategy.Default.INJECTION);
-                setReleaseVersion(cl, "4.0.0.0");
+                setReleaseVersion(cl, "4.0.1");
             }
             else
             {

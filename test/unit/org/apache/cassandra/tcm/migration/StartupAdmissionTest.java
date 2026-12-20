@@ -37,6 +37,7 @@ import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.migration.StartupAdmission.Decision;
@@ -557,6 +558,42 @@ public class StartupAdmissionTest
     }
 
     @Test
+    public void testDsePeersRefusedInEveryMode()
+    {
+        StorageCompatibilityMode[] modes = { HCD_1, HCD_2, CASSANDRA_4, CASSANDRA_5, CASSANDRA_6, UPGRADING, NONE };
+        for (EndpointState dse : new EndpointState[]{ dse6(), dse51() })
+        {
+            for (StorageCompatibilityMode mode : modes)
+            {
+                assertDseRefused(admission(mode).decide(fresh(), evidence().state(seed1, dse).build()));
+                assertDseRefused(admission(mode).decide(fresh(), evidence().state(seed1, ring50()).state(peer, dse).build()));
+            }
+            for (StorageCompatibilityMode mode : SOURCE_MODES)
+                assertDseRefused(admission(mode).decide(booted(null), evidence().state(seed1, ring50()).state(peer, dse).build()));
+            for (StorageCompatibilityMode mode : TARGET_MODES)
+                assertDseRefused(admission(mode).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, dse).build()));
+        }
+    }
+
+    @Test
+    public void testStoredDsePeerRefused()
+    {
+        StoredPeer dse = new StoredPeer(peer, UUID.randomUUID(), "4.0.0.6865");
+        assertDseRefused(admission(HCD_2).decide(booted(null), evidence().state(seed1, ring50()).stored(dse).build()));
+        // a gossip state with the same host id supersedes the stored row
+        StoredPeer upgraded = new StoredPeer(peer, UUID.randomUUID(), "4.0.0.6865");
+        Evidence superseded = evidence().state(seed1, ring50()).state(peer, withHostId(ring50(), upgraded.hostId)).stored(upgraded).build();
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), superseded).outcome);
+    }
+
+    @Test
+    public void testDsePeerThatLeftIgnored()
+    {
+        EndpointState left = withStatus(dse6(), vvf.left(Collections.singleton(token()), 0L));
+        assertEquals(Outcome.UPGRADE, admission(HCD_2).decide(booted(null), evidence().state(seed1, ring50()).state(peer, left).build()).outcome);
+    }
+
+    @Test
     public void testClassify()
     {
         assertEquals(PeerKind.GOSSIP_MODE, StartupAdmission.classify(ring50()));
@@ -619,6 +656,18 @@ public class StartupAdmissionTest
         return ring(new UUID(0, Epoch.UPGRADE_GOSSIP.getEpoch()), MessagingService.VERSION_60, "6.0-alpha3");
     }
 
+    /** A DSE 6.8.65 node, at its own messaging version. */
+    private static EndpointState dse6()
+    {
+        return ring(DIGEST, DseCompat.DSE_681_VERSION, "4.0.0.6865");
+    }
+
+    /** A DSE 5.1.51 node, at the messaging version of 3.0.14. */
+    private static EndpointState dse51()
+    {
+        return ring(DIGEST, MessagingService.VERSION_3014, "3.11.3.5151");
+    }
+
     private static EndpointState ring(UUID schemaVersion, Integer messagingVersion, String releaseVersion)
     {
         EndpointState state = new EndpointState(new HeartBeatState(1, 0));
@@ -674,6 +723,12 @@ public class StartupAdmissionTest
     {
         assertEquals(decision.toString(), Outcome.REFUSED, decision.outcome);
         assertEquals(decision.toString(), refusal, decision.refusal);
+    }
+
+    private static void assertDseRefused(Decision decision)
+    {
+        assertRefused(Refusal.DSE_PEERS, decision);
+        assertContains(decision, "HCD 2.0");
     }
 
     private static void assertContains(Decision decision, String text)

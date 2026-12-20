@@ -50,6 +50,7 @@ public class AutoResumingNodeScoreIterator extends AbstractIterator<SearchResult
     private final IntConsumer nodesVisitedConsumer;
     private Iterator<SearchResult.NodeScore> nodeScores;
     private int cumulativeNodesVisited;
+    private boolean closed;
 
     /**
      * Create a new {@link AutoResumingNodeScoreIterator} that iterates over the provided {@link SearchResult}.
@@ -122,7 +123,17 @@ public class AutoResumingNodeScoreIterator extends AbstractIterator<SearchResult
     @Override
     public void close()
     {
-        nodesVisitedConsumer.accept(cumulativeNodesVisited);
-        accessManager.release();
+        // the searcher may already be running another search on this thread
+        if (closed)
+            return;
+        closed = true;
+        try
+        {
+            nodesVisitedConsumer.accept(cumulativeNodesVisited);
+        }
+        finally
+        {
+            accessManager.release();
+        }
     }
 }

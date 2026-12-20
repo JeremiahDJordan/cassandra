@@ -39,8 +39,8 @@ import static org.junit.Assert.assertTrue;
 public class BulkLoaderStorageCompatibilityModeTest extends OfflineToolUtils
 {
     /**
-     * sstableloader writes for the storage_compatibility_mode of its --conf-path file, NONE as Apache Cassandra's
-     * clients, and doesn't take stream_entire_sstables from a file in one of its modes.
+     * sstableloader writes for the storage_compatibility_mode of its --conf-path file, and doesn't take
+     * stream_entire_sstables from a file in one of Apache Cassandra's modes.
      */
     @Test(expected = NoHostAvailableException.class)
     public void testModeOfConfiguration() throws Throwable
@@ -58,7 +58,7 @@ public class BulkLoaderStorageCompatibilityModeTest extends OfflineToolUtils
                                                  upgrading.toString(),
                                                  OfflineToolUtils.sstableDirName("legacy_sstables", "legacy_ma_simple"));
         assertEquals(-1, tool.getExitCode());
-        assertEquals(StorageCompatibilityMode.NONE, DatabaseDescriptor.getStorageCompatibilityModeForWrites());
+        assertEquals(StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.onDisk());
         assertEquals("pa", BigFormat.getInstance().getLatestVersion().version);
         // as in Apache Cassandra, the file doesn't set stream_entire_sstables
         assertTrue(DatabaseDescriptor.streamEntireSSTables());

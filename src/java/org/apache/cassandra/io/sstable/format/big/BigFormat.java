@@ -30,6 +30,7 @@ import com.google.common.collect.Sets;
 
 import org.apache.cassandra.cache.KeyCacheKey;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -163,10 +164,9 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
     // the version written in the 5.x storage compatibility modes
     public static final String STORAGE_COMPATIBILITY_5_VERSION = "oa";
 
-    // the version written, "nb" in the 4.x storage compatibility modes, "oa" in the 5.x ones and "pa" in the others
-    private final String currentVersion = DatabaseDescriptor.getStorageCompatibilityModeForWrites().isBefore(6)
-                                          ? storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityModeForWrites())
-                                          : "pa";
+    // the version written, "me" in DSE_5_1, "nb" in the other 4.x storage compatibility modes, "oa" in the 5.x ones
+    // and "pa" in the others
+    private final String currentVersion = versionWrittenIn(StorageCompatibilityMode.onDisk());
     private final Version latestVersion = new BigVersion(this, currentVersion);
     private final BigTableReaderFactory readerFactory = new BigTableReaderFactory();
     private final BigTableWriterFactory writerFactory = new BigTableWriterFactory();
@@ -239,6 +239,17 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
     public static boolean isSelected()
     {
         return is(DatabaseDescriptor.getSelectedSSTableFormat());
+    }
+
+    /**
+     * The version a node in {@code mode} writes: {@code me} in DSE 5.1, {@code nb} before 5.0, {@code oa} before 6.0,
+     * {@code pa} after.
+     */
+    public static String versionWrittenIn(StorageCompatibilityMode mode)
+    {
+        if (mode.isDse51())
+            return DseCompatibilityConfig.DSE_51_BIG_VERSION;
+        return mode.isBefore(6) ? storageCompatibilityVersion(mode) : "pa";
     }
 
     @Override
@@ -483,13 +494,15 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         // the version its format writes
         private final String currentVersion;
 
+        private final boolean nOrLater;
+
         BigVersion(BigFormat format, String version)
         {
             super(format, version);
 
             currentVersion = format.currentVersion;
             boolean oOrLater = version.compareTo("o") >= 0;
-            boolean nOrLater = oOrLater || version.compareTo("n") >= 0;
+            nOrLater = oOrLater || version.compareTo("n") >= 0;
             boolean mOrLater = nOrLater || version.compareTo("m") >= 0;
 
             isLatestVersion = version.compareTo(currentVersion) == 0;
@@ -702,6 +715,12 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         public boolean hasImplicitlyFrozenTuples()
         {
             return true;
+        }
+
+        @Override
+        public boolean hasPre40Encoding()
+        {
+            return !nOrLater;
         }
     }
 

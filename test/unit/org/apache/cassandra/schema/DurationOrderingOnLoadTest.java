@@ -1,11 +1,13 @@
 /*
- * Copyright IBM Corp.
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
+ *     http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -30,12 +32,14 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.exceptions.InvalidColumnTypeException;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests that existing schemas and sstables with a duration where values are sorted (a primary key column, or the keys
- * or elements of a non-frozen map or set) load.
+ * or elements of a non-frozen map or set) load, while new tables with such types are still rejected.
  */
 public class DurationOrderingOnLoadTest extends CQLTester
 {
@@ -55,7 +59,7 @@ public class DurationOrderingOnLoadTest extends CQLTester
     { "pk int PRIMARY KEY, s set<frozen<UDT>>", "s" },
     // Reached on Apache Cassandra with ALTER TYPE
     { "pk int, ck frozen<UDT>, v int, PRIMARY KEY (pk, ck)", "ck" },
-    // Accepted by earlier DataStax versions (before CNDB-9753)
+    // Accepted before CNDB-9753
     { "pk frozen<map<DUR, text>> PRIMARY KEY, v int", "pk" },
     { "pk int PRIMARY KEY, s set<frozen<map<DUR, int>>>", "s" },
     // Not accepted by any version
@@ -106,6 +110,40 @@ public class DurationOrderingOnLoadTest extends CQLTester
         {
             execute("DELETE FROM system_schema.dropped_columns WHERE keyspace_name = ? AND table_name = ? AND column_name = ?",
                     KEYSPACE, table, "d");
+        }
+    }
+
+    @Test
+    public void testOtherViolationsStillThrowOnLoad() throws Throwable
+    {
+        // A non-frozen primary key column that also has a duration
+        String table = createTable("CREATE TABLE %s (pk frozen<set<frozen<tuple<bigint, int>>>> PRIMARY KEY, v int)");
+        String stored = storedType(table, "pk");
+        setStoredType(table, "pk", "set<frozen<tuple<duration, int>>>");
+        try
+        {
+            assertThatThrownBy(SchemaKeyspace::fetchNonSystemKeyspaces)
+            .isInstanceOf(InvalidColumnTypeException.class)
+            .hasMessageContaining("non-frozen collections are not supported for PRIMARY KEY columns");
+        }
+        finally
+        {
+            setStoredType(table, "pk", stored);
+        }
+    }
+
+    @Test
+    public void testCreateTableStillRejected() throws Throwable
+    {
+        String udt = KEYSPACE + '.' + createType("CREATE TYPE %s (d duration, i int)");
+        for (String[] shape : SHAPES)
+        {
+            String ddl = String.format("CREATE TABLE %s.%s (%s)", KEYSPACE, createTableName(),
+                                       shape[0].replace("DUR", "duration").replace("UDT", udt));
+            assertThatThrownBy(() -> execute(ddl))
+            .describedAs(ddl)
+            .isInstanceOf(InvalidColumnTypeException.class)
+            .hasMessageContaining("duration types are not supported");
         }
     }
 

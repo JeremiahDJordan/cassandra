@@ -281,7 +281,9 @@ public class SSTableFormatTest
     @Test
     public void testDefaultFormatPerStorageCompatibilityMode()
     {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        // a client writes as its configured mode, which cassandra.client.storage_compatibility_mode sets
+        Config config = DatabaseDescriptor.getRawConfig();
+        StorageCompatibilityMode mode = config.storage_compatibility_mode;
         try
         {
             ImmutableMap.of(StorageCompatibilityMode.CASSANDRA_4, BigFormat.NAME,
@@ -290,14 +292,14 @@ public class SSTableFormatTest
                             StorageCompatibilityMode.UPGRADING, BtiFormat.NAME,
                             StorageCompatibilityMode.NONE, BtiFormat.NAME)
                         .forEach((m, expected) -> {
-                            DatabaseDescriptor.setStorageCompatibilityMode(m);
+                            config.storage_compatibility_mode = m;
                             configure(expected0, factory(BigFormat.NAME, Format1.class), factory(BtiFormat.NAME, Format2.class));
                             verifySelectedFormat(expected);
                         });
         }
         finally
         {
-            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            config.storage_compatibility_mode = mode;
         }
     }
 }

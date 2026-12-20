@@ -20,6 +20,7 @@ package org.apache.cassandra.gms;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -76,6 +77,8 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.net.DseDialectVersions;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
@@ -84,6 +87,7 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.nodes.LocalInfo;
 import org.apache.cassandra.nodes.NodeInfo;
 import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -735,6 +739,9 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         unreachableEndpoints.remove(endpoint);
         MessagingService.instance().versions.reset(endpoint);
         quarantineEndpoint(endpoint);
+        // after the quarantine: AnnouncedDsePeers records no announcement of a quarantined peer
+        if (DseCompat.enabled())
+            DseDialectVersions.forgetRemovedEndpoint(endpoint);
         MessagingService.instance().closeOutbound(endpoint);
         MessagingService.instance().removeInbound(endpoint);
         logger.debug("removing endpoint {}", endpoint);
@@ -861,6 +868,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     public void assassinateEndpoint(String address) throws UnknownHostException
     {
         InetAddressAndPort endpoint = InetAddressAndPort.getByName(address);
+        DseUpgradeGuards.warnIfUpgrading("assassinate", endpoint);
         Assassinate.assassinateEndpoint(endpoint);
     }
 
@@ -1296,6 +1304,17 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     public EndpointState getEndpointStateForEndpoint(InetAddressAndPort ep)
     {
         return endpointStateMap.get(ep);
+    }
+
+    /** Whether an endpoint at {@code address}, at any port, is quarantined after its removal. */
+    public boolean inJustRemovedAddresses(InetAddress address)
+    {
+        for (InetAddressAndPort ep : justRemovedEndpoints.keySet())
+        {
+            if (ep.getAddress().equals(address))
+                return true;
+        }
+        return false;
     }
 
     public EndpointState copyEndpointStateForEndpoint(InetAddressAndPort ep)
@@ -1746,6 +1765,10 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
             EndpointState localEpStatePtr = endpointStateMap.get(ep);
             EndpointState remoteState = entry.getValue();
+            // DSE 6 compatibility mode: a DSE node gossips its addresses and ports as separate states
+            if (DseCompat.isDse6())
+                DseGossipStates.deriveAddressesAndPorts(ep, remoteState, localEpStatePtr);
+
             remoteState.removeMajorVersion3LegacyApplicationStates();
 
             /*
@@ -1911,7 +1934,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
      * process also known as "empty", this is done for host replacement to be able to replace downed hosts that are
      * in the ring but have no state in gossip (see CASSANDRA-16213).
      *
-     * This method is different than {@link #examineGossiper(List, List, Map)} with respect to how "empty" states are
+     * This method is different than {@link #examineGossiper} with respect to how "empty" states are
      * dealt with; they are kept.
      */
     Map<InetAddressAndPort, EndpointState> examineShadowState()
@@ -1966,8 +1989,11 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
      * and the delta state are built up.
      *
      * When a {@link EndpointState} is "empty" then it is filtered out and not added to the delta state (see CASSANDRA-16213).
+     *
+     * @param from the peer that sent the digests ({@link DseGossipStates#sendsAllOwnStates})
      */
-    void examineGossiper(List<GossipDigest> gDigestList, List<GossipDigest> deltaGossipDigestList, Map<InetAddressAndPort, EndpointState> deltaEpStateMap)
+    void examineGossiper(List<GossipDigest> gDigestList, List<GossipDigest> deltaGossipDigestList,
+                         Map<InetAddressAndPort, EndpointState> deltaEpStateMap, InetAddressAndPort from)
     {
         assert !gDigestList.isEmpty() : "examineGossiper called with empty digest list";
         for ( GossipDigest gDigest : gDigestList )
@@ -2546,6 +2572,20 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     {
         EndpointState mystate = endpointStateMap.get(getBroadcastAddressAndPort());
         return Message.out(Verb.GOSSIP_SHUTDOWN, new GossipShutdown(new EndpointState(mystate)));
+    }
+
+    /**
+     * A {@code GOSSIP_DIGEST_ACK2} carrying this node's heartbeat and its own states of version {@code fromVersion} or
+     * later: a peer applies them without a gossip round of its own.
+     */
+    public Message<GossipDigestAck2> ownStatesAck2(int fromVersion)
+    {
+        InetAddressAndPort self = getBroadcastAddressAndPort();
+        // a new EndpointState, which does not change between serializedSize and serialize
+        EndpointState states = getStateForVersionBiggerThan(self, fromVersion - 1);
+        if (states == null)
+            throw new IllegalStateException("No local gossip state of version " + fromVersion + " or later");
+        return Message.out(Verb.GOSSIP_DIGEST_ACK2, new GossipDigestAck2(Collections.singletonMap(self, states)));
     }
 
     public void unsafeSendLocalEndpointStateTo(InetAddressAndPort ep)

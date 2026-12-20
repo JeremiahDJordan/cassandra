@@ -21,6 +21,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -76,6 +78,20 @@ public class GossipDigestAckVerbHandler extends GossipVerbHandler<GossipDigestAc
         }
 
         /* Get the state required to send to this gossipee - construct GossipDigestAck2Message */
+        Map<InetAddressAndPort, EndpointState> deltaEpStateMap = requestedStates(gDigestList, from);
+
+        Message<GossipDigestAck2> gDigestAck2Message = Message.out(GOSSIP_DIGEST_ACK2, new GossipDigestAck2(deltaEpStateMap));
+        logger.trace("Sending a GossipDigestAck2Message to {}", from);
+        MessagingService.instance().send(gDigestAck2Message, from);
+
+        super.doVerb(message);
+    }
+
+    /** The states {@code from} asks for with the digests of its ack. */
+    @VisibleForTesting
+    static Map<InetAddressAndPort, EndpointState> requestedStates(List<GossipDigest> gDigestList,
+                                                                  InetAddressAndPort from)
+    {
         Map<InetAddressAndPort, EndpointState> deltaEpStateMap = new HashMap<>();
         for (GossipDigest gDigest : gDigestList)
         {
@@ -84,11 +100,6 @@ public class GossipDigestAckVerbHandler extends GossipVerbHandler<GossipDigestAc
             if (localEpStatePtr != null)
                 deltaEpStateMap.put(addr, localEpStatePtr);
         }
-
-        Message<GossipDigestAck2> gDigestAck2Message = Message.out(GOSSIP_DIGEST_ACK2, new GossipDigestAck2(deltaEpStateMap));
-        logger.trace("Sending a GossipDigestAck2Message to {}", from);
-        MessagingService.instance().send(gDigestAck2Message, from);
-
-        super.doVerb(message);
+        return deltaEpStateMap;
     }
 }

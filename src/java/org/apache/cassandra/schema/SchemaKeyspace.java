@@ -100,6 +100,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.ColumnMetadata.ClusteringOrder;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.service.ClientState;
@@ -650,7 +651,7 @@ public final class SchemaKeyspace
     public static StorageCompatibilityMode layoutMode()
     {
         StorageCompatibilityMode source = UpgradeSourceRecord.atStartup();
-        return source != null ? source : DatabaseDescriptor.getStorageCompatibilityMode();
+        return source != null ? source : StorageCompatibilityMode.onDisk();
     }
 
     private static TableMetadata keyspacesTableMetadata()
@@ -672,7 +673,7 @@ public final class SchemaKeyspace
             return TablesApache;
         if (mode == StorageCompatibilityMode.CASSANDRA_6)
             return TablesApache6;
-        if (mode == StorageCompatibilityMode.HCD_1)
+        if (mode.storesMemtableAsMap())
             return TablesLegacy;
         return mode.isBefore(6) ? TablesCC5 : Tables;
     }
@@ -691,7 +692,7 @@ public final class SchemaKeyspace
             return ViewsApache;
         if (mode == StorageCompatibilityMode.CASSANDRA_6)
             return ViewsApache6;
-        if (mode == StorageCompatibilityMode.HCD_1)
+        if (mode.storesMemtableAsMap())
             return ViewsLegacy;
         return mode.isBefore(6) ? ViewsCC5 : Views;
     }
@@ -862,6 +863,13 @@ public final class SchemaKeyspace
     @Simulate(with = GLOBAL_CLOCK)
     static void saveSystemKeyspacesSchema()
     {
+        // the rows of this software's schema tables carry columns DSE lacks: keep DSE's rows for a rollback
+        if (DseCompat.enabled())
+        {
+            logger.info("storage_compatibility_mode {}: the schema rows of the local system keyspaces stay as DSE " +
+                        "wrote them", DatabaseDescriptor.getStorageCompatibilityMode());
+            return;
+        }
         KeyspaceMetadata system = Schema.instance.getKeyspaceMetadata(SchemaConstants.SYSTEM_KEYSPACE_NAME);
         KeyspaceMetadata schema = Schema.instance.getKeyspaceMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME);
 
@@ -1199,7 +1207,7 @@ public final class SchemaKeyspace
         if (params.memtable != MemtableParams.DEFAULT)
         {
             StorageCompatibilityMode layoutMode = layoutMode();
-            if (layoutMode != StorageCompatibilityMode.HCD_1)
+            if (!layoutMode.storesMemtableAsMap())
             {
                 builder.add("memtable", params.memtable.asSchemaValueText(layoutMode));
             }
@@ -1766,8 +1774,8 @@ public final class SchemaKeyspace
                             .build();
     }
 
-    @VisibleForTesting
-    static TableParams createTableParamsFromRow(UntypedResultSet.Row row, String keyspaceName, String tableName)
+    /** The table parameters of a row of {@code system_schema.tables} or {@code system_schema.views}. */
+    public static TableParams createTableParamsFromRow(UntypedResultSet.Row row, String keyspaceName, String tableName)
     {
         TableParams.Builder builder = TableParams.builder(SchemaConstants.SCHEMA_KEYSPACE_NAME)
                                                  .bloomFilterFpChance(row.getDouble("bloom_filter_fp_chance"))
@@ -1841,7 +1849,7 @@ public final class SchemaKeyspace
             type = ReversedType.getInstance(type);
 
         ByteBuffer columnNameBytes = row.getBytes("column_name_bytes");
-        type.validateForColumn(columnNameBytes, kind.isPrimaryKeyKind(), isCounterTable, false, false, true);
+        type.validateForColumn(columnNameBytes, kind.isPrimaryKeyKind(), isCounterTable, false, true);
 
         ColumnIdentifier name = new ColumnIdentifier(columnNameBytes, row.getString("column_name"));
         if (type.hasSortedDuration(kind.isPrimaryKeyKind()))
@@ -1931,7 +1939,7 @@ public final class SchemaKeyspace
 
         // Pass isForOfflineTool=true for dropped columns to allow historical types like non-frozen tuples
         // that were valid in older SSTable formats but are no longer allowed in current schema
-        type.validateForColumn(UTF8Type.instance.decompose(name), false, isCounterTable, true, true, true);
+        type.validateForColumn(UTF8Type.instance.decompose(name), false, isCounterTable, true, true);
         ColumnMetadata column = ColumnMetadata.droppedColumn(keyspace, table, ColumnIdentifier.getInterned(name, true), type, kind, null);
         long droppedTime = TimeUnit.MILLISECONDS.toMicros(row.getLong("dropped_time"));
         return new DroppedColumn(column, droppedTime);

@@ -22,7 +22,6 @@ import javax.annotation.concurrent.NotThreadSafe;
 
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.SerializationHeader;
-import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -38,8 +37,6 @@ import org.apache.cassandra.utils.btree.BTreeSearchIterator;
 public class SerializationHelper
 {
     public final SerializationHeader header;
-    /** Whether the reader has unsigned int local deletion times, see {@link SerializationHeader#writeDeletionTime}. */
-    public final boolean hasUIntDeletionTime;
     private BTreeSearchIterator<ColumnMetadata, ColumnMetadata> statics = null;
     private BTreeSearchIterator<ColumnMetadata, ColumnMetadata> regulars = null;
 
@@ -51,21 +48,13 @@ public class SerializationHelper
     DataOutputPlus out;
     SearchIterator<ColumnMetadata, ColumnMetadata> si;
     boolean hasComplexDeletion;
+    // the header the row body is written with, which checks the deletion times of a pre-4.0 peer
+    SerializationHeader rowHeader;
+    int version;
 
-    public SerializationHelper(SerializationHeader header, int messagingVersion)
-    {
-        this(header, MessagingService.Version.supportsExtendedDeletionTime(messagingVersion));
-    }
-
-    public SerializationHelper(SerializationHeader header, Version sstableVersion)
-    {
-        this(header, sstableVersion.hasUIntDeletionTime());
-    }
-
-    private SerializationHelper(SerializationHeader header, boolean hasUIntDeletionTime)
+    public SerializationHelper(SerializationHeader header)
     {
         this.header = header;
-        this.hasUIntDeletionTime = hasUIntDeletionTime;
     }
 
     /**
@@ -76,7 +65,8 @@ public class SerializationHelper
     public static boolean serializesDifferently(TableMetadata metadata, int version, int otherVersion)
     {
         return (metadata.regularColumns().complexColumnCount() > 1 || metadata.staticColumns().complexColumnCount() > 1)
-               && MessagingService.Version.supportsExtendedDeletionTime(version) != MessagingService.Version.supportsExtendedDeletionTime(otherVersion);
+               && MessagingService.Version.supportsExtendedDeletionTime(version)
+                  != MessagingService.Version.supportsExtendedDeletionTime(otherVersion);
     }
 
     private BTreeSearchIterator<ColumnMetadata, ColumnMetadata> statics()

@@ -779,6 +779,8 @@ public class CompressionMetadata extends WrappedSharedCloseable
         private SafeMemory offsets;
         private int count = 0;
 
+        private final boolean hasMaxCompressedLength;
+
         // provided by user when setDescriptor
         private long dataLength, chunkCount;
         @Nullable
@@ -786,10 +788,12 @@ public class CompressionMetadata extends WrappedSharedCloseable
         @Nullable // Reference to keep dictionary alive during write
         private Ref<? extends CompressionDictionary> compressionDictionaryRef;
 
-        private Writer(CompressionParams parameters, File file, @Nullable Ref<? extends CompressionDictionary> compressionDictionaryRef)
+        private Writer(CompressionParams parameters, File file, @Nullable Ref<? extends CompressionDictionary> compressionDictionaryRef,
+                       boolean hasMaxCompressedLength)
         {
             this.parameters = parameters;
             this.file = file;
+            this.hasMaxCompressedLength = hasMaxCompressedLength;
             offsets = new SafeMemory(maxCount * 8L);
             NATIVE_MEMORY_USAGE.addAndGet(offsets.size());
             this.compressionDictionary = compressionDictionaryRef == null ? null : compressionDictionaryRef.get();
@@ -808,7 +812,20 @@ public class CompressionMetadata extends WrappedSharedCloseable
                                   File file,
                                   @Nullable Ref<? extends CompressionDictionary> compressionDictionaryRef)
         {
-            return new Writer(parameters, file, compressionDictionaryRef);
+            return open(parameters, file, compressionDictionaryRef, true);
+        }
+
+        /** @param hasMaxCompressedLength false for big {@code m*}, whose chunks are all compressed */
+        public static Writer open(CompressionParams parameters,
+                                  File file,
+                                  @Nullable Ref<? extends CompressionDictionary> compressionDictionaryRef,
+                                  boolean hasMaxCompressedLength)
+        {
+            // the one check that every chunk is compressed: a chunk stored uncompressed would be unreadable
+            Preconditions.checkArgument(hasMaxCompressedLength || parameters.maxCompressedLength() == Integer.MAX_VALUE,
+                                        "a compression info without a maximum compressed length requires every " +
+                                        "chunk compressed, found a maximum of %s", parameters.maxCompressedLength());
+            return new Writer(parameters, file, compressionDictionaryRef, hasMaxCompressedLength);
         }
 
         public void addOffset(long offset)
@@ -837,7 +854,8 @@ public class CompressionMetadata extends WrappedSharedCloseable
 
                 // store the length of the chunk
                 out.writeInt(parameters.chunkLength());
-                out.writeInt(parameters.maxCompressedLength());
+                if (hasMaxCompressedLength)
+                    out.writeInt(parameters.maxCompressedLength());
                 // store position and reserve a place for uncompressed data length and chunks count
                 out.writeLong(dataLength);
                 out.writeInt(chunks);

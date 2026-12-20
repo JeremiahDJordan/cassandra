@@ -398,7 +398,7 @@ public final class Util
         try
         {
             // isForOfflineTool accepts a multi-cell plain tuple whose subtypes are all frozen, unless tuples are frozen
-            type.validateForColumn(name, isPrimaryKeyColumn, isCounter, false, !tuplesAreFrozen);
+            type.validateForColumn(name, isPrimaryKeyColumn, isCounter, !tuplesAreFrozen, true);
             return type;
         }
         catch (InvalidColumnTypeException e)

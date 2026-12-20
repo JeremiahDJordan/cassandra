@@ -32,6 +32,8 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 
@@ -42,6 +44,7 @@ import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.EndpointsForToken;
@@ -185,11 +188,23 @@ public final class HintsService implements HintsServiceMBean
      */
     public void write(Collection<UUID> hostIds, Hint hint)
     {
+        tryWrite(hostIds, hint);
+    }
+
+    /**
+     * As {@link #write(Collection, Hint)}; false when the hint is not stored: no target, or a DSE mode refused it
+     * ({@link Dse51Hints}).
+     */
+    public boolean tryWrite(Collection<UUID> hostIds, Hint hint)
+    {
         if (isShutDown)
             throw new IllegalStateException("HintsService is shut down and can't accept new hints");
 
         if (hostIds.isEmpty())
-            return;
+            return false;
+
+        if (Dse51Hints.refuse(hostIds, hint, bufferPool.maxHintSize()))
+            return false;
 
         // we have to make sure that the HintsStore instances get properly initialized - otherwise dispatch will not trigger
         catalog.maybeLoadStores(hostIds);
@@ -197,6 +212,17 @@ public final class HintsService implements HintsServiceMBean
         bufferPool.write(hostIds, hint);
 
         StorageMetrics.totalHints.inc(hostIds.size());
+        return true;
+    }
+
+    /**
+     * Why {@link #tryWrite(Collection, Hint)} would not store a hint of {@code mutation} ({@link Dse51Hints}), without
+     * counting or logging it; null when it would, and outside the DSE modes.
+     */
+    @Nullable
+    public String refusal(Mutation mutation)
+    {
+        return Dse51Hints.refusal(mutation, bufferPool.maxHintSize());
     }
 
     /**
@@ -212,8 +238,17 @@ public final class HintsService implements HintsServiceMBean
 
     /**
      * Write a hint for all replicas. Used to re-dispatch hints whose destination is either missing or no longer correct.
+     *
+     * @return false when the hint is not stored, as {@link #tryWrite(Collection, Hint)}: no replica takes a hint
+     * ({@link #replicasToHint}), or a DSE mode refused it
      */
-    void writeForAllReplicas(Hint hint)
+    boolean writeForAllReplicas(Hint hint)
+    {
+        return tryWrite(replicasToHint(hint), hint);
+    }
+
+    /** The host ids of the replicas of the hint's token, live or down, that take a hint now. */
+    List<UUID> replicasToHint(Hint hint)
     {
         String keyspaceName = hint.mutation().getKeyspaceName();
         Token token = hint.mutation().key().getToken();
@@ -227,7 +262,7 @@ public final class HintsService implements HintsServiceMBean
                 .map(replica -> HintsEndpointProvider.instance.hostForEndpoint(replica.endpoint()))
                 .collect(Collectors.toList());
 
-        write(hostIds, hint);
+        return hostIds;
     }
 
     /**

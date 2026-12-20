@@ -27,11 +27,13 @@ import java.util.Map;
 
 import com.google.common.collect.ImmutableMap;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import accord.utils.Gen;
 
 import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.InheritingClass;
 import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -57,6 +59,13 @@ import static org.junit.Assert.fail;
 public class MemtableParamsTest
 {
     static final ParameterizedClass DEFAULT = TrieMemtableFactory.CONFIGURATION;
+
+    @BeforeClass
+    public static void setUpClass()
+    {
+        // the memtable configurations of the test cassandra.yaml, in which the map form looks their classes up
+        DatabaseDescriptor.daemonInitialization();
+    }
 
     @Test
     public void testDefault()
@@ -532,10 +541,16 @@ public class MemtableParamsTest
     @Test
     public void testAsSchemaValueMapInCC4CompatibilityMode()
     {
-        // Test DEFAULT memtable - CC4 writes empty map {} for "default" configuration
-        Map<String, String> defaultMap = MemtableParams.DEFAULT.asSchemaValueMap(StorageCompatibilityMode.HCD_1);
-        assertNotNull("Should return Map in HCD_1 mode", defaultMap);
-        assertTrue("Default should be empty map in HCD_1 mode", defaultMap.isEmpty());
+        // the modes that store the memtable option as a map
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{StorageCompatibilityMode.HCD_1,
+                                                                             StorageCompatibilityMode.DSE_6_8,
+                                                                             StorageCompatibilityMode.DSE_6_9})
+        {
+            // Test DEFAULT memtable - CC4 writes empty map {} for "default" configuration
+            Map<String, String> defaultMap = MemtableParams.DEFAULT.asSchemaValueMap(mode);
+            assertNotNull("Should return Map in " + mode + " mode", defaultMap);
+            assertTrue("Default should be empty map in " + mode + " mode", defaultMap.isEmpty());
+        }
     }
 
     /**
@@ -574,6 +589,33 @@ public class MemtableParamsTest
                       e.getMessage().contains("not found in cassandra.yaml"));
             assertTrue("Error message should mention CC4 compatibility mode",
                       e.getMessage().contains("CC4 compatibility mode"));
+        }
+    }
+
+    /**
+     * A memtable CC4 does not have is refused in every mode that writes the HCD_1 schema layout.
+     */
+    @Test
+    public void testShardedRefusedInTheHcd1Layout()
+    {
+        MemtableParams shardedParams = MemtableParams.forTesting(MemtableParams.DEFAULT.factory(),
+                                                                 "skiplist_sharded");
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1,
+                                                                             StorageCompatibilityMode.DSE_6_8,
+                                                                             StorageCompatibilityMode.DSE_6_9 })
+        {
+            try
+            {
+                shardedParams.asSchemaValueMap(mode);
+                fail("Should have thrown ConfigurationException for sharded memtable in " + mode + " mode");
+            }
+            catch (ConfigurationException e)
+            {
+                assertEquals("Memtable configuration 'skiplist_sharded' is not compatible with CC4, which has no memtable " +
+                             "class ShardedSkipListMemtable. " +
+                             "Please use 'skiplist' or 'trie' while the schema tables have the HCD_1 layout.",
+                             e.getMessage());
+            }
         }
     }
 

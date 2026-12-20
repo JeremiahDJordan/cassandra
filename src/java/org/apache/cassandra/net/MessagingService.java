@@ -22,8 +22,10 @@ import java.nio.channels.ClosedChannelException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -48,6 +50,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.MessagingMetrics;
 import org.apache.cassandra.service.AbstractWriteResponseHandler;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -281,9 +284,11 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
                 byValue[version.value] = version;
         }
 
+        /** False for a number that is none of the versions, such as DSE 6's own. */
         public static boolean supportsExtendedDeletionTime(int value)
         {
-            return byValue[value].supportsExtendedDeletionTime;
+            Version version = value >= 0 && value < byValue.length ? byValue[value] : null;
+            return version != null && version.supportsExtendedDeletionTime;
         }
     }
     // Maintance Note:
@@ -374,7 +379,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
             return false;
         if (isDataStax40(version))
             return false;
-        return version != VERSION_DSE_68;
+        return version != VERSION_DSE_68 && !isDseHandshakeVersion(version);
     }
 
     /**
@@ -390,7 +395,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      */
     public static boolean isVersion60OrLater(int version)
     {
-        return version == VERSION_60 || (version >= VERSION_DS_30 && version != VERSION_DSE_68);
+        return version == VERSION_60 || (version >= VERSION_DS_30 && version != VERSION_DSE_68 && !isDseHandshakeVersion(version));
     }
 
     /**
@@ -401,7 +406,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      */
     public static boolean supportsPaxosV2(int version)
     {
-        return version >= VERSION_40 && !isDataStax40(version) && version != VERSION_DSE_68;
+        return version >= VERSION_40 && !isDataStax40(version) && version != VERSION_DSE_68 && !isDseHandshakeVersion(version);
     }
 
     /**
@@ -473,7 +478,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      */
     public static boolean isDataStax(int version)
     {
-        return version >= VERSION_DS_10 && version != VERSION_DSE_68;
+        return version >= VERSION_DS_10 && version != VERSION_DSE_68 && !isDseHandshakeVersion(version);
     }
 
     /**
@@ -482,6 +487,15 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static boolean isDataStax40(int version)
     {
         return version >= VERSION_DS_10 && version < VERSION_DS_20;
+    }
+
+    /**
+     * Whether the given number is one of DSE 6's own messaging versions ({@link DseCompat#DSE_HANDSHAKE_MIN} and
+     * above), as a DSE 6 node gossips or opens a connection with: none of the predicates above holds for it.
+     */
+    public static boolean isDseHandshakeVersion(int version)
+    {
+        return version >= DseCompat.DSE_HANDSHAKE_MIN;
     }
 
     /**
@@ -498,7 +512,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      */
     public static boolean isDataStax50OrLater(int version)
     {
-        return version >= VERSION_DS_20 && version != VERSION_DSE_68;
+        return version >= VERSION_DS_20 && version != VERSION_DSE_68 && !isDseHandshakeVersion(version);
     }
 
     /**
@@ -1037,6 +1051,8 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
 
     public void listen()
     {
+        // before any connection: the DSE 6 peers are not sent the 4.0-style first message DSE fails to parse
+        DseDialectVersions.seedFromSavedPeers(versions);
         inboundSockets.open();
     }
 
@@ -1055,6 +1071,26 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         {
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * Returns the joined endpoints that have a connection whose messaging version is older than the given version (see
+     * {@link #hasConnectionWithVersionNotMatching}). To be used for example when we want to be sure a message can be
+     * serialized to all endpoints.
+     *
+     * @param keyspace a keyspace
+     * @param version a messaging version
+     * @return a set of endpoints with messaging version below the given version
+     */
+    public Set<InetAddressAndPort> endpointsWithConnectionsOnVersionBelow(String keyspace, int version)
+    {
+        Set<InetAddressAndPort> nodes = new HashSet<>();
+        for (InetAddressAndPort node : ClusterMetadata.current().directory.allJoinedEndpoints())
+        {
+            if (hasConnectionWithVersionBelow(node, version))
+                nodes.add(node);
+        }
+        return nodes;
     }
 
     /**
@@ -1115,5 +1151,10 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     private static int connectionVersion(Integer announced, OutboundConnection connection)
     {
         return connection.isConnected() || announced == null ? connection.messagingVersion() : Math.min(announced, current_version);
+    }
+
+    private boolean hasConnectionWithVersionBelow(InetAddressAndPort node, int version)
+    {
+        return hasConnectionWithVersionNotMatching(node, v -> v >= version);
     }
 }

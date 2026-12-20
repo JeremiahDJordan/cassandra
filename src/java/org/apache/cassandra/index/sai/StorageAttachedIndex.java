@@ -289,11 +289,14 @@ public class StorageAttachedIndex implements Index
                         else
                             reason = "Cannot build SAI index: an entire SSTable stream or another index build held one of its " +
                                      "SSTables until just now: retry. ";
-                        String blockedSSTables = blocked.entrySet()
-                                                        .stream()
-                                                        .map(e -> e.getKey().descriptor + " (" + e.getValue() + ')')
-                                                        .limit(MAX_LOGGED_SSTABLES)
-                                                        .collect(Collectors.joining(", "));
+                        StringJoiner blockedSSTables = new StringJoiner(", ");
+                        int listed = 0;
+                        for (Map.Entry<SSTableReader, SSTableStreamRebuildState.State> e : blocked.entrySet())
+                        {
+                            if (listed++ == MAX_LOGGED_SSTABLES)
+                                break;
+                            blockedSSTables.add(e.getKey().descriptor + " (" + e.getValue() + ')');
+                        }
                         throw new RuntimeException(reason + String.format("Couldn't reserve %s.", sstable.descriptor) +
                                                    (blocked.isEmpty() ? "" : String.format(" Blocked sstable(s) (up to %d shown): %s",
                                                                                            MAX_LOGGED_SSTABLES, blockedSSTables)));
@@ -410,6 +413,8 @@ public class StorageAttachedIndex implements Index
                                                                      IndexWriterConfig.NEIGHBORHOOD_OVERFLOW,
                                                                      IndexWriterConfig.ALPHA,
                                                                      IndexWriterConfig.ENABLE_HIERARCHY,
+                                                                     IndexWriterConfig.QUANTIZATION,
+                                                                     IndexWriterConfig.QUANTIZED_BYTES,
                                                                      IndexWriterConfig.SIMILARITY_FUNCTION,
                                                                      IndexWriterConfig.SOURCE_MODEL,
                                                                      IndexWriterConfig.OPTIMIZE_FOR,

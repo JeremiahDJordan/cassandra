@@ -23,7 +23,6 @@ import java.util.concurrent.BlockingQueue;
 
 import com.google.common.annotations.VisibleForTesting;
 
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.MAX_HINT_BUFFERS;
@@ -60,11 +59,17 @@ final class HintsBufferPool implements Closeable
      */
     void write(Iterable<UUID> hostIds, Hint hint)
     {
-        int hintSize = (int) Hint.serializer.serializedSize(hint, StorageCompatibilityMode.current().storageMessagingVersion());
+        int hintSize = (int) Hint.serializer.serializedSize(hint, HintsDescriptor.currentWriteMessagingVersion());
         try (HintsBuffer.Allocation allocation = allocate(hintSize))
         {
             allocation.write(hostIds, hint);
         }
+    }
+
+    /** The largest hint, serialized, the buffers take: {@link HintsBuffer#allocate} refuses more than half a buffer. */
+    int maxHintSize()
+    {
+        return bufferSize / 2 - HintsBuffer.ENTRY_OVERHEAD_SIZE;
     }
 
     private HintsBuffer.Allocation allocate(int hintSize)

@@ -70,10 +70,7 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.service.StorageService;
 
 import io.github.jbellis.jvector.graph.GraphIndexBuilder;
-import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
-import io.github.jbellis.jvector.graph.NodeArray;
-import io.github.jbellis.jvector.graph.OnHeapGraphIndex;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.OnDiskParallelGraphIndexWriter;
@@ -120,25 +117,25 @@ public class CompactionGraph implements Closeable, Accountable
     @VisibleForTesting
     public static int PQ_TRAINING_SIZE = ProductQuantization.MAX_PQ_TRAINING_SET_SIZE;
 
-    @VisibleForTesting
-    public static boolean PARALLEL_ENCODING_WRITING = CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_ENABLED.getBoolean();
-    private static int PARALLEL_ENCODING_WRITING_NUM_THREADS = CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS.getInt();
-    private static boolean PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS = CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS.getBoolean();
+    // Read by CassandraOnHeapGraph too, for graphs it builds from sstables; tests set it directly.
+    public static boolean PARALLEL_ENCODING_WRITING = parallelEncodingWritingEnabled();
+    static int PARALLEL_ENCODING_WRITING_NUM_THREADS = parallelEncodingWritingNumThreads();
+    static boolean PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS = parallelEncodingWritingDirectBuffers();
 
     private final VectorType.VectorSerializer serializer;
     private final VectorSimilarityFunction similarityFunction;
     private final ChronicleMap<VectorFloat<?>, CompactionVectorPostings> postingsMap;
     private final IndexComponents.ForWrite perIndexComponents;
+    // the version of the sstable being written, which decides every format choice; not the index's creation version
+    private final Version version;
     private final IndexContext context;
     private final boolean unitVectors;
     private final int postingsEntriesAllocated;
     private final File postingsFile;
     private final File vectorsByOrdinalTmpFile;
     private final OnDiskVectorValuesWriter onDiskVectorValuesWriter;
-    private final File termsFile;
     private final int dimension;
     private Structure postingsStructure;
-    private final long termsOffset;
     private int lastRowId = -1;
     private int rowsAdded = 0;
     private int maxOrdinal = -1; // Inclusive
@@ -151,7 +148,7 @@ public class CompactionGraph implements Closeable, Accountable
     private final ReadWriteLock trainingLock = new ReentrantReadWriteLock();
     private boolean pqFinetuned = false;
     // not final; will be updated to different objects after fine-tuning
-    private VectorCompressor<?> compressor;
+    private ProductQuantization compressor;
     private MutablePQVectors compressedVectors;
     // tracks compressedVectors.ramBytesUsed() without calling it for every inserted vector
     private CompressedPQVectorsBytesTracker compressedVectorsBytes;
@@ -162,6 +159,7 @@ public class CompactionGraph implements Closeable, Accountable
     public CompactionGraph(IndexComponents.ForWrite perIndexComponents, VectorCompressor<?> compressor, boolean unitVectors, long keyCount, boolean allRowsHaveVectors) throws IOException
     {
         this.perIndexComponents = perIndexComponents;
+        this.version = perIndexComponents.version();
         this.context = perIndexComponents.context();
         this.unitVectors = unitVectors;
         var indexConfig = context.getIndexWriterConfig();
@@ -184,14 +182,17 @@ public class CompactionGraph implements Closeable, Accountable
         serializer = (VectorType.VectorSerializer) termComparator.getSerializer();
         similarityFunction = indexConfig.getSimilarityFunction();
         postingsStructure = Structure.ONE_TO_ONE; // until proven otherwise
-        this.compressor = compressor;
+        if (!(compressor instanceof ProductQuantization))
+            throw new IllegalArgumentException("Unsupported compressor: " + compressor);
+        this.compressor = (ProductQuantization) compressor;
         // `allRowsHaveVectors` only tells us about data for which we have already built indexes; if we
         // are adding previously unindexed data then we could still encounter rows with null vectors,
-        // so this is just a best guess.  If the guess is wrong then the penalty is that we end up
-        // with "holes" in the ordinal sequence (and pq and data files) which we would prefer to avoid
-        // (hence the effort to predict `allRowsHaveVectors`) but will not cause correctness issues,
-        // and the next compaction will fill in the holes.
-        this.useSyntheticOrdinals = !V5OnDiskFormat.writeV5VectorPostings(context.version()) || !allRowsHaveVectors;
+        // so this is just a best guess.  If the guess is wrong then we end up with "holes" in the ordinal
+        // sequence, which are renumbered away when the segment is written. JVector file formats before 4 cannot
+        // store holes, so they always use synthetic ordinals.
+        this.useSyntheticOrdinals = !V5OnDiskFormat.writeV5VectorPostings(version)
+                                    || !V5VectorPostingsWriter.storesOrdinalGaps(version)
+                                    || !allRowsHaveVectors;
 
         // the extension here is important to signal to CFS.scrubDataDirectories that it should be removed if present at restart
         postingsFile = perIndexComponents.tmpFileFor("postings_chonicle_map");
@@ -208,22 +209,15 @@ public class CompactionGraph implements Closeable, Accountable
         vectorsByOrdinalTmpFile = perIndexComponents.tmpFileFor("vectors_by_ordinal");
         onDiskVectorValuesWriter = new OnDiskVectorValuesWriter(vectorsByOrdinalTmpFile, dimension);
 
-        BuildScoreProvider bsp;
-        if (compressor instanceof ProductQuantization)
-        {
-            compressedVectors = new MutablePQVectors((ProductQuantization) compressor);
-            compressedVectorsBytes = new CompressedPQVectorsBytesTracker(compressedVectors);
-            bsp = BuildScoreProvider.pqBuildScoreProvider(similarityFunction, compressedVectors);
-        }
-        else
-        {
-            throw new IllegalArgumentException("Unsupported compressor: " + compressor);
-        }
-        int jvectorVersion = context.version().onDiskFormat().jvectorFileFormatVersion();
+        compressedVectors = new MutablePQVectors(this.compressor);
+        compressedVectorsBytes = new CompressedPQVectorsBytesTracker(compressedVectors);
+        BuildScoreProvider bsp = BuildScoreProvider.pqBuildScoreProvider(similarityFunction, compressedVectors);
+        int jvectorVersion = version.onDiskFormat().jvectorFileFormatVersion();
         if (indexConfig.isHierarchyEnabled() && jvectorVersion < 4)
             logger.warn("Hierarchical graphs configured but node configured with V3OnDiskFormat.JVECTOR_VERSION {}. " +
                         "Skipping setting for {}", jvectorVersion, indexConfig.getIndexName());
 
+        JVectorVersionUtil.applyGraphBuilderSettings();
         builder = new GraphIndexBuilder(bsp,
                                         dimension,
                                         indexConfig.getAnnMaxDegree(),
@@ -235,15 +229,37 @@ public class CompactionGraph implements Closeable, Accountable
                                         compactionSimdPool,
                                         compactionFjp);
 
-        termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).file();
-        termsOffset = (termsFile.exists() ? termsFile.length() : 0)
-                      + SAICodecUtils.headerSize();
-
-        globalMean = JVectorVersionUtil.shouldWriteNVQ(dimension, context.version()) ? vts.createFloatVector(new float[dimension])
-                                                                                     : null;
+        globalMean = JVectorVersionUtil.shouldWriteNVQ(dimension, version) ? vts.createFloatVector(new float[dimension])
+                                                                           : null;
     }
 
-    private RandomAccessOnDiskGraphIndexWriter createTermsWriter(OrdinalMapper ordinalMapper, NVQuantization nvq) throws IOException
+    // The parallel writer settings for graphs built from sstables: the cassandra.sai.vector.compaction.* property if set,
+    // else the deprecated name it replaces.
+
+    @VisibleForTesting
+    static boolean parallelEncodingWritingEnabled()
+    {
+        return CassandraRelevantProperties.SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED
+               .getBoolean(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_ENABLED.getBoolean());
+    }
+
+    @VisibleForTesting
+    static int parallelEncodingWritingNumThreads()
+    {
+        return CassandraRelevantProperties.SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS
+               .getInt(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS.getInt());
+    }
+
+    @VisibleForTesting
+    static boolean parallelEncodingWritingDirectBuffers()
+    {
+        return CassandraRelevantProperties.SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS
+               .getBoolean(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS.getBoolean());
+    }
+
+    private RandomAccessOnDiskGraphIndexWriter createTermsWriter(File termsFile, long termsOffset,
+                                                                 OrdinalMapper ordinalMapper, NVQuantization nvq)
+    throws IOException
     {
         // We call termsFile.toJavaIOFile().toPath() to get a local file.
         var path = termsFile.toJavaIOFile().toPath();
@@ -257,11 +273,13 @@ public class CompactionGraph implements Closeable, Accountable
                             : new OnDiskGraphIndexWriter.Builder(graph, path).withStartOffset(termsOffset);
 
         writerBuilder.with(nvq != null ? new NVQ(nvq) : new InlineVectors(dimension))
-                     .withVersion(context.version().onDiskFormat().jvectorFileFormatVersion())
+                     .withVersion(version.onDiskFormat().jvectorFileFormatVersion())
                      .withMapper(ordinalMapper);
-        if (compressor instanceof ProductQuantization && JVectorVersionUtil.shouldWriteFused(context.version()))
-            writerBuilder.with(new FusedPQ(context.getIndexWriterConfig().getAnnMaxDegree(), (ProductQuantization) compressor));
-        return writerBuilder.build();
+        if (JVectorVersionUtil.shouldWriteFused(version))
+            writerBuilder.with(new FusedPQ(context.getIndexWriterConfig().getAnnMaxDegree(), compressor));
+        var writer = writerBuilder.build();
+        CassandraOnHeapGraph.recordGraphWriter(writer);
+        return writer;
     }
 
     @Override
@@ -333,7 +351,7 @@ public class CompactionGraph implements Closeable, Accountable
                 absentEntry.doInsert(data);
 
                 // fine-tune the PQ if we've collected enough vectors
-                if (compressor instanceof ProductQuantization && !pqFinetuned && postingsMap.size() >= PQ_TRAINING_SIZE)
+                if (!pqFinetuned && postingsMap.size() >= PQ_TRAINING_SIZE)
                 {
                     // walk the on-disk Postings once to build (1) a dense list of vectors with no missing entries or zeros
                     // and (2) a map of vectors keyed by ordinal
@@ -354,13 +372,13 @@ public class CompactionGraph implements Closeable, Accountable
                     try
                     {
                         // Fine tune the pq codebook
-                        compressor = ((ProductQuantization) compressor).refine(new ListRandomAccessVectorValues(trainingVectors, dimension));
+                        compressor = compressor.refine(new ListRandomAccessVectorValues(trainingVectors, dimension));
                         trainingVectors.clear(); // don't need these anymore so let GC reclaim if it wants to
 
                         long originalBytesUsed = compressedVectors.ramBytesUsed();
                         // re-encode the vectors added so far
                         int encodedVectorCount = compressedVectors.count();
-                        compressedVectors = new MutablePQVectors((ProductQuantization) compressor);
+                        compressedVectors = new MutablePQVectors(compressor);
                         compactionFjp.submit(() -> {
                             IntStream.range(0, encodedVectorCount)
                                      .parallel()
@@ -380,7 +398,6 @@ public class CompactionGraph implements Closeable, Accountable
 
                         // Keep the existing edges but recompute their scores
                         builder = GraphIndexBuilder.rescore(builder, BuildScoreProvider.pqBuildScoreProvider(similarityFunction, compressedVectors));
-                        markCopiedNodesComplete((OnHeapGraphIndex) builder.getGraph());
                     }
                     finally
                     {
@@ -425,32 +442,6 @@ public class CompactionGraph implements Closeable, Accountable
         }
     }
 
-    /**
-     * Workaround for a jvector bug: {@link GraphIndexBuilder#rescore} does not mark copied nodes as complete,
-     * which causes the graph view used by subsequent insertions to hide those nodes entirely.
-     * TODO: remove this method once a future jvector version fixes {@link GraphIndexBuilder#rescore} to call
-     *       {@link OnHeapGraphIndex#markComplete} for each copied node.
-     * <p>
-     * {@link GraphIndexBuilder#rescore} copies the nodes and edges of the old graph into a new builder with
-     * {@link OnHeapGraphIndex#connectNode(int, int, NodeArray)}, a jvector method that installs a node and its
-     * neighbours directly in the graph without marking the node as complete; unlike
-     * {@link GraphIndexBuilder#addGraphNode} and {@link GraphIndexBuilder#load}, {@code rescore} never follows up
-     * with {@link OnHeapGraphIndex#markComplete}. The view returned by {@link OnHeapGraphIndex#getView()}, which
-     * the builder uses for every subsequent insertion, hides neighbours that are not complete, so without this
-     * step every search performed while adding the remaining vectors would be blind to all the nodes inserted
-     * before the PQ refinement: the new nodes end up connected only among themselves and the segment is not
-     * navigable (recall drops to the fraction of vectors added after the refinement).
-     */
-    private static void markCopiedNodesComplete(OnHeapGraphIndex graph)
-    {
-        for (int node = 0; node < graph.getIdUpperBound(); node++)
-        {
-            int maxLevel = graph.getMaxLevelForNode(node);
-            if (maxLevel >= 0)
-                graph.markComplete(new ImmutableGraphIndex.NodeAtLevel(maxLevel, node));
-        }
-    }
-
     public long addGraphNode(InsertionResult result)
     {
         trainingLock.readLock().lock();
@@ -489,20 +480,6 @@ public class CompactionGraph implements Closeable, Accountable
             SAICodecUtils.writeHeader(postingsOutput);
             SAICodecUtils.writeHeader(pqOutput);
 
-            // write PQ (time to do this is negligible, don't bother doing it async)
-            long pqOffset = pqOutput.getFilePointer();
-            Version version = context.version();
-            boolean writeFusedPQ = JVectorVersionUtil.shouldWriteFused(version);
-            CassandraOnHeapGraph.writePqHeader(pqOutput.asSequentialWriter(), unitVectors, VectorCompression.CompressionType.PRODUCT_QUANTIZATION, version);
-            if (writeFusedPQ)
-                // With FusedPQ the per-vector codes are embedded in TERMS_DATA; only the codebook
-                // (compressor metadata) is needed in the PQ file so that the query vector can be
-                // encoded at search time. Writing full PQVectors here would duplicate the codes on disk.
-                compressor.write(pqOutput.asSequentialWriter(), version.onDiskFormat().jvectorFileFormatVersion());
-            else
-                compressedVectors.write(pqOutput.asSequentialWriter(), version.onDiskFormat().jvectorFileFormatVersion());
-            long pqLength = pqOutput.getFilePointer() - pqOffset;
-
             // write postings asynchronously while we run cleanup()
             var ordinalMapper = new AtomicReference<OrdinalMapper>();
             long postingsOffset = postingsOutput.getFilePointer();
@@ -524,11 +501,13 @@ public class CompactionGraph implements Closeable, Accountable
                                                                       builder.getGraph().size(),
                                                                       lastRowId,
                                                                       maxOrdinal,
-                                                                      postingsMap);
+                                                                      postingsMap,
+                                                                      version);
                 ordinalMapper.set(rp.ordinalMapper);
                 try (var vectorValues = new OnDiskVectorValues(vectorsByOrdinalTmpFile, dimension))
                 {
-                    return writePostings(version, rp, postingsOutput, vectorValues);
+                    writePostings(version, rp, postingsOutput, vectorValues);
+                    return rp;
                 }
             });
 
@@ -536,17 +515,42 @@ public class CompactionGraph implements Closeable, Accountable
             builder.cleanup();
 
             // wait for postings to finish writing and clean up related resources
-            long postingsEnd = postingsFuture.get();
-            long postingsLength = postingsEnd - postingsOffset;
+            V5VectorPostingsWriter.RemappedPostings rp = postingsFuture.get();
+            long postingsLength = postingsOutput.getFilePointer() - postingsOffset;
             es.shutdown();
+
+            // PQ must be written after postings (non-fused path) so we have the ordinal mapping needed to densify the codes.
+            long pqOffset = pqOutput.getFilePointer();
+            boolean writeFusedPQ = JVectorVersionUtil.shouldWriteFused(version);
+            CassandraOnHeapGraph.writePqHeader(pqOutput.asSequentialWriter(), unitVectors, VectorCompression.CompressionType.PRODUCT_QUANTIZATION, version);
+            if (writeFusedPQ)
+            {
+                // With FusedPQ the per-vector codes are embedded in TERMS_DATA; only the codebook
+                // (compressor metadata) is needed in the PQ file so that the query vector can be
+                // encoded at search time. Writing full PQVectors here would duplicate the codes on disk.
+                compressor.write(pqOutput.asSequentialWriter(), version.onDiskFormat().jvectorFileFormatVersion());
+            }
+            else if (rp.ordinalMapper instanceof V5VectorPostingsWriter.RenumberingMapper)
+            {
+                int[] newToOld = ((V5VectorPostingsWriter.RenumberingMapper) rp.ordinalMapper).newToOld();
+                compressedVectors.write(pqOutput.asSequentialWriter(), version.onDiskFormat().jvectorFileFormatVersion(), newToOld);
+            }
+            else
+            {
+                compressedVectors.write(pqOutput.asSequentialWriter(), version.onDiskFormat().jvectorFileFormatVersion());
+            }
+            long pqLength = pqOutput.getFilePointer() - pqOffset;
 
             // write the graph edge lists and optionally fused adc features
             var start = nanoTime();
 
             // Null if we not using nvq
             NVQuantization nvq = createNVQ();
+            // registered only now, so that an index whose vectors are all invalid has no graph component
+            File termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).file();
+            long termsOffset = (termsFile.exists() ? termsFile.length() : 0) + SAICodecUtils.headerSize();
             long termsLength;
-            try(var writer = createTermsWriter(ordinalMapper.get(), nvq))
+            try(var writer = createTermsWriter(termsFile, termsOffset, ordinalMapper.get(), nvq))
             {
                 writer.getOutput().seek(termsFile.length()); // position at the end of the previous segment before writing our own header
                 SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(writer.getOutput()), perIndexComponents.version());

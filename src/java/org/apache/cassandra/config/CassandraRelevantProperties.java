@@ -215,6 +215,8 @@ public enum CassandraRelevantProperties
      * CompletableFuture fetched from the cache to complete. This is part of a migitation for DBPE-13261.
      */
     CHUNK_CACHE_REBUFFER_WAIT_TIMEOUT_MS("cassandra.chunk_cache_rebuffer_wait_timeout_ms", "30000"),
+    /** The storage mode a client without cassandra.yaml writes for; wins over the mode of a supplied {@code Config}. */
+    CLIENT_STORAGE_COMPATIBILITY_MODE("cassandra.client.storage_compatibility_mode"),
     CLOCK_GLOBAL("cassandra.clock"),
     CLOCK_MONOTONIC_APPROX("cassandra.monotonic_clock.approx"),
     CLOCK_MONOTONIC_PRECISE("cassandra.monotonic_clock.precise"),
@@ -902,15 +904,20 @@ public enum CassandraRelevantProperties
     SAI_ENABLE_JVECTOR_DELETES("cassandra.sai.enable_jvector_deletes", "true"),
     SAI_ENABLE_LTM_CONSTRUCTION("cassandra.sai.ltm_construction", "true"),
     SAI_ENABLE_RERANK_FLOOR("cassandra.sai.rerank_floor", "true"),
-    // When building a compaction graph, encode layer 0 nodes in parallel and subsequently use async io for writes.
-    // This feature is experimental, so defaults to false.
+    /**
+     * @deprecated Use {@link #SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED}, which falls back to this.
+     */
+    @Deprecated(since = "5.0.7")
     SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.encode_and_write_graph_in_parallel.enabled", "false"),
-    // When parallel graph encoding is enabled, the number of threads to use for encoding. Defaults to 0, meaning
-    // use all available processors as reported by the JVM.
+    /**
+     * @deprecated Use {@link #SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS}, which falls back to this.
+     */
+    @Deprecated(since = "5.0.7")
     SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads", "0"),
-    // When parallel graph encoding is enabled, whether to use director buffers. Defaults to false, meaning heap
-    // buffers are used. A buffer will be allocated per encoding thread. The size of each buffer is the size
-    // of the encoded graph node at layer 0, which varies based on graph feature settings.
+    /**
+     * @deprecated Use {@link #SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS}, which falls back to this.
+     */
+    @Deprecated(since = "5.0.7")
     SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS("cassandra.sai.vector.encode_and_write_graph_in_parallel.use_direct_buffers", "false"),
 
     /**
@@ -1097,6 +1104,20 @@ public enum CassandraRelevantProperties
     /** Apache Cassandra 5.0's setting that allows custom vector index graph options, read by the schema compatibility checks. */
     SAI_VECTOR_ALLOW_CUSTOM_PARAMETERS("cassandra.sai.vector.allow_custom_parameters", "false"),
 
+    // When writing a vector graph built from sstables (compaction, index build, streaming), encode layer 0 nodes in
+    // parallel and subsequently use async io for writes. Defaults to false. When not set, the deprecated
+    // cassandra.sai.vector.encode_and_write_graph_in_parallel.enabled is used.
+    SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.enabled", "false"),
+    // When parallel graph encoding is enabled, the number of threads to use for encoding. Defaults to 0, meaning
+    // use all available processors as reported by the JVM. When not set, the deprecated
+    // cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads is used.
+    SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.num_threads", "0"),
+    // When parallel graph encoding is enabled, whether to use direct buffers. Defaults to false, meaning heap
+    // buffers are used. A buffer will be allocated per encoding thread. The size of each buffer is the size
+    // of the encoded graph node at layer 0, which varies based on graph feature settings. When not set, the deprecated
+    // cassandra.sai.vector.encode_and_write_graph_in_parallel.use_direct_buffers is used.
+    SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.use_direct_buffers", "false"),
+
     /**
      * Whether a write leaves the graph inserts of the vectors it adds to an SAI vector memtable index until the memtable
      * releases the partition's lock, instead of doing them under it.
@@ -1118,6 +1139,19 @@ public enum CassandraRelevantProperties
     // while also reducing the storage footprint.
     SAI_VECTOR_ENABLE_NVQ("cassandra.sai.vector.enable_nvq", "false"),
 
+    // Whether memtable flushes also write NVQ vectors when cassandra.sai.vector.enable_nvq is on. NVQ encoding adds to
+    // flush time, so by default flushes write full-precision vectors and compaction writes NVQ.
+    SAI_VECTOR_FLUSH_ENABLE_NVQ("cassandra.sai.vector.flush.enable_nvq", "false"),
+    // When writing a memtable's vector graph at flush, use the parallel graph writer. It is separate from the
+    // compaction setting so that each can be turned off on its own. Defaults to false.
+    SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.flush.encode_and_write_graph_in_parallel.enabled", "false"),
+    // The number of threads in the pool that runs the parallel graph writes of all memtable flushes, at least 1. 0 means
+    // all the available processors, as for compaction. When not set, half the available processors.
+    SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.flush.encode_and_write_graph_in_parallel.num_threads"),
+    // Whether the parallel graph writer uses direct buffers at memtable flush. When not set, the compaction setting
+    // is used.
+    SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS("cassandra.sai.vector.flush.encode_and_write_graph_in_parallel.use_direct_buffers", "false"),
+
     // Use non-positive value to disable it. Period in millis to trigger a flush for SAI vector memtable index.
     SAI_VECTOR_FLUSH_PERIOD_IN_MILLIS("cassandra.sai.vector_flush_period_in_millis", "-1"),
     // Use non-positive value to disable it. When num of rows in SAI vector memtable index reaches the threshold, it triggers flush
@@ -1130,6 +1164,10 @@ public enum CassandraRelevantProperties
     // Higher percentages will result in more memory utilized to store the extra postings mappings and larger graph
     // file sizes to store the empty nodes.
     SAI_VECTOR_ORDINAL_HOLE_DENSITY_LIMIT("cassandra.sai.vector.ordinal_hole_density_limit", "0.01"),
+    // Whether graph cleanup at flush, index build and compaction reconnects every node that the entry node cannot reach
+    // (JVector's orphan repair); read once, when the node first builds a vector graph. When not set, JVector's own
+    // setting applies (jvector.reconnectOrphans, default true).
+    SAI_VECTOR_RECONNECT_ORPHANS("cassandra.sai.vector.reconnect_orphans"),
 
     /** Controls the maximum top-k limit for vector search */
     SAI_VECTOR_SEARCH_MAX_TOP_K("cassandra.sai.vector_search.max_top_k", "1000"),
@@ -1242,6 +1280,15 @@ public enum CassandraRelevantProperties
     STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH("cassandra.startup_client_option.value_max_length", "1024"),
     START_GOSSIP("cassandra.start_gossip", "true"),
     START_NATIVE_TRANSPORT("cassandra.start_native_transport"),
+    /** Lifts the freeze of the DSE modes: schema, role and permission changes and TRUNCATE run; default false. */
+    STORAGE_COMPATIBILITY_MODE_ALLOW_DDL("cassandra.storage_compatibility_mode.allow_ddl", "false"),
+    /** The {@code dse_version} a node in the DSE 6 mode gossips: 6.8.1 (default) or none; refused in DSE_5_1. */
+    STORAGE_COMPATIBILITY_MODE_DSE_VERSION("cassandra.storage_compatibility_mode.dse_version", "6.8.1"),
+    /** Let a node start outside the DSE 6 compatibility mode while the DSE 6 upgrade marker exists; default false. */
+    STORAGE_COMPATIBILITY_MODE_IGNORE_DSE_PEERS("cassandra.storage_compatibility_mode.ignore_dse_peers", "false"),
+    /** Lets a node in a DSE mode start with the DSE access controls it does not enforce, dropped; default false. */
+    STORAGE_COMPATIBILITY_MODE_IGNORE_DSE_RESTRICTIONS("cassandra.storage_compatibility_mode.ignore_dse_restrictions",
+                                                       "false"),
     STORAGE_DIR("cassandra.storagedir"),
     STORAGE_HOOK("cassandra.storage_hook"),
     STORAGE_PORT("cassandra.storage_port"),

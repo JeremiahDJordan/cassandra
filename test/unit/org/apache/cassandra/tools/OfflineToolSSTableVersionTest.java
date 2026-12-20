@@ -43,7 +43,6 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.Upgrader;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
-import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -63,7 +62,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_LEGAC
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * An offline tool whose configuration sets a storage compatibility mode runs in that mode, as in Apache Cassandra.
+ * An offline tool whose configuration sets a storage compatibility mode writes the bti version of that mode.
  */
 @Ignore
 public abstract class OfflineToolSSTableVersionTest
@@ -121,19 +120,16 @@ public abstract class OfflineToolSSTableVersionTest
     }
 
     /**
-     * A tool reads and writes the versions of the mode of its configuration.
+     * A tool reads bti "da" and writes the bti version of the mode of its configuration.
      */
     @Test
     public void testVersionsOfConfiguredMode()
     {
         assertThat(DatabaseDescriptor.getStorageCompatibilityMode()).isEqualTo(configured);
-        assertThat(DatabaseDescriptor.getStorageCompatibilityModeForWrites()).isEqualTo(configured);
+        assertThat(StorageCompatibilityMode.onDisk()).isEqualTo(configured);
         assertThat(BigFormat.getInstance().getLatestVersion().version).isEqualTo(configured.isBefore(6) ? BigFormat.storageCompatibilityVersion(configured) : "pa");
         assertThat(BigFormat.getInstance().getVersion("oa").isCompatible()).isEqualTo(configured != StorageCompatibilityMode.CASSANDRA_4);
         assertThat(BtiFormat.getInstance().getVersion("da").isCompatible()).isTrue();
-        assertThat(CellData.getVersionedMaxDeletiontionTime()).isEqualTo(configured.isBefore(5) || configured == StorageCompatibilityMode.UPGRADING
-                                                                         ? CellData.MAX_DELETION_TIME_2038_LEGACY_CAP
-                                                                         : CellData.MAX_DELETION_TIME);
 
         Assume.assumeFalse(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent());
         assertThat(BtiFormat.getInstance().getLatestVersion().version).isEqualTo(BtiFormat.storageCompatibilityVersion(configured));

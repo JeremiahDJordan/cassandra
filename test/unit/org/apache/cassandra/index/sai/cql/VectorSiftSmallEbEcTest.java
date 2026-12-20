@@ -28,7 +28,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
  */
 public class VectorSiftSmallEbEcTest extends VectorSiftSmallTest
 {
-    @Parameterized.Parameters(name = "version={0} enableNVQ={1} enableFused={2}")
+    @Parameterized.Parameters(name = "{0} {1}")
     public static Collection<Object[]> data()
     {
         return data(v -> v.onOrAfter(Version.EB) && !v.onOrAfter(Version.ED));

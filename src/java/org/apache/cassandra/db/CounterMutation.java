@@ -62,6 +62,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.metrics.LatencyMetrics;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.tracing.Tracing;
@@ -76,6 +77,8 @@ import org.apache.cassandra.utils.concurrent.Future;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
+import static org.apache.cassandra.net.MessagingService.VERSION_30;
+import static org.apache.cassandra.net.MessagingService.VERSION_3014;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_60;
@@ -526,6 +529,11 @@ public class CounterMutation implements IMutation
         return DatabaseDescriptor.getCounterWriteRpcTimeout(unit);
     }
 
+    /**
+     * The sizes at the pre-4.0 versions 10 and 11, used in DSE 6 compatibility mode only: allocated on first use, so
+     * that the mode costs a single reference when it is off.
+     */
+    private int[] serializedSizesPre40;
     private int serializedSize40;
     private int serializedSize50;
     private int serializedSize51;
@@ -540,6 +548,19 @@ public class CounterMutation implements IMutation
     {
         switch (version)
         {
+            case VERSION_30:
+            case VERSION_3014:
+            {
+                if (!DseCompat.enabled())
+                    throw new IllegalStateException("Unknown serialization version: " + version);
+                int[] sizes = serializedSizesPre40;
+                if (sizes == null)
+                    serializedSizesPre40 = sizes = new int[2];
+                int index = version - VERSION_30;
+                if (sizes[index] == 0)
+                    sizes[index] = (int) serializer.serializedSize(this, version);
+                return sizes[index];
+            }
             case VERSION_40:
                 if (serializedSize40 == 0)
                     serializedSize40 = (int) serializer.serializedSize(this, VERSION_40);

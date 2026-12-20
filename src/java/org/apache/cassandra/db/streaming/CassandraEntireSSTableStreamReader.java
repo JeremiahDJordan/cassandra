@@ -31,6 +31,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -46,12 +47,16 @@ import org.apache.cassandra.io.sstable.SSTableTxnSingleStreamWriter;
 import org.apache.cassandra.io.sstable.SSTableZeroCopyWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
+import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.SequentialWriterOption;
+import org.apache.cassandra.net.DseCompatRefusals;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.service.DseStartupChecks;
 import org.apache.cassandra.streaming.ProgressInfo;
 import org.apache.cassandra.streaming.StreamReceiver;
 import org.apache.cassandra.streaming.StreamSession;
@@ -108,6 +113,7 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
             // schema was dropped during streaming
             throw new IOException("Table " + tableId + " was dropped during streaming");
         }
+        refuseWhatDseDoesNotRead();
 
         // An entire sstable keeps its version. Refuse it before writing anything if the node could not restart with it.
         if (!header.version.isCompatible())
@@ -255,6 +261,32 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
             throw new IOException(format("[Stream #%s] Digest mismatch for %s received from %s, aborting stream",
                                          session.planId(), descriptor, session.peer), e);
         }
+    }
+
+    /**
+     * In a DSE mode, refuses an sstable the DSE release does not read: it would be written as it was sent, and DSE
+     * could not read it after a rollback. In DSE_5_1 anything but big {@code me}; in a DSE 6 mode what
+     * {@link DseStartupChecks#isSSTableVersionRefused} refuses. Only a node outside the mode sends one: big
+     * {@code me} is never sent whole (old bloom filter layout), a node in DSE_5_1 sends no whole sstable, and the
+     * start of a node in a DSE 6 mode refuses every sstable DSE 6 does not read.
+     */
+    private void refuseWhatDseDoesNotRead() throws IOException
+    {
+        StorageCompatibilityMode mode = StorageCompatibilityMode.onDisk();
+        if (!mode.isDse())
+            return;
+        Version version = header.version;
+        boolean refused = mode.isDse51()
+                          ? !BigFormat.is(version.format)
+                            || !DseCompatibilityConfig.DSE_51_BIG_VERSION.equals(version.version)
+                          : DseStartupChecks.isSSTableVersionRefused(version.format.name(), version.version, mode);
+        if (!refused)
+            return;
+        String found = version.toFormatAndVersionString() + " from " + session.peer;
+        String what = "entire-sstable streams of sstables " + DseCompatibilityConfig.dseRelease(mode) +
+                      " does not read";
+        throw new IOException(DseCompatRefusals.refuse(what, DseCompatRefusals.Reason.ROLLBACK_UNREADABLE, found) +
+                              "; set stream_entire_sstables: false on the nodes outside the mode");
     }
 
     private File getDataDir(ColumnFamilyStore cfs, long totalSize) throws IOException

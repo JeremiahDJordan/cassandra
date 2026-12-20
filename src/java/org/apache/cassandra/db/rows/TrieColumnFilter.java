@@ -44,6 +44,7 @@ import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// Translation of [ColumnFilter] to a format that can be applied to a trie representing a row.
@@ -69,8 +70,9 @@ public class TrieColumnFilter
     /// Create a filter trie that applies the given [ColumnFilter]:
     /// - the trie is restricted to only the fetched columns
     /// - columns that are fetched but not queried have their cell values dropped, and their cells older than the
-    ///   row's primary key liveness skipped when it can't expire (as done by `BTreeRow.filter` and by sstable reads,
-    ///   see `#10657` and `DeserializationHelper#dropsOlderNotQueriedCells`)
+    ///   row's primary key liveness skipped when `DeserializationHelper#dropsOlderNotQueriedCells` drops them (as done
+    ///   by `BTreeRow.filter` and by sstable reads, see `#10657`), except, in the DSE modes, those of a complex column,
+    ///   which sstable reads and DSE keep
     /// - complex columns are restricted to their subselections, if any are specified, preserving the complex deletion
     /// - the row deletion is preserved
     ///
@@ -78,9 +80,9 @@ public class TrieColumnFilter
     ///                 false if the regular part
     /// @param mayFilterColumns must be set to `!filter.fetchesAllColumns(isStatic()) || !filter.allFetchedColumnsAreQueried()`
     /// @param rowLivenessTimestamp the timestamp of the row's primary key liveness, after applying any active deletion
-    ///                             (i.e. [LivenessInfo#NO_TIMESTAMP] if the active deletion shadows it, it can
-    ///                             expire or the filter keeps those cells); cells of fetched but not queried columns
-    ///                             older than it are skipped
+    ///                             (i.e. [LivenessInfo#NO_TIMESTAMP] if the active deletion shadows it or
+    ///                             `DeserializationHelper#dropsOlderNotQueriedCells` keeps those cells); cells of
+    ///                             fetched but not queried columns older than it are skipped
     public TrieColumnFilter(Columns columns,
                             Object2IntHashMap<ColumnIdentifier> columnIds,
                             ColumnFilter filter,
@@ -141,6 +143,7 @@ public class TrieColumnFilter
         Covering dropValue = new Covering(true, true, null, rowLivenessTimestamp);
         Boundary dropValueStart = new Boundary(null, dropValue, dropValue);
         Boundary dropValueEnd = new Boundary(dropValue, null, dropValue);
+        boolean keepsOlderComplexCells = StorageCompatibilityMode.current().isDse();
 
         for (ColumnMetadata column : columns)
         {
@@ -172,6 +175,12 @@ public class TrieColumnFilter
                     trie.putRecursive(columnKey, INCLUDED_START, false, TrieColumnFilter::addNew);
                     trie.putRecursive(columnKey, INCLUDED_END, true, TrieColumnFilter::addNew);
                 }
+            }
+            else if (column.isComplex() && keepsOlderComplexCells)
+            {
+                // cover the column with all cells and complex deletion, and drop the cell values
+                trie.putRecursive(columnKey, DROPPED_VALUE_START, false, TrieColumnFilter::addNew);
+                trie.putRecursive(columnKey, DROPPED_VALUE_END, true, TrieColumnFilter::addNew);
             }
             else
             {
@@ -225,6 +234,9 @@ public class TrieColumnFilter
     private static final Covering INCLUDED = new Covering(true, false, null, LivenessInfo.NO_TIMESTAMP);
     private static final Boundary INCLUDED_START = new Boundary(null, INCLUDED, INCLUDED);
     private static final Boundary INCLUDED_END = new Boundary(INCLUDED, null, INCLUDED);
+    private static final Covering DROPPED_VALUE = new Covering(true, true, null, LivenessInfo.NO_TIMESTAMP);
+    private static final Boundary DROPPED_VALUE_START = new Boundary(null, DROPPED_VALUE, DROPPED_VALUE);
+    private static final Boundary DROPPED_VALUE_END = new Boundary(DROPPED_VALUE, null, DROPPED_VALUE);
 
     static final Marker MARKER = new Marker();
 

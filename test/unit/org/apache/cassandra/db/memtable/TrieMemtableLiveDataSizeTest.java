@@ -191,8 +191,8 @@ public class TrieMemtableLiveDataSizeTest extends CQLTester
     }
 
     /// Checks that the live data size of the current memtable is not negative and is equal to the summed weight of
-    /// the content stored in its trie: cells, row markers, and the deletion opened by each tombstone boundary that
-    /// changes the deletion.
+    /// the content stored in its trie: cells, row markers other than [LivenessInfo#EMPTY], and the deletion opened by
+    /// each tombstone boundary that changes the deletion.
     private void assertLiveDataSizeMatchesStoredContent(String message)
     {
         Memtable memtable = getCurrentColumnFamilyStore().getCurrentMemtable();
@@ -207,7 +207,7 @@ public class TrieMemtableLiveDataSizeTest extends CQLTester
             {
                 if (content instanceof CellData)
                     storedSize += ((CellData<?, ?>) content).dataSizeWithoutPath();
-                else if (content instanceof LivenessInfo)
+                else if (content instanceof LivenessInfo && !((LivenessInfo) content).isEmpty())
                     storedSize += ((LivenessInfo) content).dataSize();
             }
             for (TrieTombstoneMarker marker : ((TrieMemtable) memtable).mergedTrie.deletionOnlyTrie().values())

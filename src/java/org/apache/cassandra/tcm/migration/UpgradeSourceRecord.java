@@ -102,7 +102,7 @@ public final class UpgradeSourceRecord
         {
             mode = null;
         }
-        if (mode == null || !mode.isBefore(6))
+        if (mode == null || !mode.isBefore(6) || !mode.isSupported())
             throw new ConfigurationException(String.format("%s holds '%s', not a storage_compatibility_mode a node upgrades from", file, value), false);
         return mode;
     }
@@ -113,7 +113,7 @@ public final class UpgradeSourceRecord
      */
     public static synchronized void record(StorageCompatibilityMode mode)
     {
-        Preconditions.checkArgument(mode.isBefore(6), "%s is not a storage_compatibility_mode a node upgrades from", mode);
+        Preconditions.checkArgument(mode.isBefore(6) && mode.isSupported(), "%s is not a storage_compatibility_mode a node upgrades from", mode);
         File directory = DatabaseDescriptor.getMetadataDirectory();
         File temporary = new File(directory, TEMPORARY_FILE);
         try (FileOutputStreamPlus out = new FileOutputStreamPlus(temporary))

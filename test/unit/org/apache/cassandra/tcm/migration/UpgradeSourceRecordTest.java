@@ -88,7 +88,8 @@ public class UpgradeSourceRecordTest
         file().delete();
         assertEquals(StorageCompatibilityMode.HCD_2, UpgradeSourceRecord.atStartup());
 
-        for (StorageCompatibilityMode target : new StorageCompatibilityMode[]{ StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
+        for (StorageCompatibilityMode target : new StorageCompatibilityMode[]{ StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE,
+                                                                                StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_5_1 })
             assertThatThrownBy(() -> UpgradeSourceRecord.record(target)).isInstanceOf(IllegalArgumentException.class);
         assertNull(UpgradeSourceRecord.read());
     }
@@ -128,7 +129,7 @@ public class UpgradeSourceRecordTest
         UpgradeSourceRecord.record(StorageCompatibilityMode.CASSANDRA_4);
         assertEquals(StorageCompatibilityMode.CASSANDRA_4, UpgradeSourceRecord.read());
 
-        for (String value : new String[]{ "NONE", "HCD_3" })
+        for (String value : new String[]{ "NONE", "HCD_3", "DSE_6_8", "DSE_6_9", "DSE_5_1" })
         {
             FileUtils.write(file(), Collections.singletonList(value));
             assertThatThrownBy(UpgradeSourceRecord::read).isInstanceOf(ConfigurationException.class)

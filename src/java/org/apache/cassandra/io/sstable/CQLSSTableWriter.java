@@ -43,6 +43,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
@@ -93,6 +94,7 @@ import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JavaDriverUtils;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 
@@ -705,6 +707,10 @@ public class CQLSSTableWriter implements Closeable
             Preconditions.checkState(Sets.difference(activeKeyspaces, Schema.instance.getKeyspaces()).isEmpty(),
                                      "Local keyspaces were not loaded. If this is running as a client, please make sure to add %s=true system property.",
                                      CassandraRelevantProperties.FORCE_LOAD_LOCAL_KEYSPACES.getKey());
+            // here rather than on the disk writer thread of an unsorted writer, where a refusal can leave it blocked
+            DseCompatibilityConfig.checkToolSSTableOutput();
+            if (format != null)
+                DseCompatibilityConfig.checkToolSSTableFormat(format);
 
             // Assign the default max SSTable size if not defined in builder
             if (isMaxSSTableSizeUnset())
@@ -740,7 +746,7 @@ public class CQLSSTableWriter implements Closeable
                     tableMetadata = createTable(types, ksm.userFunctions);
                 }
 
-                if (DatabaseDescriptor.getStorageCompatibilityModeForWrites().writesApacheSSTables())
+                if (StorageCompatibilityMode.onDisk().writesApacheSSTables())
                     tableMetadata.params.compression.validateStorageCompatibility();
 
                 if (newTable)

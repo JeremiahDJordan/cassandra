@@ -58,6 +58,7 @@ import org.apache.cassandra.io.util.DataOutputBufferFixed;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.metrics.CommitLogMetrics;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.security.EncryptionContext;
@@ -324,12 +325,17 @@ public class CommitLog implements CommitLogMBean
             {
                 for (File f : files)
                 {
-                    File movedTo = segmentManager.handleReplayedSegment(f,
-                                                                        replayer.getSegmentWithInvalidMutations().contains(f.name()),
-                                                                        replayer.getSegmentWithFailedMutations().contains(f.name()),
-                                                                        flushFailed);
+                    boolean hasFailedMutations = replayer.getSegmentWithFailedMutations().contains(f.name());
+                    boolean dseSegmentToDelete = flushReason == STARTUP
+                                                 && isReplayedDseSegmentToDelete(f, hasFailedMutations);
+                    boolean hasInvalidMutations = !dseSegmentToDelete
+                                                  && replayer.getSegmentWithInvalidMutations().contains(f.name());
+                    File movedTo = segmentManager.handleReplayedSegment(f, hasInvalidMutations, hasFailedMutations, flushFailed);
                     if (movedTo != null)
                         moved.add(movedTo);
+                    else if (dseSegmentToDelete && !f.exists())
+                        logger.info("Deleted DataStax Enterprise {} commit log segment {}, read at the start; " +
+                                    "any mutations of unknown tables were skipped", DseCompat.isDse51() ? "5.1" : "6", f);
                 }
             }
             finally
@@ -341,6 +347,20 @@ public class CommitLog implements CommitLogMBean
         }
 
         return replayedKeyspaces;
+    }
+
+    /**
+     * In a DSE mode, true for a segment of its DSE release ({@link CommitLogDescriptor#VERSION_DSE_68}, or
+     * {@link CommitLogDescriptor#VERSION_30} in {@code DSE_5_1}) without failed mutations, handed over as replayed even
+     * with skipped mutations of DSE-only tables: kept, it would be replayed at every start.
+     */
+    @VisibleForTesting
+    static boolean isReplayedDseSegmentToDelete(File segment, boolean hasFailedMutations)
+    {
+        if (hasFailedMutations || !DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+            return false;
+        int dseVersion = DseCompat.isDse51() ? CommitLogDescriptor.VERSION_30 : CommitLogDescriptor.VERSION_DSE_68;
+        return CommitLogDescriptor.fromFileName(segment.name()).version() == dseVersion;
     }
 
     /**
@@ -453,7 +473,7 @@ public class CommitLog implements CommitLogMBean
     {
         assert mutation != null;
 
-        int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
+        int storageVersion = StorageCompatibilityMode.current().commitLogMessagingVersion();
         mutation.validateSize(storageVersion, ENTRY_OVERHEAD_SIZE);
 
         if (shouldRejectMutations())

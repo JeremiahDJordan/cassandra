@@ -41,7 +41,6 @@ import org.apache.lucene.util.BytesRef;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
@@ -517,7 +516,7 @@ public abstract class SegmentBuilder
         Version version = components.version();
         AbstractType<?> boundsType = version.isApache() && !ApacheTermType.of(context).isReversed() ? termComparator.unwrap() : termComparator;
         // Apache 6.0 orders frozen values by type (CASSANDRA-18492). Apache 5.0 uses byte order.
-        if (version.isApache() && DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.CASSANDRA_6
+        if (version.isApache() && StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.CASSANDRA_6
             && TypeUtil.isFrozen(boundsType) && !TypeUtil.isComposite(boundsType))
             this.boundsComparator = boundsType::compare;
         else

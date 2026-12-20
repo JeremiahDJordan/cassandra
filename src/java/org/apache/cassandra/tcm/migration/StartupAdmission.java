@@ -33,6 +33,8 @@ import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -99,7 +101,8 @@ public class StartupAdmission
         UNKNOWN_EVIDENCE,
         FRESH_INTO_GOSSIP_RING,
         FRESH_UPGRADING_CLUSTER,
-        NO_SEEDS
+        NO_SEEDS,
+        DSE_PEERS
     }
 
     /**
@@ -300,6 +303,14 @@ public class StartupAdmission
         if (decision != null)
             return decision;
 
+        List<String> dsePeers = dsePeers(local, evidence);
+        if (!dsePeers.isEmpty())
+            return Decision.refused(Refusal.DSE_PEERS,
+                                    "DSE nodes, or nodes in a DSE storage_compatibility_mode, are in the cluster: %s; this " +
+                                    "release doesn't start next to them. DSE clusters upgrade to HCD 2.0 (DataStax 5.0) first, " +
+                                    "and from there to this release in storage_compatibility_mode HCD_2",
+                                    dsePeers);
+
         Map<PeerKind, Map<InetAddressAndPort, EndpointState>> members = members(local, evidence);
         Map<InetAddressAndPort, EndpointState> initializing = members.get(PeerKind.INITIALIZING);
         if (!initializing.isEmpty())
@@ -408,6 +419,37 @@ public class StartupAdmission
         if (!evidence.exhausted)
             return Decision.of(Outcome.WAIT);
         return Decision.refused(Refusal.NO_SEEDS, "Unable to contact any seeds: %s", evidence.seeds);
+    }
+
+    /**
+     * The DSE nodes among the peers' gossip states ({@link DsePeers#isDseNode}) that haven't left or been removed, and
+     * the stored peers of a DSE release that no gossip state shows.
+     */
+    private List<String> dsePeers(LocalState local, Evidence evidence)
+    {
+        List<String> dse = new ArrayList<>();
+        Set<UUID> seenHostIds = new HashSet<>();
+        Set<InetAddressAndPort> seenEndpoints = new HashSet<>();
+        for (Map.Entry<InetAddressAndPort, EndpointState> entry : evidence.states.entrySet())
+        {
+            EndpointState state = entry.getValue();
+            UUID hostId = hostId(state);
+            seenEndpoints.add(entry.getKey());
+            if (hostId != null)
+                seenHostIds.add(hostId);
+            if (!isSelf(entry.getKey(), hostId, local) && !hasLeft(state) && DsePeers.isDseNode(state))
+                dse.add(describe(entry.getKey(), state));
+        }
+        for (StoredPeer peer : evidence.storedPeers)
+        {
+            if (isSelf(peer.endpoint, peer.hostId, local)
+                || (peer.hostId != null ? seenHostIds.contains(peer.hostId) : seenEndpoints.contains(peer.endpoint)))
+                continue;
+            CassandraVersion release = releaseVersion(peer.releaseVersion);
+            if (DseCompat.isDse6ReleaseVersion(release) || DseCompat.isDse51ReleaseVersion(release))
+                dse.add(String.format("%s (release %s, stored)", peer.endpoint, peer.releaseVersion));
+        }
+        return dse;
     }
 
     private static boolean hasApache50Peer(Collection<EndpointState> states)

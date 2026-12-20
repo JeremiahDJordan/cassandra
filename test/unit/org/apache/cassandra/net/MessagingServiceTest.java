@@ -70,6 +70,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -820,6 +821,20 @@ public class MessagingServiceTest
             assertEquals("supportsIndexHints " + version, row[3], MessagingService.supportsIndexHints(version));
             assertEquals("isDataStax50OrLater " + version, row[4], MessagingService.isDataStax50OrLater(version));
             assertEquals("supportsMultiRangeRead " + version, row[5], MessagingService.supportsMultiRangeRead(version));
+        }
+    }
+
+    @Test
+    public void testDseVersionsHoldNoVersionPredicate()
+    {
+        for (int version : new int[]{ DseCompat.DSE_60_VERSION, DseCompat.DSE_681_VERSION, DseCompat.DSE_697_VERSION })
+        {
+            assertFalse("isVersion50OrLater " + version, MessagingService.isVersion50OrLater(version));
+            assertFalse("isVersion60OrLater " + version, MessagingService.isVersion60OrLater(version));
+            assertFalse("supportsPaxosV2 " + version, MessagingService.supportsPaxosV2(version));
+            assertFalse("isDataStax " + version, MessagingService.isDataStax(version));
+            assertFalse("isDataStax50OrLater " + version, MessagingService.isDataStax50OrLater(version));
+            assertFalse("supportsExtendedDeletionTime " + version, MessagingService.Version.supportsExtendedDeletionTime(version));
         }
     }
 }

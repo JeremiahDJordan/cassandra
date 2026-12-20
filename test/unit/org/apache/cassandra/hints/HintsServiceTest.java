@@ -66,8 +66,12 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.IMutation;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -75,6 +79,10 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.NoOpProximity;
 import org.apache.cassandra.locator.NodeProximity;
+import org.apache.cassandra.locator.ReplicaPlan;
+import org.apache.cassandra.locator.ReplicaPlans;
+import org.apache.cassandra.locator.ReplicaUtils;
+import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.Message;
@@ -85,7 +93,10 @@ import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.AbstractWriteResponseHandler;
 import org.apache.cassandra.service.AccordTimestamps;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordResult;
 import org.apache.cassandra.service.accord.AccordTestUtils;
@@ -97,6 +108,7 @@ import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutati
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MockFailureDetector;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -951,5 +963,52 @@ public class HintsServiceTest
             Hint hint = Hint.create(builder.buildAsMutation(), now);
             HintsService.instance.write(hostId, hint);
         }
+    }
+
+    /**
+     * The hint of a write at ANY whose replica left the ring before the hint task ran is stored for no one, and the
+     * hint task acknowledges the write, though {@link HintsService#tryWrite} reports a hint for no target as not
+     * stored.
+     */
+    @Test
+    public void testWriteAtAnyToAReplicaNoLongerInTheRingIsAcknowledged() throws Exception
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.7");
+        Mutation mutation = new RowUpdateBuilder(metadata, FBUtilities.timestampMicros(), "not in the ring")
+                            .clustering("column").add("val", "value").build();
+        long hints = StorageMetrics.totalHints.getCount();
+        HintsService.instance.pauseDispatch();
+        // the peer is not part of the ring for the hint task
+        Token token = mutation.key().getToken();
+        AbstractWriteResponseHandler<IMutation> handler = submitHintAtAny(mutation, peer, token);
+        assertEquals(1, handler.ackCount());
+        assertEquals(hints, StorageMetrics.totalHints.getCount());
+    }
+
+    private static void mutateAtAny(Mutation mutation)
+    {
+        mutateAtAny(Collections.singletonList(mutation));
+    }
+
+    private static void mutateAtAny(List<Mutation> mutations)
+    {
+        StorageProxy.mutate(mutations, ConsistencyLevel.ANY, Dispatcher.RequestTime.forImmediateExecution(),
+                            ClientRequestsMetricsProvider.instance.metrics(KEYSPACE), ClientState.forInternalCalls());
+    }
+
+    /** Submits the hint of a write at ANY to the replica, as the write's coordinator does, and waits for its task. */
+    private static AbstractWriteResponseHandler<IMutation> submitHintAtAny(Mutation mutation, InetAddressAndPort peer,
+                                                                           Token token)
+    {
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ReplicaPlan.ForWrite plan = ReplicaPlans.forWrite(keyspace, ConsistencyLevel.ANY, token, ReplicaPlans.writeAll);
+        AbstractWriteResponseHandler<IMutation> handler =
+        keyspace.getReplicationStrategy().getWriteResponseHandler(plan, null, WriteType.SIMPLE, null,
+                                                                  Dispatcher.RequestTime.forImmediateExecution());
+        long inProgress = StorageMetrics.totalHintsInProgress.getCount();
+        StorageProxy.submitHint(mutation, ReplicaUtils.full(peer, token), handler);
+        Awaitility.await().atMost(30, TimeUnit.SECONDS)
+                  .until(() -> StorageMetrics.totalHintsInProgress.getCount() == inProgress);
+        return handler;
     }
 }

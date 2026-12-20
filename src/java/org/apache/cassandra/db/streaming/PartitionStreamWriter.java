@@ -138,7 +138,7 @@ final class PartitionStreamWriter extends BufferedDataOutputStreamPlus
         try (RandomAccessReader in = openReader(sstable))
         {
             DeserializationHelper reader = new DeserializationHelper(metadata, source.correspondingMessagingVersion(), DeserializationHelper.Flag.PRESERVE_SIZE);
-            SerializationHelper writer = new SerializationHelper(columns, target);
+            SerializationHelper writer = new SerializationHelper(columns.forSSTableVersion(target));
             for (PartitionPositionBounds section : sections)
             {
                 in.seek(section.lowerPosition);

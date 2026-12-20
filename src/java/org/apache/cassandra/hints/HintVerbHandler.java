@@ -18,6 +18,8 @@
  */
 package org.apache.cassandra.hints;
 
+import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -27,9 +29,12 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.exceptions.ReplicaBehindSchemaException;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
+import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.net.DseDialectVersions;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
@@ -63,6 +68,7 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
                                                              : new HintVerbHandler();
 
     private static final Logger logger = LoggerFactory.getLogger(HintVerbHandler.class);
+    private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.SECONDS);
 
     @Override
     public void doVerb(Message<HintMessage> message)
@@ -78,11 +84,14 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         // without an epoch (before 6.0, or before CMS initialization), a table still unknown is taken as dropped if
         // this node was past CMS initialization when it decoded the hint, which fences schema changes made through
         // gossip, or else if this node has the schema version the sender gossips. The version goes first, as a schema
-        // change makes its tables visible before its version.
+        // change makes its tables visible before its version. Not from a DSE peer in a DSE mode, which never has this
+        // node's schema version: a hint of an unknown table is then taken as dropped.
         if (message.payload.unknownTableID != null)
         {
             boolean behind = message.epoch().isBefore(Epoch.FIRST)
-                             ? (message.payload.decodedAtEpoch.isBefore(Epoch.FIRST) && !HintsEndpointProvider.instance.isSameSchemaVersion(message.from()))
+                             ? (message.payload.decodedAtEpoch.isBefore(Epoch.FIRST)
+                                && !(DseCompat.enabled() && DseDialectVersions.isPre40(MessagingService.instance().versions, message.from()))
+                                && !HintsEndpointProvider.instance.isSameSchemaVersion(message.from()))
                                || Schema.instance.getTableMetadata(message.payload.unknownTableID) != null
                              : message.payload.decodedAtEpoch.isBefore(message.epoch());
             if (behind)
@@ -178,15 +187,33 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
             // host id for its target node. If the id in the hint matches neither the pre-upgrade host id nor the
             // post-upgrade node id for this peer, the node is not the final destination of the hint (must have gotten
             // it from a decommissioning node), so just store it locally, to be delivered later.
-            HintsService.instance.write(hostId, hint);
-            respond(message);
+            if (HintsService.instance.tryWrite(Collections.singleton(hostId), hint))
+                respond(message);
+            else
+                respondRefused(message);
         }
         else if (!StorageProxy.instance.appliesLocally(hint.mutation))
         {
             // the topology has changed, and we are no longer a replica of the mutation - since we don't know which node(s)
             // it has been handed over to, re-address the hint to all replicas; see CASSANDRA-5902.
-            HintsService.instance.writeForAllReplicas(hint);
-            respond(message);
+            // a hint no replica takes is acknowledged and dropped, as the write path drops a hint for these replicas
+            // (StorageProxy.shouldHint): a failure would make the sender resend the page, and hold back its later
+            // hints, until the hint expires; only a hint a DSE mode refuses is answered with a failure
+            List<UUID> replicas = HintsService.instance.replicasToHint(hint);
+            boolean stored = replicas.isEmpty() || HintsService.instance.tryWrite(replicas, hint);
+            if (replicas.isEmpty())
+                warnEvery(1, TimeUnit.MINUTES,
+                          "Dropping a hint from {} for token {} in {}, which this node no longer owns: no replica " +
+                          "takes a hint now (hinted handoff disabled for it, down past the hint window, at its hints " +
+                          "size limit or not in the ring)",
+                          message.from(),
+                          hint.mutation.key().getToken(),
+                          hint.mutation.getKeyspaceName());
+
+            if (stored)
+                respond(message);
+            else
+                respondRefused(message);
         }
         else
         {
@@ -229,5 +256,18 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
     private static void respond(Message<HintMessage> respondTo)
     {
         MessagingService.instance().send(respondTo.emptyResponse(), respondTo.from());
+    }
+
+    /** Each statement has its own interval: NoSpamLogger.log applies the interval of the first call on the logger. */
+    private static void warnEvery(long interval, TimeUnit unit, String message, Object... arguments)
+    {
+        if (logger.isWarnEnabled())
+            noSpamLogger.getStatement(message, unit.toNanos(interval)).warn(arguments);
+    }
+
+    /** A hint the DSE 5.1 mode refused to store: the failure keeps it at the sender. */
+    private static void respondRefused(Message<HintMessage> respondTo)
+    {
+        MessagingService.instance().send(respondTo.failureResponse(RequestFailureReason.UNKNOWN), respondTo.from());
     }
 }

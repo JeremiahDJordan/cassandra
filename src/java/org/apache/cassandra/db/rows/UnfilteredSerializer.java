@@ -36,6 +36,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileDataInput;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.SearchIterator;
@@ -159,11 +160,14 @@ public class UnfilteredSerializer
     private void serialize(Row row, SerializationHelper helper, DataOutputPlus out, long previousUnfilteredSize, int version)
     throws IOException
     {
+        SerializationHeader header = helper.header;
+        if (!header.isForSSTable() && DseCompat.isPre40Layout(version))
+            header = header.withPre40DeletionTimeCheck(version);
+
         int flags = 0;
         int extendedFlags = 0;
 
         boolean isStatic = row.isStatic();
-        SerializationHeader header = helper.header;
         LivenessInfo pkLiveness = row.primaryKeyLivenessInfo();
         Row.Deletion deletion = row.deletion();
         boolean hasComplexDeletion = row.hasComplexDeletion();
@@ -202,7 +206,7 @@ public class UnfilteredSerializer
         {
             try (DataOutputBuffer dob = DataOutputBuffer.scratchBuffer.get())
             {
-                serializeRowBody(row, flags, helper, dob);
+                serializeRowBody(row, flags, helper, header, dob, version);
 
                 out.writeUnsignedVInt(dob.position() + TypeSizes.sizeofUnsignedVInt(previousUnfilteredSize));
                 // We write the size of the previous unfiltered to make reverse queries more efficient (and simpler).
@@ -213,17 +217,20 @@ public class UnfilteredSerializer
         }
         else
         {
-            serializeRowBody(row, flags, helper, out);
+            serializeRowBody(row, flags, helper, header, out, version);
         }
     }
 
     @Inline
-    private void serializeRowBody(Row row, int flags, SerializationHelper helper, DataOutputPlus out)
+    private void serializeRowBody(Row row,
+                                  int flags,
+                                  SerializationHelper helper,
+                                  SerializationHeader header,
+                                  DataOutputPlus out,
+                                  int version)
     throws IOException
     {
         boolean isStatic = row.isStatic();
-
-        SerializationHeader header = helper.header;
         Columns headerColumns = header.columns(isStatic);
         LivenessInfo pkLiveness = row.primaryKeyLivenessInfo();
         Row.Deletion deletion = row.deletion();
@@ -236,7 +243,7 @@ public class UnfilteredSerializer
             header.writeLocalDeletionTime(pkLiveness.localExpirationTime(), out);
         }
         if (hasDeletion(flags))
-            header.writeDeletionTime(deletion.time(), helper.hasUIntDeletionTime, out);
+            header.writeDeletionTime(deletion.time(), out);
 
         if ((flags & HAS_ALL_COLUMNS) == 0)
             Columns.serializer.serializeSubset(row.columns(), headerColumns, out);
@@ -247,6 +254,8 @@ public class UnfilteredSerializer
         helper.pkLiveness = pkLiveness;
         helper.out = out;
         helper.si = si;
+        helper.rowHeader = header;
+        helper.version = version;
         try
         {
             row.apply(UnfilteredSerializer::serializeColumnData, helper);
@@ -268,9 +277,9 @@ public class UnfilteredSerializer
         try
         {
             if (cd.column.isSimple())
-                Cell.serializer.serialize((Cell<?>) cd, column, helper.out, helper.pkLiveness, helper.header);
+                Cell.serializer.serialize((Cell<?>) cd, column, helper.out, helper.pkLiveness, helper.rowHeader);
             else
-                writeComplexColumn((ComplexColumnData) cd, column, hasComplexDeletion(helper.flags), helper.pkLiveness, helper, helper.out);
+                writeComplexColumn((ComplexColumnData) cd, column, hasComplexDeletion(helper.flags), helper.pkLiveness, helper.rowHeader, helper.out, helper.version);
         }
         catch (IOException e)
         {
@@ -278,12 +287,11 @@ public class UnfilteredSerializer
         }
     }
 
-    private static void writeComplexColumn(ComplexColumnData data, ColumnMetadata column, boolean hasComplexDeletion, LivenessInfo rowLiveness, SerializationHelper helper, DataOutputPlus out)
+    private static void writeComplexColumn(ComplexColumnData data, ColumnMetadata column, boolean hasComplexDeletion, LivenessInfo rowLiveness, SerializationHeader header, DataOutputPlus out, int version)
     throws IOException
     {
-        SerializationHeader header = helper.header;
         if (hasComplexDeletion)
-            header.writeDeletionTime(data.complexDeletion(), helper.hasUIntDeletionTime, out);
+            header.writeDeletionTime(data.complexDeletion(), out, version);
 
         out.writeUnsignedVInt32(data.cellsCount());
         for (Cell<?> cell : data)
@@ -294,25 +302,47 @@ public class UnfilteredSerializer
     throws IOException
     {
         SerializationHeader header = helper.header;
+        if (!header.isForSSTable() && DseCompat.isPre40Layout(version))
+            header = header.withPre40DeletionTimeCheck(version);
         out.writeByte((byte)IS_MARKER);
         ClusteringBoundOrBoundary.serializer.serialize(marker.clustering(), out, version, header.clusteringTypes());
 
         if (header.isForSSTable())
         {
-            out.writeUnsignedVInt(serializedMarkerBodySize(marker, helper, previousUnfilteredSize, version));
+            out.writeUnsignedVInt(serializedMarkerBodySize(marker, header, previousUnfilteredSize, version));
             out.writeUnsignedVInt(previousUnfilteredSize);
         }
 
         if (marker.isBoundary())
         {
             RangeTombstoneBoundaryMarker bm = (RangeTombstoneBoundaryMarker)marker;
-            header.writeDeletionTime(bm.endDeletionTime(), helper.hasUIntDeletionTime, out);
-            header.writeDeletionTime(bm.startDeletionTime(), helper.hasUIntDeletionTime, out);
+            header.writeDeletionTime(bm.endDeletionTime(), out, version);
+            header.writeDeletionTime(bm.startDeletionTime(), out, version);
         }
         else
         {
-            header.writeDeletionTime(((RangeTombstoneBoundMarker)marker).deletionTime(), helper.hasUIntDeletionTime, out);
+            header.writeDeletionTime(((RangeTombstoneBoundMarker)marker).deletionTime(), out, version);
         }
+    }
+
+    /**
+     * DSE compatibility mode: the pre-4.0 dialect has 32-bit local deletion times, the last one early in 2038, and a
+     * DSE peer would read a later one as a negative, invalid, time. The DSE modes behave as {@code HCD_1}, under which
+     * no deletion time goes past that cap, so this never fires; if one ever does, the message fails to serialize and is
+     * not sent (the data of a read response built for a DSE coordinator fails the read on the replica).
+     * {@link Cell#NO_DELETION_TIME} (live) is never written as a deletion time. It covers what is serialized at the
+     * peer's version: mutations, hints, batches, Paxos commits, and the data of a read response; and, for the header's
+     * minimum of a LIVE deletion time, what a DSE mode serializes at 12 (the rows of system.paxos and system.batches,
+     * the commit log of {@code DSE_5_1}). Sstables written for DSE 6 have their own check of the header's minimum
+     * ({@link SerializationHeader#writeDeletionTime(DeletionTime, DataOutputPlus, int)}).
+     */
+    public static void checkPre40DeletionTime(long localDeletionTime, int version)
+    {
+        if (localDeletionTime > CellData.MAX_DELETION_TIME_2038_LEGACY_CAP
+            && localDeletionTime != Cell.NO_DELETION_TIME)
+            throw new IllegalStateException("DSE compatibility mode: local deletion time " + localDeletionTime +
+                                            " is past 2038 and cannot be serialized at messaging version " + version +
+                                            ", whose deletion times are 32-bit");
     }
 
     public long serializedSize(Unfiltered unfiltered, SerializationHelper helper, int version)
@@ -363,7 +393,7 @@ public class UnfilteredSerializer
             size += header.localDeletionTimeSerializedSize(pkLiveness.localExpirationTime());
         }
         if (!deletion.isLive())
-            size += header.deletionTimeSerializedSize(deletion.time(), helper.hasUIntDeletionTime);
+            size += header.deletionTimeSerializedSize(deletion.time());
 
         if (!hasAllColumns)
             size += Columns.serializer.serializedSubsetSize(row.columns(), header.columns(isStatic));
@@ -372,6 +402,7 @@ public class UnfilteredSerializer
         helper.si = si;
         helper.pkLiveness = pkLiveness;
         helper.hasComplexDeletion = hasComplexDeletion;
+        helper.version = version;
         return row.accumulate(UnfilteredSerializer::serializedColumnDataSize, helper, size);
     }
 
@@ -383,16 +414,15 @@ public class UnfilteredSerializer
         if (data.column.isSimple())
             return v + Cell.serializer.serializedSize((Cell<?>) data, column, helper.pkLiveness, helper.header);
         else
-            return v + sizeOfComplexColumn((ComplexColumnData) data, column, helper.hasComplexDeletion, helper.pkLiveness, helper);
+            return v + sizeOfComplexColumn((ComplexColumnData) data, column, helper.hasComplexDeletion, helper.pkLiveness, helper.header, helper.version);
     }
 
-    private static long sizeOfComplexColumn(ComplexColumnData data, ColumnMetadata column, boolean hasComplexDeletion, LivenessInfo rowLiveness, SerializationHelper helper)
+    private static long sizeOfComplexColumn(ComplexColumnData data, ColumnMetadata column, boolean hasComplexDeletion, LivenessInfo rowLiveness, SerializationHeader header, int version)
     {
-        SerializationHeader header = helper.header;
         long size = 0;
 
         if (hasComplexDeletion)
-            size += header.deletionTimeSerializedSize(data.complexDeletion(), helper.hasUIntDeletionTime);
+            size += header.deletionTimeSerializedSize(data.complexDeletion(), version);
 
         size += TypeSizes.sizeofUnsignedVInt(data.cellsCount());
         for (Cell<?> cell : data)
@@ -406,12 +436,11 @@ public class UnfilteredSerializer
         assert !helper.header.isForSSTable();
         return 1 // flags
              + ClusteringBoundOrBoundary.serializer.serializedSize(marker.clustering(), version, helper.header.clusteringTypes())
-             + serializedMarkerBodySize(marker, helper, previousUnfilteredSize, version);
+             + serializedMarkerBodySize(marker, helper.header, previousUnfilteredSize, version);
     }
 
-    private long serializedMarkerBodySize(RangeTombstoneMarker marker, SerializationHelper helper, long previousUnfilteredSize, int version)
+    private long serializedMarkerBodySize(RangeTombstoneMarker marker, SerializationHeader header, long previousUnfilteredSize, int version)
     {
-        SerializationHeader header = helper.header;
         long size = 0;
         if (header.isForSSTable())
             size += TypeSizes.sizeofUnsignedVInt(previousUnfilteredSize);
@@ -419,12 +448,12 @@ public class UnfilteredSerializer
         if (marker.isBoundary())
         {
             RangeTombstoneBoundaryMarker bm = (RangeTombstoneBoundaryMarker)marker;
-            size += header.deletionTimeSerializedSize(bm.endDeletionTime(), helper.hasUIntDeletionTime);
-            size += header.deletionTimeSerializedSize(bm.startDeletionTime(), helper.hasUIntDeletionTime);
+            size += header.deletionTimeSerializedSize(bm.endDeletionTime(), version);
+            size += header.deletionTimeSerializedSize(bm.startDeletionTime(), version);
         }
         else
         {
-           size += header.deletionTimeSerializedSize(((RangeTombstoneBoundMarker)marker).deletionTime(), helper.hasUIntDeletionTime);
+           size += header.deletionTimeSerializedSize(((RangeTombstoneBoundMarker)marker).deletionTime(), version);
         }
         return size;
     }
@@ -675,7 +704,9 @@ public class UnfilteredSerializer
     {
         if (helper.includes(column))
         {
-            Cell<byte[]> cell = Cell.serializer.deserialize(in, rowLiveness, column, header, helper, ByteArrayAccessor.instance);
+            // DSE 6.8 and 6.9 digest a frozen UDT value read from an sstable with the type its header records
+            Cell<byte[]> cell = Cell.serializer.deserialize(in, rowLiveness, header.columnAsWritten(column), header,
+                                                            helper, ByteArrayAccessor.instance);
             if (helper.includes(cell, rowLiveness) && !helper.isDropped(cell, false))
                 builder.addCell(cell);
         }

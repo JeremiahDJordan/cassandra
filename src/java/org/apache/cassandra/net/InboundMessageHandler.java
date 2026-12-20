@@ -201,6 +201,11 @@ public class InboundMessageHandler extends AbstractMessageHandler
             // Sharable bytes will be released by the frame decoder
             channel.close();
         }
+        catch (DseRefusedMessageException e)
+        {
+            callbacks.onFailedDeserialize(size, header, e);
+            logRefused(e);
+        }
         catch (Throwable t)
         {
             JVMStabilityInspector.inspectThrowable(t);
@@ -220,6 +225,12 @@ public class InboundMessageHandler extends AbstractMessageHandler
 
         if (null != message)
             dispatch(new ProcessSmallMessage(message, size, messageProcessingStartTimeNanos));
+    }
+
+    private void logRefused(DseRefusedMessageException e)
+    {
+        NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, peer.toString(), 1, TimeUnit.MINUTES,
+                         "{} refused a message of {}: {}", id(), peer, e.getMessage());
     }
 
     // for various reasons, it's possible for a large message to be contained in a single frame
@@ -419,6 +430,11 @@ public class InboundMessageHandler extends AbstractMessageHandler
                 // Sharable bytes will be released by the frame decoder
                 channel.close();
                 MessagingService.instance().closeOutbound(header.from);
+            }
+            catch (DseRefusedMessageException e)
+            {
+                callbacks.onFailedDeserialize(size, header, e);
+                logRefused(e);
             }
             catch (Throwable t)
             {

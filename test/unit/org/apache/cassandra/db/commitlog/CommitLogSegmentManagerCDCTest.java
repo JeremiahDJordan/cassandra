@@ -25,6 +25,7 @@ import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
@@ -38,7 +39,9 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.mockito.MockedStatic;
 
 import org.apache.cassandra.ServerTestUtils;
@@ -50,12 +53,15 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.commitlog.CommitLogSegment.CDCState;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.CDCWriteException;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileReader;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.security.EncryptionContext;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mockStatic;
@@ -63,6 +69,9 @@ import static org.mockito.Mockito.mockStatic;
 public class CommitLogSegmentManagerCDCTest extends CQLTester
 {
     private static final Random random = new Random();
+
+    @Rule
+    public TemporaryFolder folder = new TemporaryFolder();
 
     // shadow CQLTester#setUpClass
     @BeforeClass
@@ -229,6 +238,42 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
             {
                 directory.deleteRecursive();
             }
+        }
+    }
+
+    /**
+     * The replay at the start in {@code DSE_6} mode deletes a DSE 6 segment (here a header-only one, as a freshly
+     * allocated segment is at a crash), and its untracked cdc_raw hard link with it.
+     */
+    @Test
+    public void testStartupReplayInDse6ModeDeletesTheDseSegmentAndItsCdcLink() throws Throwable
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        StorageCompatibilityMode previous = DatabaseDescriptor.getStorageCompatibilityMode();
+        Path directory = folder.newFolder("dse-segment").toPath();
+        CommitLogDescriptor descriptor = new CommitLogDescriptor(CommitLogDescriptor.VERSION_DSE_68, 1790248906233L,
+                                                                 null, new EncryptionContext());
+        Path segment = directory.resolve(descriptor.fileName());
+        Path link = new File(DatabaseDescriptor.getCDCLogLocation(), descriptor.fileName()).toPath();
+        try
+        {
+            ByteBuffer header = ByteBuffer.allocate(4096);
+            CommitLogDescriptor.writeHeader(header, descriptor);
+            header.putInt(0).putInt(0); // no sync marker: the end of the log
+            Files.write(segment, Arrays.copyOf(header.array(), header.position()));
+            Files.createFile(link);
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            CommitLog.instance.recoverSegmentsOnDiskNoArchive(ColumnFamilyStore.FlushReason.STARTUP,
+                                                              new File[]{ new File(segment) });
+
+            Assert.assertFalse("DSE segment deleted", Files.exists(segment));
+            Assert.assertFalse("untracked CDC link of the DSE segment deleted", Files.exists(link));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(previous);
+            Files.deleteIfExists(link);
+            Files.deleteIfExists(segment);
         }
     }
 

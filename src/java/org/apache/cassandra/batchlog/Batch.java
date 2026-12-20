@@ -33,6 +33,7 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
@@ -76,8 +77,9 @@ public final class Batch
     /**
      * Creates a 'remote' batch - with all enclosed mutations in encoded form (as ByteBuffer instances)
      *
-     * The mutations will always be encoded using the storage messaging version, see
-     * {@link StorageCompatibilityMode#storageMessagingVersion()}.
+     * The mutations are encoded using the storage messaging version, see
+     * {@link StorageCompatibilityMode#storageMessagingVersion()}, but for those this node couldn't decode, kept as
+     * received (see {@link Serializer#deserialize}).
      */
     @SuppressWarnings("RedundantTypeArguments")
     public static Batch createRemote(TimeUUID id, long creationTime, Collection<ByteBuffer> mutations)
@@ -159,13 +161,15 @@ public final class Batch
              * The encoded mutations are stored verbatim, tagged with the storage version, so if the version doesn't
              * serialize as the storage one, we decode them instead, to deal with compatibility. Between the versions
              * from 4.0 to before 6.0, except DSE 6.8's partition updates, mutations serialize differently only in the
-             * form of a LIVE deletion, so only those that can hold one in another form are decoded.
+             * form of a LIVE deletion, so only those that can hold one in another form are decoded. In a DSE 6 mode, whose
+             * batches DSE 6 reads after a rollback, they are all decoded unless they arrived at the storage version.
              */
             int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
             if (MessagingService.serializationVersion(version) == MessagingService.serializationVersion(storageVersion))
                 return createRemote(id, creationTime, readEncodedMutations(in));
             if (version < MessagingService.VERSION_40 || version == MessagingService.VERSION_DSE_68
-                || MessagingService.isVersion60OrLater(version) || MessagingService.isVersion60OrLater(storageVersion))
+                || MessagingService.isVersion60OrLater(version) || MessagingService.isVersion60OrLater(storageVersion)
+                || DseCompat.isDse6())
                 return createLocal(id, creationTime, decodeMutations(in, version));
             return readMutations(id, creationTime, in, version, storageVersion);
         }
@@ -183,8 +187,8 @@ public final class Batch
 
         /**
          * Reads mutations serialized at {@code version}, from 4.0 to before 6.0, to store at {@code storageVersion}:
-         * each as it arrived if it serializes the same at both, and serialized again at {@code storageVersion}
-         * otherwise.
+         * each as it arrived if it serializes the same at both or can't be decoded here, and serialized again at
+         * {@code storageVersion} otherwise.
          */
         private static Batch readMutations(TimeUUID id, long creationTime, DataInputPlus in, int version, int storageVersion) throws IOException
         {
@@ -206,8 +210,9 @@ public final class Batch
             {
                 decoded = Mutation.serializer.deserialize(new DataInputBuffer(mutation, true), version);
             }
-            catch (IncompatibleSchemaException e)
+            catch (IncompatibleSchemaException | RuntimeException e)
             {
+                // an unknown table throws the former, an unknown column the latter (Columns)
                 return mutation;
             }
             try (DataOutputBuffer out = new DataOutputBuffer())

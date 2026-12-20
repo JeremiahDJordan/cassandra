@@ -88,7 +88,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.Mockito.after;
-import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
@@ -569,10 +569,10 @@ public class WriteResponseHandlerTest
         HintsService.instance = spy(hintsService);
         try
         {
-            doNothing().when(HintsService.instance).write(anyCollection(), any(Hint.class));
+            doReturn(true).when(HintsService.instance).tryWrite(anyCollection(), any(Hint.class));
             handler.onFailure(targets.get(target).endpoint(), failure);
             ArgumentCaptor<Hint> hint = ArgumentCaptor.forClass(Hint.class);
-            verify(HintsService.instance, after(1000).atMost(1)).write(anyCollection(), hint.capture());
+            verify(HintsService.instance, after(1000).atMost(1)).tryWrite(anyCollection(), hint.capture());
             return hint.getAllValues().isEmpty() ? null : hint.getValue();
         }
         finally

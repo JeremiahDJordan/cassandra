@@ -142,7 +142,7 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     {
         if (CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent())
             return BtiVersion.checkWritable(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getString());
-        return storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityModeForWrites());
+        return storageCompatibilityVersion(StorageCompatibilityMode.onDisk());
     }
 
     /** The bti version written by default in the given compatibility mode. */
@@ -344,7 +344,7 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         //               add incremental NodeSync information to metadata
         //               improved min/max clustering representation
         //               presence marker for partition level deletions
-        // bb (DSE 6.8.5): added hostId of the node from which the sstable originated (DB-4629)
+        // bb (DSE 6.8.7): added hostId of the node from which the sstable originated (DB-4629)
         // ca (DSE-DB aka Stargazer based on OSS 4.0): bb fields without maxColumnValueLengths + all OSS fields
         // cb (OSS 5.0): token space coverage
         // cc : added explicitly frozen tuples in header, non-frozen UDT columns dropping support
@@ -566,7 +566,9 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         public boolean isRefusedByStorageCompatibilityMode()
         {
             StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-            return (mode == StorageCompatibilityMode.CASSANDRA_4 || mode == StorageCompatibilityMode.CASSANDRA_5) && isNewerThan(mode);
+            // a DSE 6 mode reads up to the version it writes, as DSE 6 does
+            return (mode == StorageCompatibilityMode.CASSANDRA_4 || mode == StorageCompatibilityMode.CASSANDRA_5) && isNewerThan(mode)
+                   || mode.isDse6() && version.charAt(0) > format.getLatestVersion().version.charAt(0);
         }
 
         @Override
@@ -594,7 +596,7 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
                                                                CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
                                                                version,
                                                                String.join(", ", WRITABLE_VERSIONS)));
-            if (DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.CASSANDRA_4 && version.equals("ea"))
+            if (StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.CASSANDRA_4 && version.equals("ea"))
                 throw new ConfigurationException("CASSANDRA_4 cannot write bti ea. Remove -D" +
                                                  CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey());
             return version;

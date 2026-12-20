@@ -83,8 +83,12 @@ import org.apache.cassandra.locator.Locator;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.metrics.ReplicaResponseSizeMetrics;
+import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.StartupClusterConnectivityChecker;
+import org.apache.cassandra.nodes.Dse6TruncationRecords;
 import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.schema.Dse51ColumnTypes;
+import org.apache.cassandra.schema.Dse51Compressors;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.security.ThreadAwareSecurityManager;
@@ -289,6 +293,8 @@ public class CassandraDaemon
         AsyncProfilerService.instance();
 
         Keyspace.setInitialized();
+
+        runStartupChecksBeforeCommitLogStart();
         CommitLog.instance.start();
 
         runStartupChecks();
@@ -311,6 +317,15 @@ public class CassandraDaemon
         catch (InterruptedException | ExecutionException | IOException e)
         {
             throw new AssertionError("Can't initialize cluster metadata service", e);
+        }
+        catch (StartupException e)
+        {
+            exitOrFail(e.returnCode, e.getMessage(), e.getCause());
+        }
+
+        try
+        {
+            verifyDseSchemaAtStartup();
         }
         catch (StartupException e)
         {
@@ -387,7 +402,7 @@ public class CassandraDaemon
             throw new RuntimeException(e);
         }
 
-        Nodes.getInstance().reload();
+        reloadNodesAfterCommitLogReplay();
 
         try
         {
@@ -417,6 +432,16 @@ public class CassandraDaemon
         setCompactionStrategyOverrides(Schema.instance.getKeyspaces());
         // re-enable auto-compaction after replay, so correct disk boundaries are used
         enableAutoCompaction(Schema.instance.getKeyspaces());
+
+        // reads system_auth: after the schema load and the commit log replay, before the node joins the ring
+        try
+        {
+            verifyDseAccessControlAtStartup();
+        }
+        catch (StartupException e)
+        {
+            exitOrFail(e.returnCode, e.getMessage(), e.getCause());
+        }
 
         // Server-side half of the nodetool extensions (see NodeToolServerExtension): typically registers the MBeans
         // that the commands contributed through NodeToolExtension talk to. Runs before the node joins the ring, so
@@ -458,6 +483,8 @@ public class CassandraDaemon
         // does, wait for gossip to settle before serving clients
         if (GossipTopologyDriver.routes() && !FBUtilities.getBroadcastAddressAndPort().equals(InetAddressAndPort.getLoopbackAddress()))
             Gossiper.waitToSettleAfterJoin();
+        // DSE 6 mode: warns when no DSE peer is left (a no-op otherwise)
+        DsePeers.warnIfNoneKnownAtStartup();
 
         StorageService.instance.doAuthSetup();
 
@@ -486,6 +513,27 @@ public class CassandraDaemon
 
         PaxosState.startAutoRepairs();
         completeSetup();
+    }
+
+    /**
+     * Runs {@link DseStartupChecks#beforeCommitLogStart}; a refusal exits, or throws when the daemon runs managed,
+     * as with {@link #runStartupChecks}.
+     * <p>
+     * DSE compatibility: the refusal of a start while DSE peers may remain comes before the commit log starts and
+     * creates its first segments, which, written with {@code storage_compatibility_mode} {@code NONE} or
+     * {@code UPGRADING}, the start in the mode of the DSE upgrade would then refuse
+     * ({@link DseStartupChecks#beforeCommitLogStart}).
+     */
+    public void runStartupChecksBeforeCommitLogStart()
+    {
+        try
+        {
+            DseStartupChecks.beforeCommitLogStart(DatabaseDescriptor.getStartupChecksConfiguration());
+        }
+        catch (StartupException e)
+        {
+            exitOrFail(e.returnCode, e.getMessage(), e.getCause());
+        }
     }
 
     public void runStartupChecks()
@@ -663,6 +711,38 @@ public class CassandraDaemon
             }
         }
         return entitiesToChangeCompaction;
+    }
+
+    /**
+     * The checks of the loaded schema of the DSE compatibility modes, after the schema is loaded and before the
+     * keyspaces are opened.
+     */
+    public void verifyDseSchemaAtStartup() throws StartupException
+    {
+        DseNonCoreTraces.verifyAtStartup();
+        Dse51Compressors.verifyAtStartup();
+        Dse51ColumnTypes.verifyAtStartup();
+    }
+
+    /**
+     * The check of the access controls of the DSE compatibility modes, which reads {@code system_auth}: after the
+     * commit log replay, before the node joins the ring.
+     */
+    public void verifyDseAccessControlAtStartup() throws StartupException
+    {
+        DseAccessControlCheck.verifyAtStartup();
+    }
+
+    /**
+     * Reloads the node metadata the commit log replay may have changed and, in the DSE 6 mode, writes the truncation
+     * records into DSE's {@code nodes/local}: a record saved before a crash may have missed it. A failure fails the
+     * start.
+     */
+    @VisibleForTesting
+    public void reloadNodesAfterCommitLogReplay()
+    {
+        Nodes.getInstance().reload();
+        Dse6TruncationRecords.mirror();
     }
 
     public void setupVirtualKeyspaces()

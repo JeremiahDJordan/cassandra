@@ -350,7 +350,7 @@ public final class CreateTableStatement extends AlterSchemaStatement
                                                                  .collect(Collectors.toList());
         if (!nonClusterColumn.isEmpty())
         {
-            throw ire("Only clustering key columns can be defined in CLUSTERING ORDER directive: " + nonClusterColumn + " are not clustering columns");
+            throw ire("Only clustering key columns can be defined in CLUSTERING ORDER directive: %s are not clustering columns", nonClusterColumn);
         }
 
         int n = 0;
@@ -455,7 +455,7 @@ public final class CreateTableStatement extends AlterSchemaStatement
         {
             // We can have no columns (only the PK), but we can't have more than one.
             if (columns.size() > 1)
-                throw ire(String.format("COMPACT STORAGE with composite PRIMARY KEY allows no more than one column not part of the PRIMARY KEY (got: %s)", StringUtils.join(columns.keySet(), ", ")));
+                throw ire("COMPACT STORAGE with composite PRIMARY KEY allows no more than one column not part of the PRIMARY KEY (got: %s)", StringUtils.join(columns.keySet(), ", "));
         }
         else
         {

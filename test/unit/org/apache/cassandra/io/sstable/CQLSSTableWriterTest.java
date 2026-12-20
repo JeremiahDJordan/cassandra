@@ -1906,7 +1906,7 @@ public abstract class CQLSSTableWriterTest
                                                           .forTable(schema)
                                                           .using("INSERT INTO " + keyspace + '.' + table + " (k, v1) VALUES (?, ?)")
                                                           .withCompressionDictionary(dictionary);
-        if (DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.CASSANDRA_5)
+        if (StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.CASSANDRA_5)
         {
             assertThatThrownBy(builder::build)
             .isInstanceOf(ConfigurationException.class)

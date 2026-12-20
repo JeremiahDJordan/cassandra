@@ -51,6 +51,7 @@ public final class BloomFilterSerializer implements IGenericSerializer<BloomFilt
         return newFormatInstance;
     }
 
+    /** The old format: big {@code me} in the DSE 5.1 mode, and in every mode a filter rebuilt for an old sstable. */
     @Override
     public void serialize(BloomFilter bf, DataOutputStreamPlus out) throws IOException
     {

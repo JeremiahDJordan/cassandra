@@ -28,6 +28,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Locator;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
@@ -84,7 +85,16 @@ public final class DataStaxFeatureSupport
 
     private static Set<InetAddressAndPort> checkRead(String keyspace, @Nullable String datacenter)
     {
-        return nodesNotSupporting(readEndpoints(keyspace, datacenter), MessagingService::isDataStax22OrLater, false);
+        return nodesNotSupporting(readEndpoints(keyspace, datacenter), DataStaxFeatureSupport::supportsLike, false);
+    }
+
+    /**
+     * Whether a node on the given messaging version evaluates LIKE as this node does: DS 22 or later, or a DSE peer of a
+     * DSE mode, for which DseReadGuard refuses the patterns DSE evaluates differently.
+     */
+    private static boolean supportsLike(int version)
+    {
+        return MessagingService.isDataStax22OrLater(version) || DseCompat.isPre40Layout(DseCompat.dialectFor(version));
     }
 
     /**

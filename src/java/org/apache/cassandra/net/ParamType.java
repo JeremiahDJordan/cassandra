@@ -17,10 +17,12 @@
  */
 package org.apache.cassandra.net;
 
+import java.util.HashMap;
 import java.util.Map;
 
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.service.accord.debug.AccordRemoteTracing;
 import org.apache.cassandra.service.writes.thresholds.WriteThresholdMapSerializer;
@@ -43,14 +45,26 @@ import static org.apache.cassandra.locator.InetAddressAndPort.FwdFrmSerializer.f
  * Please don't add boolean params here. Extend and use {@link MessageFlag} instead.
  *
  * Do not re-use old, nor fill gaps in the sequence of, ids.  New IDs must be higher.
+ *
+ * Pre-4.0 peers (DSE 6 mode) name params by alias; params without one are not sent to them.
  */
 public enum ParamType
 {
-    FORWARD_TO                       (0,  ForwardingInfo.serializer),
-    RESPOND_TO                       (1,  fwdFrmSerializer),
+    FORWARD_TO                       (0,  "FWD_TO",        ForwardingInfo.serializer),
+    RESPOND_TO                       (1,  "FWD_FRM",       fwdFrmSerializer),
 
-    TRACE_SESSION                    (5,  TimeUUID.Serializer.instance),
-    TRACE_TYPE                       (6,  Tracing.traceTypeSerializer),
+    /** Pre-4.0 only: marks a failure response (DSE 6 compatibility). */
+    FAILURE_RESPONSE                 (2,  "FAIL",          LegacyFlag.serializer),
+    /** Pre-4.0 only: the reason of a failure response (DSE 6 compatibility). */
+    FAILURE_REASON                   (3,  "FAIL_REASON",   RequestFailureReason.serializer),
+    /** Pre-4.0 only: the {@link MessageFlag#CALL_BACK_ON_FAILURE} flag (DSE 6 compatibility). */
+    FAILURE_CALLBACK                 (4,  "CAL_BAC",       LegacyFlag.serializer),
+
+    TRACE_SESSION                    (5,  "TraceSession",  TimeUUID.Serializer.instance),
+    TRACE_TYPE                       (6,  "TraceType",     Tracing.traceTypeSerializer),
+
+    /** Pre-4.0 only: the {@link MessageFlag#TRACK_REPAIRED_DATA} flag (DSE 6 compatibility). */
+    TRACK_REPAIRED_DATA              (7,  "TrackRepaired", LegacyFlag.serializer),
 
     TOMBSTONE_FAIL                   (8,  Int32Serializer.serializer),
     TOMBSTONE_WARNING                (9,  Int32Serializer.serializer),
@@ -58,7 +72,7 @@ public enum ParamType
     LOCAL_READ_SIZE_WARN             (11, Int64Serializer.serializer),
     ROW_INDEX_READ_SIZE_FAIL         (12, Int64Serializer.serializer),
     ROW_INDEX_READ_SIZE_WARN         (13, Int64Serializer.serializer),
-    CUSTOM_MAP                       (14, CustomParamsSerializer.serializer),
+    CUSTOM_MAP                       (14, "CUSTOM",        CustomParamsSerializer.serializer),
     /**
      * Ranges of a diagnostic snapshot, for nodes without the 6.0 serialization changes; later nodes carry them in
      * {@link org.apache.cassandra.db.SnapshotCommand}.
@@ -75,7 +89,7 @@ public enum ParamType
     /**
      * Messages with tracing sessions are decorated with the traced keyspace.
      */
-    TRACE_KEYSPACE                   (100, StringSerializer.serializer),
+    TRACE_KEYSPACE                   (100, "TraceKeyspace", StringSerializer.serializer),
     /**
      * Failure response messages contain verb name of the incoming message.
      */
@@ -83,18 +97,28 @@ public enum ParamType
     ;
 
     final int id;
+    /** The pre-4.0 name of the param, or null when the param does not exist in that dialect. */
+    @Nullable
+    final String legacyAlias;
     final IVersionedSerializer serializer;
 
     ParamType(int id, IVersionedSerializer serializer)
+    {
+        this(id, null, serializer);
+    }
+
+    ParamType(int id, String legacyAlias, IVersionedSerializer serializer)
     {
         if (id < 0)
             throw new IllegalArgumentException("ParamType id must be non-negative");
 
         this.id = id;
+        this.legacyAlias = legacyAlias;
         this.serializer = serializer;
     }
 
     private static final ParamType[] idToTypeMap;
+    private static final Map<String, ParamType> aliasToTypeMap;
 
     /** The ids of {@link #TRACE_KEYSPACE} and {@link #REQUEST_VERB_NAME} on DataStax 4.0 nodes. */
     private static final int DS_40_TRACE_KEYSPACE_ID = 8;
@@ -112,6 +136,7 @@ public enum ParamType
             max = max(t.id, max);
 
         ParamType[] idMap = new ParamType[max + 1];
+        Map<String, ParamType> aliasMap = new HashMap<>();
 
         for (ParamType type : types)
         {
@@ -119,9 +144,30 @@ public enum ParamType
                 throw new RuntimeException("Two ParamType-s that map to the same id: " + type.id);
             idMap[type.id] = type;
 
+            if (type.legacyAlias != null && aliasMap.put(type.legacyAlias, type) != null)
+                throw new RuntimeException("Two ParamType-s that map to the same legacy alias: " + type.legacyAlias);
         }
 
+        // the pre-4.0-only params are never sent from 4.0 on: a value under one of their ids is skipped
+        for (ParamType type : types)
+            if (type.isPre40Only())
+                idMap[type.id] = null;
+
         idToTypeMap = idMap;
+        aliasToTypeMap = aliasMap;
+    }
+
+    /** True for the params that exist only in the pre-4.0 dialect: the message flags and the failure responses of 3.0. */
+    boolean isPre40Only()
+    {
+        return this == FAILURE_RESPONSE || this == FAILURE_REASON || this == FAILURE_CALLBACK || this == TRACK_REPAIRED_DATA;
+    }
+
+    /** The param a pre-4.0 peer named by this alias, or null when the alias is unknown (the value is skipped). */
+    @Nullable
+    static ParamType lookUpByAlias(String alias)
+    {
+        return aliasToTypeMap.get(alias);
     }
 
     /**
@@ -206,5 +252,4 @@ public enum ParamType
         }
         return id < idToTypeMap.length ? idToTypeMap[id] : null;
     }
-
 }

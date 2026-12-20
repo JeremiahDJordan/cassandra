@@ -52,9 +52,9 @@ import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import io.github.jbellis.jvector.graph.GraphIndexBuilder;
 import io.github.jbellis.jvector.graph.GraphSearcher;
 import io.github.jbellis.jvector.util.Bits;
-import io.github.jbellis.jvector.vector.ArrayVectorFloat;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -80,6 +80,7 @@ public class VectorTester extends SAITester
         // Some tests enable parallel graph writing together with FusedPQ. Restore the default (disabled) so the
         // static flag does not leak into other test classes running in the same JVM.
         SAIUtil.setParallelEncodingWriting(false);
+        SAIUtil.setParallelFlushWriting(false);
     }
 
     @After
@@ -129,7 +130,7 @@ public class VectorTester extends SAITester
 
         var nearestNeighbors = new ArrayList<float[]>();
         for (var ns : results.getNodes())
-            nearestNeighbors.add(((ArrayVectorFloat) vectorValues.getVector(ns.node)).get());
+            nearestNeighbors.add(((FloatArray) vectorValues.getVector(ns.node)).array());
 
         return recallMatch(nearestNeighbors, result, topK);
     }
@@ -259,7 +260,7 @@ public class VectorTester extends SAITester
      */
     @Ignore
     @RunWith(Parameterized.class)
-    abstract static class Versioned extends VectorTester
+    public abstract static class Versioned extends VectorTester
     {
         @Parameterized.Parameter
         public Version version;
@@ -322,6 +323,7 @@ public class VectorTester extends SAITester
         {
             // Enable parallel graph writing when running with FusedPQ (FB+ with ENABLE_FUSED=true)
             SAIUtil.setParallelEncodingWriting(ENABLE_FUSED);
+            SAIUtil.setParallelFlushWriting(ENABLE_FUSED);
         }
 
         /**

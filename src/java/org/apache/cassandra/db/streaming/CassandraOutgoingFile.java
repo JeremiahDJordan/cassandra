@@ -45,6 +45,7 @@ import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaCompatibility;
@@ -294,10 +295,12 @@ public class CassandraOutgoingFile implements OutgoingStream
     private boolean canStreamEntireSSTable()
     {
         // don't stream if full sstable transfers are disabled, legacy counter shards are present,
-        // or sstable uses old bloom filter format (pre-4.0) which is incompatible with zero-copy streaming
+        // or sstable uses old bloom filter format (pre-4.0) which is incompatible with zero-copy streaming;
+        // a node in the DSE 5.1 mode sends none, as a node in that mode refuses them
         if (!DatabaseDescriptor.streamEntireSSTables() ||
             ref.get().getSSTableMetadata().hasLegacyCounterShards ||
-            ref.get().descriptor.version.hasOldBfFormat())
+            ref.get().descriptor.version.hasOldBfFormat() ||
+            DseCompat.writesForDse51())
             return false;
 
         // an sstable of a version newer than the one written, such as one HCD_1 or HCD_2 reads but its releases don't,
@@ -408,7 +411,7 @@ public class CassandraOutgoingFile implements OutgoingStream
          */
         private static Receiver beforeHandshake()
         {
-            switch (DatabaseDescriptor.getStorageCompatibilityModeForWrites())
+            switch (StorageCompatibilityMode.onDisk())
             {
                 case CASSANDRA_4:
                     return new Receiver(null, MessagingService.VERSION_40);

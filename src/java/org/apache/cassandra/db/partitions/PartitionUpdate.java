@@ -735,6 +735,8 @@ public interface PartitionUpdate extends Partition
             if (msb != cfId.getMostSignificantBits() || lsb != cfId.getLeastSignificantBits())
                 throw new IOException("table id " + new UUID(msb, lsb) + " in the update is not " + cfId);
             position += 16;
+            if (version == MessagingService.VERSION_DSE_68)
+                position += TypeSizes.LONG_SIZE; // the maxTimestamp deserialize() skips
 
             if (MessagingService.isVersion60OrLater(version))
             {
@@ -754,6 +756,33 @@ public interface PartitionUpdate extends Partition
                 throw new IOException("partition key in the update is not the expected key");
 
             return (in.get(keyEnd) & 0xff & IS_EMPTY) != 0;
+        }
+
+        /**
+         * Reads the empty flag from a serialized update without deserializing it or checking its table and key: at
+         * {@link MessagingService#VERSION_DSE_68} the table id is followed by DSE's maximum timestamp.
+         */
+        public static boolean isEmpty(ByteBuffer in, DeserializationHelper.Flag flag, DecoratedKey key, int version)
+        throws IOException
+        {
+            int position = in.position();
+            position += 16; // CFMetaData.serializer.deserialize(in, version);
+            if (version == MessagingService.VERSION_DSE_68)
+                position += TypeSizes.LONG_SIZE; // the maxTimestamp deserialize() skips
+            if (MessagingService.isVersion60OrLater(version))
+            {
+                long epoch = VIntCoding.getUnsignedVInt(in, position);
+                position += VIntCoding.computeUnsignedVIntSize(epoch);
+            }
+            if (position >= in.limit())
+                throw new EOFException();
+            // DecoratedKey key = metadata.decorateKey(ByteBufferUtil.readWithVIntLength(in));
+            int keyLength = VIntCoding.getUnsignedVInt32(in, position);
+            position += keyLength + VIntCoding.computeUnsignedVIntSize(keyLength);
+            if (position >= in.limit())
+                throw new EOFException();
+            int flags = in.get(position) & 0xff;
+            return (flags & IS_EMPTY) != 0;
         }
 
         public long serializedSize(PartitionUpdate update, int version)

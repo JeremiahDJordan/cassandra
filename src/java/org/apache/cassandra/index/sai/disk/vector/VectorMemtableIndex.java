@@ -241,7 +241,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
                 // the row may not have had a vector before, so its key may not be in primaryKeys yet, which key
                 // restricted searches use
                 primaryKeys.add(primaryKey);
-                graph.add(newValue, primaryKey);
+                memtable.markExtraOnHeapUsed(graph.add(newValue, primaryKey), opGroup);
                 overwriteCount.increment();
             }
             if (oldRemaining > 0)
@@ -313,7 +313,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         var qv = orderer.getVectorTerm();
         var rerankK = orderer.rerankKFor(limit, VectorCompression.NO_COMPRESSION);
 
-        return List.of(searchInternal(context, qv, keyRange, limit, rerankK, 0, orderer.usePruning()));
+        return List.of(searchInternal(context, qv, keyRange, limit, rerankK, Float.NEGATIVE_INFINITY, orderer.usePruning()));
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> searchInternal(QueryContext context,
@@ -427,7 +427,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
             return orderByBruteForce(context, qv, keysInGraph);
         }
         // indexed path
-        var nodeScoreIterator = graph.search(context, qv, limit, rerankK, 0, orderer.usePruning(), relevantOrdinals::contains);
+        var nodeScoreIterator = graph.search(context, qv, limit, rerankK, Float.NEGATIVE_INFINITY, orderer.usePruning(), relevantOrdinals::contains);
         return new NodeScoreToScoredPrimaryKeyIterator(nodeScoreIterator);
     }
 
@@ -459,7 +459,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
                                                key ->
                                                {
                                                    context.checkpoint();
-                                                   return scoreKey(similarityFunction, queryVector, key, 0);
+                                                   return scoreKey(similarityFunction, queryVector, key, Float.NEGATIVE_INFINITY);
                                                },
                                                Runnables.doNothing());
     }
@@ -616,6 +616,13 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     public boolean isEmpty()
     {
         return graph.isEmpty();
+    }
+
+    /** The JVector graph that searches of this index read, for tests. */
+    @VisibleForTesting
+    public Object searchedGraph()
+    {
+        return graph.builder().getGraph();
     }
 
     @Nullable

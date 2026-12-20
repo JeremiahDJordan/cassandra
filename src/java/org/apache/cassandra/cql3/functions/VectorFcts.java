@@ -32,10 +32,10 @@ import org.apache.cassandra.db.marshal.NumberType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 
-import io.github.jbellis.jvector.vector.ArrayVectorFloat;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.FloatArray;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.index.sai.disk.vector.VectorValidation.isEffectivelyZero;
@@ -235,7 +235,7 @@ public class VectorFcts
                     VectorUtil.l2normalize(vector);
 
                     // serialize the normalized vector
-                    return vectorType.getSerializer().serializeFloatArray(((ArrayVectorFloat) vector).get());
+                    return vectorType.getSerializer().serializeFloatArray(((FloatArray) vector).array());
                 }
             };
         }

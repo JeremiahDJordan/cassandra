@@ -81,6 +81,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -1148,8 +1149,9 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         SSTableReadMetricsCollector metricsCollector = new SSTableReadMetricsCollector();
         ColumnFilter sourceColumnFilter = sourceColumnFilter(view, controller);
         // The sources applied the column filter: a filter that drops not queried cells would drop them from the merged
-        // rows against their merged liveness info, which isn't the liveness info of each source
-        ColumnFilter mergedRowsFilter = columnFilter().allFetchedColumnsAreQueried()
+        // rows against their merged liveness info, which isn't the liveness info of each source. In the DSE modes it
+        // does, as DSE replicas do.
+        ColumnFilter mergedRowsFilter = columnFilter().allFetchedColumnsAreQueried() || DseCompat.enabled()
                                         ? columnFilter()
                                         : ColumnFilter.selection(columnFilter().fetchedColumns());
 
@@ -1276,7 +1278,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         if (result == null)
             return ImmutableBTreePartition.create(iter, maxRows);
 
-        // the merged rows are kept as merged, as at the end of the read (see queryMemtableAndSSTablesInTimestampOrder)
+        // the merged rows are filtered as at the end of the read (see queryMemtableAndSSTablesInTimestampOrder)
         try (UnfilteredRowIterator merged = UnfilteredRowIterators.merge(Arrays.asList(iter, result.unfilteredIterator(mergedRowsFilter, Slices.ALL, filter.isReversed()))))
         {
             return ImmutableBTreePartition.create(merged, maxRows);
@@ -1376,7 +1378,10 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
      */
     private boolean isRowComplete(Row row, Columns requestedColumns, long sstableTimestamp)
     {
-        // Static rows do not have row deletion or primary key liveness info
+        // Static rows do not have row deletion or primary key liveness info. In the DSE modes the static row of a table
+        // that isn't compact is never complete, as on DSE replicas.
+        if (row.isStatic() && DseCompat.enabled() && !metadata().isCompactTable())
+            return false;
         if (!row.isStatic())
         {
             // If the row has been deleted or is part of a range deletion we know that we have enough information and can
@@ -1388,8 +1393,11 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                 return true;
 
             // Note that compact tables will always have an empty primary key liveness info.
-            // An expired primary key liveness info doesn't prove the row exists; older cells may still keep it alive.
-            if (!metadata().isCompactTable() && (!row.primaryKeyLivenessInfo().isLive(nowInSec()) || row.primaryKeyLivenessInfo().timestamp() <= sstableTimestamp))
+            // An expired primary key liveness info doesn't prove the row exists; older cells may still keep it alive. In
+            // the DSE modes the read stops at it, as DSE replicas do.
+            LivenessInfo liveness = row.primaryKeyLivenessInfo();
+            boolean provesRow = DseCompat.enabled() ? !liveness.isEmpty() : liveness.isLive(nowInSec());
+            if (!metadata().isCompactTable() && (!provesRow || liveness.timestamp() <= sstableTimestamp))
                 return false;
         }
 

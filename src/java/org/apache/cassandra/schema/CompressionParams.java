@@ -36,7 +36,6 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.compression.CompressionDictionary;
@@ -456,7 +455,7 @@ public final class CompressionParams
      */
     public void validateStorageCompatibility()
     {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
+        StorageCompatibilityMode mode = StorageCompatibilityMode.onDisk();
         if (isDictionaryCompressionEnabled() && mode.isBefore(6))
             throw new ConfigurationException(format("%s is not supported while storage_compatibility_mode is %s; "
                                                     + "set storage_compatibility_mode to UPGRADING or NONE",
@@ -524,6 +523,15 @@ public final class CompressionParams
     public int maxCompressedLength()
     {
         return maxCompressedLength;
+    }
+
+    /** These parameters without {@link #MIN_COMPRESS_RATIO}: for big {@code m*}, whose readers decompress all. */
+    public CompressionParams withEveryChunkCompressed()
+    {
+        if (maxCompressedLength == Integer.MAX_VALUE)
+            return this;
+        return new CompressionParams(sstableCompressor, chunkLength, Integer.MAX_VALUE, DEFAULT_MIN_COMPRESS_RATIO,
+                                     otherOptions);
     }
 
     private static Class<? extends ICompressor> parseCompressorClass(String className) throws ConfigurationException

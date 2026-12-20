@@ -1024,8 +1024,8 @@ public class TrieBackedRow extends AbstractRow
         try
         {
             // As in BTreeRow.filter, the cells of fetched but not queried columns that are older than the row's
-            // liveness are skipped when that liveness can't expire, using the liveness left after applying an active
-            // deletion that shadows the row's.
+            // liveness are skipped when DeserializationHelper.dropsOlderNotQueriedCells drops them, using the liveness
+            // left after applying an active deletion that shadows the row's.
             boolean livenessShadowed = !activeDeletion.isLive() && !deletion.time().supersedes(activeDeletion) && activeDeletion.deletes(livenessInfo.timestamp());
             long rowLivenessTimestamp = livenessShadowed || !mayFilterColumns || !DeserializationHelper.dropsOlderNotQueriedCells(filter, livenessInfo)
                                         ? LivenessInfo.NO_TIMESTAMP

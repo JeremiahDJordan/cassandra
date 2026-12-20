@@ -32,6 +32,7 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.SplittableRandom;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -55,6 +56,8 @@ import org.cliffc.high_scale_lib.NonBlockingHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.ExecutorPlus;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.compaction.CompactionSSTable;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -88,6 +91,7 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.SyncUtil;
 import org.apache.cassandra.utils.Throwables;
@@ -99,7 +103,9 @@ import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.SearchResult;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndexWriter;
+import io.github.jbellis.jvector.graph.disk.OnDiskParallelGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.OrdinalMapper;
+import io.github.jbellis.jvector.graph.disk.RandomAccessOnDiskGraphIndexWriter;
 import io.github.jbellis.jvector.graph.disk.feature.Feature;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
@@ -116,13 +122,14 @@ import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.DenseIntMap;
 import io.github.jbellis.jvector.util.ExplicitThreadLocal;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
-import io.github.jbellis.jvector.vector.ArrayVectorFloat;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
+import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.index.sai.disk.vector.JVectorVersionUtil.NUM_SUB_VECTORS;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.concurrent.CountDownLatch.newCountDownLatch;
@@ -141,6 +148,13 @@ public class CassandraOnHeapGraph<T> implements Accountable
     private static final Logger logger = LoggerFactory.getLogger(CassandraOnHeapGraph.class);
     private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
     private static final SearchResult.NodeScore[] NO_NODE_SCORES = new SearchResult.NodeScore[0];
+
+    @VisibleForTesting
+    public static boolean PARALLEL_FLUSH_WRITING = CassandraRelevantProperties.SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED.getBoolean();
+
+    // The class of the graph writer SAI created last, set by recordGraphWriter, so tests can check what a flush, an
+    // index build or a compaction used.
+    public static volatile Class<?> lastGraphWriterClass;
 
     // We use the metable reference for easier tracing.
     private final String source;
@@ -166,11 +180,11 @@ public class CassandraOnHeapGraph<T> implements Accountable
     private volatile boolean hasDeletions;
     private volatile boolean allVectorsAreUnitLength;
 
-    // A searcher's last filter can reference the memtable index, so caching searchers on a thread can pin memtables.
-    // The on-heap graph views have no resources to close.
+    // Held by this object rather than by each thread (as a ThreadLocal would), so request threads cannot keep a
+    // released graph reachable. We don't need to explicitly close these since only on-heap resources are involved.
     private final ExplicitThreadLocal<GraphSearcherAccessManager> searchers;
 
-    private final boolean writeNvq;
+    private final boolean forSearching;
     // the version whose graph options and jvector file format the graph is built and written with
     private final Version version;
 
@@ -183,7 +197,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
     }
 
     /**
-     * @param version the version whose graph options and jvector file format the graph is built and written with
+     * @param version the version whose graph options the graph is built with and whose product quantization it writes
      */
     public CassandraOnHeapGraph(IndexContext context, boolean forSearching, Memtable memtable, Version version)
     {
@@ -205,10 +219,11 @@ public class CassandraOnHeapGraph<T> implements Accountable
         // based Map (which only needs to look at vector elements until a difference is found)
         // is thus a better option than hash-based (which has to look at all elements to compute the hash).
         postingsMap = new ConcurrentSkipListMap<>((a, b) -> {
-            return Arrays.compare(((ArrayVectorFloat) a).get(), ((ArrayVectorFloat) b).get());
+            return Arrays.compare(((FloatArray) a).array(), ((FloatArray) b).array());
         });
         postingsByOrdinal = new DenseIntMap<>(1024);
         deletedOrdinals = new IntHashSet();
+        this.forSearching = forSearching;
         vectorsByKey = forSearching ? new NonBlockingHashMap<>() : null;
         invalidVectorBehavior = forSearching ? InvalidVectorBehavior.FAIL : InvalidVectorBehavior.IGNORE;
 
@@ -217,14 +232,12 @@ public class CassandraOnHeapGraph<T> implements Accountable
         // Assume true until we observe otherwise.
         allVectorsAreUnitLength = true;
 
-        // NVQ is only written during compaction to save on compute costs
-        writeNvq = JVectorVersionUtil.shouldWriteNVQ(dimension, version) && !forSearching;
-
         // This is only a warning since it's not a fatal error to write without hierarchy
         if (indexConfig.isHierarchyEnabled() && jvectorVersion < 4)
             logger.warn("Hierarchical graphs configured but node configured with V3OnDiskFormat.JVECTOR_VERSION {}. " +
                         "Skipping setting for {}", jvectorVersion, indexConfig.getIndexName());
 
+        JVectorVersionUtil.applyGraphBuilderSettings();
         builder = new GraphIndexBuilder(vectorValues,
                                         similarityFunction,
                                         indexConfig.getAnnMaxDegree(),
@@ -238,6 +251,68 @@ public class CassandraOnHeapGraph<T> implements Accountable
     public int size()
     {
         return vectorValues.size();
+    }
+
+    /** Vectors per dimension sampled for the NVQ mean at a memtable flush. */
+    private static final int NVQ_MEAN_SAMPLES_PER_DIMENSION = 10;
+
+    /**
+     * The mean NVQ centers on at a memtable flush: of the vectors this flush writes (every vector but the removed
+     * ones), exact when there are at most {@link #NVQ_MEAN_SAMPLES_PER_DIMENSION} per dimension, else estimated from
+     * that many drawn at random with replacement, with a fixed seed, so its cost does not grow with the memtable and a
+     * flush is reproducible.
+     */
+    private VectorFloat<?> sampledWrittenMean()
+    {
+        int dimension = vectorValues.dimension();
+        int size = vectorValues.size();
+        int kept = size - deletedOrdinals.size();
+        int samples = dimension * NVQ_MEAN_SAMPLES_PER_DIMENSION;
+        double[] sum = new double[dimension];
+        VectorFloat<?> scratch = vts.createFloatVector(dimension);
+        int read = 0;
+        if (kept <= samples)
+        {
+            for (int ordinal = 0; ordinal < size; ordinal++)
+            {
+                if (!deletedOrdinals.contains(ordinal))
+                {
+                    addTo(sum, scratch, ordinal);
+                    read++;
+                }
+            }
+        }
+        else
+        {
+            var random = new SplittableRandom(42);
+            while (read < samples)
+            {
+                int ordinal = random.nextInt(size);
+                if (!deletedOrdinals.contains(ordinal))
+                {
+                    addTo(sum, scratch, ordinal);
+                    read++;
+                }
+            }
+        }
+        VectorFloat<?> mean = vts.createFloatVector(dimension);
+        for (int d = 0; d < dimension; d++)
+            mean.set(d, (float) (sum[d] / read));
+        return mean;
+    }
+
+    /** Adds the vector at {@code ordinal} to {@code sum}, read through {@code scratch}. */
+    private void addTo(double[] sum, VectorFloat<?> scratch, int ordinal)
+    {
+        vectorValues.getVectorInto(ordinal, scratch, 0);
+        for (int d = 0; d < sum.length; d++)
+            sum[d] += scratch.get(d);
+    }
+
+    /** The graph builder. */
+    GraphIndexBuilder builder()
+    {
+        return builder;
     }
 
     /**
@@ -509,12 +584,20 @@ public class CassandraOnHeapGraph<T> implements Accountable
         var graphAccessManager = searchers.get();
         var searcher = graphAccessManager.get();
         searcher.usePruning(usePruning);
-        searcher.setView(builder.getGraph().getView());
+        var view = builder.getGraph().getView();
+        searcher.setView(view);
+        if (view.entryNode() == null)
+        {
+            // the graph's first insert has not completed: there is nothing to search, or to resume, but the pending
+            // inserts
+            graphAccessManager.release();
+            return withPending(CloseableIterator.emptyIterator(), pending);
+        }
         try
         {
             var ssf = DefaultSearchScoreProvider.exact(queryVector, similarityFunction, vectorValues);
             long start = nanoTime();
-            var result = searcher.search(ssf, limit, rerankK, threshold, 0.0f, graphBits);
+            var result = searcher.search(ssf, limit, rerankK, threshold, Float.NEGATIVE_INFINITY, graphBits);
             long elapsed = nanoTime() - start;
             Tracing.trace("ANN search for {}/{} (usePruning: {}) visited {} nodes, reranked {} to return {} results from {}",
                           limit, rerankK, usePruning, result.getVisitedCount(), result.getRerankedCount(), result.getNodes().length, source);
@@ -644,6 +727,16 @@ public class CassandraOnHeapGraph<T> implements Accountable
     }
 
     /**
+     * Whether this graph writes NVQ to components of {@code version}: compaction and index builds when NVQ is enabled,
+     * memtable flushes only when it is enabled for them too, and only in versions that support NVQ.
+     */
+    private boolean writesNvq(Version version)
+    {
+        return JVectorVersionUtil.shouldWriteNVQ(vectorValues.dimension(), version)
+               && (!forSearching || JVectorVersionUtil.FLUSH_ENABLE_NVQ);
+    }
+
+    /**
      * The postings writers need each row id to belong to one vector at most (V5VectorPostingsWriter and
      * V2VectorPostingsWriter fail the flush otherwise): keep a row id that several vectors claim (a key in the
      * postings of several vectors) only in the postings of the vector the row has.
@@ -694,6 +787,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
 
     public SegmentMetadata.ComponentMetadataMap flush(IndexComponents.ForWrite perIndexComponents) throws IOException
     {
+        // decided now, for the version being written and the current flags; a version without NVQ gets full precision
+        boolean writeNvq = writesNvq(perIndexComponents.version());
         int nInProgress = builder.insertsInProgress();
         assert nInProgress == 0 : String.format("Attempting to write graph while %d inserts are in progress", nInProgress);
         assert nextOrdinal.get() == builder.getGraph().size() : String.format("nextOrdinal %d != graph size %d -- ordinals should be sequential",
@@ -701,6 +796,10 @@ public class CassandraOnHeapGraph<T> implements Accountable
         assert vectorValues.size() == builder.getGraph().size() : String.format("vector count %d != graph size %d",
                                                                                 vectorValues.size(), builder.getGraph().size());
         logger.debug("Writing graph with {} rows and {} distinct vectors", postingsMap.values().stream().mapToInt(VectorPostings::size).sum(), vectorValues.size());
+
+        // a memtable flush's NVQ mean, taken before the deleted ordinals are cleared below, so the removed vectors are
+        // left out
+        VectorFloat<?> nvqMean = writeNvq && forSearching ? sampledWrittenMean() : null;
 
         // compute the remapping of old ordinals to new (to fill in holes from deletion and/or to create a
         // closer correspondance to rowids, simplifying postings lookups later)
@@ -748,7 +847,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
             SAICodecUtils.writeHeader(postingsOutput);
 
             // Write fused unless we don't meet some criteria (will be determined in the writePQ method)
-            boolean writeFusedPQ = JVectorVersionUtil.shouldWriteFused(version);
+            boolean writeFusedPQ = JVectorVersionUtil.shouldWriteFused(perIndexComponents.version());
 
             // compute and write PQ
             long pqOffset = pqOutput.getFilePointer();
@@ -778,10 +877,13 @@ public class CassandraOnHeapGraph<T> implements Accountable
             // insertions, it would be a bit more complicated. All vectors are in memory, so the computation to build the
             // mean vector should be pretty fast, and this path is only used when we don't have an existing
             // ProductQuantization.
-            NVQuantization nvq = writeNvq ? NVQuantization.compute(vectorValues, NUM_SUB_VECTORS) : null;
+            // A memtable flush's NVQ centers on nvqMean, computed above.
+            NVQuantization nvq = !writeNvq ? null
+                                 : nvqMean != null ? NVQuantization.create(nvqMean, NUM_SUB_VECTORS)
+                                 : NVQuantization.compute(vectorValues, NUM_SUB_VECTORS);
 
             SegmentMetadata.ComponentMetadataMap metadataMap;
-            try (var indexWriter = createIndexWriter(indexFile, termsOffset, perIndexComponents.context(), version, ordinalMapper, compressor, nvq);
+            try (var indexWriter = createIndexWriter(indexFile, termsOffset, perIndexComponents.context(), perIndexComponents.version(), ordinalMapper, compressor, nvq);
                  var view = builder.getGraph().getView())
             {
                 indexWriter.getOutput().seek(indexFile.length()); // position at the end of the previous segment before writing our own header
@@ -822,10 +924,22 @@ public class CassandraOnHeapGraph<T> implements Accountable
         }
     }
 
-    private OnDiskGraphIndexWriter createIndexWriter(File indexFile, long termsOffset, IndexContext context, Version version, OrdinalMapper ordinalMapper, VectorCompressor<?> compressor, NVQuantization nvq) throws IOException
+    private RandomAccessOnDiskGraphIndexWriter createIndexWriter(File indexFile, long termsOffset, IndexContext context, Version version, OrdinalMapper ordinalMapper, VectorCompressor<?> compressor, NVQuantization nvq) throws IOException
     {
-        var indexWriterBuilder = new OnDiskGraphIndexWriter.Builder(builder.getGraph(), indexFile.toPath())
-            .withStartOffset(termsOffset)
+        // A graph built for searching is a memtable's, written at memtable flush with the flush settings. The others are
+        // built from sstables (compaction, index build, streaming) and use compaction's settings, as CompactionGraph does.
+        // As in CompactionGraph, JVector gets the local file: the parallel writer opens an AsynchronousFileChannel on
+        // this path, which a non-local file system provider may not support for writes.
+        var path = indexFile.toJavaIOFile().toPath();
+        int parallelThreads = forSearching ? parallelFlushThreads() : CompactionGraph.PARALLEL_ENCODING_WRITING_NUM_THREADS;
+        boolean parallelDirectBuffers = forSearching ? parallelFlushDirectBuffers() : CompactionGraph.PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS;
+        var indexWriterBuilder = (useParallelWriter(forSearching)
+                                  ? new OnDiskParallelGraphIndexWriter.Builder(builder.getGraph(), path)
+                                    .withStartOffset(termsOffset)
+                                    .withParallelWorkerThreads(parallelThreads)
+                                    .withExecutor(forSearching ? parallelFlushWriterPool() : null)
+                                    .withParallelDirectBuffers(parallelDirectBuffers)
+                                  : new OnDiskGraphIndexWriter.Builder(builder.getGraph(), path).withStartOffset(termsOffset))
             .withVersion(version.onDiskFormat().jvectorFileFormatVersion())
             .withMapper(ordinalMapper)
             .with(nvq != null ? new NVQ(nvq) : new InlineVectors(vectorValues.dimension()));
@@ -833,7 +947,56 @@ public class CassandraOnHeapGraph<T> implements Accountable
         if (compressor instanceof ProductQuantization && JVectorVersionUtil.shouldWriteFused(version))
             indexWriterBuilder.with(new FusedPQ(context.getIndexWriterConfig().getAnnMaxDegree(), (ProductQuantization) compressor));
 
-        return indexWriterBuilder.build();
+        var writer = indexWriterBuilder.build();
+        recordGraphWriter(writer);
+        return writer;
+    }
+
+    static void recordGraphWriter(RandomAccessOnDiskGraphIndexWriter writer)
+    {
+        lastGraphWriterClass = writer.getClass();
+    }
+
+    /** Whether to write with the parallel writer: the flush setting for a memtable's graph, else compaction's. */
+    static boolean useParallelWriter(boolean memtableGraph)
+    {
+        return memtableGraph ? PARALLEL_FLUSH_WRITING : CompactionGraph.PARALLEL_ENCODING_WRITING;
+    }
+
+    /**
+     * The number of threads shared by the parallel writes of all memtable flushes: flush.num_threads, by default half the
+     * available processors, and 0 for all of them; at least 1.
+     */
+    @VisibleForTesting
+    static int parallelFlushThreads()
+    {
+        int threads = CassandraRelevantProperties.SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS
+                      .getInt(FBUtilities.getAvailableProcessors() / 2);
+        return threads == 0 ? FBUtilities.getAvailableProcessors() : Math.max(1, threads);
+    }
+
+    /**
+     * The pool that runs the parallel writes of all memtable flushes, created on first use. Flushes write from their own
+     * threads, never from this pool's, so a write cannot wait on tasks queued behind it. The writers do not shut it down.
+     */
+    @VisibleForTesting
+    public static ExecutorPlus parallelFlushWriterPool()
+    {
+        return ParallelFlushWriterPool.INSTANCE;
+    }
+
+    private static class ParallelFlushWriterPool
+    {
+        private static final ExecutorPlus INSTANCE = executorFactory().pooled("VectorFlushGraphWriter", parallelFlushThreads());
+    }
+
+    /** Whether the parallel writer uses direct buffers at memtable flush: the flush setting if set, else compaction's. */
+    @VisibleForTesting
+    static boolean parallelFlushDirectBuffers()
+    {
+        return CassandraRelevantProperties.SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS
+               .getBoolean(CassandraRelevantProperties.SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS
+                           .getBoolean(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS.getBoolean()));
     }
 
     static SegmentMetadata.ComponentMetadataMap createMetadataMap(long termsOffset, long termsLength, long postingsOffset, long postingsLength, long pqOffset, long pqLength)
@@ -932,7 +1095,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
         // Apache Cassandra compresses a segment of enough vectors into half as many subspaces as dimensions, with a
         // new codebook (it can't compress vectors of one dimension, which it reads uncompressed)
         int dimension = vectorValues.dimension();
-        var preferredCompression = !version.isApache() ? sourceModel.compressionProvider.apply(dimension)
+        var preferredCompression = !version.isApache() ? indexContext.getIndexWriterConfig().getPreferredCompression(dimension)
                                    : dimension < 2 ? VectorCompression.NO_COMPRESSION
                                    : new VectorCompression(CompressionType.PRODUCT_QUANTIZATION, dimension * Float.BYTES, dimension / 2);
 

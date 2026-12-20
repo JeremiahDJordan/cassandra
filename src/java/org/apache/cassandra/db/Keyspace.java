@@ -850,6 +850,12 @@ public class Keyspace
         return Iterables.transform(Schema.instance.distributedKeyspaces().names(), Keyspace::open);
     }
 
+    /** Every distributed keyspace, see {@link Schema#distributedKeyspacesWithLocalStrategy()}. */
+    public static Iterable<Keyspace> distributed()
+    {
+        return Iterables.transform(Schema.instance.distributedKeyspacesWithLocalStrategy().names(), Keyspace::open);
+    }
+
     public static Iterable<Keyspace> system()
     {
         return Iterables.transform(Schema.instance.localKeyspaces().names(), Keyspace::open);

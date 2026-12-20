@@ -30,6 +30,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -71,6 +72,8 @@ final class HintsStore
     private final Deque<HintsDescriptor> dispatchDequeue;
     private final Queue<HintsDescriptor> corruptedFiles;
     private final Map<HintsDescriptor, Long> hintsExpirations;
+    // DSE 6 files: the position of the first hint skipped as failing its checksum by a dispatch that stopped partway
+    private final Map<HintsDescriptor, Long> hintsFailingTheirChecksum;
 
     // last timestamp used in a descriptor; make sure to not reuse the same timestamp for new descriptors.
     private volatile long lastUsedTimestamp;
@@ -86,6 +89,7 @@ final class HintsStore
         dispatchDequeue = new ConcurrentLinkedDeque<>(descriptors);
         corruptedFiles = new ConcurrentLinkedQueue<>();
         hintsExpirations = new ConcurrentHashMap<>();
+        hintsFailingTheirChecksum = new ConcurrentHashMap<>();
 
         //noinspection resource
         lastUsedTimestamp = descriptors.stream().mapToLong(d -> d.timestamp).max().orElse(0L);
@@ -250,7 +254,7 @@ final class HintsStore
 
         // 'lastModified' can be considered as the upper bound of the hint creation time.
         // So the TTL upper bound of all hints in the file can be estimated by lastModified + maxGcgs of all tables
-        long ttl = hintFile.lastModified() + Schema.instance.largestGcgs();
+        long ttl = hintFile.lastModified() + TimeUnit.SECONDS.toMillis(Schema.instance.largestGcgs());
         hintsExpirations.put(descriptor, ttl);
         return ttl <= now;
     }
@@ -317,6 +321,18 @@ final class HintsStore
         dispatchPositions.put(descriptor, inputPosition);
     }
 
+    /** Remembers, across the dispatches that resume from the dispatch offset, the first hint skipped as damaged. */
+    void markHintFailingItsChecksum(HintsDescriptor descriptor, long position)
+    {
+        hintsFailingTheirChecksum.merge(descriptor, position, Math::min);
+    }
+
+    /** @return the position of the first hint marked by {@link #markHintFailingItsChecksum}, or -1 */
+    long firstHintFailingItsChecksum(HintsDescriptor descriptor)
+    {
+        return hintsFailingTheirChecksum.getOrDefault(descriptor, -1L);
+    }
+
     /**
      * @return the total size of all files belonging to the hints store, in bytes.
      */
@@ -347,6 +363,7 @@ final class HintsStore
     {
         dispatchPositions.remove(descriptor);
         hintsExpirations.remove(descriptor);
+        hintsFailingTheirChecksum.remove(descriptor);
     }
 
     void markCorrupted(HintsDescriptor descriptor)

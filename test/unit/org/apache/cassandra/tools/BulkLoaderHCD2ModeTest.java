@@ -58,7 +58,7 @@ public class BulkLoaderHCD2ModeTest extends OfflineToolUtils
                                                  hcd2.toString(),
                                                  OfflineToolUtils.sstableDirName("legacy_sstables", "legacy_ma_simple"));
         assertEquals(-1, tool.getExitCode());
-        assertEquals(StorageCompatibilityMode.HCD_2, DatabaseDescriptor.getStorageCompatibilityModeForWrites());
+        assertEquals(StorageCompatibilityMode.HCD_2, StorageCompatibilityMode.onDisk());
         assertEquals("oa", BigFormat.getInstance().getLatestVersion().version);
         assertFalse(DatabaseDescriptor.streamEntireSSTables());
         if (!CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent())

@@ -22,10 +22,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.utils.JVMStabilityInspector;
+
+import io.netty.util.concurrent.FastThreadLocal;
 
 import static org.apache.cassandra.concurrent.SEPExecutor.TakeTaskPermitResult.RETURNED_WORK_PERMIT;
 import static org.apache.cassandra.concurrent.SEPExecutor.TakeTaskPermitResult.TOOK_PERMIT;
@@ -36,6 +40,7 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
 {
     private static final Logger logger = LoggerFactory.getLogger(SEPWorker.class);
     private static final boolean SET_THREAD_NAME = SET_SEP_THREAD_NAME.getBoolean();
+    private static final FastThreadLocal<SharedExecutorPool> workerPool = new FastThreadLocal<>();
 
     final Long workerId;
     final String workerIdThreadSuffix;
@@ -81,6 +86,23 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
     private final ImmediateDebuggableTaskRunner immediateDebuggableTaskRunner;
 
     private String lastUsedExecutorName;
+
+    /**
+     * @return true if the current thread is a worker of {@code pool}
+     */
+    static boolean isWorkerOf(SharedExecutorPool pool)
+    {
+        return workerPool.getIfExists() == pool;
+    }
+
+    /**
+     * Makes the current thread a worker of {@code pool} for {@link #isWorkerOf}, as the threads of that pool are.
+     */
+    @VisibleForTesting
+    static void setWorkerOf(SharedExecutorPool pool)
+    {
+        workerPool.set(pool);
+    }
 
     SEPWorker(ThreadGroup threadGroup, Long workerId, Work initialState, SharedExecutorPool pool)
     {
@@ -139,6 +161,7 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
          *      task will be processed immediately if work permits are available
          */
 
+        workerPool.set(pool);
         SEPExecutor assigned = null;
         Runnable task = null;
         try

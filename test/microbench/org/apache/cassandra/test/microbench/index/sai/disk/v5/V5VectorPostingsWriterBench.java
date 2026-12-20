@@ -41,6 +41,7 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
 
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
 import org.apache.cassandra.index.sai.disk.vector.CompactionGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorPostings;
@@ -116,7 +117,13 @@ public class V5VectorPostingsWriterBench
     @Benchmark
     public void describeForCompactionOneToMany()
     {
-        V5VectorPostingsWriter.describeForCompaction(V5VectorPostingsWriter.Structure.ONE_TO_MANY, numVectors, maxRowId.get(), numVectors - 1, postingsMap);
+        V5VectorPostingsWriter.describeForCompaction(V5VectorPostingsWriter.Structure.ONE_TO_MANY, numVectors, maxRowId.get(), numVectors - 1, postingsMap, Version.Selector.DEFAULT_VERSION);
+    }
+
+    @Benchmark
+    public void describeForCompactionZeroOrOneToMany()
+    {
+        V5VectorPostingsWriter.describeForCompaction(V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY, numVectors, maxRowId.get(), numVectors - 1, postingsMap, Version.Selector.DEFAULT_VERSION);
     }
 
     @TearDown

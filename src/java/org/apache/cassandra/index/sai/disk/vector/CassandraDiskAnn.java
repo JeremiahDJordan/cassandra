@@ -25,6 +25,8 @@ import java.util.function.IntConsumer;
 
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -49,6 +51,7 @@ import io.github.jbellis.jvector.graph.GraphSearcher;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
+import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
@@ -86,6 +89,13 @@ public class CassandraDiskAnn
     final boolean pqUnitVectors;
 
     private final ExplicitThreadLocal<GraphSearcherAccessManager> searchers;
+
+    // The values reported to columnQueryMetrics when the graph was loaded. close() subtracts exactly these, since
+    // the live values can grow while the graph is open (e.g. the compressed vectors' ramBytesUsed() counts PQ
+    // scoring tables once a search creates them).
+    private final long metricsQuantizationBytes;
+    private final long metricsOrdinalsMapBytes;
+    private final long metricsVectorsLoaded;
 
     public CassandraDiskAnn(SSTableContext sstableContext, SegmentMetadata segmentMetadata, PerIndexFiles indexFiles, IndexContext context, OrdinalsMapFactory omFactory) throws IOException
     {
@@ -166,9 +176,10 @@ public class CassandraDiskAnn
         searchers = ExplicitThreadLocal.withInitial(() -> new GraphSearcherAccessManager(new GraphSearcher(graph)));
 
         // Record metrics for this graph
-        columnQueryMetrics.onGraphLoaded(compressedVectors == null ? 0 : compressedVectors.ramBytesUsed(),
-                                         ordinalsMap.cachedBytesUsed(),
-                                         graph.size(0));
+        metricsQuantizationBytes = compressedVectors == null ? 0 : compressedVectors.ramBytesUsed();
+        metricsOrdinalsMapBytes = ordinalsMap.cachedBytesUsed();
+        metricsVectorsLoaded = graph.size(0);
+        columnQueryMetrics.onGraphLoaded(metricsQuantizationBytes, metricsOrdinalsMapBytes, metricsVectorsLoaded);
     }
 
     public Structure getPostingsStructure()
@@ -242,32 +253,10 @@ public class CassandraDiskAnn
         // This searcher is reused across searches. We set here every time to ensure it is configured correctly
         // for this search. Note that resume search in AutoResumingNodeScoreIterator will continue to use this setting.
         searcher.usePruning(usePruning);
+        SearchScoreProvider ssp = null;
         try
         {
-            var view = (ImmutableGraphIndex.ScoringView) searcher.getView();
-            SearchScoreProvider ssp;
-            if (features.contains(FeatureId.FUSED_PQ))
-            {
-                var asf = view.approximateScoreFunctionFor(queryVector, similarityFunction);
-                var rr = isRerankless ? null : view.rerankerFor(queryVector, similarityFunction);
-                ssp = new DefaultSearchScoreProvider(asf, rr);
-            }
-            else if (compressedVectors == null)
-            {
-                // no compression, so we ignore isRerankless (except for setting rerankK to limit)
-                ssp = new DefaultSearchScoreProvider(view.rerankerFor(queryVector, similarityFunction));
-            }
-            else
-            {
-                // unit vectors defined with dot product should switch to cosine similarity for compressed
-                // comparisons, since the compression does not maintain unit length
-                var sf = pqUnitVectors && similarityFunction == VectorSimilarityFunction.DOT_PRODUCT
-                         ? VectorSimilarityFunction.COSINE
-                         : similarityFunction;
-                var asf = compressedVectors.precomputedScoreFunctionFor(queryVector, sf);
-                var rr = isRerankless ? null : view.rerankerFor(queryVector, similarityFunction);
-                ssp = new DefaultSearchScoreProvider(asf, rr);
-            }
+            ssp = scoreProviderFor((ImmutableGraphIndex.ScoringView) searcher.getView(), queryVector, isRerankless);
             long start = nanoTime();
             var result = searcher.search(ssp, limit, rerankK, threshold, context.getAnnRerankFloor(), ordinalsMap.ignoringDeleted(acceptBits));
             long elapsed = nanoTime() - start;
@@ -296,8 +285,43 @@ public class CassandraDiskAnn
         {
             // If we don't release it, we'll never be able to aquire it, so catch and rethrow Throwable.
             graphAccessManager.forceRelease();
+            // the search may have failed before taking ownership of the score functions
+            if (ssp != null)
+                ssp.release();
             throw t;
         }
+    }
+
+    /**
+     * The score provider for a search of {@code queryVector} on {@code view}: fused PQ, exact (no compression), or
+     * PQ with an exact reranker unless the search is rerankless.
+     */
+    private SearchScoreProvider scoreProviderFor(ImmutableGraphIndex.ScoringView view, VectorFloat<?> queryVector, boolean isRerankless)
+    {
+        SearchScoreProvider ssp;
+        if (features.contains(FeatureId.FUSED_PQ))
+        {
+            var rr = isRerankless ? null : view.rerankerFor(queryVector, similarityFunction);
+            var asf = view.approximateScoreFunctionFor(queryVector, similarityFunction);
+            ssp = new DefaultSearchScoreProvider(asf, rr);
+        }
+        else if (compressedVectors == null)
+        {
+            // no compression, so we ignore isRerankless (except for setting rerankK to limit)
+            ssp = new DefaultSearchScoreProvider(view.rerankerFor(queryVector, similarityFunction));
+        }
+        else
+        {
+            // unit vectors defined with dot product should switch to cosine similarity for compressed
+            // comparisons, since the compression does not maintain unit length
+            var sf = pqUnitVectors && similarityFunction == VectorSimilarityFunction.DOT_PRODUCT
+                     ? VectorSimilarityFunction.COSINE
+                     : similarityFunction;
+            var rr = isRerankless ? null : view.rerankerFor(queryVector, similarityFunction);
+            var asf = compressedVectors.precomputedScoreFunctionFor(queryVector, sf);
+            ssp = new DefaultSearchScoreProvider(asf, rr);
+        }
+        return ssp;
     }
 
     public VectorCompression getCompression()
@@ -313,9 +337,7 @@ public class CassandraDiskAnn
     public void close() throws IOException
     {
         FileUtils.close(ordinalsMap, searchers, graph, graphHandle);
-        columnQueryMetrics.onGraphClosed(compressedVectors == null ? 0 : compressedVectors.ramBytesUsed(),
-                                         ordinalsMap.cachedBytesUsed(),
-                                         graph.size(0));
+        columnQueryMetrics.onGraphClosed(metricsQuantizationBytes, metricsOrdinalsMapBytes, metricsVectorsLoaded);
     }
 
     public OrdinalsView getOrdinalsView()
@@ -336,6 +358,15 @@ public class CassandraDiskAnn
     public boolean containsUnitVectors()
     {
         return pqUnitVectors;
+    }
+
+    /** The mean the segment's NVQ vectors are centered on. */
+    @VisibleForTesting
+    public VectorFloat<?> nvqMean()
+    {
+        if (!usesNVQ)
+            throw new UnsupportedOperationException("This segment has no NVQ vectors");
+        return ((NVQ) ((OnDiskGraphIndex) graph).getFeatures().get(FeatureId.NVQ_VECTORS)).getNVQuantization().globalMean;
     }
 
     public int maxDegree()

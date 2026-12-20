@@ -43,6 +43,7 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.Replicas;
 import org.apache.cassandra.metrics.ReadRepairMetrics;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallback;
@@ -206,9 +207,15 @@ public class BlockingPartitionRepair
         return latch.await(remaining, timeUnit);
     }
 
-    private static int msgVersionIdx(int version)
+    /** The lowest version of a replica: {@link DseCompat#OLDEST_PRE40_VERSION} in a DSE mode, else the minimum. */
+    private static int lowestVersion()
     {
-        return version - MessagingService.minimum_version;
+        return DseCompat.enabled() ? DseCompat.OLDEST_PRE40_VERSION : MessagingService.minimum_version;
+    }
+
+    private static int msgVersionIdx(int version, int lowestVersion)
+    {
+        return version - lowestVersion;
     }
 
     @Override
@@ -230,11 +237,12 @@ public class BlockingPartitionRepair
 
         ReadRepairMetrics.speculatedWrite.mark();
 
-        Mutation[] versionedMutations = new Mutation[msgVersionIdx(MessagingService.current_version) + 1];
+        int lowestVersion = lowestVersion();
+        Mutation[] versionedMutations = new Mutation[msgVersionIdx(MessagingService.current_version, lowestVersion) + 1];
 
         for (Replica replica : newCandidates)
         {
-            int versionIdx = msgVersionIdx(MessagingService.instance().versions.get(replica.endpoint()));
+            int versionIdx = msgVersionIdx(MessagingService.instance().versions.get(replica.endpoint()), lowestVersion);
 
             Mutation mutation = versionedMutations[versionIdx];
 

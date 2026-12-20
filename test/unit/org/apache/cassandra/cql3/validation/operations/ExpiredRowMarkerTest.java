@@ -42,6 +42,8 @@ import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.SinglePartitionReadQuery;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -493,6 +495,105 @@ public class ExpiredRowMarkerTest extends CQLTester
             }
             for (Map.Entry<String, String> table : memtableTables.get(i).entrySet())
                 assertMemtableNotFlushed(table.getKey(), table.getValue());
+        }
+    }
+
+    /**
+     * In the DSE modes a read drops the cells of not queried simple columns older than any row marker, live or expired,
+     * from memtables of every configuration and from sstables, and a read by name stops at any row marker newer than
+     * the next sstable but not at a static row, as DSE replicas do: the digest of a row is that of a DSE replica.
+     */
+    @Test
+    public void testDseModesReadRowAsDseReplicas() throws Throwable
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        long writeNowInSec = FBUtilities.nowInSeconds();
+        String olderWrite = "INSERT INTO %s (k, c, r) VALUES (1, 1, 7) USING TIMESTAMP 1";
+        String withoutOlderCells = createTable(TABLE);
+        List<String> withOlderCells = new ArrayList<>();
+        for (String memtable : MEMTABLES)
+            withOlderCells.add(createTable(TABLE + withMemtable(memtable)));
+        writeAt(writeNowInSec, withOlderCells, olderWrite, LIVE_EXPIRING_MARKER);
+        String withOlderCellsInSStable = createTable(TABLE);
+        writeAt(writeNowInSec, List.of(withOlderCellsInSStable), olderWrite, LIVE_EXPIRING_MARKER);
+        flush(KEYSPACE, withOlderCellsInSStable);
+        withOlderCells.add(withOlderCellsInSStable);
+        // under a row marker that has expired
+        String withOlderCellsUnderExpiredMarker = createTable(TABLE);
+        String withoutOlderCellsUnderExpiredMarker = createTable(TABLE);
+        writeAt(writeNowInSec, List.of(withOlderCellsUnderExpiredMarker), olderWrite);
+        writeAt(writeNowInSec, List.of(withOlderCellsUnderExpiredMarker, withoutOlderCellsUnderExpiredMarker), EXPIRING_MARKER);
+        // the sstable also holds a cell of another partition newer than the row marker, so reads by name merge it
+        String withFlushedOlderCells = createTable(TABLE);
+        writeAt(writeNowInSec, List.of(withFlushedOlderCells), olderWrite, "INSERT INTO %s (k, c, x) VALUES (2, 1, 1) USING TIMESTAMP 20");
+        flush(KEYSPACE, withFlushedOlderCells);
+        writeAt(writeNowInSec, List.of(withoutOlderCells, withFlushedOlderCells), LIVE_EXPIRING_MARKER);
+
+        // a read by name stops at an expired row marker and a queried cell newer than the sstable, which holds an
+        // element of a not queried set
+        String withSkippedSStable = createTable(TABLE);
+        String withoutSStable = createTable(TABLE);
+        writeAt(writeNowInSec, List.of(withSkippedSStable), "UPDATE %s USING TIMESTAMP 1 SET l = l + {7} WHERE k = 1 AND c = 1");
+        flush(KEYSPACE, withSkippedSStable);
+        writeAt(writeNowInSec, List.of(withSkippedSStable, withoutSStable), EXPIRING_MARKER,
+                "UPDATE %s USING TIMESTAMP 10 SET x = 3 WHERE k = 1 AND c = 1");
+
+        // a read by name of a static column doesn't stop at the static row: it reads the partition deletion
+        String withPartitionDeletion = createTable(TABLE);
+        writeAt(writeNowInSec, List.of(withPartitionDeletion), "DELETE FROM %s USING TIMESTAMP 1 WHERE k = 1");
+        flush(KEYSPACE, withPartitionDeletion);
+        writeAt(writeNowInSec, List.of(withPartitionDeletion), "INSERT INTO %s (k, c, s, x) VALUES (1, 1, 5, 5) USING TIMESTAMP 5",
+                EXPIRING_MARKER);
+        awaitMarkerExpiry();
+
+        long nowInSec = FBUtilities.nowInSeconds();
+        String[] byName = { " WHERE k = 1 AND c = 1", " WHERE k = 1 AND c IN (1, 2)" };
+        StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8,
+                                                                                 StorageCompatibilityMode.DSE_6_9,
+                                                                                 StorageCompatibilityMode.DSE_5_1 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                for (String restriction : RESTRICTIONS)
+                {
+                    String query = "SELECT k, c, x FROM %s" + restriction;
+                    for (String table : withOlderCells)
+                        assertSameDigest(mode, query, withoutOlderCells, table, nowInSec);
+                    assertSameDigest(mode, query, withoutOlderCellsUnderExpiredMarker, withOlderCellsUnderExpiredMarker, nowInSec);
+                }
+                for (String restriction : byName)
+                {
+                    String query = "SELECT k, c, x FROM %s" + restriction;
+                    assertSameDigest(mode, query, withoutOlderCells, withFlushedOlderCells, nowInSec);
+                    assertSameDigest(mode, query, withoutSStable, withSkippedSStable, nowInSec);
+                }
+                String staticQuery = String.format("SELECT s, x FROM %s WHERE k = 1 AND c = 1", KEYSPACE + '.' + withPartitionDeletion);
+                assertEquals(mode + ": " + staticQuery, 1, partitionDeletionTimestamp(staticQuery, nowInSec));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(before);
+        }
+    }
+
+    private void assertSameDigest(StorageCompatibilityMode mode, String query, String expectedTable, String table, long nowInSec)
+    {
+        assertEquals(mode + ": " + query + " on " + table,
+                     digest(String.format(query, KEYSPACE + '.' + expectedTable), nowInSec),
+                     digest(String.format(query, KEYSPACE + '.' + table), nowInSec));
+    }
+
+    private long partitionDeletionTimestamp(String query, long nowInSec)
+    {
+        ReadCommand command = readCommand(query, nowInSec);
+        try (ReadExecutionController controller = command.executionController();
+             UnfilteredPartitionIterator partitions = command.executeLocally(controller);
+             UnfilteredRowIterator partition = partitions.next())
+        {
+            return partition.partitionLevelDeletion().markedForDeleteAt();
         }
     }
 

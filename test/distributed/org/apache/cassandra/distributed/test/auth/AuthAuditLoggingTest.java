@@ -85,7 +85,7 @@ public class AuthAuditLoggingTest extends TestBaseImpl
     {
         Cluster.Builder builder = Cluster.build(1).withDynamicPortAllocation(true);
 
-        CA = new CertificateBuilder().subject("CN=Apache Cassandra Root CA, OU=Certification Authority, O=Unknown, C=Unknown")
+        CA = new CertificateBuilder().subject("CN=Apache Cassandra Root CA, OU=Certification Authority, O=Unknown, C=US")
                                      .alias("fakerootca")
                                      .isCertificateAuthority(true)
                                      .buildSelfSigned();
@@ -95,7 +95,7 @@ public class AuthAuditLoggingTest extends TestBaseImpl
                                                SERVER_TRUSTSTORE_PASSWORD.toCharArray());
 
 
-        CertificateBundle keystore = new CertificateBuilder().subject("CN=Apache Cassandra, OU=ssl_test, O=Unknown, L=Unknown, ST=Unknown, C=Unknown")
+        CertificateBundle keystore = new CertificateBuilder().subject("CN=Apache Cassandra, OU=ssl_test, O=Unknown, L=Unknown, ST=Unknown, C=US")
                                                              .addSanDnsName(InetAddress.getLocalHost().getCanonicalHostName())
                                                              .addSanDnsName(InetAddress.getLocalHost().getHostName())
                                                              .buildIssuedBy(CA);

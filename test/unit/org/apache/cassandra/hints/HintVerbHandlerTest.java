@@ -43,6 +43,7 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.MockMessagingService;
@@ -182,6 +183,35 @@ public class HintVerbHandlerTest
                 assertFailed(unknownTableHint(localHostId(), senderEpoch).withFrom(unknown));
             }
         });
+    }
+
+    /**
+     * Outside the DSE modes a sender known at a pre-4.0 or DSE version is no DSE peer: a hint for a table this node
+     * doesn't know yet fails while the sender gossips another schema, and is applied once this node has the table.
+     */
+    @Test
+    public void testFailsHintInGossipModeFromSenderWithAnotherSchemaAndADseVersion() throws Exception
+    {
+        TableMetadata table = SchemaLoader.standardCFMD(KEYSPACE, "created_after_hint").build();
+        byte[] serialized = serialize(new HintMessage(localHostId(), hint(table)));
+        inGossipMode(() -> {
+            gossipSchemaVersion(sender, digestWithTable("created_by_sender", "unknown"));
+            for (int version : new int[]{ MessagingService.VERSION_3014, DseCompat.DSE_681_VERSION })
+            {
+                MessagingService.instance().versions.set(sender, version);
+                try
+                {
+                    assertFailed(Message.out(HINT_REQ, deserialize(serialized)).withFrom(sender).withEpoch(Epoch.EMPTY));
+                }
+                finally
+                {
+                    MessagingService.instance().versions.reset(sender);
+                }
+            }
+        });
+
+        SchemaTestUtil.announceNewTable(table);
+        assertAcknowledged(Message.out(HINT_REQ, deserialize(serialized)).withFrom(sender).withEpoch(Epoch.EMPTY));
     }
 
     @Test

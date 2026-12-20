@@ -31,6 +31,7 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusFormat;
 import org.apache.cassandra.index.IndexStatusManager;
@@ -40,6 +41,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JsonUtils;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
@@ -219,11 +221,22 @@ public class EndpointStateIndexStatusTest
         }
     }
 
+    /** Pre-4.0 versions are spoken only with DSE 6 nodes, which do not know INDEX_STATUS. */
     @Test
     public void testIndexStatusDroppedForPre40Peers() throws Exception
     {
-        String compact = IndexStatusFormat.toSerializedFormat(STATUSES);
-        assertNull(roundTrip(compact, MessagingService.VERSION_30).getApplicationState(ApplicationState.INDEX_STATUS));
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+        try
+        {
+            String compact = IndexStatusFormat.toSerializedFormat(STATUSES);
+            assertNull(roundTrip(compact, MessagingService.VERSION_30).getApplicationState(ApplicationState.INDEX_STATUS));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test

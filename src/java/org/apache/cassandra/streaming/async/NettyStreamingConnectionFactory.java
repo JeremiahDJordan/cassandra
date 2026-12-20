@@ -27,6 +27,7 @@ import java.util.List;
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.net.ConnectionCategory;
+import org.apache.cassandra.net.DseTlsPorts;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result.StreamingSuccess;
@@ -60,6 +61,10 @@ public class NettyStreamingConnectionFactory implements StreamingChannel.Factory
         Throwable cause = null;
         for (final SslFallbackConnectionType sslFallbackConnectionType : sslFallbacks)
         {
+            // DSE mode: no plain-text retry of an encrypted connection to a peer that may be DSE; NO_SSL comes last
+            if (sslFallbackConnectionType == SslFallbackConnectionType.NO_SSL
+                && DseTlsPorts.refusesPlainTextRetry(settings, messagingVersion))
+                break;
             for (int i = 0; i < MAX_CONNECT_ATTEMPTS; i++)
             {
                 Future<Result<StreamingSuccess>> result = initiateStreaming(eventLoop, settings, sslFallbackConnectionType);

@@ -24,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -34,8 +35,10 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -59,6 +62,7 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.RebufferingInputStream;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -81,25 +85,31 @@ public class NodesPersistence implements INodesPersistence
                                                                         "schema_version",
                                                                         "tokens");
 
-    private static final String INSERT_LOCAL_STMT = format("INSERT INTO system.%s (" +
-                                                           "     key, " +
-                                                           "     bootstrapped, " +
-                                                           "     broadcast_address, " +
-                                                           "     broadcast_port, " +
-                                                           "     cluster_name, " +
-                                                           "     cql_version, " +
-                                                           "     gossip_generation, " +
-                                                           "     listen_address, " +
-                                                           "     listen_port, " +
-                                                           "     native_protocol_version, " +
-                                                           "     partitioner, " +
-                                                           "     rpc_address, " +
-                                                           "     rpc_port, " +
-                                                           "     truncated_at, " +
-                                                           "     %s) " +
-                                                           "VALUES (%s)", LOCAL,
-                                                           StringUtils.join(COMMON_COLUMNS, ", "),
-                                                           StringUtils.repeat("?", ", ", 14 + COMMON_COLUMNS.size()));
+    // the columns of system.local before COMMON_COLUMNS, of which saveLocal gives the values by name
+    private static final List<String> LOCAL_COLUMNS = ImmutableList.of("key",
+                                                                       "bootstrapped",
+                                                                       "broadcast_address",
+                                                                       "broadcast_port",
+                                                                       "cluster_name",
+                                                                       "cql_version",
+                                                                       "gossip_generation",
+                                                                       "listen_address",
+                                                                       "listen_port",
+                                                                       "native_protocol_version",
+                                                                       "partitioner",
+                                                                       "rpc_address",
+                                                                       "rpc_port",
+                                                                       "truncated_at");
+
+    private static final String INSERT_LOCAL_STMT = insertLocal(LOCAL_COLUMNS);
+
+    // broadcast_port, listen_port and rpc_port, which the system.local of DSE 6 and DSE 5.1 lacks: DSE 6 fails to
+    // compact sstables of the table that have them, DSE 5.1 to open them; they are read back as the configured ports
+    private static final List<String> LOCAL_PORT_COLUMNS = ImmutableList.of("broadcast_port",
+                                                                            "listen_port",
+                                                                            "rpc_port");
+    private static final List<String> LOCAL_DSE_COLUMNS = localDseColumns();
+    private static final String INSERT_LOCAL_DSE_STMT = insertLocal(LOCAL_DSE_COLUMNS);
 
     private static final String INSERT_PEER_STMT = format("INSERT INTO system.%s (" +
                                                           "     peer, " +
@@ -132,6 +142,23 @@ public class NodesPersistence implements INodesPersistence
                                                                      "WHERE peer = ? LIMIT 1", PEERS_V2);
 
 
+    private static String insertLocal(List<String> localColumns)
+    {
+        return format("INSERT INTO system.%s (%s, %s) VALUES (%s)", LOCAL,
+                      StringUtils.join(localColumns, ", "),
+                      StringUtils.join(COMMON_COLUMNS, ", "),
+                      StringUtils.repeat("?", ", ", localColumns.size() + COMMON_COLUMNS.size()));
+    }
+
+    private static List<String> localDseColumns()
+    {
+        ImmutableList.Builder<String> columns = ImmutableList.builder();
+        for (String column : LOCAL_COLUMNS)
+            if (!LOCAL_PORT_COLUMNS.contains(column))
+                columns.add(column);
+        return columns.build();
+    }
+
     @Override
     public LocalInfo loadLocal()
     {
@@ -156,22 +183,35 @@ public class NodesPersistence implements INodesPersistence
     @Override
     public void saveLocal(LocalInfo info)
     {
-        Object[] values = ArrayUtils.addAll(new Object[]{ "local",
-                                                          info.getBootstrapState() != null ? info.getBootstrapState().name() : null,
-                                                          serializeAddress(info.getBroadcastAddressAndPort()),
-                                                          serializePort(info.getBroadcastAddressAndPort()),
-                                                          info.getClusterName(),
-                                                          serializeCassandraVersion(info.getCqlVersion()),
-                                                          info.getGossipGeneration(),
-                                                          serializeAddress(info.getListenAddressAndPort()),
-                                                          serializePort(info.getListenAddressAndPort()),
-                                                          serializeProtocolVersion(info.getNativeProtocolVersion()),
-                                                          info.getPartitionerClass() != null ? info.getPartitionerClass().getName() : null,
-                                                          serializeAddress(info.getNativeTransportAddressAndPort()),
-                                                          serializePort(info.getNativeTransportAddressAndPort()),
-                                                          serializeTruncationRecords(info.getTruncationRecords()) }, serializeCommonInfo(info));
+        Map<String, Object> local = new HashMap<>();
+        local.put("key", "local");
+        local.put("bootstrapped", info.getBootstrapState() != null ? info.getBootstrapState().name() : null);
+        local.put("broadcast_address", serializeAddress(info.getBroadcastAddressAndPort()));
+        local.put("broadcast_port", serializePort(info.getBroadcastAddressAndPort()));
+        local.put("cluster_name", info.getClusterName());
+        local.put("cql_version", serializeCassandraVersion(info.getCqlVersion()));
+        local.put("gossip_generation", info.getGossipGeneration());
+        local.put("listen_address", serializeAddress(info.getListenAddressAndPort()));
+        local.put("listen_port", serializePort(info.getListenAddressAndPort()));
+        local.put("native_protocol_version", serializeProtocolVersion(info.getNativeProtocolVersion()));
+        local.put("partitioner", info.getPartitionerClass() != null ? info.getPartitionerClass().getName() : null);
+        local.put("rpc_address", serializeAddress(info.getNativeTransportAddressAndPort()));
+        local.put("rpc_port", serializePort(info.getNativeTransportAddressAndPort()));
+        local.put("truncated_at", serializeTruncationRecords(info.getTruncationRecords()));
+        Preconditions.checkState(local.keySet().equals(ImmutableSet.copyOf(LOCAL_COLUMNS)),
+                                 "the values of system.local are not those of its columns %s", LOCAL_COLUMNS);
 
-        QueryProcessor.executeInternal(INSERT_LOCAL_STMT, values);
+        boolean dse = DseCompat.enabled();
+        List<String> columns = dse ? LOCAL_DSE_COLUMNS : LOCAL_COLUMNS;
+        CassandraVersion release = info.getReleaseVersion();
+        // DSE 5.1 parses it at its start after a rollback, as the version it upgrades from
+        String releaseVersion = release != null && DseCompat.isDse51() ? DseCompat.dse51StoredReleaseVersion(release)
+                                                                       : serializeCassandraVersion(release);
+        Object[] localValues = new Object[columns.size()];
+        for (int i = 0; i < localValues.length; i++)
+            localValues[i] = local.get(columns.get(i));
+        Object[] values = ArrayUtils.addAll(localValues, serializeCommonInfo(info, releaseVersion));
+        QueryProcessor.executeInternal(dse ? INSERT_LOCAL_DSE_STMT : INSERT_LOCAL_STMT, values);
     }
 
     private String serializeProtocolVersion(ProtocolVersion protocolVersion)
@@ -358,7 +398,8 @@ public class NodesPersistence implements INodesPersistence
         return raw.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey, e -> truncationRecordFromBlob(e.getValue())));
     }
 
-    private TruncationRecord truncationRecordFromBlob(ByteBuffer bytes)
+    /** The record of a {@code truncated_at} blob of {@code system.local}. */
+    public static TruncationRecord truncationRecordFromBlob(ByteBuffer bytes)
     {
         try (RebufferingInputStream in = new DataInputBuffer(bytes, true))
         {
@@ -397,10 +438,15 @@ public class NodesPersistence implements INodesPersistence
 
     private Object[] serializeCommonInfo(NodeInfo<?> info)
     {
+        return serializeCommonInfo(info, serializeCassandraVersion(info.getReleaseVersion()));
+    }
+
+    private Object[] serializeCommonInfo(NodeInfo<?> info, String releaseVersion)
+    {
         return new Object[]{ info.getDataCenter(),
                              info.getRack(),
                              info.getHostId(),
-                             serializeCassandraVersion(info.getReleaseVersion()),
+                             releaseVersion,
                              info.getSchemaVersion(),
                              serializeTokens(info.getTokens()) };
     }

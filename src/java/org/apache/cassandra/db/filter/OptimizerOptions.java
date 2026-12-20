@@ -146,7 +146,7 @@ public class OptimizerOptions
     public void validate(String keyspace, ConsistencyLevel consistency)
     {
         assert keyspace != null;
-        DataStaxFeatureSupport.checkConnectionsSupport(keyspace, consistency, version -> version >= MessagingService.VERSION_DS_20, "SAI optimizer options are not supported in clusters below DS 20.");
+        DataStaxFeatureSupport.checkConnectionsSupport(keyspace, consistency, MessagingService::isDataStax50OrLater, "SAI optimizer options are not supported in clusters below DS 20.");
     }
 
     /**

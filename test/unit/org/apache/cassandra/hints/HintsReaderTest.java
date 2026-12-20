@@ -269,6 +269,8 @@ public class HintsReaderTest
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
+                if (!mode.isSupported())
+                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 descriptor = new HintsDescriptor(new UUID(0, 100), System.currentTimeMillis());
                 assertEquals("Hints version in mode " + mode,

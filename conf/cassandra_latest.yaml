@@ -1714,7 +1714,8 @@ server_encryption_options:
   # optional defaults to true if internode_encryption is none
   # optional: true
   # If enabled, will open up an encrypted listening socket on ssl_storage_port. Should only be used
-  # during upgrade to 4.0; otherwise, set to false.
+  # during upgrade to 4.0; otherwise, set to false. In a DSE compatibility mode the node also
+  # listens there for DSE nodes when internode_encryption is not none: leave this false.
   legacy_ssl_storage_port_enabled: false
   # Set to a valid keystore if internode_encryption is dc, rack or all
   keystore: conf/.keystore
@@ -2642,6 +2643,10 @@ default_secondary_index_enabled: true
 # This property indicates with what Cassandra major version the storage format will be compatible with.
 #
 # The chosen storage compatibility mode will determine the versions of the written sstables, commitlogs, hints, etc.
+# Offline tools that read this file (sstableupgrade, sstablescrub, sstablesplit) write sstables as a node in this mode
+# does; a client that reads no cassandra.yaml, such as CQLSSTableWriter, takes the mode from the system property
+# cassandra.client.storage_compatibility_mode. Without the key a node runs in HCD_2, and the tools reading this file,
+# and clients without the property, write as a node in HCD_2 does.
 #
 # This will also determine if certain features that depend on newer formats are available. For example, extended TTL
 # (up to 2106) depends on the sstable, commit-log, hints, and messaging versions introduced by Cassandra 5.0, so that
@@ -2679,6 +2684,8 @@ default_secondary_index_enabled: true
 # ** NONE:        The mode of a new cluster and the last mode of an upgrade, the only one in which the cluster metadata
 #                service can be initialized. Writes this version's formats and, as UPGRADING does, checks the versions
 #                of the other nodes; the features that need the cluster metadata service wait until it is initialized.
+# ** DSE_6_8, DSE_6_9, DSE_5_1: Not supported by this release, which refuses to start in them. A cluster upgraded in
+#                place from DataStax Enterprise upgrades to HCD 2.0 (DataStax 5.0) first, then to this release in HCD_2.
 #
 # In CASSANDRA_5 and CASSANDRA_6, a startup error "storage_compatibility_mode ... doesn't allow ..." lists
 # incompatible settings. On nodes, offline tools and clients use big or bti, flush_compression other than

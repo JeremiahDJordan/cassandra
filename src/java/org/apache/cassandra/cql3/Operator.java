@@ -1122,7 +1122,7 @@ public enum Operator
      */
     public boolean isSerializableFor(int version)
     {
-        if (version < MessagingService.VERSION_DS_10)
+        if (!MessagingService.isDataStax(version))
             return MessagingService.isVersion60OrLater(version) ? b < DATASTAX_ONLY_FIRST_ID : b <= ANN.b;
 
         return !usesDataStax50Ids(version)

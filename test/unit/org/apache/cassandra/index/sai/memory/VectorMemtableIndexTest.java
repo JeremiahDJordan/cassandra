@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.index.sai.memory;
 
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -26,11 +28,15 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import org.awaitility.Awaitility;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -38,12 +44,14 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.VectorType;
+import org.apache.cassandra.db.memtable.AbstractAllocatorMemtable;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.Bounds;
@@ -57,8 +65,10 @@ import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.cql.VectorTester;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
+import org.apache.cassandra.index.sai.disk.vector.ConcurrentVectorValues;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Injection;
@@ -215,6 +225,79 @@ public class VectorMemtableIndexTest extends SAITester
         });
         assertTrue("Expected at least " + expectedVectorsReturned + " results but got " + actualVectorsReturned,
                    actualVectorsReturned.get() >= expectedVectorsReturned.get() * expectedRecall);
+    }
+
+    /** An upsert that adds a new vector charges the memtable for what the index grew by, as an insert does. */
+    @Test
+    public void testUpsertChargesMemtable()
+    {
+        var memtable = cfs.getCurrentMemtable();
+        memtableIndex = new VectorMemtableIndex(indexContext, memtable);
+        ByteBuffer oldValue = randomVectorSerialized();
+        addRow(0, oldValue);
+        var onHeap = ((AbstractAllocatorMemtable) memtable).getAllocator().onHeap();
+        long before = onHeap.owns();
+        DecoratedKey key = makeKey(cfs.metadata(), 0);
+        memtableIndex.update(key, Clustering.EMPTY, oldValue, randomVectorSerialized(), memtable, new OpOrder().start());
+        assertTrue("an upsert charged " + (onHeap.owns() - before) + " bytes", onHeap.owns() > before);
+    }
+
+    /**
+     * A search that runs before the graph's first insert has set its entry node returns no rows, also when it is resumed,
+     * instead of failing.
+     */
+    @Test
+    public void testSearchBeforeFirstInsertCompletes() throws ReflectiveOperationException
+    {
+        var graph = new CassandraOnHeapGraph<PrimaryKey>(indexContext, true, cfs.getCurrentMemtable());
+        // the vector is stored, but the graph node that would become the entry node is not added yet
+        Field vectorValues = CassandraOnHeapGraph.class.getDeclaredField("vectorValues");
+        vectorValues.setAccessible(true);
+        ((ConcurrentVectorValues) vectorValues.get(graph)).add(0, vts.createFloatVector(randomVector(dimensionCount)));
+        try (var results = graph.search(new QueryContext(), vts.createFloatVector(randomVector(dimensionCount)),
+                                        10, 10, Float.NEGATIVE_INFINITY, false, Bits.ALL))
+        {
+            assertFalse(results.hasNext());
+        }
+    }
+
+    @Test
+    public void releasedGraphIsNotPinnedBySearchThreads() throws Exception
+    {
+        // search from a thread that outlives the index, as request threads do
+        ExecutorService searchThread = Executors.newSingleThreadExecutor();
+        try
+        {
+            WeakReference<Object> graphRef = searchOnce(searchThread);
+            memtableIndex = null;
+            Awaitility.await("released graph is collected while its search thread lives")
+                      .atMost(10, TimeUnit.SECONDS)
+                      .until(() -> {
+                          System.gc();
+                          return graphRef.get() == null;
+                      });
+        }
+        finally
+        {
+            searchThread.shutdownNow();
+        }
+    }
+
+    private WeakReference<Object> searchOnce(ExecutorService searchThread) throws Exception
+    {
+        memtableIndex = new VectorMemtableIndex(indexContext, cfs.getCurrentMemtable());
+        for (int pk = 0; pk < 200; pk++)
+            addRow(pk, randomVectorSerialized());
+        // a full-ring search goes to the graph, not brute force, so it takes the thread's searcher
+        var fullRing = DataRange.allData(cfs.getPartitioner()).keyRange();
+        searchThread.submit(() -> {
+            var iterators = memtableIndex.orderBy(new QueryContext(), randomVectorOrderer(), null, fullRing, 10);
+            try (var results = iterators.get(0))
+            {
+                assertTrue(results.hasNext());
+            }
+        }).get();
+        return new WeakReference<>(memtableIndex.searchedGraph());
     }
 
     /**

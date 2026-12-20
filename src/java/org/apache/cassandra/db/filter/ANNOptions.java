@@ -101,7 +101,7 @@ public class ANNOptions
 
         // this node and the nodes the query can contact must support ANN options
         assert keyspace != null;
-        DataStaxFeatureSupport.checkConnectionsSupport(keyspace, consistency, version -> version >= MessagingService.VERSION_DS_11, "ANN options are not supported in clusters below DS 11.");
+        DataStaxFeatureSupport.checkConnectionsSupport(keyspace, consistency, version -> MessagingService.isDataStax(version) && version >= MessagingService.VERSION_DS_11, "ANN options are not supported in clusters below DS 11.");
     }
 
     /**

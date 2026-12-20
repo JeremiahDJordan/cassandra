@@ -92,6 +92,8 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.MetaStrategy;
 import org.apache.cassandra.metrics.RestorableMeter;
 import org.apache.cassandra.metrics.TopPartitionTracker;
+import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.nodes.Dse6TruncationRecords;
 import org.apache.cassandra.nodes.INodeInfo;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
@@ -413,6 +415,23 @@ public final class SystemKeyspace
                 .recordDeprecatedSystemColumn("compaction_properties", MapType.getInstance(UTF8Type.instance, UTF8Type.instance, false))
                 .build();
 
+    // the definition of DSE 6 and DSE 5.1, id of type uuid, so that DSE reads the sstables of the table after a
+    // rollback in place
+    private static final TableMetadata CompactionHistoryDse =
+        parse(COMPACTION_HISTORY,
+                "week-long compaction history",
+                "CREATE TABLE %s ("
+                + "id uuid,"
+                + "bytes_in bigint,"
+                + "bytes_out bigint,"
+                + "columnfamily_name text,"
+                + "compacted_at timestamp,"
+                + "keyspace_name text,"
+                + "rows_merged map<int, bigint>,"
+                + "PRIMARY KEY ((id)))")
+                .defaultTimeToLive((int) TimeUnit.DAYS.toSeconds(7))
+                .build();
+
     private static final TableMetadata LegacySSTableActivity =
         parse(LEGACY_SSTABLE_ACTIVITY,
                 "historic sstable read rates",
@@ -603,6 +622,17 @@ public final class SystemKeyspace
             + "PRIMARY KEY ((peer)))")
             .build();
 
+    // the definition of DSE 6 and DSE 5.1, hints_dropped keyed by uuid, so that DSE reads the sstables of the table
+    // after a rollback in place
+    private static final TableMetadata LegacyPeerEventsDse =
+        parse(LEGACY_PEER_EVENTS,
+            "events related to peers",
+            "CREATE TABLE %s ("
+            + "peer inet,"
+            + "hints_dropped map<uuid, int>,"
+            + "PRIMARY KEY ((peer)))")
+            .build();
+
     /** @deprecated See CASSANDRA-7544 */
     @Deprecated(since = "4.0")
     private static final TableMetadata LegacyTransferredRanges =
@@ -641,8 +671,20 @@ public final class SystemKeyspace
         return KeyspaceMetadata.create(SchemaConstants.SYSTEM_KEYSPACE_NAME, KeyspaceParams.local(), tables(), Views.none(), Types.none(), UserFunctions.none());
     }
 
+    /**
+     * In the DSE modes {@code compaction_history} and {@code peer_events} have DSE's definitions, so that DSE reads
+     * what this node flushes after a rollback; the sstables they leave are read with the other definitions
+     * afterwards; in the other modes before 5.0 {@code compaction_history} has the definition of HCD 1.x. The mode is
+     * the one sstables are written for ({@link StorageCompatibilityMode#onDisk()}): an offline tool run with the
+     * node's {@code cassandra.yaml} (sstablescrub, sstableupgrade, ...) rewrites them as the node does.
+     */
     private static Tables tables()
     {
+        StorageCompatibilityMode mode = StorageCompatibilityMode.onDisk();
+        boolean dse = mode.isDse();
+        TableMetadata compactionHistory = dse ? CompactionHistoryDse
+                                              : mode.isBefore(CassandraVersion.CASSANDRA_5_0.major)
+                                                ? CompactionHistoryLegacy : CompactionHistory;
         return Tables.of(BuiltIndexes,
                          Batches,
                          Paxos,
@@ -651,8 +693,8 @@ public final class SystemKeyspace
                          PeersV2,
                          LegacyPeers,
                          PeerEventsV2,
-                         LegacyPeerEvents,
-                         DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major) ? CompactionHistoryLegacy : CompactionHistory,
+                         dse ? LegacyPeerEventsDse : LegacyPeerEvents,
+                         compactionHistory,
                          LegacySSTableActivity,
                          SSTableActivity,
                          LegacySizeEstimates,
@@ -742,8 +784,9 @@ public final class SystemKeyspace
         if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
         {
             String req = "INSERT INTO system.%s (id, keyspace_name, columnfamily_name, compacted_at, bytes_in, bytes_out, rows_merged) VALUES (?, ?, ?, ?, ?, ?, ?)";
+            // as bytes, which the id of type uuid of the DSE definition takes too
             executeInternal(format(req, COMPACTION_HISTORY),
-                            taskId,
+                            taskId.toBytes(),
                             ksname,
                             cfname,
                             ByteBufferUtil.bytes(compactedAt),
@@ -867,6 +910,7 @@ public final class SystemKeyspace
     public static void saveTruncationRecord(TableId tableId, long truncatedAt, CommitLogPosition position)
     {
         Nodes.local().update(info -> info.addTruncationRecord(tableId.asUUID(), new TruncationRecord(position, truncatedAt)), true);
+        Dse6TruncationRecords.tryMirror();
     }
 
     /**
@@ -925,7 +969,8 @@ public final class SystemKeyspace
     {
         // with 30 day TTL
         String req = "UPDATE system.%s USING TTL 2592000 SET hints_dropped[ ? ] = ? WHERE peer = ?";
-        executeInternal(String.format(req, LEGACY_PEER_EVENTS), timePeriod, value, ep.getAddress());
+        // as bytes, which the uuid keys of the DSE definition take too
+        executeInternal(String.format(req, LEGACY_PEER_EVENTS), timePeriod.toBytes(), value, ep.getAddress());
         req = "UPDATE system.%s USING TTL 2592000 SET hints_dropped[ ? ] = ? WHERE peer = ? AND peer_port = ?";
         executeInternal(String.format(req, PEER_EVENTS_V2), timePeriod, value, ep.getAddress(), ep.getPort());
     }
@@ -1861,7 +1906,7 @@ public final class SystemKeyspace
         FBUtilities.setPreviousReleaseVersionString(previous);
 
         // if we're restarting after an upgrade, snapshot the system and schema keyspaces
-        if (!previous.equals(NULL_VERSION.toString()) && !previous.equals(next))
+        if (isVersionChange(previous, next))
         {
             List<String> entities = new ArrayList<>();
             for (Keyspace keyspace : Keyspace.system())
@@ -1875,6 +1920,21 @@ public final class SystemKeyspace
             SnapshotOptions options = systemSnapshot(format("%s-%s", previous, next), SnapshotType.UPGRADE, entities.toArray(new String[0])).build();
             SnapshotManager.instance.takeSnapshot(options);
         }
+    }
+
+    /**
+     * Whether the release {@code previous} of {@code system.local} is not {@code next}, the release of this node. In
+     * {@code DSE_5_1} {@code system.local} holds only the numbers of the release
+     * ({@link DseCompat#dse51StoredReleaseVersion}): there two builds of the same release are no change, and the first
+     * start in {@code UPGRADING} takes the snapshot of a change of release.
+     */
+    @VisibleForTesting
+    static boolean isVersionChange(String previous, String next)
+    {
+        if (previous.equals(NULL_VERSION.toString()) || previous.equals(next))
+            return false;
+        return !DseCompat.isDse51()
+               || !previous.equals(DseCompat.dse51StoredReleaseVersion(new CassandraVersion(next)));
     }
 
     /**

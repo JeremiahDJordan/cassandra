@@ -45,6 +45,8 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.RequestExecutionException;
+import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.net.DseCompatRefusals;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -52,6 +54,7 @@ import org.apache.cassandra.utils.NoSpamLogger;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.cql3.QueryProcessor.process;
+import static org.apache.cassandra.net.DseCompatRefusals.Reason.UPGRADE_IN_PROGRESS;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 
 /**
@@ -87,6 +90,9 @@ public class PartitionDenylist
     private static final Logger logger = LoggerFactory.getLogger(PartitionDenylist.class);
     private static final NoSpamLogger AVAILABILITY_LOGGER = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
+    /** What is refused in a DSE mode, where the denylist table is missing: DSE has no partition denylist. */
+    public static final String REFUSED_IN_DSE_MODES = "partition denylist";
+
     private final ExecutorService executor = executorFactory().pooled("DenylistCache", 2);
 
     /** We effectively don't use our initial empty cache to denylist until the {@link #load()} call which will replace it */
@@ -117,6 +123,13 @@ public class PartitionDenylist
     /** synchronized on this */
     private int loadSuccesses = 0;
 
+    // a load, adding or removing a key is refused in a DSE mode
+    private static void refuseInDseMode()
+    {
+        if (DseCompat.enabled())
+            throw new IllegalStateException(DseCompatRefusals.refuse(REFUSED_IN_DSE_MODES, UPGRADE_IN_PROGRESS));
+    }
+
     public synchronized int getLoadAttempts()
     {
         return loadAttempts;
@@ -134,6 +147,13 @@ public class PartitionDenylist
     {
         if (!DatabaseDescriptor.getPartitionDenylistEnabled())
             return;
+
+        if (DseCompat.enabled())
+        {
+            logger.warn("partition_denylist_enabled is ignored in storage_compatibility_mode {}",
+                        DatabaseDescriptor.getStorageCompatibilityMode());
+            return;
+        }
 
         synchronized (this)
         {
@@ -229,6 +249,7 @@ public class PartitionDenylist
      */
     public void load()
     {
+        refuseInDseMode();
         final long start = currentTimeMillis();
 
         final Map<TableId, DenylistEntry> allDenylists = getDenylistForAllTablesFromCQL();
@@ -252,6 +273,7 @@ public class PartitionDenylist
      */
     public boolean addKeyToDenylist(final String keyspace, final String table, final ByteBuffer key)
     {
+        refuseInDseMode();
         if (!canDenylistKeyspace(keyspace))
             return false;
 
@@ -275,6 +297,7 @@ public class PartitionDenylist
      */
     public boolean removeKeyFromDenylist(final String keyspace, final String table, final ByteBuffer key)
     {
+        refuseInDseMode();
         final String delete = String.format("DELETE FROM system_distributed.partition_denylist " +
                                             "WHERE ks_name = '%s' " +
                                             "AND table_name = '%s' " +
@@ -318,7 +341,8 @@ public class PartitionDenylist
         final TableMetadata tmd = Schema.instance.getTableMetadata(tid);
 
         // We have a few quick state checks to get out of the way first; this is hot path so we want to do these first if possible.
-        if (!DatabaseDescriptor.getPartitionDenylistEnabled() || tid == null || tmd == null || !canDenylistKeyspace(tmd.keyspace))
+        if (!DatabaseDescriptor.getPartitionDenylistEnabled() || DseCompat.enabled() || tid == null || tmd == null
+            || !canDenylistKeyspace(tmd.keyspace))
             return true;
 
         try
@@ -360,7 +384,8 @@ public class PartitionDenylist
     public int getDeniedKeysInRangeCount(final TableId tid, final AbstractBounds<PartitionPosition> range)
     {
         final TableMetadata tmd = Schema.instance.getTableMetadata(tid);
-        if (!DatabaseDescriptor.getPartitionDenylistEnabled() || tid == null || tmd == null || !canDenylistKeyspace(tmd.keyspace))
+        if (!DatabaseDescriptor.getPartitionDenylistEnabled() || DseCompat.enabled() || tid == null || tmd == null
+            || !canDenylistKeyspace(tmd.keyspace))
             return 0;
 
         try

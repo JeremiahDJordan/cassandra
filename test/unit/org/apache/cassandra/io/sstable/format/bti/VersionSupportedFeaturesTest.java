@@ -114,6 +114,9 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
         {
             for (StorageCompatibilityMode compatibilityMode : StorageCompatibilityMode.values())
             {
+                // the DSE modes write the versions of their DSE release (DseCompatibilityConfig)
+                if (compatibilityMode.isDse())
+                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
                 BtiFormat format = new BtiFormat(null);
                 String expected = compatibilityMode == StorageCompatibilityMode.HCD_1 ? "cc" : compatibilityMode.isBefore(6) ? "da" : "ea";

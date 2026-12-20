@@ -243,7 +243,7 @@ public class BulkLoaderTest extends OfflineToolUtils
         assertEquals(-1, tool.getExitCode());
         assertFalse(DatabaseDescriptor.streamEntireSSTables());
         // the configuration sets no storage_compatibility_mode, so the loader takes the default one of a node
-        assertEquals(StorageCompatibilityMode.HCD_2, DatabaseDescriptor.getStorageCompatibilityModeForWrites());
+        assertEquals(StorageCompatibilityMode.HCD_2, StorageCompatibilityMode.onDisk());
         throw tool.getException().getCause().getCause().getCause();
     }
 }

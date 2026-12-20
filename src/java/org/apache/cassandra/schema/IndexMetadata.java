@@ -73,6 +73,8 @@ public final class IndexMetadata
     public static final MetadataSerializer metadataSerializer = new MetadataSerializer();
 
     static final String INDEX_POSTFIX = "_idx";
+    /** The class name of SAI indexes created on DSE 6.8, an alias of SAI for schemas loaded from DSE. */
+    public static final String DSE_STORAGE_ATTACHED_INDEX = "com.datastax.bdp.index.StorageAttachedIndex";
     /**
      * A mapping of user-friendly index names to their fully qualified index class names.
      */
@@ -88,6 +90,7 @@ public final class IndexMetadata
     {
         indexNameAliases.put(StorageAttachedIndex.NAME, StorageAttachedIndex.class.getCanonicalName());
         indexNameAliases.put(toLowerCaseLocalized(StorageAttachedIndex.class.getSimpleName()), StorageAttachedIndex.class.getCanonicalName());
+        indexNameAliases.put(toLowerCaseLocalized(DSE_STORAGE_ATTACHED_INDEX), StorageAttachedIndex.class.getCanonicalName());
         loadTrustedIndexImplementations(CassandraRelevantProperties.TRUSTED_INDEX_IMPLEMENTATIONS.getString());
     }
 
@@ -415,13 +418,17 @@ public final class IndexMetadata
                 builder.append("IF NOT EXISTS ");
             }
 
+            // the class of DSE's SAI, refused by CREATE INDEX, as the alias both this software and DSE 6 accept
+            String className = copyOptions.remove(IndexTarget.CUSTOM_INDEX_OPTION_NAME);
+            if (DSE_STORAGE_ATTACHED_INDEX.equalsIgnoreCase(className))
+                className = StorageAttachedIndex.class.getSimpleName();
             builder.appendQuotingIfNeeded(name)
                    .append(" ON ")
                    .append(table.toString())
                    .append(" (")
                    .append(copyOptions.remove(IndexTarget.TARGET_OPTION_NAME))
                    .append(") USING ")
-                   .appendWithSingleQuotes(copyOptions.remove(IndexTarget.CUSTOM_INDEX_OPTION_NAME));
+                   .appendWithSingleQuotes(className);
 
             if (!copyOptions.isEmpty())
                 builder.append(" WITH OPTIONS = ")

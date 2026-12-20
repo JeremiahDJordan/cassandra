@@ -26,16 +26,27 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.CompactionGraph;
 import org.apache.cassandra.index.sai.disk.vector.JVectorVersionUtil;
+import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.utils.ReflectionUtils;
 
+import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
+
 public class SAIUtil
 {
+    public static final Injections.Counter INDEX_BUILD_COUNTER =
+        Injections.newCounter("IndexBuildCounter")
+                  .add(newInvokePoint().onClass(CompactionManager.class)
+                                       .onMethod("submitIndexBuild", "SecondaryIndexBuilder", "TableOperationObserver"))
+                  .build();
+
     public static Version currentVersion()
     {
         return Version.current(CQLTester.KEYSPACE);
@@ -154,9 +165,20 @@ public class SAIUtil
         }
     }
 
+    public static void setEnableFlushNVQ(boolean enableFlushNVQ)
+    {
+        CassandraRelevantProperties.SAI_VECTOR_FLUSH_ENABLE_NVQ.setBoolean(enableFlushNVQ);
+        JVectorVersionUtil.FLUSH_ENABLE_NVQ = enableFlushNVQ;
+    }
+
     public static void setParallelEncodingWriting(boolean enabled)
     {
         CompactionGraph.PARALLEL_ENCODING_WRITING = enabled;
+    }
+
+    public static void setParallelFlushWriting(boolean enabled)
+    {
+        CassandraOnHeapGraph.PARALLEL_FLUSH_WRITING = enabled;
     }
 
     public static class CustomVersionSelector implements Version.Selector

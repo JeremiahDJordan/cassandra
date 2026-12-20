@@ -50,7 +50,7 @@ implements SizeableObjectAssert<SyncTaskListAssert>
     }
 
     @Override
-    public Object actual()
+    public List<SyncTask> actual()
     {
         return actual;
     }

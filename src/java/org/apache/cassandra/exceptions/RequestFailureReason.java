@@ -34,6 +34,7 @@ import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.tcm.NotCMSException;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
@@ -175,6 +176,14 @@ public enum RequestFailureReason
         return UNKNOWN;
     }
 
+    /** The highest code the pre-4.0 dialect knows; any other reason is sent there as {@link #UNKNOWN}. */
+    private static final int MAX_PRE40_CODE = READ_TOO_MANY_TOMBSTONES.code;
+
+    private static int pre40Code(RequestFailureReason reason)
+    {
+        return reason.code <= MAX_PRE40_CODE ? reason.code : UNKNOWN.code;
+    }
+
     public static final class Serializer implements IVersionedSerializer<RequestFailureReason>
     {
         private Serializer()
@@ -184,22 +193,28 @@ public enum RequestFailureReason
         @Override
         public void serialize(RequestFailureReason reason, DataOutputPlus out, int version) throws IOException
         {
-            assert version >= VERSION_40;
-            out.writeUnsignedVInt32(codeFor(reason, version));
+            boolean pre40 = DseCompat.isPre40Layout(version);
+            assert pre40 || version >= VERSION_40;
+            if (pre40)
+                out.writeShort(pre40Code(reason));
+            else
+                out.writeUnsignedVInt32(codeFor(reason, version));
         }
 
         @Override
         public RequestFailureReason deserialize(DataInputPlus in, int version) throws IOException
         {
-            assert version >= VERSION_40;
-            return fromCode(in.readUnsignedVInt32());
+            boolean pre40 = DseCompat.isPre40Layout(version);
+            assert pre40 || version >= VERSION_40;
+            return fromCode(pre40 ? in.readUnsignedShort() : in.readUnsignedVInt32());
         }
 
         @Override
         public long serializedSize(RequestFailureReason reason, int version)
         {
-            assert version >= VERSION_40;
-            return VIntCoding.computeUnsignedVIntSize(codeFor(reason, version));
+            boolean pre40 = DseCompat.isPre40Layout(version);
+            assert pre40 || version >= VERSION_40;
+            return pre40 ? 2 : VIntCoding.computeUnsignedVIntSize(codeFor(reason, version));
         }
 
         /**

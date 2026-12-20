@@ -32,7 +32,6 @@ import java.util.stream.StreamSupport;
 
 import javax.annotation.Nonnull;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 
 import org.apache.cassandra.cql3.functions.types.LocalDate;
@@ -82,10 +81,8 @@ public abstract class UntypedResultSet implements Iterable<UntypedResultSet.Row>
     }
 
     /**
-     * This method is intended for testing purposes, since it executes query on cluster
-     * and not on the local node only.
+     * Executes the query on the cluster at the given consistency level, a page at a time, not on the local node only.
      */
-    @VisibleForTesting
     public static UntypedResultSet create(SelectStatement select,
                                           ConsistencyLevel cl,
                                           ClientState clientState,

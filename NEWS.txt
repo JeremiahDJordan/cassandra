@@ -162,11 +162,14 @@ Behaviour that differs from HCD 1.2:
     - Existing tables with a duration where values are sorted (in a primary key column, or in the keys or elements of
       a non-frozen map or set) now always load, from `system_schema`, from a peer's schema and from sstable headers,
       and can be altered. Apache Cassandra creates such tables (e.g. `s set<frozen<tuple<duration, int>>>`), and so did
-      nodes before CNDB-9753 (e.g. `pk frozen<map<duration, text>>`). Loading such a column logs a warning, at most
-      once per hour per column. `cassandra.types.map.duration_in_map_compatibility_mode` (CNDB-9753), which HCD 1.2
-      needs to load durations in map keys, is no longer needed and is ignored. CREATE TABLE, ALTER TABLE ADD and
-      ALTER TYPE still reject such a type for a new column, and slice restrictions and CREATE INDEX on such a column
-      are still rejected.
+      nodes before CNDB-9753 (e.g. `pk frozen<map<duration, text>>`). Loading such a column from the `system_schema`
+      tables, as a node does before the cluster metadata service is initialized, logs a warning, at most once per hour
+      per column; a node that starts from its cluster metadata doesn't log it.
+      `cassandra.types.map.duration_in_map_compatibility_mode` from main-4.0 (CNDB-9753), which HCD 1.2 needs to load
+      durations in map keys, is no longer needed, because such schemas and sstables always load, and the property is
+      ignored. CREATE TABLE, ALTER TABLE ADD and ALTER TYPE still reject such a type for a new column, ALTER TYPE
+      rejects adding a field with a duration to a user type where a column sorts its values, even a column that already
+      has such a duration, and slice restrictions and CREATE INDEX on such a column are still rejected.
     - Speculative retry measures the table's sampled read latency from when the coordinator started processing the
       request, as Apache Cassandra 5.0 does (CASSANDRA-19534). HCD 1.2 measured it from when the replica reads were
       sent (CNDB-8423). The difference is the coordinator's own work before it sends the reads, so it is usually
@@ -181,6 +184,12 @@ Behaviour that differs from HCD 1.2:
     - Native transport connections that don't reach READY (TLS handshake, STARTUP and authentication) within
       `native_transport_auth_timeout` (15 s by default) are closed without an error (CASSANDRA-21756). Set it to
       `0ms` to turn it off.
+    - A native protocol v5 request that fits in one frame but is larger than `native_transport_max_message_size` is
+      refused with an error and the connection stays open (CASSANDRA-21956). On a connection that doesn't throw on
+      overload (THROW_ON_OVERLOAD in STARTUP, or `native_transport_throw_on_overload` when STARTUP doesn't set it), a
+      v5 request beyond `native_transport_max_request_data_in_flight` or
+      `native_transport_max_request_data_in_flight_per_ip` is processed once earlier requests release their bytes,
+      and the connection stops reading until then, instead of being processed beyond the limit.
     - A STARTUP message with more than 64 options, an option key longer than 256 bytes, an option value longer than
       1024 bytes, or a key or value with a control character is refused with a protocol error (CASSANDRA-21755).
       The limits are the system properties `cassandra.startup_client_option.max_count`,
@@ -427,6 +436,8 @@ New features
       (skip-list) or the shard's write lock (trie), so that the writes of one partition or shard don't wait for each
       other's graph inserts. With either setting, a write that adds a row to a vector that a write of another
       partition is adding returns only once ANN searches find that vector.
+    - nodetool compatstatus prints the node's storage_compatibility_mode, the DSE nodes it knows of and the requests it
+      refused because of an upgrade from DSE, by reason.
 
 Upgrading
 ---------
@@ -503,6 +514,15 @@ Upgrading
       or HCD_1), set in their cassandra.yaml; they go through the later steps with the other nodes. A new node in
       UPGRADING or NONE is refused ("This node is new to a cluster whose cluster metadata service isn't initialized
       ..."), and so is a new node with -Dcassandra.join_ring=false or -Dcassandra.write_survey=true.
+    - Upgrading from DataStax Enterprise. This release doesn't run in the DSE storage_compatibility_modes of DataStax
+      5.0 (DSE_6_8, DSE_6_9 and DSE_5_1) and doesn't run next to DSE nodes. Upgrade a DSE 5.1, 6.8 or 6.9 cluster to
+      DataStax 5.0 (HCD 2.0) and finish that upgrade first, then upgrade from DataStax 5.0 as above, in HCD_2. A node
+      refuses to start when its storage_compatibility_mode is a DSE mode ("storage_compatibility_mode DSE_6_8 is not
+      supported by this release: ..."), or when DSE nodes are in the cluster. It also refuses to start while its
+      metadata directory holds the DSE upgrade marker (dse-upgrade-in-progress) of a start in a DSE mode
+      ("storage_compatibility_mode is HCD_2 but the DSE upgrade marker ... exists"): delete the marker once every node
+      has left the DSE modes. -Dcassandra.storage_compatibility_mode.ignore_dse_peers=true skips this check alone, and
+      a marker whose presence can't be determined only logs a warning.
     - Upgrading from Apache Cassandra 5.0. Finish the Apache upgrade first, with every node in
       storage_compatibility_mode NONE. Use Apache Cassandra 5.0.9 or later. A node in CASSANDRA_5 refuses to start
       beside a node at messaging version 12 (Apache Cassandra 4.x, or 5.0 in CASSANDRA_4). Check schema agreement and
@@ -964,10 +984,12 @@ Upgrading
       The offline tools that write sstables, such as sstableupgrade, sstablescrub and sstablesplit, now run in the
       storage_compatibility_mode of their cassandra.yaml, HCD_2 if it sets none, as a node does, instead of NONE: they
       write the versions of that mode and refuse the big versions the node refuses. Clients run in NONE, as in Apache
-      Cassandra, but write the versions of HCD_1 (bti "cc", big "nb" and expirations limited to 2038),
-      HCD_2 or CASSANDRA_5 (bti "da", big "oa"), or CASSANDRA_6 (bti "ea", big "pa") if configured for
-      that mode. With no mode set they write the versions of HCD_2.
-      sstableloader takes storage_compatibility_mode from its --conf-path file. In CASSANDRA_5 it streams
+      Cassandra, but write the versions of the mode -Dcassandra.client.storage_compatibility_mode sets, else the mode
+      of their configuration, else HCD_2. The property accepts the modes of this release but the DSE modes: HCD_1 (bti
+      "cc", big "nb" and expirations limited to 2038), CASSANDRA_4 (big "nb", expirations limited to 2038, and big
+      selected), HCD_2 or CASSANDRA_5 (bti "da", big "oa"), CASSANDRA_6, UPGRADING or NONE (bti "ea", big "pa").
+      sstableloader takes storage_compatibility_mode from the property, else from its --conf-path file, else HCD_2,
+      and that mode also decides the stream_entire_sstables of the file (below). In CASSANDRA_5 it streams
       big "pa" sstables by partitions. In CASSANDRA_6 it can read big "pa" and bti "ea".
       The file sets stream_entire_sstables only in HCD_1 and HCD_2.
       Before connecting, the loader can plan entire transfers through big "oa" ("nb" in HCD_1) and bti "cc".
@@ -1018,8 +1040,13 @@ Upgrading
       and NONE. Every HCD 1.2 and HCD 2.0 release reads "ec"; HCD 2.0 releases before "ga" was added can't read "ga".
       Clients and offline tools write the version of the mode they write sstables for. Outside CASSANDRA_5 and
       CASSANDRA_6, -Dcassandra.sai.latest.version or a version selector (cassandra.sai.version.selector.class) sets
-      the version instead. For indexes added to or rebuilt on existing sstables, see the entry below on SAI reading
-      Apache Cassandra 5.0 and 6.0 index files.
+      the version instead; in CASSANDRA_5 and CASSANDRA_6 both are ignored. nodetool rebuild_index keeps the version
+      of the existing indexes of an sstable, and compaction and nodetool upgradesstables -a write the new one. For
+      indexes added to or rebuilt on existing sstables with Apache files, see the entry below on SAI reading Apache
+      Cassandra 5.0 and 6.0 index files. BM25 scores use the average document length of all the indexes a query
+      reads once none of its SSTable indexes is older than "ed", instead of the average length of the matching rows
+      of each index segment and memtable: the scores, and the order of rows with close scores, change once the older
+      indexes are rewritten.
     - A node in UPGRADING reads upgrade_source_mode in its metadata directory at startup. A record of HCD_1
       or CASSANDRA_4 keeps the 2038-01-19T03:14:06Z expiration limit for that run. A record of CASSANDRA_5
       or HCD_2 allows expirations up to 2106 once every node supports them. CMS initialization removes the
@@ -1027,8 +1054,8 @@ Upgrading
       expirations once the CMS is initialized. NONE also allows them. Apache Cassandra 6.0 already has an
       initialized CMS and keeps the extended range through CASSANDRA_6, UPGRADING and NONE.
       HCD 1.2 nodes and nodes in HCD_1 or CASSANDRA_4 store such expirations in formats that read them back as
-      invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter whose configuration sets UPGRADING write as in
-      NONE and accept them.
+      invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter apply the limit of the mode they write for, as
+      the offline tools do: one whose configuration sets UPGRADING keeps the 2038 limit.
     - A node that ran an earlier release with -Dcassandra.trie_index_format_version=da and SAI on-disk version aa
       (-Dcassandra.sai.latest.version=aa, or a version selector that selects it) wrote wrong entries for some values
       of DESC bigint clustering columns into the SAI indexes of its "da" sstables, so that queries on those columns
@@ -1310,8 +1337,8 @@ Upgrading
       definition (its kind and options), and an index doesn't use files whose marker holds the digest of another
       definition: it builds the sstable from the data instead. So the files written for a dropped index, e.g. by a
       flush, compaction or stream that completes after CREATE INDEX of the same name or after a restart, are no longer
-      used by a new index of that name and another column or other options. Markers written before the upgrade are
-      empty, and the markers of the index files written by Apache Cassandra 5.0 don't hold a definition either: their
+      used by a new index of that name and another column or other options. Markers written before the upgrade or in a
+      DSE 6 mode are empty, and those of the index files Apache Cassandra 5.0 wrote hold no definition either: their
       files are used as before. An index created on an existing table (CREATE INDEX) deletes the files of its name on
       the table's sstables that weren't built for its definition, so that it also builds over such files from the data.
       Files written before the upgrade, or by Apache Cassandra, can still be used by an index of the same name and
@@ -1445,6 +1472,49 @@ Upgrading
       their bytes, as filtering without an index does. Range restrictions on a column that holds both IPv4 and IPv6
       addresses used to miss rows. The index files don't change and need no rebuild. Until every replica runs this
       release, the replicas of an earlier release still select rows as before.
+    - Vector indexes take the options `quantization` ('pq', the only value and the default) and `quantized_bytes`,
+      the PQ code size in bytes, from 1 to the vector's dimension, which needs `quantization` 'pq'. Nodes of earlier
+      releases refuse these options: create or alter indexes with them only once every node, and every other writer of
+      the table's SSTables (such as CQLSSTableWriter clients and sstableloader), runs this release.
+    - New system properties for vector indexes. Memtable flushes write their graphs with the parallel writer with
+      -Dcassandra.sai.vector.flush.encode_and_write_graph_in_parallel.enabled=true, on a pool of
+      cassandra.sai.vector.flush.encode_and_write_graph_in_parallel.num_threads threads (half the processors by
+      default, 0 for all of them), with direct buffers if
+      cassandra.sai.vector.flush.encode_and_write_graph_in_parallel.use_direct_buffers is true (by default, as
+      compaction does). Graphs built from SSTables (compaction, index builds, streaming) take the same three settings
+      under cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel, which replace the deprecated
+      cassandra.sai.vector.encode_and_write_graph_in_parallel ones (still read when the new ones aren't set).
+      -Dcassandra.sai.vector.flush.enable_nvq=true makes flushes write NVQ vectors too when
+      cassandra.sai.vector.enable_nvq is on (by default only compaction does). -Dcassandra.sai.vector.reconnect_orphans
+      sets whether graph cleanup reconnects the nodes the entry node can't reach (by default JVector's
+      jvector.reconnectOrphans, true).
+    - With auto_hints_cleanup_enabled, the hints files of a host no longer in the ring are deleted once the largest
+      gc_grace_seconds of the tables has passed since the file was last written. Earlier releases took that value as
+      milliseconds and deleted them after a thousandth of that time: such files now stay on disk much longer.
+    - RowFilter.Expression#toCQLString(boolean) is removed. Implementations of RowFilter.UserExpression must override
+      toCQLString(Redaction) instead: one that overrides only toCQLString(boolean) is printed as an empty string in the
+      CQL text of queries, logs and traces.
+    - Server logs hold fewer values of CQL queries. These are logged redacted: prepared statements stored or failing to
+      be recreated, unparseable statements, the statements processed and the requests and responses logged at TRACE
+      (by org.apache.cassandra.transport.Message), read size warnings, failures of user-defined functions, and the
+      server log copies of the trace events of statement parsing, SAI query plans and replica filtering protection.
+      Clients get the same results, error messages and trace events as before. Other trace events, such as the current
+      values of a conditional update whose condition fails, are still logged as they are when the query is traced.
+    - With request sensors enabled (a sensors factory and a cost calculator set with -Dcassandra.sensors_factory_class
+      and -Dcassandra.cost_calculator_class), SERIAL and LOCAL_SERIAL reads record the WRITE_COST of their Paxos
+      writes, and the cost calculator computes their TOTAL_COST from it and their READ_COST. With
+      -Dcassandra.sensors_via_native_protocol=true their responses to clients on native protocol v4 or later carry it
+      when it isn't zero.
+    - Batchlog replay keeps a batch of system.batches stored at a messaging version the node doesn't decode, written by
+      another version of the software, without replaying it, and logs an error with the recovery steps.
+      `nodetool replaybatchlog` replays the other batches, then fails while such batches are kept, naming them, and a
+      decommission is refused before it starts. A batch at a version the node decodes that fails to deserialize (for
+      example one naming a column that a schema change hasn't added on this node yet) stops the replay at it, after
+      the batches before it are replayed, and the next replay tries it again: `nodetool replaybatchlog` fails with one
+      error that holds the batch id, what to do if it keeps failing, the decoding error with its causes, and the kept
+      batches, and a decommission whose batchlog replay fails at such a batch reports the same error. As before, the
+      mutations of a dropped table are left out of the replay of their batch, and a batch that fails with an I/O
+      error, such as a truncated one, is skipped and deleted.
     - ANN queries (ORDER BY v ANN OF [...]) on a storage-attached index on a vector in the partition key, e.g. v in
       PRIMARY KEY ((k, v), c), of a table with static columns now return every live row of a matching partition, and a
       partition left with its static row alone. An index flushed from a memtable by an earlier release kept, for each

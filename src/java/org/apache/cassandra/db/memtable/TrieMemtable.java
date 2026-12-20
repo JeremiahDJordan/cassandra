@@ -67,10 +67,7 @@ import org.apache.cassandra.db.partitions.TriePartitionUpdaterLegacyIndex;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
-import org.apache.cassandra.db.rows.ColumnData;
-import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.EncodingStats;
-import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -370,31 +367,51 @@ public class TrieMemtable extends AbstractShardedMemtable
         return total;
     }
 
-    /// The size of a row measured the way [TriePartitionUpdater] adds to [#getLiveDataSize]: the primary key liveness,
-    /// the deletions and the cells without their paths. Rows are read back as `BTreeRow`s (CNDB-19778), whose
-    /// [Row#dataSize] also counts the clustering and cell paths and would make [Memtable#estimateRowCount] underestimate.
+    /// Samples the rows like [MemtableAverageRowSize], measuring each by walking its branch of the trie with a
+    /// [TriePartitionUpdater.DataSizeWalker], which counts what the updater adds to [#getLiveDataSize]: the primary key
+    /// liveness, the deletions and the cells, but not the keys (clustering, cell paths), which are part of the trie.
     @Override
-    protected long rowDataSizeForEstimate(Row row)
+    MemtableAverageRowSize sampleAverageRowSize()
     {
-        long size = row.primaryKeyLivenessInfo().dataSize();
-        if (!row.deletion().isLive())
-            size += row.deletion().time().dataSize();
-        for (ColumnData cd : row)
+        long rowCount = 0;
+        TriePartitionUpdater.DataSizeWalker totalSize = new TriePartitionUpdater.DataSizeWalker();
+        try (OpOrder.Group protectData = readOrdering().start())
         {
-            if (cd.column().isSimple())
+            Iterator<Map.Entry<ByteComparable.Preencoded, DeletionAwareTrie<Object, TrieTombstoneMarker>>> partitions =
+                mergedTrie.tailTries(Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY).iterator();
+            while (rowCount < MemtableAverageRowSize.MAX_ROWS && partitions.hasNext())
             {
-                size += ((Cell<?>) cd).dataSizeWithoutPath();
+                RowBranches rows = new RowBranches(partitions.next().getValue());
+                while (rowCount < MemtableAverageRowSize.MAX_ROWS && rows.hasNext())
+                {
+                    rowCount++;
+                    rows.next().process(Direction.FORWARD, totalSize);
+                }
             }
-            else
-            {
-                ComplexColumnData complex = (ComplexColumnData) cd;
-                if (!complex.complexDeletion().isLive())
-                    size += complex.complexDeletion().dataSize();
-                for (Cell<?> cell : complex)
-                    size += cell.dataSizeWithoutPath();
-            }
+            return new MemtableAverageRowSize(rowCount > 0 ? totalSize.dataSize() / rowCount : 0, operationCount());
         }
-        return size;
+    }
+
+    /// The branches of the rows of a partition, without the static row and without covering deletions.
+    static class RowBranches
+    extends TrieTailsIterator.DeletionAware<Object, TrieTombstoneMarker, Object, DeletionAwareTrie<Object, TrieTombstoneMarker>>
+    {
+        RowBranches(DeletionAwareTrie<Object, TrieTombstoneMarker> partition)
+        {
+            super(partition.subtrie(TrieBackedPartition.BOTTOM_PATH, null),
+                  Direction.FORWARD,
+                  TrieBackedPartition::rowMarker,
+                  false);
+        }
+
+        @Override
+        protected DeletionAwareTrie<Object, TrieTombstoneMarker> mapContent(Object content,
+                                                                            DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie,
+                                                                            byte[] bytes,
+                                                                            int byteLength)
+        {
+            return tailTrie;
+        }
     }
 
     @Override

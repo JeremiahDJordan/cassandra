@@ -1,0 +1,157 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.cql;
+
+import java.util.Set;
+
+import org.junit.After;
+import org.junit.AfterClass;
+import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.dsecompat.DseFixtures;
+import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_CURRENT_VERSION;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The SAI on-disk version selected by the DSE 6 storage compatibility modes: the one the DSE release writes.
+ */
+public class Dse6StorageModeVersionTest extends SAITester
+{
+    // the DSE 6 mode freezes the schema: the tests create theirs in it
+    private static WithProperties allowDdl;
+
+    private StorageCompatibilityMode storageModeBefore;
+
+    @BeforeClass
+    public static void allowDdl()
+    {
+        allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true);
+    }
+
+    @AfterClass
+    public static void restoreDdlFreeze()
+    {
+        allowDdl.close();
+    }
+
+    @Before
+    public void save()
+    {
+        storageModeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
+    }
+
+    @After
+    public void restore()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(storageModeBefore);
+        SAIUtil.resetCurrentVersion();
+    }
+
+    @Test
+    public void defaultSelectorWritesTheVersionsOfTheDseModes()
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        SAIUtil.resetCurrentVersion();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+        assertThat(Version.current(KEYSPACE)).isEqualTo(Version.AA);
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
+        assertThat(Version.current(KEYSPACE)).isEqualTo(Version.CA);
+        // a set cassandra.sai.latest.version applies in DSE_5_1
+        if (!SAI_CURRENT_VERSION.isPresent())
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+            assertThat(Version.current(KEYSPACE)).isEqualTo(Version.EC);
+        }
+    }
+
+    @Test
+    public void nonDefaultSelectorWins()
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+        SAIUtil.setCurrentVersion(Version.DB);
+        assertThat(Version.current(KEYSPACE)).isEqualTo(Version.DB);
+    }
+
+    @Test
+    public void configuredSelectorClassWins()
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        try (WithProperties selector = new WithProperties().set(SAI_VERSION_SELECTOR_CLASS, DbSelector.class.getName()))
+        {
+            // installed as at startup, when Version reads the property
+            SAIUtil.setCurrentVersion(Version.Selector.fromProperty());
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8,
+                                                                                 StorageCompatibilityMode.DSE_6_9 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                assertThat(Version.current(KEYSPACE)).as(mode.name()).isEqualTo(Version.DB);
+            }
+        }
+        // the default selector again: the version of the mode, DSE_6_9
+        SAIUtil.resetCurrentVersion();
+        assertThat(Version.current(KEYSPACE)).isEqualTo(Version.CA);
+    }
+
+    public static class DbSelector implements Version.Selector
+    {
+        @Override
+        public Version select(String keyspace)
+        {
+            return Version.DB;
+        }
+    }
+
+    @Test
+    public void flushWritesTheVersionOfTheDse68Mode()
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        assertFlushedIndexVersion(StorageCompatibilityMode.DSE_6_8, Version.AA);
+    }
+
+    @Test
+    public void flushWritesTheVersionOfTheDse69Mode()
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
+        assertFlushedIndexVersion(StorageCompatibilityMode.DSE_6_9, Version.CA);
+    }
+
+    private void assertFlushedIndexVersion(StorageCompatibilityMode mode, Version expected)
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        SAIUtil.resetCurrentVersion();
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+        execute("INSERT INTO %s (k, v) VALUES (1, 1)");
+        flush();
+
+        assertThat(getSSTableIndexVersions(KEYSPACE, currentTable())).isEqualTo(Set.of(expected));
+        assertRowCount(execute("SELECT * FROM %s WHERE v >= 0"), 2);
+    }
+}

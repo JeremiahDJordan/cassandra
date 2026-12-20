@@ -48,8 +48,8 @@ import org.apache.cassandra.io.util.SequentialWriterOption;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.SparseBits;
-import io.github.jbellis.jvector.vector.ArrayVectorFloat;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
@@ -63,8 +63,8 @@ public class V5OnDiskOrdinalsMapTest extends VectorTester
     public void setup() throws Throwable
     {
         super.setup();
-        // this can be removed once LATEST is >= DC
-        SAIUtil.setCurrentVersion(Version.DC);
+        // ONE_TO_MANY needs a JVector file format that stores ordinal gaps
+        SAIUtil.setCurrentVersion(Version.EC);
     }
 
     private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
@@ -126,6 +126,23 @@ public class V5OnDiskOrdinalsMapTest extends VectorTester
         postingsMap.put(vv.getVector(3), createPostings(3, "G"));
         computeRowIds(postingsMap);
         validate(Structure.ONE_TO_MANY, postingsMap, vv);
+    }
+
+    @Test
+    public void testOneToManyWithoutOrdinalGaps() throws Exception
+    {
+        // JVector file formats before 4 cannot store ordinal gaps, so shared vectors use the generic structure
+        SAIUtil.setCurrentVersion(Version.DC);
+        var vv = generateVectors(4);
+        Map<VectorFloat<?>, VectorPostings<String>> postingsMap = emptyPostingsMap();
+        // 0 -> B
+        // 1 -> C, A
+        // 2 -> D
+        postingsMap.put(vv.getVector(0), createPostings(0, "B"));
+        postingsMap.put(vv.getVector(1), createPostings(1, "C", "A"));
+        postingsMap.put(vv.getVector(2), createPostings(2, "D"));
+        computeRowIds(postingsMap);
+        validate(Structure.ZERO_OR_ONE_TO_MANY, postingsMap, vv);
     }
 
     @Test
@@ -419,7 +436,7 @@ public class V5OnDiskOrdinalsMapTest extends VectorTester
     private static <T> ConcurrentSkipListMap<VectorFloat<?>, VectorPostings<T>> emptyPostingsMap()
     {
         return new ConcurrentSkipListMap<>((a, b) -> {
-            return Arrays.compare(((ArrayVectorFloat) a).get(), ((ArrayVectorFloat) b).get());
+            return Arrays.compare(((FloatArray) a).array(), ((FloatArray) b).array());
         });
     }
 

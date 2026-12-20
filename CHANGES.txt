@@ -91,6 +91,7 @@
 Merged from 5.0:
  * Short read protection now covers GROUP BY queries, and replica filtering protection avoids unneeded short read protection requests (CNDB-20381)
  * Stage.maybeExecuteImmediately queues every task when no task execution callback class is set, and inline tasks are not counted as completed (CNDB-20440)
+ * Bump bouncycastle (bcprov, bcpkix, bcutil) test dependencies to 1.87 (CNDB-20443)
  * Fix bloom filter metrics counting the shared per-table BloomFilterTracker once per sstable and ignoring in-flight bloom filter memory of tables without live sstables (CNDB-9370)
  * Add support for JDK 21 as a non-default JDK: build, startup scripts, ASM 9.7.1, CI and packaging (HCD-645)
  * Bump netty-tcnative-boringssl-static to 2.0.84.Final (CVE-2026-116539) and netty to 4.1.139.Final (CNDB-19960)
@@ -100,6 +101,7 @@ Merged from 5.0:
  * Bump netty to 4.1.142.Final (WS-2026-0284 and related) and netty-tcnative-boringssl-static to 2.0.87.Final (CNDB-20445)
  * Bump guava to 33.8.0-jre (CVE-2026-118042) (CNDB-20636)
  * Bump jackson-core, jackson-databind, jackson-datatype-jsr310 and jackson-dataformat-yaml to 2.21.10 (CVE-2026-142546, CVE-2026-142547, CVE-2026-142548 and CVE-2026-150521) (CNDB-20632)
+ * Bump assertj-core to 3.27.7 (CVE-2026-24400) (CNDB-20710)
  * Ensure Pessimistic Locking in SkipList memtable locks the correct object (CASSANDRA-21948)
  * ADD IDENTITY validates ALTER permission on the target role (CASSANDRA-21969)
  * Republish local index status map when gossip is re-enabled (CASSANDRA-21950)

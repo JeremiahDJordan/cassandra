@@ -101,6 +101,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.TCMMetrics;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageFlag;
 import org.apache.cassandra.net.MessagingService;
@@ -128,6 +129,7 @@ import org.apache.cassandra.utils.CassandraUInt;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.ObjectSizes;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 import io.netty.util.concurrent.FastThreadLocal;
@@ -338,6 +340,11 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     public abstract boolean isLimitedToOnePartition();
+
+    public boolean isSinglePartitionRead()
+    {
+        return kind == Kind.SINGLE_PARTITION;
+    }
 
     public abstract boolean isRangeRequest();
 
@@ -677,26 +684,61 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     public ReadResponse createResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi)
     {
-        return createResponse(iterator, rdi, false, false);
+        return createResponse(iterator, rdi, MessagingService.current_version);
     }
 
-    private ReadResponse createResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi, boolean localRead, boolean localReplicaOnly)
+    /**
+     * The response of the coordinator's own read. In the DSE 6 modes, the data response of a single partition read
+     * keeps the digest of its data as read ({@link ReadResponse#createLocalDataResponse}) when that can differ from
+     * the digest of the data built from it: when a live sstable of the table has a frozen UDT column written with
+     * fewer fields than the schema's type. The flag is read from the current view, which may be newer than the read's:
+     * a stale flag only costs a digest mismatch and another read round, never a wrong result.
+     */
+    public ReadResponse createLocalResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi)
+    {
+        return createResponse(iterator, rdi, MessagingService.current_version,
+                              !isDigestQuery() && isSinglePartitionRead() && hasUdtColumnsAsWritten());
+    }
+
+    /**
+     * The response of the coordinator's own single partition data read, kept in memory while it is small, unless
+     * {@link #createLocalResponse} keeps the digest of its data as read.
+     */
+    public ReadResponse createLocalObjectResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi, boolean localReplicaOnly)
+    {
+        if (hasUdtColumnsAsWritten() || !ReadResponse.inMemoryLocalResponseEnabled(localReplicaOnly))
+            return createLocalResponse(iterator, rdi);
+        // validated as createResponse validates it
+        iterator = RTBoundValidator.validate(iterator, Stage.PROCESSED, true);
+        return ReadResponse.createInMemoryDataResponse(iterator, this, rdi, localReplicaOnly);
+    }
+
+    private boolean hasUdtColumnsAsWritten()
+    {
+        if (!StorageCompatibilityMode.current().isDse6())
+            return false;
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(metadata().id);
+        return cfs != null && cfs.getTracker().getView().hasUdtColumnsAsWritten;
+    }
+
+    ReadResponse createResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi, int version)
+    {
+        return createResponse(iterator, rdi, version, false);
+    }
+
+    private ReadResponse createResponse(UnfilteredPartitionIterator iterator,
+                                        RepairedDataInfo rdi,
+                                        int version,
+                                        boolean keepDigestAsRead)
     {
         // validate that the sequence of RT markers is correct: open is followed by close, deletion times for both
         // ends equal, and there are no dangling RT bound in any partition.
         iterator = RTBoundValidator.validate(iterator, Stage.PROCESSED, true);
         if (isDigestQuery())
             return ReadResponse.createDigestResponse(iterator, this);
-
-        if (localRead && ReadResponse.inMemoryLocalResponseEnabled(localReplicaOnly))
-            return ReadResponse.createInMemoryDataResponse(iterator, this, rdi, localReplicaOnly);
-
-        return ReadResponse.createDataResponse(iterator, this, rdi);
-    }
-
-    public ReadResponse createLocalObjectResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi, boolean localReplicaOnly)
-    {
-        return createResponse(iterator, rdi, true, localReplicaOnly);
+        return keepDigestAsRead
+               ? ReadResponse.createLocalDataResponse(iterator, this, rdi)
+               : ReadResponse.createDataResponse(iterator, this, rdi, version);
     }
 
     public ReadResponse createEmptyResponse()
@@ -1583,7 +1625,8 @@ public abstract class ReadCommand extends AbstractReadQuery
      * data, as seen before the read opens them: a concurrent write of a liveness info that has already expired when it
      * arrives can be missed. A read that tracks repaired data always keeps them, so that its repaired data digest
      * doesn't depend on its unrepaired sources. That doesn't apply to a table that enforces strict liveness, whose rows
-     * are dead without a live liveness info.
+     * are dead without a live liveness info, nor in the DSE modes, whose sources drop those of simple columns under any
+     * liveness info, as DSE replicas do.
      * <p>
      * A replica only knows its own data: when its liveness info without TTL, superseded or not by a live one with a
      * TTL, made a source drop cells, or a read by name stopped at its live liveness info without reading older sources,
@@ -1593,7 +1636,7 @@ public abstract class ReadCommand extends AbstractReadQuery
     ColumnFilter sourceColumnFilter(ColumnFamilyStore.ViewFragment view, ReadExecutionController controller)
     {
         ColumnFilter filter = columnFilter();
-        if (filter.allFetchedColumnsAreQueried() || metadata().enforceStrictLiveness())
+        if (filter.allFetchedColumnsAreQueried() || metadata().enforceStrictLiveness() || DseCompat.enabled())
             return filter;
         if (controller.isTrackingRepairedStatus())
             return filter.withOlderNotQueriedCellsKept();
@@ -2064,11 +2107,15 @@ public abstract class ReadCommand extends AbstractReadQuery
             command.checkSerializable(version);
 
             out.writeByte(command.kind.ordinal());
+            // the pre-4.0 layout has no NEEDS_RECONCILIATION bit (a DSE 6 replica filters strictly, see
+            // CASSANDRA-19018: a filtered read above ONE can then miss a row built by partial updates on different
+            // replicas) and no ACCEPTS_TRANSIENT bit (DSE has no transient replication)
+            boolean pre40 = DseCompat.isPre40Layout(version);
             out.writeByte(
             digestFlag(command.isDigestQuery())
             | indexFlag(null != command.indexQueryPlan())
-            | acceptsTransientFlag(command.acceptsTransient())
-            | needsReconciliationFlag(command.rowFilter().needsReconciliation())
+            | acceptsTransientFlag(!pre40 && command.acceptsTransient())
+            | needsReconciliationFlag(!pre40 && command.rowFilter().needsReconciliation())
             | potentialTxnConflicts(command.potentialTxnConflicts)
             );
         }
@@ -2111,6 +2158,8 @@ public abstract class ReadCommand extends AbstractReadQuery
         {
             boolean isDigest = isDigest(flags);
             boolean acceptsTransient = acceptsTransient(flags);
+            if (version < MessagingService.VERSION_40 && isForThrift(flags) && DseCompat.isDse51())
+                throw DseCompat.refuseDse51ThriftRead("the Thrift flag");
             PotentialTxnConflicts potentialTxnConflicts = potentialTxnConflicts(flags);
             boolean hasIndex = hasIndex(flags);
             boolean needsReconciliation = needsReconciliation(flags);

@@ -88,14 +88,18 @@ public class StageTest
     }
 
     @Test
-    public void maybeExecuteImmediatelyRunsOnCallingThreadWhenIdle()
+    public void maybeExecuteImmediatelyRunsOnCallingThreadWhenIdle() throws Exception
     {
         STAGE.unsafeSetExecutor(sharedPool.newExecutor(1, "TEST", "TEST"));
 
-        Thread caller = Thread.currentThread();
-        AtomicReference<Thread> ranOn = new AtomicReference<>();
-        STAGE.maybeExecuteImmediately(() -> ranOn.set(Thread.currentThread()));
+        // a worker of the stage's pool, as the callers that run a stage's tasks on their own thread are
+        LocalAwareExecutorPlus caller = sharedPool.newExecutor(1, "TEST", "CALLER");
+        boolean ranOnCaller = caller.submit(() -> {
+            AtomicReference<Thread> ranOn = new AtomicReference<>();
+            STAGE.maybeExecuteImmediately(() -> ranOn.set(Thread.currentThread()));
+            return ranOn.get() == Thread.currentThread();
+        }).get(10, TimeUnit.SECONDS);
 
-        assertThat(ranOn.get()).isSameAs(caller);
+        assertThat(ranOnCaller).isTrue();
     }
 }

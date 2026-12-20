@@ -36,8 +36,12 @@ import com.google.common.collect.Maps;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.net.DseCompatRefusals;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.LocalizeString;
+
+import static org.apache.cassandra.net.DseCompatRefusals.Reason.UPGRADE_IN_PROGRESS;
 
 /**
  * Defines configurations for AutoRepair.
@@ -163,8 +167,19 @@ public class AutoRepairConfig implements Serializable
 
     public void startScheduler()
     {
+        checkSchedulingAllowed();
         enabled = true;
         AutoRepair.instance.setup();
+    }
+
+    /**
+     * Refuses auto-repair scheduling in the DSE modes: system_distributed keeps DSE's definition there, without the
+     * auto-repair tables, until storage_compatibility_mode is UPGRADING.
+     */
+    public static void checkSchedulingAllowed()
+    {
+        if (DseCompat.enabled())
+            throw new ConfigurationException(DseCompatRefusals.refuse("auto-repair scheduling", UPGRADE_IN_PROGRESS), false);
     }
 
     public void setAutoRepairHistoryClearDeleteHostsBufferInterval(String duration)

@@ -63,11 +63,11 @@ public class StubIndex implements Index
 {
     public volatile int beginCalls;
     public volatile int finishCalls;
-    public List<DeletionTime> partitionDeletions = new ArrayList<>();
-    public List<RangeTombstone> rangeTombstones = new ArrayList<>();
-    public List<Row> rowsInserted = new ArrayList<>();
+    public List<DeletionTime> partitionDeletions = Collections.synchronizedList(new ArrayList<>());
+    public List<RangeTombstone> rangeTombstones = Collections.synchronizedList(new ArrayList<>());
+    public List<Row> rowsInserted = Collections.synchronizedList(new ArrayList<>());
     public List<Row> rowsDeleted = Collections.synchronizedList(new ArrayList<>());
-    public List<Pair<Row,Row>> rowsUpdated = new ArrayList<>();
+    public List<Pair<Row,Row>> rowsUpdated = Collections.synchronizedList(new ArrayList<>());
     public volatile boolean preJoinInvocation;
     private IndexMetadata indexMetadata;
     private ColumnFamilyStore baseCfs;

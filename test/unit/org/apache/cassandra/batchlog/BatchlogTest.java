@@ -37,6 +37,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.SimpleBuilders;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
@@ -303,8 +304,8 @@ public class BatchlogTest
         try
         {
             // batches from a DataStax 5.0 peer of a mutation of a table without two complex columns of the same kind,
-            // with a mutation of two tables, with a mutation of a table this node doesn't know, and with a mutation with
-            // a LIVE complex deletion
+            // with a mutation of two tables, with mutations of a table or a column this node doesn't know, and with a
+            // mutation with a LIVE complex deletion
             TableMetadata standard = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF_STANDARD).metadata();
             TableMetadata sets = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF_SETS).metadata();
             TableMetadata ints = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF_INTS).metadata();
@@ -338,6 +339,13 @@ public class BatchlogTest
             Mutation unknownMutation = new RowUpdateBuilder(unknown, FBUtilities.timestampMicros(), 0).add("v", 0).build();
             batch = receive(Collections.singletonList(unknownMutation), MessagingService.VERSION_DS_22);
             assertEquals(Collections.singletonList(serialize(unknownMutation, MessagingService.VERSION_DS_22)), batch.getEncodedMutations());
+            TableMetadata setsWithColumn = sets.unbuild().addRegularColumn("v", Int32Type.instance).build();
+            PartitionUpdate.SimpleBuilder unknownColumnUpdate = new SimpleBuilders.PartitionUpdateBuilder(setsWithColumn, 0)
+                                                                .timestamp(FBUtilities.timestampMicros());
+            unknownColumnUpdate.row().add("v", 0);
+            Mutation unknownColumnMutation = new Mutation(unknownColumnUpdate.build());
+            batch = receive(Collections.singletonList(unknownColumnMutation), MessagingService.VERSION_DS_22);
+            assertEquals(Collections.singletonList(serialize(unknownColumnMutation, MessagingService.VERSION_DS_22)), batch.getEncodedMutations());
 
             batch = receive(Arrays.asList(setsMutation, standardMutation), MessagingService.VERSION_DS_22);
             assertEquals(Arrays.asList(serialize(setsMutation, storageVersion), serialize(standardMutation, MessagingService.VERSION_DS_22)),

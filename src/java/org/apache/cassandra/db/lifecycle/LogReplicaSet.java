@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.db.lifecycle;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -213,6 +214,14 @@ final class LogReplicaSet implements AutoCloseable
     void setErrorInReplicas(LogRecord record)
     {
         replicas().forEach(r -> r.setError(record.raw, record.error()));
+    }
+
+    List<String> errors()
+    {
+        List<String> errors = new ArrayList<>();
+        for (LogReplica replica : replicas())
+            errors.addAll(replica.errors());
+        return errors;
     }
 
     void printContentsWithAnyErrors(StringBuilder str)

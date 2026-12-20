@@ -30,6 +30,7 @@ import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FastByteOperations;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 public class Digest
 {
@@ -41,6 +42,7 @@ public class Digest
 
     private final Hasher hasher;
     private final MessageDigest messageDigest;
+    private final boolean digestsAsDse6;
     private long inputBytes = 0;
 
     private static MessageDigest jdkMD5()
@@ -57,19 +59,24 @@ public class Digest
 
     private static Digest md5()
     {
+        return md5(false);
+    }
+
+    private static Digest md5(boolean digestsAsDse6)
+    {
         try
         {
-            return new Digest((MessageDigest) md5Prototype.clone());
+            return new Digest((MessageDigest) md5Prototype.clone(), digestsAsDse6);
         }
         catch (CloneNotSupportedException e)
         {
-            return new Digest(FBUtilities.newMessageDigest("MD5"));
+            return new Digest(FBUtilities.newMessageDigest("MD5"), digestsAsDse6);
         }
     }
 
     public static Digest forReadResponse()
     {
-        return md5();
+        return md5(StorageCompatibilityMode.current().isDse6());
     }
 
     public static Digest forSchema()
@@ -113,12 +120,24 @@ public class Digest
     {
         this.hasher = hasher;
         this.messageDigest = null;
+        this.digestsAsDse6 = false;
     }
 
-    private Digest(MessageDigest messageDigest)
+    private Digest(MessageDigest messageDigest, boolean digestsAsDse6)
     {
         this.hasher = null;
         this.messageDigest = messageDigest;
+        this.digestsAsDse6 = digestsAsDse6;
+    }
+
+    /**
+     * Whether this digest follows DSE 6.8 and 6.9: it leaves out partitions without a deletion, static row or rows,
+     * digests the static column names only for a static row that isn't empty, and pads frozen UDT values with fewer
+     * fields than their type (see UserType#padWithNullFields).
+     */
+    public boolean digestsAsDse6()
+    {
+        return digestsAsDse6;
     }
 
     private void putBytes(byte[] input, int offset, int len)

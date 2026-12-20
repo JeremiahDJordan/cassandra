@@ -42,6 +42,7 @@ import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.EndpointMessagingVersions;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.Nodes;
@@ -129,7 +130,8 @@ public class RowFilterPeerGateTest extends CQLTester
 
     /**
      * A node on Apache Cassandra 6.0's messaging version can be sent the operators that Apache Cassandra 6.0 knows, such
-     * as BETWEEN, but no OR; a node on a DataStax 5.0-based version can be sent an OR, but no BETWEEN.
+     * as BETWEEN, but no OR; a node on a DataStax 5.0-based version can be sent an OR, but no BETWEEN. A node on one of
+     * DSE 6's own messaging versions is no DataStax node.
      */
     @Test
     public void testOperatorsKnownByPeerVersion() throws Throwable
@@ -147,6 +149,11 @@ public class RowFilterPeerGateTest extends CQLTester
             assertThatThrownBy(() -> execute(BETWEEN))
                 .isInstanceOf(InvalidRequestException.class)
                 .hasMessage(String.format(RowFilter.DATASTAX_50_UNSUPPORTED_FEATURE_ERROR, "The BETWEEN operator"));
+
+            MessagingService.instance().versions.set(peer, DseCompat.DSE_681_VERSION);
+            assertThatThrownBy(() -> execute(BETWEEN))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessage(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, "The BETWEEN operator"));
         }
         finally
         {

@@ -182,7 +182,7 @@ public class TlsTestUtils
 
     public static Path generateClientCertificate(Function<CertificateBuilder, CertificateBuilder> customizeCertificate, File targetDirectory, CertificateBundle ca) throws Exception
     {
-        CertificateBuilder builder = new CertificateBuilder().subject("CN=Apache Cassandra, OU=ssl_test, O=Unknown, L=Unknown, ST=Unknown, C=Unknown")
+        CertificateBuilder builder = new CertificateBuilder().subject("CN=Apache Cassandra, OU=ssl_test, O=Unknown, L=Unknown, ST=Unknown, C=US")
                                                              .notBefore(Instant.now().minus(1, ChronoUnit.DAYS))
                                                              .notAfter(Instant.now().plus(1, ChronoUnit.DAYS))
                                                              .alias("spiffecert")

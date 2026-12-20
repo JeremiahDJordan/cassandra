@@ -33,7 +33,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.apache.ApacheOnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v1.V1OnDiskFormat;
@@ -164,7 +163,7 @@ public class Version implements Comparable<Version>
      */
     public static Version forNewComponents(String keyspace)
     {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
+        StorageCompatibilityMode mode = StorageCompatibilityMode.onDisk();
         return mode.writesApacheSSTables()
                ? APACHE_AA
                : current(keyspace);
@@ -443,20 +442,27 @@ public class Version implements Comparable<Version>
         Version DEFAULT_VERSION = Version.parse(CassandraRelevantProperties.SAI_CURRENT_VERSION.getString());
 
         /**
-         * Default version selector that uses the same version for all keyspaces. Unless the version
-         * is set explicitly, writes for a storage compatibility mode before 5.0 or for HCD_2 use {@link #EC},
-         * which every HCD 1.2 and HCD 2.0 release reads, so the node can still roll back. Clients go by the
-         * mode they write for ({@link DatabaseDescriptor#getStorageCompatibilityModeForWrites()}).
+         * Default version selector that uses the same version for all keyspaces, the one of the mode that governs
+         * what this process writes ({@link StorageCompatibilityMode#onDisk()}), so that a tool or client writes what
+         * the node writes: in a DSE 6 mode the version of its DSE release; otherwise, unless the version is set
+         * explicitly, {@link #EC} in a mode before 5.0 or in HCD_2, which every HCD 1.2 and HCD 2.0 release reads, so
+         * that the node can still roll back, and {@link #DEFAULT_VERSION} from {@code UPGRADING} on.
          */
-        Selector DEFAULT = CassandraRelevantProperties.SAI_CURRENT_VERSION.isPresent()
-                           ? keyspace -> DEFAULT_VERSION
-                           : keyspace -> getCompatibleVersion();
-
-        private static Version getCompatibleVersion()
-        {
-            StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
-            return mode.isBefore(5) || mode == StorageCompatibilityMode.HCD_2 ? EC : DEFAULT_VERSION;
-        }
+        Selector DEFAULT = keyspace -> {
+            StorageCompatibilityMode mode = StorageCompatibilityMode.onDisk();
+            switch (mode)
+            {
+                case DSE_6_8:
+                    return AA;
+                case DSE_6_9:
+                    return CA;
+                default:
+                    return CassandraRelevantProperties.SAI_CURRENT_VERSION.isPresent()
+                           || !(mode.isBefore(5) || mode == StorageCompatibilityMode.HCD_2)
+                           ? DEFAULT_VERSION
+                           : EC;
+            }
+        };
 
         /**
          * @param keyspace the keyspace for which to select a version, assumed to belong to an existing keyspace.

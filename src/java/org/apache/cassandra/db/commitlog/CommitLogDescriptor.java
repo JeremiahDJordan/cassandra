@@ -111,7 +111,7 @@ public class CommitLogDescriptor
      */
     public static int currentStorageVersion()
     {
-        return currentVersion(StorageCompatibilityMode.current().storageMessagingVersion());
+        return currentVersion(StorageCompatibilityMode.current().commitLogMessagingVersion());
     }
 
     public static void writeHeader(ByteBuffer out, CommitLogDescriptor descriptor)
@@ -310,6 +310,12 @@ public class CommitLogDescriptor
             default:
                 throw new IllegalStateException("Unknown messaging version " + messagingVersion);
         }
+    }
+
+    /** The commit log version of the segment (not a messaging version, see {@link #getMessagingVersion()}). */
+    public int version()
+    {
+        return version;
     }
 
     public String fileName()

@@ -1,11 +1,13 @@
 /*
- * Copyright IBM Corp.
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
+ *     http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -117,6 +119,24 @@ public class DurationOrderingSchemaTest extends TestBaseImpl
             for (String table : TABLE_NAMES)
                 cluster.forEach(instance -> instance.forceCompact(KEYSPACE, table));
             checkData(cluster);
+
+            // The keyspace and these tables can still be altered, but not to give a new column such a type
+            cluster.schemaChange(String.format("ALTER KEYSPACE %s WITH replication = " +
+                                               "{'class': 'NetworkTopologyStrategy', 'datacenter0': 2}", KEYSPACE));
+            for (String table : TABLE_NAMES)
+                cluster.schemaChange(String.format("ALTER TABLE %s.%s ADD added int", KEYSPACE, table));
+            assertThatThrownBy(() -> cluster.schemaChange(String.format("ALTER TABLE %s.set_of_tuples ADD s2 set<frozen<tuple<duration, int>>>",
+                                                                        KEYSPACE)))
+            .hasMessageContaining("duration types are not supported");
+            Awaitility.await()
+                      .atMost(60, TimeUnit.SECONDS)
+                      .untilAsserted(() -> assertThat(schemaVersion(cluster.get(1))).isEqualTo(schemaVersion(cluster.get(2))));
+            checkData(cluster);
+
+            // New tables with these types are still rejected after all this
+            for (String ddl : TABLES)
+                assertThatThrownBy(() -> cluster.schemaChange(String.format(ddl.replace(".", ".new_"), KEYSPACE)))
+                .hasMessageContaining("duration types are not supported");
         }
     }
 

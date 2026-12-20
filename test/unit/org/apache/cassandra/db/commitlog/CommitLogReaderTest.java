@@ -114,6 +114,8 @@ public class CommitLogReaderTest extends CQLTester
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
+                if (!mode.isSupported())
+                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 CommitLog.instance.resetUnsafe(true);
 
@@ -230,6 +232,8 @@ public class CommitLogReaderTest extends CQLTester
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
+                if (!mode.isSupported())
+                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 CommitLog.instance.resetUnsafe(true);
 

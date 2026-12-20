@@ -54,6 +54,7 @@ import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.QueryInfoTracker;
@@ -211,10 +212,16 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
         concurrencyFactor = computeConcurrencyFactor(totalRangeCount, rangesQueried, maxConcurrencyFactor, command.limits().count(), liveReturned);
     }
 
-    private static boolean supportsEndpointGrouping(ReadCommand command, ReadCoordinator readCoordinator)
+    @VisibleForTesting
+    static boolean supportsEndpointGrouping(ReadCommand command, ReadCoordinator readCoordinator)
     {
         // With endpoint grouping, ranges executed on each endpoint are different, digest is unlikely to match.
         if (command.isDigestQuery())
+            return false;
+
+        // A DSE replica has no multi-range read verb: in DSE compatibility mode every range is
+        // queried on its own, whichever replicas would be chosen
+        if (DseCompat.enabled())
             return false;
 
         // Endpoint grouping doesn't split the ranges read through Accord from the others, so it's only used when no

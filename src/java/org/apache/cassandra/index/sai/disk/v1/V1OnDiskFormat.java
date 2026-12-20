@@ -242,12 +242,18 @@ public class V1OnDiskFormat implements OnDiskFormat
         if (isVectorData && !component.parent().version().onOrAfter(Version.JVECTOR_EARLIEST))
             return;
 
+        // The checksum DSE 6.8 writes in a TermsData footer skips some multi-byte writes of its trie writer, so it is
+        // not always the CRC32 of the file (test/data/dse-compat/README.md). DSE 6.8 never checks it, and its files
+        // can't be told apart from those written here at that version
+        boolean validatesChecksum = checksum && !(component.componentType() == IndexComponentType.TERMS_DATA
+                                                  && component.parent().version() == Version.AA);
+
         Version earliest = getExpectedEarliestVersion(context, component.componentType());
         try (IndexInput input = component.openInput())
         {
-            if (checksum && isVectorData && component.componentType() == IndexComponentType.TERMS_DATA)
+            if (validatesChecksum && isVectorData && component.componentType() == IndexComponentType.TERMS_DATA)
                 validateGraphChecksums(component, input, earliest);
-            else if (checksum)
+            else if (validatesChecksum)
                 SAICodecUtils.validateChecksum(input, earliest);
             else
                 SAICodecUtils.validate(input, earliest);
@@ -255,7 +261,7 @@ public class V1OnDiskFormat implements OnDiskFormat
         catch (Exception e)
         {
             logger.warn(component.parent().logMessage("{} failed for index component {} on SSTable {}"),
-                        (checksum ? "Checksum validation" : "Validation"),
+                        (validatesChecksum ? "Checksum validation" : "Validation"),
                         component,
                         component.parent().descriptor(),
                         e);

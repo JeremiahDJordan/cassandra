@@ -1335,8 +1335,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     }
 
     /**
-     * {@code PhysicalCoreExecutor} in jvector starts a singleton {@link java.util.concurrent.ForkJoinPool}
-     * without exposing a shutdown method. Use reflection to terminate it here to prevent classloader leak.
+     * {@code PhysicalCoreExecutor} in jvector starts a singleton {@link java.util.concurrent.ForkJoinPool} on first use.
+     * Use reflection to terminate it here, without creating it, to prevent classloader leak.
      */
     private void shutdownJVectorPhysicalCoreExecutor(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
     {
@@ -1344,7 +1344,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         try
         {
             Class<?> clazz = classLoader.loadClass("io.github.jbellis.jvector.util.PhysicalCoreExecutor");
-            Object singleton = clazz.getField("instance").get(null);
+            java.lang.reflect.Field instanceField = clazz.getDeclaredField("instance");
+            instanceField.setAccessible(true);
+            Object singleton = instanceField.get(null);
+            if (singleton == null)
+                return;
             java.lang.reflect.Field poolField = clazz.getDeclaredField("pool");
             poolField.setAccessible(true);
             pool = poolField.get(singleton);
@@ -1557,14 +1561,16 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
      * tasks executor run. After a drain that executor is already shut down and its queued tasks were dropped, so there
      * is nothing to wait for.
      */
-    private static void waitForDeletions(long timeout, TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException
+    private static void waitForDeletions(long timeout, TimeUnit unit)
+    throws InterruptedException, ExecutionException, TimeoutException
     {
         if (ScheduledExecutors.nonPeriodicTasks.isShutdown())
             return;
         // the simulator's executors run tasks only when the simulation schedules them, so a timed wait can expire there
         if (ScheduledExecutors.nonPeriodicTasks.getClass().getName().startsWith("org.apache.cassandra.simulator."))
             return;
-        Future<?> barrier = ScheduledExecutors.nonPeriodicTasks.schedule(Runnables.doNothing(), 0, TimeUnit.MILLISECONDS);
+        Future<?> barrier = ScheduledExecutors.nonPeriodicTasks.schedule(Runnables.doNothing(), 0,
+                                                                        TimeUnit.MILLISECONDS);
         try
         {
             barrier.get(timeout, unit);
@@ -1572,7 +1578,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         catch (TimeoutException e)
         {
             barrier.cancel(false);
-            TimeoutException failure = new TimeoutException("Timed out after " + unit.toMillis(timeout) + " ms waiting for the queued sstable deletions");
+            TimeoutException failure = new TimeoutException("Timed out after " + unit.toMillis(timeout) +
+                                                            " ms waiting for the queued sstable deletions");
             failure.initCause(e);
             throw failure;
         }

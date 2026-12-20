@@ -83,17 +83,15 @@ public class UnfilteredSerializerTest
     }
 
     @Test
-    @SuppressWarnings("deprecation")
     public void testLiveComplexDeletionForMessagingVersions() throws IOException
     {
         SerializationHeader header = new SerializationHeader(false, sets, sets.regularAndStaticColumns(), setsStats());
-        for (int version : new int[]{ MessagingService.VERSION_30, MessagingService.VERSION_3014, MessagingService.VERSION_40,
-                                      MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_11, MessagingService.VERSION_DS_12,
-                                      MessagingService.VERSION_DSE_68 })
-            assertSetsRow(new SerializationHelper(header, version), version, INT_DELETION_TIME_ROW);
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_11,
+                                      MessagingService.VERSION_DS_12, MessagingService.VERSION_DSE_68 })
+            assertSetsRow(new SerializationHelper(header), version, INT_DELETION_TIME_ROW);
 
         for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_22 })
-            assertSetsRow(new SerializationHelper(header, version), version, UINT_DELETION_TIME_ROW);
+            assertSetsRow(new SerializationHelper(header), version, UINT_DELETION_TIME_ROW);
     }
 
     @Test
@@ -103,11 +101,11 @@ public class UnfilteredSerializerTest
         for (Version version : new Version[]{ BigFormat.getInstance().getVersion("nb"),
                                               BtiFormat.getInstance().getVersion("bb"),
                                               BtiFormat.getInstance().getVersion("cc") })
-            assertSetsRow(new SerializationHelper(header, version), version.correspondingMessagingVersion(), INT_DELETION_TIME_SSTABLE_ROW);
+            assertSetsRow(new SerializationHelper(header.forSSTableVersion(version)), version.correspondingMessagingVersion(), INT_DELETION_TIME_SSTABLE_ROW);
 
         for (Version version : new Version[]{ BigFormat.getInstance().getVersion("oa"),
                                               BtiFormat.getInstance().getVersion("da") })
-            assertSetsRow(new SerializationHelper(header, version), version.correspondingMessagingVersion(), UINT_DELETION_TIME_SSTABLE_ROW);
+            assertSetsRow(new SerializationHelper(header.forSSTableVersion(version)), version.correspondingMessagingVersion(), UINT_DELETION_TIME_SSTABLE_ROW);
     }
 
     @Test
@@ -225,7 +223,7 @@ public class UnfilteredSerializerTest
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             SerializationHeader header = new SerializationHeader(true, md, md.regularAndStaticColumns(), EncodingStats.NO_STATS);
-            UnfilteredSerializer.serializer.serialize(writtenRow, new SerializationHelper(header, DatabaseDescriptor.getSelectedSSTableFormat().getLatestVersion()), out, 0, 0);
+            UnfilteredSerializer.serializer.serialize(writtenRow, new SerializationHelper(header), out, 0, 0);
             try (DataInputBuffer in = new DataInputBuffer(transform.apply(out.buffer()), false))
             {
                 builder = PartitionUpdate.rowBuilder(md, false, true);

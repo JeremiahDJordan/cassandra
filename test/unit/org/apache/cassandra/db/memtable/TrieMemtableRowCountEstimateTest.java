@@ -16,18 +16,22 @@
 
 package org.apache.cassandra.db.memtable;
 
+import java.nio.ByteBuffer;
+
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.db.ColumnFamilyStore;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * {@link Memtable#estimateRowCount} divides {@link Memtable#getLiveDataSize()} by
  * {@link Memtable#getEstimatedAverageRowSize()}, so both must measure a row the same way. {@link TrieMemtable} does not
- * count keys (clustering, cell paths) in its live data size, but reads rows back as {@code BTreeRow}s whose
- * {@code dataSize()} does. The SAI query planner and the EstimatedRowCount table metric use this estimate.
+ * count keys (clustering, cell paths) in its live data size, so several tables here have long clustering and map keys.
+ * The SAI query planner and the EstimatedRowCount table metric use this estimate.
+ * <p>
+ * The live data size counts 8 bytes for a primary key liveness, 20 bytes plus the value for a cell and 12 bytes for a
+ * deletion.
  */
 public class TrieMemtableRowCountEstimateTest extends CQLTester
 {
@@ -74,12 +78,297 @@ public class TrieMemtableRowCountEstimateTest extends CQLTester
         assertEstimatedRowCount();
     }
 
+    @Test
+    public void testOverwrites() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, v int, m map<text, int>, PRIMARY KEY (pk, ck))" +
+                    " WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int round = 0; round < 3; round++)
+            for (int pk = 0; pk < PARTITIONS; pk++)
+                for (int r = 0; r < ROWS_PER_PARTITION; r++)
+                    execute("INSERT INTO %s (pk, ck, v, m) VALUES (?, ?, ?, ?)",
+                            pk, String.format("%064d", r), round + r,
+                            map(String.format("%032d", round), round, String.format("%032d", 9), 9));
+
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testTtls() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, v int, m map<text, int>, PRIMARY KEY (pk, ck))" +
+                    " WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < PARTITIONS; pk++)
+            for (int r = 0; r < ROWS_PER_PARTITION; r++)
+                execute("INSERT INTO %s (pk, ck, v, m) VALUES (?, ?, ?, ?) USING TTL 100000",
+                        pk, String.format("%064d", r), r,
+                        map(String.format("%032d", 1), 1, String.format("%032d", 2), 2));
+
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testDeletesOfRowsWithData() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, v int, m map<text, int>, PRIMARY KEY (pk, ck))" +
+                    " WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < PARTITIONS; pk++)
+        {
+            for (int r = 0; r < ROWS_PER_PARTITION; r++)
+            {
+                String ck = String.format("%064d", r);
+                execute("INSERT INTO %s (pk, ck, v, m) VALUES (?, ?, ?, ?)",
+                        pk, ck, r, map(String.format("%032d", 1), 1, String.format("%032d", 2), 2));
+                // all the data of the row is deleted after it was written
+                execute("DELETE FROM %s WHERE pk = ? AND ck = ?", pk, ck);
+            }
+        }
+
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testUpdates() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, v int, m map<text, int>, PRIMARY KEY (pk, ck))" +
+                    " WITH memtable = 'trie'");
+        disableCompaction();
+
+        // UPDATE does not write a primary key liveness
+        for (int pk = 0; pk < PARTITIONS; pk++)
+            for (int r = 0; r < ROWS_PER_PARTITION; r++)
+                execute("UPDATE %s SET v = ?, m = ? WHERE pk = ? AND ck = ?",
+                        r, map(String.format("%032d", 1), 1, String.format("%032d", 2), 2),
+                        pk, String.format("%064d", r));
+
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testDeletesOfUpdatedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, v int, m map<text, int>, PRIMARY KEY (pk, ck))" +
+                    " WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < PARTITIONS; pk++)
+        {
+            for (int r = 0; r < ROWS_PER_PARTITION; r++)
+            {
+                String ck = String.format("%064d", r);
+                execute("UPDATE %s SET v = ?, m = ? WHERE pk = ? AND ck = ?",
+                        r, map(String.format("%032d", 1), 1, String.format("%032d", 2), 2), pk, ck);
+                execute("DELETE FROM %s WHERE pk = ? AND ck = ?", pk, ck);
+            }
+        }
+
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testBlindRowDeletes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, v int, m map<text, int>, PRIMARY KEY (pk, ck))" +
+                    " WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < PARTITIONS; pk++)
+            for (int r = 0; r < ROWS_PER_PARTITION; r++)
+                execute("DELETE FROM %s WHERE pk = ? AND ck = ?", pk, String.format("%064d", r));
+
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testBlindCollectionDeletes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, v int, m map<text, int>, PRIMARY KEY (pk, ck))" +
+                    " WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < PARTITIONS; pk++)
+            for (int r = 0; r < ROWS_PER_PARTITION; r++)
+                execute("DELETE m FROM %s WHERE pk = ? AND ck = ?", pk, String.format("%064d", r));
+
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testCollectionDeletesOfRowsWithData() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, v int, m map<text, int>, PRIMARY KEY (pk, ck))" +
+                    " WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < PARTITIONS; pk++)
+        {
+            for (int r = 0; r < ROWS_PER_PARTITION; r++)
+            {
+                String ck = String.format("%064d", r);
+                execute("INSERT INTO %s (pk, ck, v, m) VALUES (?, ?, ?, ?)",
+                        pk, ck, r, map(String.format("%032d", 1), 1, String.format("%032d", 2), 2));
+                execute("DELETE m FROM %s WHERE pk = ? AND ck = ?", pk, ck);
+            }
+        }
+
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testMixedRowSizes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < PARTITIONS; pk++)
+            for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)",
+                        pk, ck, ByteBuffer.allocate((pk * ROWS_PER_PARTITION + ck) * 10));
+
+        // 28 bytes and a value of 0, 10, ..., 990 bytes per row
+        assertSizes(28 + 495, ROWS * 28 + 49500);
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testWithoutClustering() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v blob) WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < ROWS; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, ByteBuffer.allocate(pk * 10));
+
+        assertSizes(28 + 495, ROWS * 28 + 49500);
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testStaticRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s blob static, v int, PRIMARY KEY (pk, ck))" +
+                    " WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < PARTITIONS; pk++)
+        {
+            execute("UPDATE %s SET s = ? WHERE pk = ?", ByteBuffer.allocate(1000), pk);
+            for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, ck);
+        }
+        // partitions with only a static row
+        for (int pk = PARTITIONS; pk < 2 * PARTITIONS; pk++)
+            execute("UPDATE %s SET s = ? WHERE pk = ?", ByteBuffer.allocate(1000), pk);
+
+        // static rows are in the live data size, but not in the average row size
+        assertSizes(32, ROWS * 32 + 2 * PARTITIONS * 1020);
+    }
+
+    @Test
+    public void testRangeDeletions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < PARTITIONS; pk++)
+        {
+            execute("DELETE FROM %s USING TIMESTAMP 1 WHERE pk = ? AND ck >= 0 AND ck < ?", pk, ROWS_PER_PARTITION);
+            // live rows covered by the older range deletion
+            for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, ck);
+        }
+        // partitions with only a range deletion
+        for (int pk = PARTITIONS; pk < 2 * PARTITIONS; pk++)
+            execute("DELETE FROM %s USING TIMESTAMP 1 WHERE pk = ? AND ck >= 0 AND ck < ?", pk, ROWS_PER_PARTITION);
+
+        // the range deletions are in the live data size, but are not rows
+        assertSizes(32, ROWS * 32 + 2 * PARTITIONS * 12);
+    }
+
+    @Test
+    public void testPartitionDeletions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < PARTITIONS; pk++)
+        {
+            execute("DELETE FROM %s USING TIMESTAMP 1 WHERE pk = ?", pk);
+            // live rows covered by the older partition deletion
+            for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, ck);
+        }
+        // partitions with only a partition deletion
+        for (int pk = PARTITIONS; pk < 2 * PARTITIONS; pk++)
+            execute("DELETE FROM %s USING TIMESTAMP 1 WHERE pk = ?", pk);
+
+        // the partition deletions are in the live data size, but are not rows
+        assertSizes(32, ROWS * 32 + 2 * PARTITIONS * 12);
+    }
+
+    @Test
+    public void testWritesAfterRowDeletes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+
+        for (int pk = 0; pk < PARTITIONS; pk++)
+        {
+            for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+            {
+                execute("DELETE FROM %s USING TIMESTAMP 1 WHERE pk = ? AND ck = ?", pk, ck);
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, ck);
+            }
+        }
+
+        // the row deletion, the liveness and the cell of v
+        assertSizes(12 + 32, ROWS * (12 + 32));
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testAverageRowSizeFollowsWrites() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        Memtable memtable = currentMemtable();
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(0);
+
+        for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?)", ck, ByteBuffer.allocate(10));
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(28 + 10);
+        assertThat(Memtable.estimateRowCount(memtable)).isEqualTo(ROWS_PER_PARTITION);
+
+        for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?)", ck, ByteBuffer.allocate(1000));
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(28 + 1000);
+        assertThat(Memtable.estimateRowCount(memtable)).isEqualTo(ROWS_PER_PARTITION);
+    }
+
+    private void assertSizes(long expectedRowSize, long expectedLiveDataSize)
+    {
+        Memtable memtable = currentMemtable();
+        assertThat(memtable.getLiveDataSize()).isEqualTo(expectedLiveDataSize);
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(expectedRowSize);
+    }
+
     private void assertEstimatedRowCount()
     {
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        Memtable memtable = cfs.getCurrentMemtable();
+        // the average is truncated to whole bytes
+        assertThat(Memtable.estimateRowCount(currentMemtable()))
+        .isBetween((long) (ROWS * 0.99), (long) (ROWS * 1.01));
+    }
+
+    private Memtable currentMemtable()
+    {
+        Memtable memtable = getCurrentColumnFamilyStore().getCurrentMemtable();
         assertThat(memtable).isInstanceOf(TrieMemtable.class);
-        // allow for the average row size being truncated to whole bytes
-        assertThat(Memtable.estimateRowCount(memtable)).isBetween((long) (ROWS * 0.95), (long) (ROWS * 1.05));
+        return memtable;
     }
 }

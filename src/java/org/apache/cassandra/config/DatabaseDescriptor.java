@@ -317,9 +317,10 @@ public class DatabaseDescriptor
 
     private static ImmutableMap<String, SSTableFormat<?, ?>> sstableFormats;
     private static volatile SSTableFormat<?, ?> selectedSSTableFormat;
-    private static StorageCompatibilityMode storageCompatibilityMode = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class);
-    // the mode set by the configuration, if any, which decides what clients, running in NONE, write
-    private static StorageCompatibilityMode configuredStorageCompatibilityMode;
+    /** The mode of a node whose cassandra.yaml has no {@code storage_compatibility_mode}. */
+    private static final StorageCompatibilityMode defaultStorageCompatibilityMode =
+        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class);
+    private static StorageCompatibilityMode storageCompatibilityMode = defaultStorageCompatibilityMode;
 
     private static Function<CommitLog, AbstractCommitLogSegmentManager> commitLogSegmentMgrProvider = c -> DatabaseDescriptor.isCDCEnabled()
                                                                                                            ? new CommitLogSegmentManagerCDC(c, DatabaseDescriptor.getCommitLogLocation())
@@ -663,6 +664,8 @@ public class DatabaseDescriptor
         applyCompatibilityMode();
 
         applySSTableFormats();
+
+        DseCompatibilityConfig.verifySSTableFormat();
 
         applyCryptoProvider();
 
@@ -2103,12 +2106,12 @@ public class DatabaseDescriptor
     {
         SSTableFormat<?, ?> selectedFormat;
         if (StringUtils.isBlank(selectedFormatName))
-            selectedFormatName = getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4 ? BigFormat.NAME : BtiFormat.NAME;
+            selectedFormatName = getOnDiskStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4 ? BigFormat.NAME : BtiFormat.NAME;
         selectedFormat = sstableFormats.get(selectedFormatName);
         if (selectedFormat == null)
             throw new ConfigurationException(String.format("Selected sstable format '%s' is not available.", selectedFormatName));
 
-        getStorageCompatibilityMode().validateSstableFormat(selectedFormat);
+        getOnDiskStorageCompatibilityMode().validateSstableFormat(selectedFormat);
 
         return selectedFormat;
     }
@@ -2127,13 +2130,13 @@ public class DatabaseDescriptor
 
     private static void applyCompatibilityMode()
     {
-        configuredStorageCompatibilityMode = conf == null ? null : conf.storage_compatibility_mode;
-
         if (isClientInitialized())
-            // clients should not limit the sstable formats they support
+            // clients should not limit the sstable formats they support; what they write follows getOnDiskStorageCompatibilityMode()
             storageCompatibilityMode = StorageCompatibilityMode.NONE;
         else if (conf != null && conf.storage_compatibility_mode != null)
             storageCompatibilityMode = conf.storage_compatibility_mode;
+
+        DseCompatibilityConfig.apply(conf);
     }
 
     private static void applySSTableFormats()
@@ -2146,7 +2149,7 @@ public class DatabaseDescriptor
         conf.sstable.selected_format = selectedSSTableFormat.name();
         if (!daemonInitialized)
         {
-            StorageCompatibilityMode mode = getStorageCompatibilityModeForWrites();
+            StorageCompatibilityMode mode = getOnDiskStorageCompatibilityMode();
             if (mode.writesApacheSSTables())
                 ApacheModeChecks.validateConfiguration(conf, mode);
         }
@@ -6551,29 +6554,29 @@ public class DatabaseDescriptor
         return storageCompatibilityMode;
     }
 
-    /**
-     * @return the storage compatibility mode that decides the sstable versions written by default and their expiration
-     * limit. Clients run in {@link StorageCompatibilityMode#NONE}, as in Apache Cassandra, unless their configuration
-     * sets HCD_1, HCD_2, CASSANDRA_5 or CASSANDRA_6, when they write for that mode. Without a configured mode they
-     * write for the mode a node runs in by default.
-     */
-    public static StorageCompatibilityMode getStorageCompatibilityModeForWrites()
+    /** The mode a node runs in when its cassandra.yaml has no {@code storage_compatibility_mode}. */
+    public static StorageCompatibilityMode getDefaultStorageCompatibilityMode()
     {
-        if (!isClientInitialized())
-            return storageCompatibilityMode;
-        StorageCompatibilityMode configured = configuredStorageCompatibilityMode == null
-                                              ? CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class)
-                                              : configuredStorageCompatibilityMode;
-        return configured == StorageCompatibilityMode.HCD_1 || configured == StorageCompatibilityMode.HCD_2
-               || configured == StorageCompatibilityMode.CASSANDRA_5 || configured == StorageCompatibilityMode.CASSANDRA_6
-               ? configured
-               : StorageCompatibilityMode.NONE;
+        return defaultStorageCompatibilityMode;
     }
 
     @VisibleForTesting
     public static void setStorageCompatibilityMode(StorageCompatibilityMode mode)
     {
         storageCompatibilityMode = mode;
+    }
+
+    /**
+     * The storage compatibility mode that governs what this process writes on disk: the mode of the node or tool (a
+     * tool runs in the mode of its {@code cassandra.yaml}, or the node's default when the key is missing); for a
+     * client, which runs with the storage mode {@code NONE} but must write what the node writes, the mode of
+     * {@code cassandra.client.storage_compatibility_mode}, or the node's default without the property.
+     */
+    public static StorageCompatibilityMode getOnDiskStorageCompatibilityMode()
+    {
+        if (!isClientInitialized())
+            return storageCompatibilityMode;
+        return conf != null && conf.storage_compatibility_mode != null ? conf.storage_compatibility_mode : defaultStorageCompatibilityMode;
     }
 
     public static ParameterizedClass getDefaultCompaction()

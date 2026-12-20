@@ -25,6 +25,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config.DiskAccessMode;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compression.CompressionDictionaryManager;
 import org.apache.cassandra.io.DirectIoSupport;
@@ -134,9 +135,22 @@ public class DataComponent
                                                OperationType operationType,
                                                CompressionDictionaryManager compressionDictionaryManager)
     {
+        DseCompatibilityConfig.checkToolSSTableOutput();
         if (compression.isEnabled())
         {
             CompressionParams compressionParams = buildCompressionParams(compression, descriptor.ksname, operationType);
+            if (descriptor.version.hasPre40Encoding())
+            {
+                // 3.x readers decompress every chunk: a table's min_compress_ratio does not apply
+                return new CompressedSequentialWriter(descriptor.fileFor(Components.DATA),
+                                                      descriptor.fileFor(Components.COMPRESSION_INFO),
+                                                      descriptor.fileFor(digestComponent),
+                                                      checksumType,
+                                                      options,
+                                                      compressionParams.withEveryChunkCompressed(),
+                                                      metadataCollector,
+                                                      true);
+            }
 
             if (DatabaseDescriptor.getBackgroundWriteDiskAccessMode() == DiskAccessMode.direct
                 && isDirectWriteSupported(operationType))

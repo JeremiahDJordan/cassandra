@@ -300,11 +300,10 @@ public abstract class MemtableSizeTestBase extends CQLTester
 
         long rowSize = memtable.getEstimatedAverageRowSize();
         double expectedRowSize = (double) memtable.getLiveDataSize() / (partitions * rowsPerPartition);
-        // 5% of the row size, plus a byte as getEstimatedAverageRowSize() truncates. The legacy trie_stage2 and
-        // trie_stage3 memtables don't count clustering keys in getLiveDataSize() but do in
-        // getEstimatedAverageRowSize(), so they get a looser bound.
-        boolean legacyTrieStage = memtableClass.equals("trie_stage2") || memtableClass.equals("trie_stage3");
-        double tolerance = legacyTrieStage ? (partitions * rowsPerPartition) * 0.05 : expectedRowSize * 0.05 + 1;
+        // 5% accuracy, relative to the row size (getEstimatedAverageRowSize() truncates to whole bytes, hence the extra
+        // byte). A mismatch between how getLiveDataSize() and getEstimatedAverageRowSize() measure a row biases
+        // Memtable.estimateRowCount, which SAI query planning and the EstimatedRowCount metric use.
+        double tolerance = expectedRowSize * 0.05 + 1;
         Assert.assertEquals(expectedRowSize, rowSize, tolerance);
     }
 }

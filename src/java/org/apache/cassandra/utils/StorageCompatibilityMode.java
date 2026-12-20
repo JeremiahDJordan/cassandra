@@ -50,6 +50,15 @@ public enum StorageCompatibilityMode
      */
     HCD_1(4),
 
+    /** As {@link #HCD_1}, for a node upgraded in place from DSE 6.8: SAI indexes in DSE 6.8's version {@code aa}. */
+    DSE_6_8(4),
+
+    /** As {@link #HCD_1}, for a node upgraded in place from DSE 6.9: SAI indexes in DSE 6.9's version {@code ca}. */
+    DSE_6_9(4),
+
+    /** As {@link #HCD_1}, for a node upgraded in place from DSE 5.1: sstables, compressors, hints DSE 5.1 reads. */
+    DSE_5_1(4),
+
     /**
      * Similar to CASSANDRA_4.
      * The new features in 6.0 are
@@ -105,6 +114,11 @@ public enum StorageCompatibilityMode
         this.major = major;
     }
 
+    /**
+     * The mode this process runs in: the node's or tool's, {@code NONE} for clients. It decides the runtime behaviour
+     * (messaging, gossip, CQL features) and what only the node writes (commit log, hints, batches); what tools and
+     * clients write too, the expiration limit included, follows {@link #onDisk()}.
+     */
     public static StorageCompatibilityMode current()
     {
         return DatabaseDescriptor.getStorageCompatibilityMode();
@@ -122,6 +136,18 @@ public enum StorageCompatibilityMode
         return this == CASSANDRA_5 || this == CASSANDRA_6;
     }
 
+    /**
+     * The mode that governs what this process writes on disk (sstable and SAI versions, deletion time limits, the
+     * definitions of the system tables): {@link #current()} for the node, the configured one for a tool or client, so
+     * that they write what the node writes.
+     *
+     * @see DatabaseDescriptor#getOnDiskStorageCompatibilityMode()
+     */
+    public static StorageCompatibilityMode onDisk()
+    {
+        return DatabaseDescriptor.getOnDiskStorageCompatibilityMode();
+    }
+
     public boolean disabled()
     {
         return this == NONE;
@@ -130,6 +156,60 @@ public enum StorageCompatibilityMode
     public boolean isBefore(int major)
     {
         return this.major < major;
+    }
+
+    /**
+     * Whether this is the mode of a node upgraded in place from DSE 6: {@link #DSE_6_8} or {@link #DSE_6_9}. The node
+     * keeps what it writes readable by DSE 6 (trie sstables at version {@code bb} with numeric generations), requires
+     * {@code paxos_variant: v1} and speaks the pre-4.0 dialect with DSE 6 peers; tools and clients run with the mode
+     * {@code NONE} and inherit the on-disk half only.
+     */
+    public boolean isDse6()
+    {
+        return this == DSE_6_8 || this == DSE_6_9;
+    }
+
+    /** Whether this is the mode of a node upgraded in place from DSE 5.1: {@link #DSE_5_1}. */
+    public boolean isDse51()
+    {
+        return this == DSE_5_1;
+    }
+
+    /** Whether this is the mode of a node upgraded in place from DSE: {@link #isDse6()} or {@link #isDse51()}. */
+    public boolean isDse()
+    {
+        return isDse6() || isDse51();
+    }
+
+    /**
+     * Whether this release runs in the DSE modes ({@link #isDse()}) and with DSE peers: it doesn't, a DSE cluster
+     * upgrades to HCD 2.0 (DataStax 5.0) first, and from there to this release in {@link #HCD_2}.
+     */
+    public static boolean dseSupported()
+    {
+        return false;
+    }
+
+    /** Whether this release runs in the mode: every mode but the DSE ones, see {@link #dseSupported()}. */
+    public boolean isSupported()
+    {
+        return dseSupported() || !isDse();
+    }
+
+    /** Why a node refuses to start in the mode, which {@link #isSupported()} refuses. */
+    public String unsupportedReason()
+    {
+        return String.format("storage_compatibility_mode %s is not supported by this release: DSE clusters upgrade to HCD 2.0 " +
+                             "(DataStax 5.0) first, and from there to this release in storage_compatibility_mode %s", this, HCD_2);
+    }
+
+    /**
+     * Whether the memtable option is stored in system_schema as the {@code frozen<map<text, text>>} of HCD 1.x: in the
+     * modes before 5.0 but CASSANDRA_4, which stores it as text as Cassandra 4.1 does.
+     */
+    public boolean storesMemtableAsMap()
+    {
+        return isBefore(5) && this != CASSANDRA_4;
     }
 
     public void validateSstableFormat(SSTableFormat<?, ?> selectedFormat)
@@ -141,7 +221,8 @@ public enum StorageCompatibilityMode
     }
 
     /**
-     * Returns the messaging version to use for on-disk storage formats (commit log, hints, batch logs).
+     * Returns the messaging version of the on-disk storage formats ({@link #commitLogMessagingVersion()} and
+     * {@code HintsDescriptor} decide those of the commit log and the hints; batches and Paxos rows keep this one).
      * When a compatibility mode is set (e.g., HCD_1), this ensures that on-disk formats are written
      * in a way that older versions can read.
      *
@@ -153,6 +234,9 @@ public enum StorageCompatibilityMode
         {
             case CASSANDRA_4:
             case HCD_1:
+            case DSE_6_8:
+            case DSE_6_9:
+            case DSE_5_1:
                 return MessagingService.VERSION_40;
             case CASSANDRA_5:
                 return MessagingService.VERSION_50;
@@ -165,5 +249,17 @@ public enum StorageCompatibilityMode
             default:
                 return MessagingService.serializationVersion(MessagingService.current_version);
         }
+    }
+
+    /**
+     * The messaging version of the mutations of the commit log segments this node writes:
+     * {@link #storageMessagingVersion()}, but {@link MessagingService#VERSION_3014} in the DSE 6 mode, so that the
+     * segments are of commit log version 6, which DSE 6 replays after a rollback. That codec refuses a local deletion
+     * or expiration time past 2038: such a mutation fails in {@code CommitLog.add}, before any memtable takes it (the
+     * coordinator caps or refuses such a TTL, so only an internal write can carry one).
+     */
+    public int commitLogMessagingVersion()
+    {
+        return isDse6() ? MessagingService.VERSION_3014 : storageMessagingVersion();
     }
 }

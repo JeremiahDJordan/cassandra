@@ -100,6 +100,7 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.Config.PaxosStatePurging;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -167,7 +168,10 @@ import org.apache.cassandra.locator.SystemReplicas;
 import org.apache.cassandra.metrics.Sampler;
 import org.apache.cassandra.metrics.SamplingManager;
 import org.apache.cassandra.metrics.StorageMetrics;
+import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.net.DseDialectVersions;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.Dse6TruncationRecords;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.RepairCoordinator;
 import org.apache.cassandra.repair.SharedContext;
@@ -1312,6 +1316,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void rebuild(String sourceDc, String keyspace, String tokens, String specificSources, boolean excludeLocalDatacenterNodes)
     {
+        DseUpgradeGuards.refuseWhileUpgrading("rebuild");
+
         Rebuild.rebuild(sourceDc, keyspace, tokens, specificSources, excludeLocalDatacenterNodes);
     }
 
@@ -1802,6 +1808,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public boolean resumeBootstrap()
     {
+        DseUpgradeGuards.refuseWhileUpgrading("bootstrap resume");
+
         // such a replacement gossips hibernate, not a bootstrap, which a restart resumes
         if (GossipTopologyDriver.routes() && isReplacingSameAddress() && SystemKeyspace.bootstrapInProgress())
             throw new IllegalStateException("A replacement of the node at this node's address resumes when the node is restarted, " +
@@ -2526,6 +2534,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     private void updateNetVersion(InetAddressAndPort endpoint, VersionedValue value)
     {
+        if (DseCompat.enabled())
+        {
+            DseDialectVersions.recordGossipedNetVersion(endpoint, value.value);
+            return;
+        }
         try
         {
             MessagingService.instance().versions.set(endpoint, Integer.parseInt(value.value));
@@ -3421,6 +3434,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public Pair<Integer, Future<?>> repair(String keyspace, RepairOption option, List<ProgressListener> listeners)
     {
+        DseUpgradeGuards.refuseWhileUpgrading("repair");
+
         // if ranges are not specified
         if (option.getRanges().isEmpty())
         {
@@ -4095,6 +4110,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void move(String newToken)
     {
+        DseUpgradeGuards.refuseWhileUpgrading("move");
+
         try
         {
             getTokenFactory().validate(newToken);
@@ -4361,6 +4378,33 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         drain(false);
     }
 
+    /**
+     * The end of the drain: the copy of the truncation records into DSE's node metadata file in the DSE 6 mode, whose
+     * failure leaves the node short of {@code DRAINED}, then the shutdown of {@code executors} and {@code DRAINED}.
+     */
+    @VisibleForTesting
+    public void finishDrain(Object... executors) throws InterruptedException, TimeoutException
+    {
+        finishDrain(false, executors);
+    }
+
+    private void finishDrain(boolean isFinalShutdown, Object[] executors) throws InterruptedException, TimeoutException
+    {
+        Dse6TruncationRecords.mirror();
+        try
+        {
+            ExecutorUtils.shutdownNowAndWait(1, MINUTES, executors);
+        }
+        finally
+        {
+            if (!isFinalShutdown)
+                logger.info("{}", Mode.DRAINED);
+            else
+                logger.debug("{}", Mode.DRAINED);
+            transientMode = Optional.of(Mode.DRAINED);
+        }
+    }
+
     protected synchronized void drain(boolean isFinalShutdown) throws IOException, InterruptedException, ExecutionException
     {
         if (Stage.areMutationExecutorsTerminated())
@@ -4458,12 +4502,12 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             // count CFs first, since forceFlush could block for the flushWriter to get a queue slot empty
             totalCFs = 0;
-            for (Keyspace keyspace : Keyspace.nonLocalStrategy())
+            for (Keyspace keyspace : Keyspace.distributed())
                 totalCFs += keyspace.getColumnFamilyStores().size();
             remainingCFs = totalCFs;
             // flush
             List<Future<?>> flushes = new ArrayList<>();
-            for (Keyspace keyspace : Keyspace.nonLocalStrategy())
+            for (Keyspace keyspace : Keyspace.distributed())
             {
                 for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
                     flushes.add(cfs.forceFlush(ColumnFamilyStore.FlushReason.DRAIN));
@@ -4566,34 +4610,22 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                 logger.error("Failed to stop async profiler.", t);
             }
 
-            try
+            if (ClusterMetadataService.instance() != null)
             {
-                if (ClusterMetadataService.instance() != null)
+                try
                 {
-                    try
-                    {
-                        ClusterMetadataService.instance().shutdownLogTasksNow();
-                    }
-                    catch (TimeoutException e)
-                    {
-                        logger.warn("Timed out waiting for the cluster metadata log tasks to stop", e);
-                    }
+                    ClusterMetadataService.instance().shutdownLogTasksNow();
                 }
-                // we are not shutting down ScheduledExecutors#scheduledFastTasks to be still able to progress time
-                // fast-tasks executor is shut down in StorageService's shutdown hook added to Runtime
-                ExecutorUtils.shutdownNowAndWait(1, MINUTES,
-                                                 ScheduledExecutors.nonPeriodicTasks,
-                                                 ScheduledExecutors.scheduledTasks,
-                                                 ScheduledExecutors.optionalTasks);
+                catch (TimeoutException e)
+                {
+                    logger.warn("Timed out waiting for the cluster metadata log tasks to stop", e);
+                }
             }
-            finally
-            {
-                if (!isFinalShutdown)
-                    logger.info("{}", Mode.DRAINED);
-                else
-                    logger.debug("{}", Mode.DRAINED);
-                transientMode = Optional.of(Mode.DRAINED);
-            }
+            // we are not shutting down ScheduledExecutors#scheduledFastTasks to be still able to progress time
+            // fast-tasks executor is shut down in StorageService's shutdown hook added to Runtime
+            finishDrain(isFinalShutdown, new Object[]{ ScheduledExecutors.nonPeriodicTasks,
+                                                       ScheduledExecutors.scheduledTasks,
+                                                       ScheduledExecutors.optionalTasks });
         }
         catch (Throwable t)
         {
@@ -4710,6 +4742,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public void truncate(String keyspace, String table) throws TimeoutException, IOException
     {
         Keyspace.verifyKeyspaceIsValid(keyspace);
+        String refusal = DseUpgradeGuards.truncateRefusal(keyspace, table);
+        if (refusal != null)
+            throw new UnsupportedOperationException(refusal);
 
         try
         {
@@ -4879,7 +4914,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public List<String> getNonSystemKeyspaces()
     {
-        return Lists.newArrayList(Schema.instance.distributedKeyspaces().names());
+        return Lists.newArrayList(Schema.instance.distributedKeyspacesWithLocalStrategy().names());
     }
 
     public List<String> getNonLocalStrategyKeyspaces()
@@ -5242,6 +5277,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void resetLocalSchema() throws IOException
     {
+        // the reset waits for schema pushed by peers, which DSE 6 peers never send to this software
+        DseUpgradeGuards.refuseWhileUpgrading("resetlocalschema");
         if (GossipSchemaCoordinator.isGossipMode(ClusterMetadata.current()))
             GossipSchemaCoordinator.instance().resetLocalSchema(CassandraRelevantProperties.BOOTSTRAP_SCHEMA_DELAY_MS.getLong(30_000));
     }
@@ -6080,7 +6117,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void setPaxosStatePurging(String v)
     {
-        DatabaseDescriptor.setPaxosStatePurging(PaxosStatePurging.valueOf(v));
+        PaxosStatePurging purging = PaxosStatePurging.valueOf(v);
+        DseCompatibilityConfig.checkPaxosStatePurgingAllowed(purging);
+        DatabaseDescriptor.setPaxosStatePurging(purging);
         logger.info("paxos state purging {} via jmx", v);
     }
 
