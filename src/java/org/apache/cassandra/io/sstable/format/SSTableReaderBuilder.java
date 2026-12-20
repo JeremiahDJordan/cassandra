@@ -71,7 +71,7 @@ public abstract class SSTableReaderBuilder
     protected final TableMetadataRef metadataRef;
     protected final TableMetadata metadata;
     protected final long maxDataAge;
-    protected final Set<Component> components;
+    protected Set<Component> components;
     protected final StatsMetadata statsMetadata;
     protected final Optional<CompactionMetadata> compactionMetadata;
     protected final SSTableReader.OpenReason openReason;
@@ -488,10 +488,16 @@ public abstract class SSTableReaderBuilder
                 if (buildSummary)
                 {
                     if (saveSummaryIfCreated)
+                    {
                         SSTableReader.saveSummary(descriptor, first, last, summary);
+                        if (descriptor.fileFor(Component.SUMMARY).exists())
+                            this.components = SSTable.addGeneratedComponent(descriptor, this.components, Component.SUMMARY);
+                    }
                     if (recreateBloomFilter)
                     {
                         SSTableReader.saveBloomFilter(descriptor, bf);
+                        if (descriptor.fileFor(Component.FILTER).exists())
+                            this.components = SSTable.addGeneratedComponent(descriptor, this.components, Component.FILTER);
                         ValidationMetadata updatedValidationMetadata = new ValidationMetadata(validationMetadata.partitioner, metadata.params.bloomFilterFpChance);
                         descriptor.getMetadataSerializer().updateSSTableMetadata(descriptor, ImmutableMap.of(MetadataType.VALIDATION, updatedValidationMetadata));
                         validationMetadata = updatedValidationMetadata;
