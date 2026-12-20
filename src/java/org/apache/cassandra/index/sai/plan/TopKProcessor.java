@@ -23,7 +23,6 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.SortedMap;
-import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import javax.annotation.Nullable;
@@ -98,6 +97,8 @@ public class TopKProcessor
     private VectorFloat<?> queryVector = null;
 
     private final int limit;
+    // The most rows of a partition that the query returns: PER PARTITION LIMIT, or 1 for SELECT DISTINCT
+    private final int perPartitionLimit;
 
     public TopKProcessor(ReadCommand command)
     {
@@ -111,6 +112,7 @@ public class TopKProcessor
         this.indexContext = indexAndExpression.left;
         this.expression = indexAndExpression.right;
         this.limit = command.limits().count();
+        this.perPartitionLimit = command.limits().perPartitionCount();
         this.scoreColumn = ColumnMetadata.syntheticScoreColumn(expression.column(), FloatType.instance);
     }
 
@@ -139,17 +141,18 @@ public class TopKProcessor
                 {
                     if (expression.operator() == Operator.ANN || expression.operator() == Operator.BM25)
                     {
-                        PartitionResults pr = processScoredPartition(partitionRowIterator);
-                        topK.addAll(pr.rows);
+                        addPartitionRows(topK, processScoredPartition(partitionRowIterator), comparator);
                     }
                     else
                     {
+                        List<Triple<PartitionInfo, Row, ?>> rows = new ArrayList<>();
                         while (partitionRowIterator.hasNext())
                         {
                             Row row = (Row) partitionRowIterator.next();
                             ByteBuffer value = row.getCell(expression.column()).buffer();
-                            topK.add(Triple.of(PartitionInfo.create(partitionRowIterator), row, value));
+                            rows.add(Triple.of(PartitionInfo.create(partitionRowIterator), row, value));
                         }
+                        addPartitionRows(topK, rows, comparator);
                     }
                 }
             }
@@ -160,6 +163,23 @@ public class TopKProcessor
                 sortedRows.add(Pair.create(triple.getLeft(), triple.getMiddle()));
             return InMemoryPartitionIterator.create(command, sortedRows);
         }
+    }
+
+    /**
+     * Adds the rows of a partition to the top-k selection. Only the first {@link #perPartitionLimit} rows of the
+     * partition can be in the results, so we don't let the others take the place of rows of other partitions: the
+     * per-partition limit is only applied after this processor (see {@code RangeCommands#partitions}).
+     */
+    private <T extends Triple<PartitionInfo, Row, ?>> void addPartitionRows(TopKSelector<Triple<PartitionInfo, Row, ?>> topK,
+                                                                            List<T> rows,
+                                                                            Comparator<Triple<PartitionInfo, Row, ?>> comparator)
+    {
+        if (rows.size() > perPartitionLimit)
+        {
+            rows.sort(comparator);
+            rows = rows.subList(0, perPartitionLimit);
+        }
+        topK.addAll(rows);
     }
 
     /**
@@ -219,62 +239,29 @@ public class TopKProcessor
     }
 
     /**
-     * Simple holder for partial results of a single partition (score-based path).
-     */
-    private class PartitionResults
-    {
-        final PartitionInfo partitionInfo;
-        final SortedSet<Unfiltered> tombstones = new TreeSet<>(command.metadata().comparator);
-        final List<Triple<PartitionInfo, Row, Float>> rows = new ArrayList<>();
-
-        PartitionResults(PartitionInfo partitionInfo)
-        {
-            this.partitionInfo = partitionInfo;
-        }
-
-        void addTombstone(Unfiltered uf)
-        {
-            tombstones.add(uf);
-        }
-
-        void addRow(Triple<PartitionInfo, Row, Float> triple)
-        {
-            rows.add(triple);
-        }
-    }
-
-    /**
      * Processes all rows in a single partition to compute scores (for ANN or BM25)
      */
-    private PartitionResults processScoredPartition(BaseRowIterator<?> partitionRowIterator)
+    private List<Triple<PartitionInfo, Row, Float>> processScoredPartition(BaseRowIterator<?> partitionRowIterator)
     {
         // Compute key and static row score once per partition
         DecoratedKey key = partitionRowIterator.partitionKey();
         Row staticRow = partitionRowIterator.staticRow();
         PartitionInfo partitionInfo = PartitionInfo.create(partitionRowIterator);
         float keyAndStaticScore = getScoreForRow(key, staticRow);
-        PartitionResults pr = new PartitionResults(partitionInfo);
+        List<Triple<PartitionInfo, Row, Float>> rows = new ArrayList<>();
 
         if (!partitionRowIterator.hasNext())
-            pr.addRow(Triple.of(partitionInfo, BTreeRow.emptyRow(Clustering.EMPTY), keyAndStaticScore));
+            rows.add(Triple.of(partitionInfo, BTreeRow.emptyRow(Clustering.EMPTY), keyAndStaticScore));
 
+        // The coordinator's partitions are filtered, so they hold rows only
         while (partitionRowIterator.hasNext())
         {
-            Unfiltered unfiltered = partitionRowIterator.next();
-            // Always include tombstones for coordinator. It relies on ReadCommand#withMetricsRecording to throw
-            // TombstoneOverwhelmingException to prevent OOM.
-            if (unfiltered.isRangeTombstoneMarker())
-            {
-                pr.addTombstone(unfiltered);
-                continue;
-            }
-
-            Row row = (Row) unfiltered;
+            Row row = (Row) partitionRowIterator.next();
             float rowScore = getScoreForRow(null, row);
-            pr.addRow(Triple.of(partitionInfo, row, keyAndStaticScore + rowScore));
+            rows.add(Triple.of(partitionInfo, row, keyAndStaticScore + rowScore));
         }
 
-        return pr;
+        return rows;
     }
 
     /**
