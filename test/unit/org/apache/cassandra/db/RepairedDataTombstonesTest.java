@@ -25,15 +25,20 @@ import org.junit.Test;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.compaction.AbstractCompactionTask;
+import org.apache.cassandra.db.compaction.ActiveCompactionsTracker;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.AbstractRow;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class RepairedDataTombstonesTest extends CQLTester
@@ -90,6 +95,28 @@ public class RepairedDataTombstonesTest extends CQLTester
         assertEquals(1, Iterables.size(getCurrentColumnFamilyStore().getSSTables(SSTableSet.LIVE)));
         assertFalse(getCurrentColumnFamilyStore().getSSTables(SSTableSet.LIVE).iterator().next().isRepaired());
 
+    }
+
+    @Test
+    public void singleSSTableTombstoneCompactionTest() throws Throwable
+    {
+        createTable("create table %s (id int, id2 int, t text, primary key (id, id2)) with compaction = {'class':'SizeTieredCompactionStrategy', 'only_purge_repaired_tombstones':true, 'tombstone_compaction_interval':0}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        for (int i = 0; i < 10; i++)
+        {
+            execute("update %s set t=null where id=? and id2=?", 1, i);
+        }
+        flush();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        // all tombstones are droppable at gcBefore, but an unrepaired sstable keeps them
+        long gcBefore = FBUtilities.nowInSeconds() + 3600;
+        assertNull(cfs.getCompactionStrategyManager().getNextBackgroundTask(gcBefore));
+
+        repair(cfs, sstable);
+        AbstractCompactionTask task = cfs.getCompactionStrategyManager().getNextBackgroundTask(gcBefore);
+        assertNotNull(task);
+        task.execute(ActiveCompactionsTracker.NOOP);
+        assertTrue(cfs.getLiveSSTables().isEmpty());
     }
 
     @Test
