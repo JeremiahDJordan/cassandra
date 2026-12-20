@@ -446,6 +446,10 @@ New features
     - Grants made before this release have no DESCRIBE on keyspaces: after turning system_keyspaces_filtering on, a
       superuser grants DESCRIBE to the roles that must see a keyspace, its creator included, or they don't see it.
       Clusters upgraded from DSE keep DSE's DESCRIBE grants.
+    - SAI ORDER BY queries (ANN, BM25 and generic ORDER BY) accept restrictions on clustering columns without an index
+      when the partition key is fully restricted and the clustering restrictions are equalities, IN or slices that
+      don't need filtering, e.g. WHERE pk = 3 AND c > 4 ORDER BY v ANN OF [1, 1] LIMIT 1. Earlier releases rejected
+      them. Apache Cassandra 5.0 accepts such ANN queries (CASSANDRA-19544).
 
 Upgrading
 ---------
