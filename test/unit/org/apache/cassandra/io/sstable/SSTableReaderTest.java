@@ -51,6 +51,7 @@ import org.mockito.Mockito;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -60,9 +61,11 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
@@ -1502,6 +1505,33 @@ public class SSTableReaderTest
         Descriptor desc = setUpForTestVerfiyCompressionInfoExistence();
         Set<Component> components = desc.discoverComponents();
         CompressionInfoComponent.verifyCompressionInfoExistenceIfApplicable(desc, components);
+    }
+
+    @Test
+    public void testCorruptFirstDataChunk() throws IOException
+    {
+        ColumnFamilyStore store = discardSSTables(KEYSPACE1, CF_COMPRESSED);
+        new RowUpdateBuilder(store.metadata(), 0, "k0")
+        .clustering("0")
+        .add("val", ByteBufferUtil.EMPTY_BYTE_BUFFER)
+        .build()
+        .applyUnsafe();
+        Util.flush(store);
+        SSTableReader sstable = store.getLiveSSTables().iterator().next();
+
+        try (FileChannel channel = sstable.descriptor.fileFor(Components.DATA).newReadWriteChannel())
+        {
+            ByteBuffer firstByte = ByteBuffer.allocate(1);
+            channel.read(firstByte, 0);
+            firstByte.put(0, (byte) ~firstByte.get(0));
+            firstByte.rewind();
+            channel.write(firstByte, 0);
+        }
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFile(sstable.getFilename());
+
+        expectedException.expect(CorruptSSTableException.class);
+        sstable.rowIterator(Util.dk("k0"), Slices.ALL, ColumnFilter.all(store.metadata()), false, SSTableReadsListener.NOOP_LISTENER);
     }
 
     private Descriptor setUpForTestVerfiyCompressionInfoExistence()
