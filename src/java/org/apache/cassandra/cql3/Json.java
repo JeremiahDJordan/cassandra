@@ -270,7 +270,7 @@ public final class Json
     {
         try
         {
-            Map<String, Object> valueMap = JsonUtils.JSON_OBJECT_MAPPER.readValue(jsonString, Map.class);
+            Map<String, Object> valueMap = JsonUtils.CQL_JSON_OBJECT_MAPPER.readValue(jsonString, Map.class);
 
             if (valueMap == null)
                 throw new InvalidRequestException("Got null for INSERT JSON values");

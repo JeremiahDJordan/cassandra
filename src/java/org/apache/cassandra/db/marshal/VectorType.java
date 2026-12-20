@@ -346,7 +346,7 @@ public final class VectorType<T> extends AbstractType<List<T>>
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
         if (parsed instanceof String)
-            parsed = JsonUtils.decodeJson((String) parsed);
+            parsed = JsonUtils.decodeCqlJson((String) parsed);
 
         if (!(parsed instanceof List))
             throw new MarshalException(String.format(
