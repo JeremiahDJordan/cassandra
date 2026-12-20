@@ -66,9 +66,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 public class FilterThenSortBoundsTest extends SAITester
 {
-    private static final String FILTER_THEN_SORT = " WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}";
-    private static final String SORT_THEN_FILTER = " WITH optimizer_options = {'hybrid_sort_order': 'sort_then_filter'}";
-
     private static volatile Injections.Counter reads;
     private static volatile int readsToDeadline;
 
@@ -207,6 +204,24 @@ public class FilterThenSortBoundsTest extends SAITester
         CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(2);
         assertSwitch(false, "SELECT pk, ck FROM %s WHERE pk = 0 AND val = 0 ORDER BY str_val LIMIT 2" + FILTER_THEN_SORT,
                      row(0, 4), row(0, 2));
+    }
+
+    @Test
+    public void testSwitchCountsTheRowsOfWholePartitionKeys()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, num int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(num) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, s) VALUES (0, 0)");
+        for (int ck = 0; ck < 5; ck++)
+            execute("INSERT INTO %s (pk, ck, num) VALUES (0, ?, ?)", ck, ck);
+        String query = "SELECT pk, ck FROM %s WHERE s = 0 ORDER BY num LIMIT 2" + FILTER_THEN_SORT;
+
+        // one matching key, of the static row, which stands for the 5 rows of its partition
+        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(5);
+        assertSwitch(false, query, row(0, 0), row(0, 1));
+        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(4);
+        assertSwitch(true, query, row(0, 0), row(0, 1));
     }
 
     @Test
