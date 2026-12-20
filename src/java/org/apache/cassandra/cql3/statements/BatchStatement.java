@@ -67,6 +67,7 @@ import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.metrics.BatchMetrics;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
@@ -578,6 +579,7 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
 
     private ResultMessage executeWithConditions(BatchQueryOptions options, QueryState state, Dispatcher.RequestTime requestTime)
     {
+        throwIfStale();
         Pair<CQL3CasRequest, Set<ColumnMetadata>> p = makeCasRequest(options, state, requestTime);
         CQL3CasRequest casRequest = p.left;
         Set<ColumnMetadata> columnsWithConditions = p.right;
@@ -603,6 +605,12 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
                                                                                   state,
                                                                                   options.forStatement(0)));
         }
+    }
+
+    private void throwIfStale()
+    {
+        for (ModificationStatement statement : statements)
+            StaleTableMetadataException.throwIfStale(statement.metadata());
     }
 
     private Pair<CQL3CasRequest,Set<ColumnMetadata>> makeCasRequest(BatchQueryOptions options, QueryState state, Dispatcher.RequestTime requestTime)
@@ -698,6 +706,9 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
 
     private ResultMessage executeInternalWithConditions(BatchQueryOptions options, QueryState state, Dispatcher.RequestTime requestTime)
     {
+        // a NODE_LOCAL request runs here too; internal calls run the statements as given
+        if (options.getConsistency() == ConsistencyLevel.NODE_LOCAL)
+            throwIfStale();
         Pair<CQL3CasRequest, Set<ColumnMetadata>> p = makeCasRequest(options, state, requestTime);
         CQL3CasRequest request = p.left;
         Set<ColumnMetadata> columnsWithConditions = p.right;
