@@ -19,6 +19,7 @@ package org.apache.cassandra.cql3.restrictions;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -35,6 +36,7 @@ import com.google.common.collect.Iterables;
 import org.apache.commons.lang3.builder.ToStringBuilder;
 import org.apache.commons.lang3.builder.ToStringStyle;
 
+import org.apache.cassandra.cql3.AbstractMarker;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Ordering;
@@ -1476,6 +1478,52 @@ public class StatementRestrictions
     public boolean hasRegularColumnsRestrictions()
     {
         return hasRegularColumnsRestrictions;
+    }
+
+    /// Extracts bind-marker indexes for single-column `EQ` restrictions covering every partition key column (when
+    /// `forPartitionKey` is true) or every clustering key column (when false). Returns `null` if any restriction is
+    /// not a simple single-column `EQ` bind marker or does not cover the full key (or returns empty array when
+    /// `!forPartitionKey` and there are no clustering restrictions).
+    public int[] extractSingleColumnEqBindIndexes(boolean forPartitionKey)
+    {
+        if (forPartitionKey)
+        {
+            if (!(partitionKeyRestrictions instanceof PartitionKeySingleRestrictionSet))
+                return null;
+            List<ColumnMetadata> pkCols = table.partitionKeyColumns();
+            return extractEqBindIndexes(((PartitionKeySingleRestrictionSet) partitionKeyRestrictions).restrictions(), pkCols);
+        }
+        if (clusteringColumnsRestrictions.isEmpty())
+            return new int[0];
+        List<ColumnMetadata> ckCols = table.clusteringColumns();
+        return extractEqBindIndexes(clusteringColumnsRestrictions.restrictions(), ckCols);
+    }
+
+    private static int[] extractEqBindIndexes(List<SingleRestriction> restrictions, List<ColumnMetadata> keyCols)
+    {
+        if (restrictions.size() != keyCols.size())
+            return null;
+        int[] bindIndexes = new int[keyCols.size()];
+        Arrays.fill(bindIndexes, -1);
+        for (int i = 0; i < restrictions.size(); i++)
+        {
+            SingleRestriction r = restrictions.get(i);
+            if (!(r instanceof SingleColumnRestriction.EQRestriction))
+                return null;
+            SingleColumnRestriction.EQRestriction eq = (SingleColumnRestriction.EQRestriction) r;
+            if (!(eq.term() instanceof AbstractMarker))
+                return null;
+            int pos = eq.getFirstColumn().position();
+            if (pos < 0 || pos >= bindIndexes.length || bindIndexes[pos] != -1)
+                return null;
+            bindIndexes[pos] = ((AbstractMarker) eq.term()).bindIndex();
+        }
+        for (int idx : bindIndexes)
+        {
+            if (idx < 0)
+                return null;
+        }
+        return bindIndexes;
     }
 
     /**

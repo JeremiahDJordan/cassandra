@@ -25,6 +25,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.netty.buffer.ByteBuf;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryEvents;
 import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.db.marshal.Redaction;
@@ -134,7 +135,20 @@ public class PrepareMessage extends Message.Request
             ClientState clientState = state.getClientState().cloneWithKeyspaceIfSet(keyspace);
             QueryHandler queryHandler = ClientState.getCQLQueryHandler();
             long queryTime = currentTimeMillis();
-            ResultMessage.Prepared response = queryHandler.prepare(query, clientState, getCustomPayload());
+            ResultMessage.Prepared preparedResponse = queryHandler.prepare(query, clientState, getCustomPayload());
+            if (DatabaseDescriptor.isTrieNativeProtocolEnabled()
+                && clientState.isTrieFormatEnabled()
+                && (getSource() == null || getSource().header.version.isGreaterOrEqualTo(ProtocolVersion.V5)))
+            {
+                QueryHandler.Prepared cached = queryHandler.getPrepared(preparedResponse.statementId);
+                if (cached != null)
+                {
+                    TrieWriteTemplate template = cached.getOrBuildTrieWriteTemplate();
+                    if (template != null)
+                        preparedResponse = preparedResponse.withTrieWriteTemplate(template);
+                }
+            }
+            ResultMessage.Prepared response = preparedResponse;
             QueryEvents.instance.notifyPrepareSuccess(() -> queryHandler.getPrepared(response.statementId), query, state, queryTime, response);
             return response;
         }
