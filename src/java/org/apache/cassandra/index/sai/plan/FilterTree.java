@@ -23,6 +23,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.ListIterator;
+import java.util.Map;
 import java.util.Set;
 
 import com.google.common.collect.ListMultimap;
@@ -62,6 +63,24 @@ public class FilterTree
     void addChild(FilterTree child)
     {
         children.add(child);
+    }
+
+    public boolean isAlwaysSatisfied()
+    {
+        return op == OperationType.AND && expressions.isEmpty() && children.isEmpty();
+    }
+
+    /// Returns true if this filter tree contains at most `ORDER_BY` existence checks on `sortColumn`.
+    public boolean hasOnlyOrderingFor(ColumnMetadata sortColumn)
+    {
+        if (op != OperationType.AND || !children.isEmpty())
+            return false;
+        for (Map.Entry<ColumnMetadata, Expression> entry : expressions.entries())
+        {
+            if (!entry.getKey().equals(sortColumn) || entry.getValue().getOp() != Expression.Op.ORDER_BY)
+                return false;
+        }
+        return true;
     }
 
     public boolean isSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow)

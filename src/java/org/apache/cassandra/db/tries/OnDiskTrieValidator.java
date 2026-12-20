@@ -46,13 +46,34 @@ public final class OnDiskTrieValidator
         return PRESENT;
     };
 
+    @FunctionalInterface
+    public interface LiveEntryVisitor
+    {
+        void visit(byte[] keyBytes, int keyLen, Object content);
+    }
+
     private OnDiskTrieValidator()
     {
     }
 
-    public static void validateDeletionAwareStructure(ByteBuffer trieBytes,
-                                                      ByteComparable.Version version,
-                                                      int maxDepth)
+    /// Validates the structural invariants of `trieBytes` and returns `true` when the root carries a deletion branch.
+    public static boolean validateDeletionAwareStructure(ByteBuffer trieBytes,
+                                                         ByteComparable.Version version,
+                                                         int maxDepth)
+    {
+        return validateDeletionAwareAndWalkLive(trieBytes, version, maxDepth, SKIPPING_DESERIALIZER, null, null);
+    }
+
+    /// Validates the structural invariants of `trieBytes` in a single pass while invoking `liveVisitor` for each
+    /// live-branch node that carries content. When the root carries a deletion branch, its structure is validated
+    /// (including disjointness from the live branch) and `onRootDelBranch` is invoked at depth 0 before descending
+    /// into live children.
+    public static boolean validateDeletionAwareAndWalkLive(ByteBuffer trieBytes,
+                                                           ByteComparable.Version version,
+                                                           int maxDepth,
+                                                           OnDiskCursor.DataDeserializer<Object> liveDeserializer,
+                                                           Runnable onRootDelBranch,
+                                                           LiveEntryVisitor liveVisitor)
     {
         int len = trieBytes.remaining();
         if (len <= 0)
@@ -61,27 +82,132 @@ public final class OnDiskTrieValidator
         int effectiveMaxDepth = Math.min(maxDepth, len);
         RebuffererFactory rebufferer = new ByteBufferRebufferer(trieBytes);
         BitSet visitedNodes = new BitSet(len);
-        long rootDelBranch = validateSingleTree(rebufferer,
-                                                version,
-                                                OnDiskCursor.ContentStyle.ALTERNATE_BRANCH,
-                                                len,
-                                                len,
-                                                effectiveMaxDepth,
-                                                visitedNodes,
-                                                true);
-        if (rootDelBranch != OnDiskCursor.NO_CHILD)
+        int initialCap = Math.min(effectiveMaxDepth + 2, 16);
+        long[] nodePosAtDepth = new long[initialCap];
+        int[] lastTransitionAtDepth = new int[initialCap];
+        lastTransitionAtDepth[0] = -1;
+        boolean hasRootDelBranch = false;
+        TriePathReconstructor path = liveVisitor != null ? new TriePathReconstructor() : null;
+
+        try (OnDiskCursor<Object> cursor = new OnDiskCursor<>(liveDeserializer,
+                                                              rebufferer,
+                                                              version,
+                                                              Direction.FORWARD,
+                                                              OnDiskCursor.ContentStyle.ALTERNATE_BRANCH,
+                                                              len))
         {
-            if (rootDelBranch <= 0 || rootDelBranch > len)
-                throw new IllegalArgumentException("Out-of-bounds root deletion branch offset: " + rootDelBranch);
-            validateSingleTree(rebufferer,
-                               version,
-                               OnDiskCursor.ContentStyle.RANGE,
-                               rootDelBranch,
-                               len,
-                               effectiveMaxDepth,
-                               visitedNodes,
-                               false);
+            long pos = cursor.encodedPosition();
+            int prevDepth = -1;
+            int steps = 0;
+            int maxSteps = Math.max(64, len * 4 + 16);
+
+            while (!Cursor.isExhausted(pos))
+            {
+                if (++steps > maxSteps)
+                    throw new IllegalArgumentException("Trie walk exceeded linear step budget");
+
+                int depth = Cursor.depth(pos);
+                if (Cursor.isOnReturnPath(pos))
+                    throw new IllegalArgumentException("Unexpected return-path position in live trie");
+                if (depth < 0 || depth > effectiveMaxDepth)
+                    throw new IllegalArgumentException("Trie depth " + depth + " exceeds maxDepth " + effectiveMaxDepth);
+                if (prevDepth >= 0 && depth > prevDepth + 1)
+                    throw new IllegalArgumentException("Unexpected depth jump in trie walk: " + prevDepth + " -> " + depth);
+
+                if (depth + 1 >= nodePosAtDepth.length)
+                {
+                    int newLen = Math.min(effectiveMaxDepth + 2, Math.max(depth + 2, nodePosAtDepth.length * 2));
+                    nodePosAtDepth = Arrays.copyOf(nodePosAtDepth, newLen);
+                    lastTransitionAtDepth = Arrays.copyOf(lastTransitionAtDepth, newLen);
+                }
+
+                long fullNodePos = cursor.currentFullNodePostCodePos;
+                if (fullNodePos < 0 || fullNodePos >= len)
+                    throw new IllegalArgumentException("Out-of-bounds trie node position: " + fullNodePos);
+
+                if (depth > 0)
+                {
+                    int transition = Cursor.incomingTransition(pos);
+                    if (depth <= prevDepth)
+                    {
+                        if (transition <= lastTransitionAtDepth[depth])
+                            throw new IllegalArgumentException("Non-ascending trie transition at depth " + depth + ": " + transition + " <= " + lastTransitionAtDepth[depth]);
+                    }
+                    lastTransitionAtDepth[depth] = transition;
+                    if (path != null)
+                    {
+                        path.keyPos = depth - 1;
+                        path.addPathByte(transition);
+                    }
+                }
+                else if (path != null)
+                {
+                    path.keyPos = 0;
+                }
+                lastTransitionAtDepth[depth + 1] = -1;
+
+                long postPrefixPos = cursor.postCodePos;
+                if (postPrefixPos < 0 || postPrefixPos >= len)
+                    throw new IllegalArgumentException("Out-of-bounds post-prefix trie node position: " + postPrefixPos);
+
+                if (depth == 0)
+                {
+                    markVisitedUnique(visitedNodes, fullNodePos, "Duplicate/shared trie root node");
+                    if (postPrefixPos != fullNodePos)
+                    {
+                        if (postPrefixPos >= fullNodePos)
+                            throw new IllegalArgumentException("Non-post-order prefix target at root: target=" + postPrefixPos + " >= prefix=" + fullNodePos);
+                        markVisitedUnique(visitedNodes, postPrefixPos, "DAG-shared prefix target at root");
+                    }
+                    nodePosAtDepth[0] = fullNodePos;
+                    long rootDelBranch = cursor.alternateBranch();
+                    if (rootDelBranch != OnDiskCursor.NO_CHILD)
+                    {
+                        if (rootDelBranch <= 0 || rootDelBranch > len)
+                            throw new IllegalArgumentException("Out-of-bounds root deletion branch offset: " + rootDelBranch);
+                        validateSingleTree(rebufferer,
+                                           version,
+                                           OnDiskCursor.ContentStyle.RANGE,
+                                           rootDelBranch,
+                                           len,
+                                           effectiveMaxDepth,
+                                           visitedNodes,
+                                           false);
+                        hasRootDelBranch = true;
+                        if (onRootDelBranch != null)
+                            onRootDelBranch.run();
+                    }
+                }
+                else
+                {
+                    long parentPos = nodePosAtDepth[depth - 1];
+                    if (fullNodePos != parentPos)
+                    {
+                        if (fullNodePos >= parentPos)
+                            throw new IllegalArgumentException("Non-post-order child node pointer: child=" + fullNodePos + " >= parent=" + parentPos);
+                        markVisitedUnique(visitedNodes, fullNodePos, "DAG-shared trie node");
+                        if (postPrefixPos != fullNodePos)
+                        {
+                            if (postPrefixPos >= fullNodePos)
+                                throw new IllegalArgumentException("Non-post-order prefix target: target=" + postPrefixPos + " >= prefix=" + fullNodePos);
+                            markVisitedUnique(visitedNodes, postPrefixPos, "DAG-shared prefix target");
+                        }
+                    }
+                    nodePosAtDepth[depth] = fullNodePos;
+
+                    if (cursor.alternateBranch() != OnDiskCursor.NO_CHILD)
+                        throw new IllegalArgumentException("Deletion branch is only permitted at partition root (found at depth " + depth + ")");
+                }
+
+                Object content = BasicCursor.content(cursor, pos);
+                if (liveVisitor != null && content != null)
+                    liveVisitor.visit(path.keyBytes, path.keyPos, content);
+
+                prevDepth = depth;
+                pos = cursor.advance();
+            }
         }
+        return hasRootDelBranch;
     }
 
     private static long validateSingleTree(RebuffererFactory rebufferer,
@@ -93,7 +219,7 @@ public final class OnDiskTrieValidator
                                            BitSet visitedNodes,
                                            boolean allowRootAlternateBranch)
     {
-        int initialCap = Math.min(effectiveMaxDepth + 2, 64);
+        int initialCap = Math.min(effectiveMaxDepth + 2, 16);
         long[] nodePosAtDepth = new long[initialCap];
         int[] lastTransitionAtDepth = new int[initialCap];
         lastTransitionAtDepth[0] = -1;

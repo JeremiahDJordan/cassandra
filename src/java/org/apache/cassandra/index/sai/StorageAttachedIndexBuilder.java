@@ -43,6 +43,7 @@ import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.Tracker;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
@@ -54,6 +55,7 @@ import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -153,7 +155,8 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
         Set<Component> replacedComponents = new HashSet<>();
 
-        try (RandomAccessReader dataFile = sstable.openDataReaderForScan();
+        // Trie sstables are read through their trie, not as a data file of serialized partitions.
+        try (RandomAccessReader dataFile = sstable instanceof TrieTableReader ? null : sstable.openDataReaderForScan();
              LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.INDEX_BUILD, sstable))
         {
             perSSTableFileLock = shouldWritePerSSTableFiles(sstable, indexDescriptor, replacedComponents);
@@ -171,49 +174,47 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
             if (sstable instanceof TrieTableReader)
             {
-                throw new UnsupportedOperationException(
-                    "Storage-attached indexes (SAI) cannot be built on trie format SSTable " + sstable.descriptor);
-            }
-
-            long previousBytesRead = 0;
-
-            // The key reader already knows the data position of each partition. Looking it up with
-            // sstable#getPosition would read the key of partitions without a row index entry (BTI) from the
-            // data file through the chunk cache, which a scan must not populate.
-            try (KeyReader keys = sstable.keyReader())
-            {
-                while (!keys.isExhausted())
-                {
-                    if (isStopRequested())
-                    {
-                        logger.debug(indexDescriptor.logMessage("Index build has been stopped. Reason: {}"), trigger());
-                        throw new CompactionInterruptedException(getProgress(), trigger());
-                    }
-
-                    DecoratedKey key = sstable.decorateKey(keys.key());
-                    long position = keys.dataPosition();
-
-                    indexWriter.startPartition(key, position, position);
-
-                    dataFile.seek(position);
-                    ByteBufferUtil.readWithShortLength(dataFile); // key
-
-                    try (SSTableIdentityIterator partition = SSTableIdentityIterator.create(sstable, dataFile, key))
-                    {
-                        // if the row has statics attached, it has to be indexed separately
-                        if (metadata.hasStaticColumns())
-                            indexWriter.nextUnfilteredCluster(partition.staticRow());
-
-                        while (partition.hasNext())
-                            indexWriter.nextUnfilteredCluster(partition.next());
-                    }
-                    bytesProcessed += position - previousBytesRead;
-                    previousBytesRead = position;
-
-                    keys.advance();
-                }
-
+                indexTrieTable((TrieTableReader) sstable, indexWriter, indexDescriptor);
                 completeSSTable(txn, indexWriter, indexDescriptor, sstable, indexes, perSSTableFileLock, replacedComponents);
+            }
+            else
+            {
+                long previousBytesRead = 0;
+
+                // The key reader already knows the data position of each partition. Looking it up with
+                // sstable#getPosition would read the key of partitions without a row index entry (BTI) from the
+                // data file through the chunk cache, which a scan must not populate.
+                try (KeyReader keys = sstable.keyReader())
+                {
+                    while (!keys.isExhausted())
+                    {
+                        checkStopRequested(indexDescriptor);
+
+                        DecoratedKey key = sstable.decorateKey(keys.key());
+                        long position = keys.dataPosition();
+
+                        indexWriter.startPartition(key, position, position);
+
+                        dataFile.seek(position);
+                        ByteBufferUtil.readWithShortLength(dataFile); // key
+
+                        try (SSTableIdentityIterator partition = SSTableIdentityIterator.create(sstable, dataFile, key))
+                        {
+                            // if the row has statics attached, it has to be indexed separately
+                            if (metadata.hasStaticColumns())
+                                indexWriter.nextUnfilteredCluster(partition.staticRow());
+
+                            while (partition.hasNext())
+                                indexWriter.nextUnfilteredCluster(partition.next());
+                        }
+                        bytesProcessed += position - previousBytesRead;
+                        previousBytesRead = position;
+
+                        keys.advance();
+                    }
+
+                    completeSSTable(txn, indexWriter, indexDescriptor, sstable, indexes, perSSTableFileLock, replacedComponents);
+                }
             }
             long timeTaken = Clock.Global.nanoTime() - startTimeNanos;
             group.table().metric.updateStorageAttachedIndexBuildTime(timeTaken);
@@ -267,6 +268,42 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 inProgress.remove(sstable);
                 perSSTableFileLock.decrement();
             }
+        }
+    }
+
+    /**
+     * Gives the index writer the rows of a trie sstable in the order its writer numbered them, including the rows
+     * that only held dropped columns, so that the row ids match the existing per-SSTable components.
+     */
+    private void indexTrieTable(TrieTableReader sstable, StorageAttachedIndexWriter indexWriter, IndexDescriptor indexDescriptor)
+    {
+        sstable.scanRowsForIndexBuild(metadata, new TrieTableReader.IndexBuildConsumer()
+        {
+            private long previousPosition = 0;
+
+            @Override
+            public void startPartition(DecoratedKey key, long position)
+            {
+                checkStopRequested(indexDescriptor);
+                bytesProcessed += position - previousPosition;
+                previousPosition = position;
+                indexWriter.startPartition(key, 0L, 0L);
+            }
+
+            @Override
+            public void row(Row row)
+            {
+                TrieTableWriter.notifyRow(indexWriter, row);
+            }
+        });
+    }
+
+    private void checkStopRequested(IndexDescriptor indexDescriptor)
+    {
+        if (isStopRequested())
+        {
+            logger.debug(indexDescriptor.logMessage("Index build has been stopped. Reason: {}"), trigger());
+            throw new CompactionInterruptedException(getProgress(), trigger());
         }
     }
 

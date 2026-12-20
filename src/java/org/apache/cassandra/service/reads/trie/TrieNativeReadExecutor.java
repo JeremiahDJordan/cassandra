@@ -47,8 +47,10 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadQuery;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
@@ -66,6 +68,9 @@ import org.apache.cassandra.exceptions.ReadSizeAbortException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.UnavailableException;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
@@ -97,8 +102,9 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 /// Coordinator pass-through executor that serves eligible `SELECT` queries directly as [ResultMessage.TrieRows] on
-/// connections that negotiated `TRIE_FORMAT=1`, passing resolved `liveTrieBytes` segments straight to the client
-/// without materializing intermediate `PartitionIterator` or `ResultSet` rows.
+/// connections that negotiated `TRIE_FORMAT=1` or `2`, passing resolved `liveTrieBytes` segments straight to the client
+/// without materializing intermediate `PartitionIterator` or `ResultSet` rows. SAI `ORDER BY` reads need `TRIE_FORMAT=2`:
+/// they are not paged and return one segment whose row order lists its rows by rank.
 public final class TrieNativeReadExecutor
 {
     private static final Logger logger = LoggerFactory.getLogger(TrieNativeReadExecutor.class);
@@ -138,7 +144,7 @@ public final class TrieNativeReadExecutor
             return null;
         if (selection.isJson() || selection.isAggregate())
             return null;
-        if (userOffset > 0 || needsPostQueryOrdering)
+        if (userOffset > 0)
             return null;
         if (selectors.getColumnFilter().subSelections() != null)
             return null;
@@ -151,17 +157,36 @@ public final class TrieNativeReadExecutor
         if (!isSingle && !(query instanceof PartitionRangeReadCommand))
             return null;
 
+        boolean isTopK = isSingle
+                         ? !((SinglePartitionReadCommand.Group) query).queries.isEmpty() && ((SinglePartitionReadCommand.Group) query).queries.get(0).isTopK()
+                         : ((PartitionRangeReadCommand) query).isTopK();
+        // Index ordering is done by the top-k read itself; any other post-query ordering is left to the legacy path.
+        if (needsPostQueryOrdering && !isTopK)
+            return null;
         PageSize pageSize = options.getPageSize();
         PagingState incomingPaging = options.getPagingState();
-        boolean isPaging = pageSize != null && pageSize.isDefined();
-        if (isPaging && pageSize.getUnit() == PageSize.PageUnit.BYTES)
-            return null;
-        if (incomingPaging != null && !isPaging)
-            return null;
+        boolean isPaging;
+        if (isTopK)
+        {
+            // Top-k reads are never paged, as in SelectStatement#canSkipPaging, and return their rows in rank order.
+            if (!state.getClientState().supportsOrderedTrieRows() || incomingPaging != null)
+                return null;
+            isPaging = false;
+        }
+        else
+        {
+            isPaging = pageSize != null && pageSize.isDefined();
+            if (isPaging && pageSize.getUnit() == PageSize.PageUnit.BYTES)
+                return null;
+            if (incomingPaging != null && !isPaging)
+                return null;
+        }
 
         if (isSingle)
         {
             SinglePartitionReadCommand.Group group = (SinglePartitionReadCommand.Group) query;
+            if (!TrieReadEligibility.isGroupEligible(group.queries))
+                return null;
             for (int i = 0; i < group.queries.size(); i++)
             {
                 if (!TrieReadEligibility.isCommandEligible(group.queries.get(i)))
@@ -238,7 +263,26 @@ public final class TrieNativeReadExecutor
         boolean returnedTrieRows = false;
         try
         {
-            if (isSingle)
+            int[] rowOrder = null;
+            if (isTopK)
+            {
+                TrieReadResult topK;
+                if (isSingle)
+                {
+                    SinglePartitionReadCommand cmd = trimUnprojectedScoredSortColumn(
+                        ((SinglePartitionReadCommand.Group) query).queries.get(0), projectedColumns);
+                    topK = TrieCoordinatorExecutor.tryExecuteSinglePartition(cmd, cl, requestTime, readTracker);
+                }
+                else
+                {
+                    PartitionRangeReadCommand cmd = trimUnprojectedScoredSortColumn(
+                        (PartitionRangeReadCommand) query, projectedColumns);
+                    topK = TrieCoordinatorExecutor.tryExecuteTopKRange(cmd, cl, requestTime, readTracker);
+                }
+                rawSegments = topK == null ? null : topK.segments();
+                rowOrder = topK == null ? null : topK.rowOrder();
+            }
+            else if (isSingle)
             {
                 rawSegments = executeSinglePartitionGroup((SinglePartitionReadCommand.Group) query,
                                                           table,
@@ -306,7 +350,7 @@ public final class TrieNativeReadExecutor
                 totalProjectedBytes += estimateProjectedSegmentBytes(rsp, duplicateProjectionFactor);
                 lastWithRows = rsp;
 
-                ResultMessage.TrieRows.Segment seg = buildWireSegment(table, rsp, queriedStatics, queriedRegulars);
+                ResultMessage.TrieRows.Segment seg = buildWireSegment(table, rsp, queriedStatics, queriedRegulars, rowOrder);
                 if (seg == null)
                 {
                     fellBack = true;
@@ -473,6 +517,68 @@ public final class TrieNativeReadExecutor
     }
 
     @Nullable
+    private static ColumnFilter trimScoredSortColumnFilter(ReadCommand cmd, List<ColumnMetadata> projectedColumns)
+    {
+        Index.QueryPlan plan = cmd.indexQueryPlan();
+        if (!(plan instanceof StorageAttachedIndexQueryPlan))
+            return null;
+        Orderer orderer = ((StorageAttachedIndexQueryPlan) plan).orderer();
+        if (orderer == null || (!orderer.isANN() && !orderer.isBM25()))
+            return null;
+        ColumnMetadata sortCol = orderer.context.getDefinition();
+        if (!sortCol.isRegular() || projectedColumns.contains(sortCol))
+            return null;
+        ColumnFilter cf = cmd.columnFilter();
+        if (!cf.fetches(sortCol) || !cf.fetchedColumnIsQueried(sortCol))
+            return null;
+
+        RegularAndStaticColumns.Builder qb = RegularAndStaticColumns.builder();
+        for (ColumnMetadata col : cf.queriedColumns().statics)
+            qb.add(col);
+        for (ColumnMetadata col : cf.queriedColumns().regulars)
+        {
+            if (!col.equals(sortCol))
+                qb.add(col);
+        }
+        return ColumnFilter.selection(cmd.metadata(), qb.build(), cf.fetchesAllColumns(true));
+    }
+
+    private static SinglePartitionReadCommand trimUnprojectedScoredSortColumn(SinglePartitionReadCommand cmd,
+                                                                              List<ColumnMetadata> projectedColumns)
+    {
+        ColumnFilter trimmed = trimScoredSortColumnFilter(cmd, projectedColumns);
+        if (trimmed == null)
+            return cmd;
+        SinglePartitionReadCommand copy = SinglePartitionReadCommand.create(cmd.metadata(),
+                                                                            cmd.nowInSec(),
+                                                                            trimmed,
+                                                                            cmd.rowFilter(),
+                                                                            cmd.limits(),
+                                                                            cmd.partitionKey(),
+                                                                            cmd.clusteringIndexFilter(),
+                                                                            cmd.indexQueryPlan());
+        if (cmd.isTrackingWarnings())
+            copy.trackWarnings();
+        return copy;
+    }
+
+    private static PartitionRangeReadCommand trimUnprojectedScoredSortColumn(PartitionRangeReadCommand cmd,
+                                                                             List<ColumnMetadata> projectedColumns)
+    {
+        ColumnFilter trimmed = trimScoredSortColumnFilter(cmd, projectedColumns);
+        if (trimmed == null)
+            return cmd;
+        return PartitionRangeReadCommand.create(cmd.metadata(),
+                                                cmd.nowInSec(),
+                                                trimmed,
+                                                cmd.rowFilter(),
+                                                cmd.limits(),
+                                                cmd.dataRange(),
+                                                cmd.indexQueryPlan(),
+                                                cmd.isTrackingWarnings());
+    }
+
+    @Nullable
     private static List<TrieReadResponse.TrieDataResponse> executeSinglePartitionGroup(SinglePartitionReadCommand.Group group,
                                                                                        TableMetadata table,
                                                                                        DataLimits baseLimits,
@@ -537,7 +643,8 @@ public final class TrieNativeReadExecutor
                                                             origCmd.rowFilter(),
                                                             pagedLimits,
                                                             origCmd.partitionKey(),
-                                                            nextFilter);
+                                                            nextFilter,
+                                                            origCmd.indexQueryPlan());
                     if (origCmd.isTrackingWarnings())
                         cmd.trackWarnings();
                 }
@@ -715,7 +822,8 @@ public final class TrieNativeReadExecutor
     private static ResultMessage.TrieRows.Segment buildWireSegment(TableMetadata table,
                                                                    TrieReadResponse.TrieDataResponse rsp,
                                                                    boolean[] queriedStatics,
-                                                                   boolean[] queriedRegulars)
+                                                                   boolean[] queriedRegulars,
+                                                                   @Nullable int[] rowOrder)
     {
         Int2IntHashMap staticRemap = TrieReadMergeResolver.buildColumnIndexRemap(
             rsp.staticColumnNames, rsp.staticColumnIndexes, table.regularAndStaticColumns().statics);
@@ -769,6 +877,8 @@ public final class TrieNativeReadExecutor
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_REVERSED;
         if (sCount > 0 && (!rsp.isSinglePartition() || hasStaticRootEntry(rsp)))
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW;
+        if (rowOrder != null)
+            segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER;
 
         ByteBuffer liveBuf = rsp.liveTrieBuffer();
         ByteBuffer ownedBuf = rsp.detachOwnedPoolBuffer();
@@ -783,7 +893,8 @@ public final class TrieNativeReadExecutor
             rLayout,
             rsp.liveTrieRootPos,
             liveBuf,
-            ownedBuf);
+            ownedBuf,
+            rowOrder);
     }
 
     private static long estimateProjectedSegmentBytes(TrieReadResponse.TrieDataResponse rsp, int dupFactor)

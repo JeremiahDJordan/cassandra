@@ -377,6 +377,8 @@ public class TriePartitionUpdateSerializer
         private final DeserializationHelper desHelper;
         /// Only set for reading.
         private final boolean isCounterTable;
+        /// Whether non-counter cell values may be returned as read-only slices of the underlying buffer.
+        private final boolean zeroCopyValueSlices;
 
         /// For writing.
         ContentSerDe(SerializationHeader header)
@@ -384,14 +386,21 @@ public class TriePartitionUpdateSerializer
             this.header = header;
             this.desHelper = null;
             this.isCounterTable = false;
+            this.zeroCopyValueSlices = false;
         }
 
         /// For reading.
         ContentSerDe(SerializationHeader header, DeserializationHelper desHelper, boolean isCounterTable)
         {
+            this(header, desHelper, isCounterTable, false);
+        }
+
+        ContentSerDe(SerializationHeader header, DeserializationHelper desHelper, boolean isCounterTable, boolean zeroCopyValueSlices)
+        {
             this.header = header;
             this.desHelper = desHelper;
             this.isCounterTable = isCounterTable;
+            this.zeroCopyValueSlices = zeroCopyValueSlices;
         }
 
         @Override
@@ -469,7 +478,9 @@ public class TriePartitionUpdateSerializer
             long valueLength = end - OnDiskCursor.position(in);
             if (valueLength < 0)
                 throw new IOException("Cell read " + -valueLength + " bytes past the end of its payload");
-            ByteBuffer value = ByteBufferUtil.read(in, (int) valueLength);
+            ByteBuffer value = zeroCopyValueSlices && !isCounter
+                               ? OnDiskCursor.readSliceOrCopy(in, (int) valueLength)
+                               : ByteBufferUtil.read(in, (int) valueLength);
             // An empty value has no shards to clear, and Cell.Serializer does not clear one either.
             if (isCounter && valueLength > 0)
                 value = desHelper.maybeClearCounterValue(value, ByteBufferAccessor.instance);

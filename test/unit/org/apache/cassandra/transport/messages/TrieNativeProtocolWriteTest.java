@@ -56,6 +56,7 @@ import org.apache.cassandra.db.partitions.TriePartitionUpdateValidator;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.CellPath;
+import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
@@ -1014,5 +1015,105 @@ public class TrieNativeProtocolWriteTest extends CQLTester
             Guardrails.instance.setUserTimestampsEnabled(prevUserTs);
             Guardrails.instance.setLoggedBatchEnabled(prevLoggedBatch);
         }
+    }
+
+    @Test
+    public void testStaticCollectionDeletionOnlyPreservesStaticRowAndBTreeRoundTrip() throws Throwable
+    {
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        createTable("CREATE TABLE %s (pk int, ck int, sm map<text, int> static, v1 int, v2 text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        TableMetadata meta = currentTableMetadata();
+        QueryState state = newTrieQueryState(true);
+        String fqTable = keyspace() + '.' + currentTable();
+
+        // 1. Deletion-only static complex column: no live static cells, deletion lives solely in deletion branch.
+        ResultMessage.Prepared prepDelStatic = prepareWithState("DELETE sm FROM " + fqTable + " WHERE pk = ?", state);
+        TrieWriteTemplate delTpl = prepDelStatic.metadata.trieWriteTemplate;
+        assertNotNull(delTpl);
+
+        long ts = FBUtilities.timestampMicros();
+        long nowInSec = FBUtilities.nowInSeconds();
+        ColumnMetadata colSm = meta.getColumn(ByteBufferUtil.bytes("sm"));
+        DeletionTime delTime = DeletionTime.build(ts, nowInSec);
+        Row.Builder srb = BTreeRow.unsortedBuilder();
+        srb.newRow(Clustering.STATIC_CLUSTERING);
+        srb.addComplexDeletion(colSm, delTime);
+        TriePartitionUpdate expectedStaticDel = buildTrieUpdate(meta, 1, srb.build());
+        byte[] staticDelBytes = serializeUpdate(expectedStaticDel);
+
+        TriePartitionUpdateValidator.ValidatedEntry validatedDel =
+            TriePartitionUpdateValidator.validateAndRelocate(staticDelBytes,
+                                                             0,
+                                                             staticDelBytes.length,
+                                                             false,
+                                                             meta,
+                                                             delTpl,
+                                                             state.getClientState(),
+                                                             ts,
+                                                             nowInSec,
+                                                             true,
+                                                             true);
+        Mutation delMutation = TriePartitionUpdateValidator.buildPreSerializedMutation(meta.keyspace, validatedDel.key, validatedDel);
+        PartitionUpdate validatedDelUpdate = delMutation.getPartitionUpdate(meta);
+        assertEquals(delTime, validatedDelUpdate.staticRow().getComplexColumnData(colSm).complexDeletion());
+
+        // BTree wire round-trip (used when sending mutations to peers below VERSION_DS_21) must preserve the static deletion.
+        byte[] btreeWire;
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            PartitionUpdate.serializer.serialize(validatedDelUpdate, out, MessagingService.VERSION_40);
+            btreeWire = out.toByteArray();
+        }
+        try (DataInputBuffer in = new DataInputBuffer(btreeWire))
+        {
+            PartitionUpdate roundTripped = PartitionUpdate.serializer.deserialize(in,
+                                                                                MessagingService.VERSION_40,
+                                                                                DeserializationHelper.Flag.FROM_REMOTE);
+            assertNotNull(roundTripped.staticRow().getComplexColumnData(colSm));
+            assertEquals(delTime, roundTripped.staticRow().getComplexColumnData(colSm).complexDeletion());
+        }
+    }
+
+    @Test
+    public void testValidatedSimpleUpdateAffectedColumnCountParity() throws Throwable
+    {
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        createTable("CREATE TABLE %s (pk int, ck int, v1 int, v2 text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        TableMetadata meta = currentTableMetadata();
+        QueryState state = newTrieQueryState(true);
+        String fqTable = keyspace() + '.' + currentTable();
+
+        ResultMessage.Prepared prepIns = prepareWithState("INSERT INTO " + fqTable + " (pk, ck, v1, v2) VALUES (?, ?, ?, ?)", state);
+        TrieWriteTemplate insTpl = prepIns.metadata.trieWriteTemplate;
+        assertNotNull(insTpl);
+
+        long ts = FBUtilities.timestampMicros();
+        long nowInSec = FBUtilities.nowInSeconds();
+        ColumnMetadata colV1 = meta.getColumn(ByteBufferUtil.bytes("v1"));
+        ColumnMetadata colV2 = meta.getColumn(ByteBufferUtil.bytes("v2"));
+        Row.Builder rb = BTreeRow.unsortedBuilder();
+        rb.newRow(Clustering.make(ByteBufferUtil.bytes(7)));
+        rb.addPrimaryKeyLivenessInfo(LivenessInfo.create(ts, nowInSec));
+        rb.addCell(BufferCell.live(colV1, ts, ByteBufferUtil.bytes(123)));
+        rb.addCell(BufferCell.live(colV2, ts, ByteBufferUtil.bytes("hello")));
+        TriePartitionUpdate expectedIns = buildTrieUpdate(meta, 5, rb.build());
+        byte[] rawInsBytes = serializeUpdate(expectedIns);
+
+        TriePartitionUpdateValidator.ValidatedEntry validatedIns =
+            TriePartitionUpdateValidator.validateAndRelocate(rawInsBytes,
+                                                             0,
+                                                             rawInsBytes.length,
+                                                             false,
+                                                             meta,
+                                                             insTpl,
+                                                             state.getClientState(),
+                                                             ts,
+                                                             nowInSec,
+                                                             true,
+                                                             false);
+        PartitionUpdate validatedInsUpdate = TriePartitionUpdateValidator.buildPreSerializedMutation(meta.keyspace, validatedIns.key, validatedIns)
+                                                                         .getPartitionUpdate(meta);
+        assertEquals(expectedIns.affectedColumnCount(), validatedInsUpdate.affectedColumnCount());
+        assertEquals(2, validatedInsUpdate.affectedColumnCount());
     }
 }

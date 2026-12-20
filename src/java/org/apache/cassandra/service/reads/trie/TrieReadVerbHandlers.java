@@ -21,6 +21,8 @@ import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,7 +37,10 @@ import org.apache.cassandra.db.RejectException;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.QueryCancelledException;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
@@ -96,6 +101,8 @@ public final class TrieReadVerbHandlers
                     return;
             }
         }
+
+        validateRowFilter(command, cfs);
 
         MessageParams.reset();
 
@@ -161,6 +168,20 @@ public final class TrieReadVerbHandlers
             Tracing.trace("Discarding partial trie read response to {} (timed out)", message.from());
             MessagingService.instance().metrics.recordDroppedMessage(message, message.elapsedSinceCreated(NANOSECONDS), NANOSECONDS);
         }
+    }
+
+    /// Trie reads evaluate row filters only through SAI, so any other filter must fail the read rather than be ignored.
+    @VisibleForTesting
+    static void validateRowFilter(ReadCommand command, ColumnFamilyStore cfs)
+    {
+        if (command.rowFilter().isEmpty())
+            return;
+        Index.QueryPlan indexQueryPlan = command.indexQueryPlan();
+        if (!(indexQueryPlan instanceof StorageAttachedIndexQueryPlan))
+            throw new InvalidRequestException("Trie reads only support row filters on storage-attached indexes: " + command.toRedactedCQLString());
+        if (!indexQueryPlan.postIndexQueryFilter().isEmpty())
+            throw new InvalidRequestException("Trie reads do not support post-index filters: " + command.toRedactedCQLString());
+        cfs.indexManager.checkQueryability(indexQueryPlan);
     }
 
     private static void handleDeletionCheck(Message<TrieDeletionCheckRequest> message)

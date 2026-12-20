@@ -65,7 +65,6 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
@@ -554,7 +553,7 @@ public class TrieTableFormatTest extends CQLTester
     }
 
     @Test
-    public void testVerifierQuickOwnershipCheckAndSimpleIteratorAndSaiRejection() throws Throwable
+    public void testVerifierQuickOwnershipCheckAndSimpleIterator() throws Throwable
     {
         SSTableFormat<?, ?> prev = DatabaseDescriptor.getSelectedSSTableFormat();
         DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
@@ -562,10 +561,6 @@ public class TrieTableFormatTest extends CQLTester
         {
             createTable("CREATE TABLE %s (pk int, ck int, s text static, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
             disableCompaction();
-
-            // SAI creation must be rejected when trie SSTable format is selected.
-            assertThrows(InvalidRequestException.class,
-                         () -> execute("CREATE INDEX ON %s (v) USING 'sai'"));
 
             execute("INSERT INTO %s (pk, ck, s, v) VALUES (1, 1, 'st', 10) USING TIMESTAMP 100");
             execute("DELETE v FROM %s USING TIMESTAMP 200 WHERE pk = 1 AND ck = 2");
@@ -1011,6 +1006,67 @@ public class TrieTableFormatTest extends CQLTester
         finally
         {
             DatabaseDescriptor.setSelectedSSTableFormat(prev);
+        }
+    }
+
+    @Test
+    public void testMultiChunkCompressedTrieReadWithChunkCacheDisabledAndCompactionClose() throws Throwable
+    {
+        SSTableFormat<?, ?> prevFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        boolean prevCacheEnabled = ChunkCache.instance != null && ChunkCache.instance.isEnabled();
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.enable(false);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) "
+                        + "WITH memtable = 'trie' AND compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 4}");
+            disableCompaction();
+            StringBuilder pad = new StringBuilder(512);
+            for (int i = 0; i < 64; i++)
+                pad.append("01234567");
+            String payload = pad.toString();
+            for (int pk = 0; pk < 80; pk++)
+            {
+                for (int ck = 0; ck < 4; ck++)
+                    execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, payload + "_" + pk + "_" + ck);
+            }
+            flush();
+
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+            assertTrue("Expected multi-chunk compressed TrieTable Data.db",
+                       reader.uncompressedLength() > 4 * 4096L);
+
+            // Repeated lookups exercise the derived index-chunk cache while ChunkCache is disabled.
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (int pk : new int[]{ 0, 17, 42, 79 })
+                {
+                    assertRows(execute("SELECT pk, ck, v FROM %s WHERE pk = ?", pk),
+                               row(pk, 0, payload + "_" + pk + "_0"),
+                               row(pk, 1, payload + "_" + pk + "_1"),
+                               row(pk, 2, payload + "_" + pk + "_2"),
+                               row(pk, 3, payload + "_" + pk + "_3"));
+                }
+            }
+
+            // Write an update and compact so the first SSTable reader is closed and its cached index chunks evicted.
+            execute("INSERT INTO %s (pk, ck, v) VALUES (42, 0, 'updated_42_0')", new Object[0]);
+            flush();
+            compact();
+
+            assertRows(execute("SELECT pk, ck, v FROM %s WHERE pk = 42"),
+                       row(42, 0, "updated_42_0"),
+                       row(42, 1, payload + "_42_1"),
+                       row(42, 2, payload + "_42_2"),
+                       row(42, 3, payload + "_42_3"));
+        }
+        finally
+        {
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.enable(prevCacheEnabled);
+            DatabaseDescriptor.setSelectedSSTableFormat(prevFormat);
         }
     }
 }

@@ -17,6 +17,7 @@
 package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Collection;
 import java.util.Collections;
 
@@ -34,6 +35,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.IVerifier;
@@ -103,6 +105,8 @@ public class TrieTableVerifier implements IVerifier
             // Validate footer magic + CRC32C on Data.db
             TrieTableFooter.read(sstable.dataFileHandle());
 
+            verifyStorageAttachedIndexes();
+
             boolean needExtended = options.extendedVerification;
             if (!options.quick)
             {
@@ -139,6 +143,34 @@ public class TrieTableVerifier implements IVerifier
         {
             markAndThrow(t);
         }
+    }
+
+    private void verifyStorageAttachedIndexes() throws IOException
+    {
+        if (cfs == null || isOffline)
+            return;
+
+        SecondaryIndexManager indexManager = cfs.getIndexManager();
+        if (indexManager == null)
+            return;
+
+        outputHandler.debug("Validating storage attached indexes for %s", sstable);
+        boolean complete;
+        try
+        {
+            // Quick verification skips checksum validation
+            complete = indexManager.validateSSTableAttachedIndexes(Collections.singleton(sstable), true, !options.quick);
+        }
+        catch (IllegalStateException e)
+        {
+            throw new CorruptSSTableException(e, sstable.getFilename());
+        }
+        catch (UncheckedIOException e)
+        {
+            throw new CorruptSSTableException(e.getCause(), sstable.getFilename());
+        }
+        if (!complete)
+            throw new IOException("SAI validation failed for " + sstable.getFilename());
     }
 
     private void verifyOwnedTokensQuick(Collection<Range<Token>> ownedRanges) throws IOException

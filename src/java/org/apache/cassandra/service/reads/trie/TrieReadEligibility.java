@@ -16,10 +16,15 @@
 
 package org.apache.cassandra.service.reads.trie;
 
+import java.util.List;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BooleanType;
@@ -45,6 +50,9 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.memtable.TrieMemtable;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -74,6 +82,10 @@ public final class TrieReadEligibility
             return false;
         if (!isCommandEligible(command))
             return false;
+        // Filtered reads from several replicas need replica filtering protection, which the trie path does not have.
+        if (command.indexQueryPlan() != null && !command.isTopK()
+            && (replicaPlan.contacts().size() != 1 || replicaPlan.readQuorum() != 1))
+            return false;
         if (!allReplicasEligible(replicaPlan.readCandidates()))
             return false;
         return isTableEligible(command.metadata());
@@ -84,20 +96,58 @@ public final class TrieReadEligibility
         TableMetadata meta = command.metadata();
         if (meta.isCounter() || meta.isVirtual() || meta.enforceStrictLiveness())
             return false;
-        if (command.isTopK() || command.indexQueryPlan() != null)
+        Index.QueryPlan indexQueryPlan = command.indexQueryPlan();
+        if (indexQueryPlan != null)
+        {
+            if (!isIndexQueryEligible(command, indexQueryPlan))
+                return false;
+        }
+        else if (!command.rowFilter().isEmpty())
+        {
             return false;
-        if (!command.rowFilter().isEmpty())
-            return false;
+        }
         if (command.limits().isGroupByLimit() || command.limits().isDistinct())
             return false;
         if (command.metadata().isCompactTable())
             return false;
         for (ColumnMetadata col : command.columnFilter().fetchedColumns())
         {
-            if (col.isSynthetic())
+            // The SAI score column is carried as the response's row scores rather than as a cell.
+            if (col.isSynthetic() && !command.isTopK())
                 return false;
         }
         return true;
+    }
+
+    /// Whether `group` can run on the trie read path as a whole; top-k reads of several partitions are reordered
+    /// across partitions, which only the legacy path does.
+    public static boolean isGroupEligible(List<SinglePartitionReadCommand> group)
+    {
+        return group.size() <= 1 || !group.get(0).isTopK();
+    }
+
+    private static boolean isIndexQueryEligible(ReadCommand command, Index.QueryPlan indexQueryPlan)
+    {
+        if (!(indexQueryPlan instanceof StorageAttachedIndexQueryPlan))
+            return false;
+        if (!indexQueryPlan.postIndexQueryFilter().isEmpty())
+            return false;
+        if (command.limits().bytes() != DataLimits.NO_LIMIT)
+            return false;
+        if (!command.isTopK())
+            return true;
+        if (command.isReversed() || command.limits().perPartitionCount() != DataLimits.NO_LIMIT)
+            return false;
+        int orderings = 0;
+        for (RowFilter.Expression expression : command.rowFilter().expressions())
+        {
+            if (Orderer.isFilterExpressionOrderer(expression))
+            {
+                if (!expression.column().isRegular() || ++orderings > 1)
+                    return false;
+            }
+        }
+        return orderings == 1;
     }
 
     public static boolean allReplicasEligible(ReplicaCollection<?> candidates)

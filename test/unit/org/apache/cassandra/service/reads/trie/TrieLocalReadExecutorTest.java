@@ -80,6 +80,7 @@ import org.apache.cassandra.utils.memory.BufferPools;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class TrieLocalReadExecutorTest extends CQLTester
@@ -1124,6 +1125,85 @@ public class TrieLocalReadExecutorTest extends CQLTester
             DatabaseDescriptor.setFlushCompression(prevFlushComp);
             if (ChunkCache.instance != null)
                 ChunkCache.instance.enable(prevCacheEnabled);
+        }
+    }
+
+    @Test
+    public void testInlineForwardStaticRowParityWithComplexTombstonesAndLimits() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s1 text static, sm map<text, int> static, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        // Partition 1: static simple + static complex + deleted static map key + regular rows.
+        execute("INSERT INTO %s (pk, ck, s1, sm, v) VALUES (1, 1, 'sv1', {'a': 1, 'b': 2, 'c': 3}, 'r1')");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 'r2')");
+        execute("DELETE sm['b'] FROM %s WHERE pk = 1");
+        // Partition 2: static-only partition (no regular rows).
+        execute("INSERT INTO %s (pk, s1, sm) VALUES (2, 'only_static', {'x': 9})");
+        // Partition 3: static tombstone only + live regular row.
+        execute("INSERT INTO %s (pk, ck, s1, v) VALUES (3, 1, 'dead_static', 'alive')");
+        execute("DELETE s1 FROM %s WHERE pk = 3");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        ColumnMetadata colS1 = meta.getColumn(ByteBufferUtil.bytes("s1"));
+        ColumnMetadata colSm = meta.getColumn(ByteBufferUtil.bytes("sm"));
+        ColumnMetadata colV = meta.getColumn(ByteBufferUtil.bytes("v"));
+
+        // Sub-select static map element + regular column across all 3 partitions, forward with Slices.ALL.
+        ColumnFilter subFilter = ColumnFilter.selectionBuilder()
+                                             .add(colS1)
+                                             .select(colSm, CellPath.create(ByteBufferUtil.bytes("a")))
+                                             .select(colSm, CellPath.create(ByteBufferUtil.bytes("c")))
+                                             .add(colV)
+                                             .build();
+        for (int pk : new int[]{ 1, 2, 3 })
+        {
+            DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(pk));
+            ReadCommand cmd = SinglePartitionReadCommand.create(meta,
+                                                                FBUtilities.nowInSeconds(),
+                                                                subFilter,
+                                                                RowFilter.none(),
+                                                                DataLimits.cqlLimits(1),
+                                                                dk,
+                                                                new ClusteringIndexSliceFilter(Slices.ALL, false));
+            long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+            TrieReadResponse.TrieDataResponse rsp;
+            try (ReadExecutionController controller = cmd.executionController(false))
+            {
+                rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executePooled(cmd, cfs, controller);
+            }
+            TrieReadResult result = TrieReadResult.single(cmd, meta, rsp);
+            try (PartitionIterator pi = result.toPartitionIterator())
+            {
+                assertTrue("Expected partition " + pk, pi.hasNext());
+                try (RowIterator ri = pi.next())
+                {
+                    Row staticRow = ri.staticRow();
+                    if (pk == 1)
+                    {
+                        assertEquals(ByteBufferUtil.bytes("sv1"), staticRow.getCell(colS1).buffer());
+                        assertNotNull(staticRow.getCell(colSm, CellPath.create(ByteBufferUtil.bytes("a"))));
+                        assertNull(staticRow.getCell(colSm, CellPath.create(ByteBufferUtil.bytes("b"))));
+                        assertNotNull(staticRow.getCell(colSm, CellPath.create(ByteBufferUtil.bytes("c"))));
+                        assertTrue(ri.hasNext());
+                        assertEquals(ByteBufferUtil.bytes("r1"), ri.next().getCell(colV).buffer());
+                        assertFalse(ri.hasNext());
+                    }
+                    else if (pk == 2)
+                    {
+                        assertEquals(ByteBufferUtil.bytes("only_static"), staticRow.getCell(colS1).buffer());
+                        assertFalse(ri.hasNext());
+                    }
+                    else
+                    {
+                        assertNull(staticRow.getCell(colS1));
+                        assertTrue(ri.hasNext());
+                        assertEquals(ByteBufferUtil.bytes("alive"), ri.next().getCell(colV).buffer());
+                        assertFalse(ri.hasNext());
+                    }
+                }
+            }
+            assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
         }
     }
 

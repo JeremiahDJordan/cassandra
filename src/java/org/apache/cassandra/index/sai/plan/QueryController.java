@@ -1068,6 +1068,11 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                                   clusteringIndexFilter.isReversed());
     }
 
+    ClusteringIndexFilter clusteringIndexFilter(List<PrimaryKey> keys)
+    {
+        return makeFilter(keys);
+    }
+
     private ClusteringIndexFilter makeFilter(List<PrimaryKey> keys)
     {
         PrimaryKey firstKey = keys.get(0);
