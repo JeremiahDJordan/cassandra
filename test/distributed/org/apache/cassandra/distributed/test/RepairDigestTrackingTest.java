@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -68,6 +69,7 @@ import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -354,6 +356,33 @@ public class RepairDigestTrackingTest extends TestBaseImpl
                     fail("Reported inconsistency during range read but none were expected");
             else if (ccAfterPartitionRead != ccBefore)
                 fail("Reported inconsistency during partition read but none were expected");
+        }
+    }
+
+    @Test
+    public void testOverreadAfterPartitionClosed() throws Throwable
+    {
+        try (Cluster cluster = init(builder().withNodes(2)
+                                             .withConfig(config -> config.set("column_index_size", "1KiB")
+                                                                         .set("column_index_cache_size", "0KiB")
+                                                                         .set("sstable", Map.of("selected_format", "big")))
+                                             .start()))
+        {
+            cluster.get(1).runOnInstance(() -> StorageProxy.instance.enableRepairedDataTrackingForRangeReads());
+
+            setupSchema(cluster, "CREATE TABLE " + KS_TABLE + " (k INT, c INT, v INT, PRIMARY KEY (k, c))");
+            // a live row followed by enough deleted rows to span several column index blocks
+            cluster.coordinator(1).execute("INSERT INTO " + KS_TABLE + " (k, c, v) VALUES (1, 0, 0)", ConsistencyLevel.ALL);
+            for (int c = 1; c <= 500; c++)
+                cluster.coordinator(1).execute("DELETE FROM " + KS_TABLE + " WHERE k = 1 AND c = ?", ConsistencyLevel.ALL, c);
+            cluster.forEach(i -> i.flush(KEYSPACE));
+            cluster.forEach(i -> i.runOnInstance(markAllRepaired()));
+
+            // an unrepaired partition, after partition 1 in token order
+            cluster.coordinator(1).execute("INSERT INTO " + KS_TABLE + " (k, c, v) VALUES (0, 0, 0)", ConsistencyLevel.ALL);
+
+            assertRows(cluster.coordinator(1).execute("SELECT k, c FROM " + KS_TABLE + " PER PARTITION LIMIT 1 LIMIT 2", ConsistencyLevel.ALL),
+                       row(1, 0), row(0, 0));
         }
     }
 
