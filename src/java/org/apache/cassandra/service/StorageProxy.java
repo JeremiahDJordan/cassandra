@@ -120,6 +120,7 @@ import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.CostCalculator;
@@ -568,7 +569,9 @@ public class StorageProxy implements StorageProxyMBean
             metrics.casWriteMetrics.serviceTimeMetrics.addNano(endTime - queryStartNanoTime);
             metrics.writeMetricsForLevel(consistencyForPaxos).executionTimeMetrics.addNano(latency);
             metrics.writeMetricsForLevel(consistencyForPaxos).serviceTimeMetrics.addNano(endTime - queryStartNanoTime);
-            Keyspace.openAndGetStore(metadata).metric.coordinatorCasWriteLatency.update(latency, NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
+            if (cfs != null)
+                cfs.metric.coordinatorCasWriteLatency.update(latency, NANOSECONDS);
             CostCalculator.populateCostSensors(sensors);
         }
     }
@@ -1491,10 +1494,20 @@ public class StorageProxy implements StorageProxyMBean
         {
             //We could potentially pass a callback into performWrite. And add callback provision for mutateCounter or mutateAtomically (sendToHintedEndPoints)
             //However, Trade off between write metric per CF accuracy vs performance hit due to callbacks. Similar issue exists with CoordinatorReadLatency metric.
-            mutations.stream()
-                     .flatMap(m -> m.getTableIds().stream().map(tableId -> Keyspace.open(m.getKeyspaceName()).getColumnFamilyStore(tableId)))
-                     .distinct()
-                     .forEach(store -> store.metric.coordinatorWriteLatency.update(latency, TimeUnit.NANOSECONDS));
+            Set<ColumnFamilyStore> uniqueColumnFamilyStores = new HashSet<>();
+            for (IMutation mutation : mutations)
+            {
+                // the keyspace or table may have been dropped during the write
+                Keyspace keyspace = Schema.instance.getKeyspaceInstance(mutation.getKeyspaceName());
+                if (keyspace == null)
+                    continue;
+                for (TableId tableId : mutation.getTableIds())
+                {
+                    ColumnFamilyStore store = keyspace.getIfExists(tableId);
+                    if (store != null && uniqueColumnFamilyStores.add(store))
+                        store.metric.coordinatorWriteLatency.update(latency, TimeUnit.NANOSECONDS);
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -2275,7 +2288,9 @@ public class StorageProxy implements StorageProxyMBean
             metrics.casReadMetrics.serviceTimeMetrics.addNano(endTime - queryStartNanoTime);
             metrics.readMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
             metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(endTime - queryStartNanoTime);
-            Keyspace.openAndGetStore(metadata).metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
+            if (cfs != null)
+                cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
         }
         return result;
     }
@@ -2336,7 +2351,12 @@ public class StorageProxy implements StorageProxyMBean
             metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(endTime - queryStartNanoTime);
             // TODO avoid giving every command the same latency number.  Can fix this in CASSADRA-5329
             for (ReadCommand command : group.queries)
-                Keyspace.openAndGetStore(command.metadata()).metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            {
+                // the table may have been dropped during the read
+                ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(command.metadata());
+                if (cfs != null)
+                    cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
         }
     }
 

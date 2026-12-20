@@ -180,6 +180,15 @@ public class Keyspace
     }
 
     /**
+     * Returns the table's store if its keyspace is loaded and the table exists, without loading the keyspace.
+     */
+    public static ColumnFamilyStore getStoreIfLoaded(TableMetadata table)
+    {
+        Keyspace keyspace = Schema.instance.getKeyspaceInstance(table.keyspace);
+        return keyspace == null ? null : keyspace.getIfExists(table.id);
+    }
+
+    /**
      * Removes every SSTable in the directory from the appropriate Tracker's view.
      * @param directory the unreadable directory, possibly with SSTables in it, but not necessarily.
      */
@@ -231,6 +240,11 @@ public class Keyspace
         return getColumnFamilyStore(id,
                                     () -> String.format("Cannot find table with id %s in keyspace %s, it may have been dropped",
                                                         id, getName()));
+    }
+
+    public ColumnFamilyStore getIfExists(TableId id)
+    {
+        return columnFamilyStores.get(id);
     }
 
     private ColumnFamilyStore getColumnFamilyStore(TableId id, Supplier<String> errorMsg)
