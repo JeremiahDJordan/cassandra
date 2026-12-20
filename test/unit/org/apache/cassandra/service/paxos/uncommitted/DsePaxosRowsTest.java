@@ -34,6 +34,7 @@ import com.datastax.driver.core.ConsistencyLevel;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.SimpleStatement;
 import com.google.common.collect.Iterators;
+import com.google.common.collect.Lists;
 
 import org.junit.After;
 import org.junit.Before;
@@ -49,6 +50,7 @@ import org.apache.cassandra.db.BufferClustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.SystemKeyspace;
@@ -70,6 +72,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.service.paxos.Commit;
 import org.apache.cassandra.service.paxos.PaxosState;
@@ -244,6 +247,18 @@ public class DsePaxosRowsTest extends CQLTester
         loadsDsePaxosState(StorageCompatibilityMode.DSE_6_8, DseCompat.DSE_681_VERSION, false);
     }
 
+    @Test
+    public void loadsDse68PaxosStateInHcd2() throws Throwable
+    {
+        loadsDsePaxosState(StorageCompatibilityMode.HCD_2, DseCompat.DSE_681_VERSION, false);
+    }
+
+    @Test
+    public void loadsDse68PaxosStateInUpgrading() throws Throwable
+    {
+        loadsDsePaxosState(StorageCompatibilityMode.UPGRADING, DseCompat.DSE_681_VERSION, false);
+    }
+
     /**
      * DSE 6.9.7 and later store 1536; their WRITES version is DSE_68 as for 6.8 (DSE's version matrix), so the
      * 6.8.65 bytes stand for theirs: this checks the mapping on the 6.8.65 rows, {@link #loadsDse6926PaxosSSTable} on rows DSE
@@ -273,6 +288,18 @@ public class DsePaxosRowsTest extends CQLTester
     {
         DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         loadsDse6926PaxosSSTable(StorageCompatibilityMode.DSE_6_8);
+    }
+
+    @Test
+    public void loadsDse6926PaxosSSTableInHcd2() throws Throwable
+    {
+        loadsDse6926PaxosSSTable(StorageCompatibilityMode.HCD_2);
+    }
+
+    @Test
+    public void loadsDse6926PaxosSSTableInUpgrading() throws Throwable
+    {
+        loadsDse6926PaxosSSTable(StorageCompatibilityMode.UPGRADING);
     }
 
     /**
@@ -557,40 +584,50 @@ public class DsePaxosRowsTest extends CQLTester
     }
 
     /**
-     * A row of a DSE version none of DSE 6 has fails to decode; once a superuser deletes it, the row has no state to
-     * track and the lightweight transactions of its partition work again.
+     * A row of a DSE version none of DSE 6 has fails to decode, but doesn't stop a scan of the Paxos state: its proposal
+     * stays in progress at its ballot, and the rows after it are read. Once a superuser deletes the row, it has no
+     * state to track and the lightweight transactions of its partition work again.
      */
     @Test
     public void unknownDseVersionIsRefused() throws Throwable
     {
-        PaxosRow lwt = firstRecentRow(r -> r.cfId.equals(DseFixtures.PAXOS_LWT_TABLE_ID));
-        PaxosRow emptyRound = firstRecentRow(r -> r.proposalBallot != null);
+        List<PaxosRow> rows = DseFixtures.paxosRowsOfAnHourAgo();
+        PaxosRow lwt = rows.stream().filter(r -> r.cfId.equals(DseFixtures.PAXOS_LWT_TABLE_ID)).findFirst().orElseThrow(AssertionError::new);
+        PaxosRow emptyRound = rows.stream().filter(r -> r.proposalBallot != null).findFirst().orElseThrow(AssertionError::new);
+        for (PaxosRow row : rows)
+            savePaxosRow(row, row == lwt || row == emptyRound ? DseFixtures.PAXOS_UNKNOWN_DSE_VERSION : DseCompat.DSE_681_VERSION);
+        String refused = "Not a DSE 6 messaging version: " + DseFixtures.PAXOS_UNKNOWN_DSE_VERSION;
         for (PaxosRow row : new PaxosRow[]{ lwt, emptyRound })
         {
-            savePaxosRow(row, DseFixtures.PAXOS_UNKNOWN_DSE_VERSION);
             TableMetadata metadata = Schema.instance.getTableMetadata(TableId.fromUUID(row.cfId));
             try
             {
                 SystemKeyspace.loadPaxosState(decorate(row), metadata, FBUtilities.nowInSeconds());
                 fail("decoded a Paxos row of messaging version " + DseFixtures.PAXOS_UNKNOWN_DSE_VERSION);
             }
-            catch (IllegalArgumentException e)
+            catch (MarshalException e)
             {
-                assertEquals("Not a DSE 6 messaging version: " + DseFixtures.PAXOS_UNKNOWN_DSE_VERSION, e.getMessage());
+                assertTrue(e.getMessage(), e.getMessage().contains(refused));
             }
         }
 
-        // the uncommitted state of a proposal is read the same way
+        // the scan of the uncommitted state reports the proposal in progress and goes on with the next keys
         DecoratedKey key = decorate(emptyRound);
-        try
+        TableMetadata paxosTable = Schema.instance.getTableMetadata(SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.PAXOS);
+        PartitionRangeReadCommand command = PartitionRangeReadCommand.allDataRead(paxosTable, FBUtilities.nowInSeconds());
+        List<PaxosKeyState> scanned;
+        try (ReadExecutionController controller = command.executionController();
+             UnfilteredPartitionIterator partitions = command.executeLocally(controller);
+             CloseableIterator<PaxosKeyState> states = PaxosRows.toIterator(partitions, null, true))
         {
-            PaxosRows.getCommitState(key, paxosRow(key, emptyRound.cfId), null);
-            fail("read the state of a Paxos proposal of messaging version " + DseFixtures.PAXOS_UNKNOWN_DSE_VERSION);
+            scanned = Lists.newArrayList(states);
         }
-        catch (IllegalArgumentException e)
-        {
-            assertEquals("Not a DSE 6 messaging version: " + DseFixtures.PAXOS_UNKNOWN_DSE_VERSION, e.getMessage());
-        }
+        assertEquals(rows.size(), scanned.size());
+        PaxosKeyState inProgress = new PaxosKeyState(TableId.fromUUID(emptyRound.cfId), key, Ballot.fromUuid(emptyRound.proposalBallot), false);
+        int position = scanned.indexOf(inProgress);
+        assertTrue(scanned.toString(), position >= 0);
+        assertTrue(position < scanned.size() - 1);
+        assertTrue(scanned.get(position + 1).committed);
 
         // on rows already flushed as DSE left them (the uncommitted tracker is not started here)
         ColumnFamilyStore paxos = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.PAXOS);

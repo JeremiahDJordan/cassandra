@@ -42,6 +42,7 @@ import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
@@ -508,7 +509,9 @@ public final class PaxosPartitionUpdateBlob
     /**
      * Decode a raw PartitionUpdate blob written without the footer.
      * Tries supported versions in descending order (v14, v13, v12), capped at the column's claimed
-     * version (v12 when the column is absent); first success wins. Logging is left to the caller.
+     * version (v12 when the column is absent); first success wins. A DSE 6 version (256 or more) is
+     * mapped to the version of its layout first ({@link DseCompat#storedDecodingVersion}), and the
+     * layout of DSE 6.8 and 6.9 is tried before the others. Logging is left to the caller.
      *
      * @return the decoded value paired with the messaging version that succeeded
      * @throws BlobFormatException naming each version tried and its failure if no attempt succeeds
@@ -524,10 +527,34 @@ public final class PaxosPartitionUpdateBlob
         // column caps at v12. Floor at minimum_version so a torn, corrupt or pre-4.0 version cell
         // (< v12) attempts v12 and at least one attempt always runs.
         int claimed = (messagingVersion == VERSION_ABSENT) ? MessagingService.VERSION_40 : messagingVersion;
+        String unknownDseVersion = null;
+        if (MessagingService.isDseHandshakeVersion(claimed))
+        {
+            try
+            {
+                claimed = DseCompat.storedDecodingVersion(claimed);
+            }
+            catch (IllegalArgumentException e)
+            {
+                unknownDseVersion = e.getMessage();
+            }
+        }
         int upperBound = Math.max(MessagingService.minimum_version, claimed);
         int upperBoundFormat = partitionUpdateFormat(upperBound);
 
         StringBuilder failures = null;
+        // DSE 6.8 and 6.9 put a maximum timestamp after the table id, a layout no version negotiates
+        if (claimed == MessagingService.VERSION_DSE_68)
+        {
+            try
+            {
+                return Pair.create(puDecoder.decode(blob.duplicate(), claimed, rowKey, rowTableId), claimed);
+            }
+            catch (RuntimeException | AssertionError e)
+            {
+                failures = new StringBuilder("raw read at v").append(claimed).append(": ").append(describe(e));
+            }
+        }
         for (MessagingService.Version attempt : FALLBACK_MESSAGING_VERSIONS) // descending: v14, v13, v12
         {
             int attemptVersion = attempt.value;
@@ -547,7 +574,7 @@ public final class PaxosPartitionUpdateBlob
         // future change can never throw a bare NPE here.
         if (failures == null)
             throw new BlobFormatException("paxos legacy fallback made no decode attempt (upperBound=" + upperBound + ')');
-        throw new BlobFormatException(failures.toString());
+        throw new BlobFormatException(unknownDseVersion == null ? failures.toString() : unknownDseVersion + "; " + failures);
     }
 
     /** 0, 1 or 2 for the PartitionUpdate format of 4.0, 5.0 or 6.0. */
