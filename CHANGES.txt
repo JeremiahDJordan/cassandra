@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Fix repaired data tracking failing GROUP BY reads that overread repaired data (CASSANDRA-XXXXX)
  * Fix repaired data tracking reading a closed partition when overreading repaired data (CASSANDRA-XXXXX)
  * Refuse reads from a statement prepared before a schema change instead of resending them until the request times out (CASSANDRA-XXXXX)
  * Leave the not queried cells older than a live row marker without TTL out of the digest of a slice read (CASSANDRA-XXXXX)
