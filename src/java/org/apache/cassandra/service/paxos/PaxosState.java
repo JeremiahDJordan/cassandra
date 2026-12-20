@@ -712,7 +712,9 @@ public class PaxosState implements PaxosOperationLock
         }
         finally
         {
-            Keyspace.openAndGetStore(commit.update.metadata()).metric.casCommit.addNano(nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(commit.update.metadata());
+            if (cfs != null)
+                cfs.metric.casCommit.addNano(nanoTime() - start);
         }
     }
 
@@ -756,7 +758,9 @@ public class PaxosState implements PaxosOperationLock
         }
         finally
         {
-            Keyspace.openAndGetStore(toPrepare.update.metadata()).metric.casPrepare.addNano(nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(toPrepare.update.metadata());
+            if (cfs != null)
+                cfs.metric.casPrepare.addNano(nanoTime() - start);
         }
     }
 
@@ -800,7 +804,9 @@ public class PaxosState implements PaxosOperationLock
         }
         finally
         {
-            Keyspace.openAndGetStore(proposal.update.metadata()).metric.casPropose.addNano(nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(proposal.update.metadata());
+            if (cfs != null)
+                cfs.metric.casPropose.addNano(nanoTime() - start);
         }
     }
 

@@ -27,6 +27,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.exceptions.RequestFailureReason;
@@ -427,7 +428,9 @@ public class PaxosPropose<OnDone extends Consumer<? super PaxosPropose.Status>> 
             }
             finally
             {
-                Keyspace.openAndGetStore(proposal.update.metadata()).metric.casPropose.addNano(nanoTime() - start);
+                ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(proposal.update.metadata());
+                if (cfs != null)
+                    cfs.metric.casPropose.addNano(nanoTime() - start);
             }
         }
     }
