@@ -205,7 +205,8 @@ public class TopKProcessor
 
             int rowsMatched = 0;
             // Because each “partition” from ScoreOrderedResultRetriever is actually a single row, or the rows of a
-            // partition that share the score of its static row, we can simply read them until we have enough.
+            // partition that share the score of its static row or of its partition key, we can simply read them until
+            // we have enough.
             while (rowsMatched < limit && partitions.hasNext())
             {
                 try (BaseRowIterator<?> partitionRowIterator = partitions.next())
@@ -267,8 +268,8 @@ public class TopKProcessor
 
     /**
      * Processes a partition of {@link StorageAttachedIndexSearcher.ScoreOrderedResultRetriever}, without scoring it. It
-     * has a single row, or none if only its static row matches, unless the ordered column is static: then its rows are
-     * tied, and the first ones in clustering order are kept, as the coordinator does.
+     * has a single row, or none if only its static row matches, unless the ordered column is static or in the partition
+     * key: then its rows are tied, and the first ones in clustering order are kept, as the coordinator does.
      *
      * @return the number of rows added, counting a partition with only a static row as one row
      */
