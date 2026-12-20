@@ -1099,6 +1099,15 @@ public abstract class DataLimits
                     logger.trace("{} - GroupByAwareCounter.newPartition {} with state {}", hashCode(),
                                  ByteBufferUtil.bytesToHex(partitionKey.getKey()), state.partitionKey() != null ? ByteBufferUtil.bytesToHex(state.partitionKey()) : "null");
 
+                // Index queries can read a partition in several batches, applying the counter to it once per batch.
+                // Continue counting the current partition, whose static row has already been considered.
+                if (partitionKey.equals(currentPartitionKey))
+                {
+                    hasLiveStaticRow = false;
+                    staticRowBytes = 0;
+                    return;
+                }
+
                 if (partitionKey.getKey().equals(state.partitionKey()))
                 {
                     // The only case were we could have state.partitionKey() equals to the partition key
