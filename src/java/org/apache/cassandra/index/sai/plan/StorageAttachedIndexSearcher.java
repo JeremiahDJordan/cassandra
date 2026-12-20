@@ -581,13 +581,14 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     /**
      * A result retriever that consumes an iterator primary keys sorted by some score, materializes the row for each
      * primary key (each primary key is required to be fully qualified and should only point to one row, unless the
-     * ordered column is static), apply the filter tree to the row to test that the real row satisfies the WHERE
-     * clause, and finally tests that the row is valid for the ORDER BY clause. The class performs some optimizations
-     * to avoid materializing rows unnecessarily. See the class for more details.
+     * ordered column is static or in the partition key), apply the filter tree to the row to test that the real row
+     * satisfies the WHERE clause, and finally tests that the row is valid for the ORDER BY clause. The class performs
+     * some optimizations to avoid materializing rows unnecessarily. See the class for more details.
      * <p>
      * If the ordered column is static, its index has one key per partition, pointing to the static row. All the rows
      * of that partition share the sort value of the static row, so each key produces a partition with all its rows
-     * that satisfy the WHERE clause, up to the limit.
+     * that satisfy the WHERE clause, up to the limit. So does the first key of a partition if the ordered column is in
+     * the partition key of a table with clustering columns: its static row and all its rows have the same value.
      * <p>
      * The resulting {@link UnfilteredRowIterator} objects are not guaranteed to be in any particular order. It is
      * the responsibility of the caller to sort the results if necessary.
@@ -611,12 +612,17 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         @Nullable
         private final ColumnMetadata syntheticScoreColumn;
 
-        // Whether each key selects all the rows of its partition: the ordered column is static
+        // Whether each key selects all the rows of its partition: the ordered column is static, or in the partition key
+        // of a table with clustering columns
         private final boolean keySelectsPartition;
         // The partitions read so far, if each key selects its partition. The keys of a static row from a memtable and
         // from an sstable are equal but don't hash the same, so they can't tell the partitions read.
         @Nullable
         private final Set<DecoratedKey> processedPartitions;
+
+        // Whether the ordered column is a primary key column, which no cell holds, so the liveness of a row tells a
+        // stale key
+        private final boolean isOrderedColumnPrimaryKey;
 
         // The limit requested by the query. We cannot load more than softLimit rows in bulk because we only want
         // to fetch the topk rows where k is the limit. However, we allow the iterator to fetch more rows than the
@@ -667,7 +673,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             var tempColumn = ColumnMetadata.syntheticScoreColumn(orderedColumn, FloatType.instance);
             var isScoreFetched = controller.command().columnFilter().fetchesExplicitly(tempColumn);
             this.syntheticScoreColumn = isScoreFetched ? tempColumn : null;
-            this.keySelectsPartition = orderedColumn.isStatic();
+            this.keySelectsPartition = orderedColumn.isStatic() || (orderedColumn.isPartitionKey() && controller.metadata().hasClustering());
+            this.isOrderedColumnPrimaryKey = orderedColumn.isPrimaryKeyColumn();
             this.processedPartitions = keySelectsPartition ? new HashSet<>() : null;
             this.rowsByPartition = !keySelectsPartition && maxRowsPerPartition < softLimit ? new HashMap<>() : null;
             this.oneKeyAtATime = keySelectsPartition || rowsByPartition != null;
@@ -690,9 +697,10 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private void fillPendingRows()
         {
             // A batch of keys is materialized in primary key order, not score order, which is only fine if all its
-            // rows make it to the results. So we go one key at a time when a key can give several rows (a static
-            // ordered column), or with a per-partition limit lower than the limit, where only the best rows of each
-            // partition are kept and full partitions are skipped unread (that can scan the whole ordering index).
+            // rows make it to the results. So we go one key at a time when a key can give several rows (an ordered
+            // column that is static or in the partition key), or with a per-partition limit lower than the limit,
+            // where only the best rows of each partition are kept and full partitions are skipped unread (that can
+            // scan the whole ordering index).
             if (oneKeyAtATime)
             {
                 PrimaryKeyWithSortKey key;
@@ -828,7 +836,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             if (processedKeys.contains(pk))
                 return null;
 
-            try (UnfilteredRowIterator partition = controller.getPartition(pk, view, executionController))
+            // The key of a static row reads the rows of the partition that the command selects
+            PrimaryKey readKey = keySelectsPartition ? pk.forStaticRow() : pk;
+            try (UnfilteredRowIterator partition = controller.getPartition(readKey, view, executionController))
             {
                 queryContext.checkpoint();
                 queryContext.addKeysFetched(sourceKeys.size());
@@ -863,8 +873,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 if (clusters == null)
                     return null;
 
-                // If the ordered column is static, its key selects every row of the partition that satisfies the
-                // filter, and the rows don't hold the indexed value, so the static row is the one to validate.
+                // If the ordered column is static or in the partition key, its key selects every row of the partition
+                // that satisfies the filter, and the static row is the one to validate.
                 if (keySelectsPartition)
                 {
                     boolean enforceStrictLiveness = partition.metadata().enforceStrictLiveness();
@@ -877,12 +887,18 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                         if (unfiltered.isRow() && ((Row) unfiltered).hasLiveData(nowInSec, enforceStrictLiveness))
                             rows.add(unfiltered);
                     }
-                    // If no row is live, only the static row can be returned, if it satisfies the filter on its own.
-                    // A deleted row can satisfy a clustering restriction, but the partition doesn't match then.
-                    if (rows.isEmpty() && !filterTree.isSatisfiedByStaticRow(partition.partitionKey(), staticRow))
+                    // If no row is live, only the static row can be returned, if it is live and satisfies the filter on
+                    // its own. A deleted row can satisfy a clustering restriction, but the partition doesn't match then.
+                    if (rows.isEmpty() && (!staticRow.hasLiveData(nowInSec, enforceStrictLiveness)
+                                           || !filterTree.isSatisfiedByStaticRow(partition.partitionKey(), staticRow)))
                         return null;
                     return new PrimaryKeyIterator(partition, staticRow, rows, validStaticKey, syntheticScoreColumn, controller.getOrderer());
                 }
+
+                // A primary key column has no cell to tell a stale key with (isIndexDataValid accepts any row), so the
+                // row has to be live.
+                if (isOrderedColumnPrimaryKey)
+                    return readPrimaryKeyOrderedRow(pk, partition, staticRow, clusters, validStaticKey);
 
                 // If there are no regular rows, return the static row only
                 if (!clusters.hasNext())
@@ -912,6 +928,31 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             }
         }
 
+        /**
+         * Reads the row of a key when the ordered column is a clustering column, or a partition key column of a table
+         * without clustering columns: the key gives its row if it is live. The index has keys for rows that were
+         * deleted or expired since, or that only ever had tombstones.
+         */
+        private UnfilteredRowIterator readPrimaryKeyOrderedRow(PrimaryKey pk,
+                                                               UnfilteredRowIterator partition,
+                                                               Row staticRow,
+                                                               UnfilteredRowIterator clusters,
+                                                               PrimaryKeyWithSortKey sourceKey)
+        {
+            boolean enforceStrictLiveness = partition.metadata().enforceStrictLiveness();
+            while (clusters.hasNext())
+            {
+                Unfiltered unfiltered = clusters.next();
+                if (unfiltered.isRow() && ((Row) unfiltered).hasLiveData(nowInSec, enforceStrictLiveness))
+                {
+                    processedKeys.add(pk);
+                    countReturnedRow(partition.partitionKey());
+                    return new PrimaryKeyIterator(partition, staticRow, Collections.singletonList(unfiltered), sourceKey, syntheticScoreColumn, controller.getOrderer());
+                }
+            }
+            return null;
+        }
+
         @Override
         public TableMetadata metadata()
         {
@@ -930,8 +971,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
             /**
              * @param content the rows of the partition, which all have the sort value of {@code primaryKeyWithSortKey}.
-             *                There can only be more than one if the ordered column is static. It is empty if only the
-             *                static row is returned.
+             *                There can only be more than one if the ordered column is static or in the partition key. It
+             *                is empty if only the static row is returned.
              */
             public PrimaryKeyIterator(UnfilteredRowIterator partition,
                                       Row staticRow,
