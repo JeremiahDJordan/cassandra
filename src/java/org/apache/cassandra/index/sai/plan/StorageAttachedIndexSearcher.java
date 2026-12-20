@@ -613,6 +613,16 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private final int softLimit;
         private int returnedRowCount = 0;
 
+        // The limit, or the per-partition limit (PER PARTITION LIMIT, or 1 for SELECT DISTINCT) if lower
+        private final int maxRowsPerPartition;
+
+        // Rows returned per partition, when the per-partition limit is lower than the limit
+        @Nullable
+        private final Map<DecoratedKey, Integer> rowsByPartition;
+
+        // Whether we materialize one key at a time, to return the rows in score order: see fillPendingRows
+        private final boolean oneKeyAtATime;
+
         private ScoreOrderedResultRetriever(CloseableIterator<PrimaryKeyWithSortKey> scoredPrimaryKeyIterator,
                                             FilterTree filterTree,
                                             QueryController controller,
@@ -637,6 +647,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.processedKeys = new HashSet<>(limit);
             this.pendingRows = new ArrayDeque<>(limit);
             this.softLimit = limit;
+            this.maxRowsPerPartition = Math.min(limit, controller.command().limits().perPartitionCount());
 
             // When +score is added on the coordinator side, it's represented as a PrecomputedColumnFilter
             // even in a 'SELECT *' because WCF is not capable of representing synthetic columns.
@@ -644,6 +655,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             var tempColumn = ColumnMetadata.syntheticScoreColumn(orderedColumn, FloatType.instance);
             var isScoreFetched = controller.command().columnFilter().fetchesExplicitly(tempColumn);
             this.syntheticScoreColumn = isScoreFetched ? tempColumn : null;
+            this.rowsByPartition = maxRowsPerPartition < softLimit ? new HashMap<>() : null;
+            this.oneKeyAtATime = rowsByPartition != null;
         }
 
         @Override
@@ -662,6 +675,22 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
          */
         private void fillPendingRows()
         {
+            // A batch of keys is materialized in primary key order, not score order, which is only fine if all its
+            // rows make it to the results. So we go one key at a time with a per-partition limit lower than the
+            // limit, where only the best rows of each partition are kept and full partitions are skipped unread (that
+            // can scan the whole ordering index).
+            if (oneKeyAtATime)
+            {
+                PrimaryKeyWithSortKey key;
+                while (pendingRows.isEmpty() && (key = nextSelectedKeyInRange()) != null)
+                {
+                    var partitionIterator = readAndValidatePartition(key.primaryKey(), Collections.singletonList(key));
+                    if (partitionIterator != null)
+                        pendingRows.add(partitionIterator);
+                }
+                return;
+            }
+
             // Group PKs by source sstable/memtable
             var groupedKeys = new HashMap<PrimaryKey, List<PrimaryKeyWithSortKey>>();
             // We always want to get at least 1.
@@ -740,12 +769,26 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             while (scoredPrimaryKeyIterator.hasNext())
             {
                 var key = scoredPrimaryKeyIterator.next();
-                if (isInRange(key.partitionKey()) && controller.selects(key))
+                if (isInRange(key.partitionKey()) && controller.selects(key) && !isPartitionFull(key.partitionKey()))
                     return key;
                 // Skipped keys aren't read, so nothing else checks the timeout.
                 queryContext.checkpoint();
             }
             return null;
+        }
+
+        /**
+         * @return whether the per-partition limit doesn't let more rows of the partition be in the results
+         */
+        private boolean isPartitionFull(DecoratedKey partitionKey)
+        {
+            return rowsByPartition != null && rowsByPartition.getOrDefault(partitionKey, 0) >= maxRowsPerPartition;
+        }
+
+        private void countReturnedRow(DecoratedKey partitionKey)
+        {
+            if (rowsByPartition != null)
+                rowsByPartition.merge(partitionKey, 1, Integer::sum);
         }
 
         /**
@@ -793,7 +836,10 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                     {
                         // If there are no regular rows, return the static row only
                         if (!clusters.hasNext())
+                        {
+                            countReturnedRow(partition.partitionKey());
                             return new PrimaryKeyIterator(partition, staticRow, null, sourceKey, syntheticScoreColumn, controller.getOrderer());
+                        }
 
                         isStaticValid = true;
                         break;
@@ -816,6 +862,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                             // We can only count the pk as processed once we know it was valid for one of the
                             // scored keys.
                             processedKeys.add(pk);
+                            countReturnedRow(partition.partitionKey());
                             return new PrimaryKeyIterator(partition, staticRow, row, sourceKey, syntheticScoreColumn, controller.getOrderer());
                         }
                     }
