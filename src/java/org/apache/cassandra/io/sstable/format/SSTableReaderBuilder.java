@@ -56,7 +56,6 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.BloomFilter;
-import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
@@ -126,10 +125,10 @@ public abstract class SSTableReaderBuilder
     /**
      * Load index summary, first key and last key from Summary.db file if it exists.
      *
-     * if loaded index summary has different index interval from current value stored in schema,
-     * then Summary.db file will be deleted and need to be rebuilt.
+     * if loaded index summary has different index interval from current value stored in schema, or is corrupted,
+     * then it needs to be rebuilt, and the Summary.db file is deleted if {@code deleteCorrupted} is true.
      */
-    void loadSummary()
+    void loadSummary(boolean deleteCorrupted)
     {
         File summariesFile = descriptor.fileFor(Component.SUMMARY);
         if (!summariesFile.exists())
@@ -143,22 +142,32 @@ public abstract class SSTableReaderBuilder
         try
         {
             iStream = new DataInputStream(Files.newInputStream(summariesFile.toPath()));
+            long length = summariesFile.length();
             summary = IndexSummary.serializer.deserialize(iStream,
                                                           metadata.partitioner,
                                                           metadata.params.minIndexInterval,
-                                                          metadata.params.maxIndexInterval);
-            first = metadata.partitioner.decorateKey(ByteBufferUtil.readWithLength(iStream));
-            last = metadata.partitioner.decorateKey(ByteBufferUtil.readWithLength(iStream));
+                                                          metadata.params.maxIndexInterval,
+                                                          length);
+            first = metadata.partitioner.decorateKey(IndexSummary.serializer.deserializeKey(iStream));
+            last = metadata.partitioner.decorateKey(IndexSummary.serializer.deserializeKey(iStream));
+            if (iStream.read() != -1)
+                throw new IOException("Unexpected bytes after the last key");
+
+            File indexFile = descriptor.fileFor(Component.PRIMARY_INDEX);
+            summary.validate(first, last, indexFile.exists() ? indexFile.length() : Long.MAX_VALUE);
         }
         catch (IOException e)
         {
             if (summary != null)
                 summary.close();
+            summary = null;
+            first = null;
+            last = null;
             logger.trace("Cannot deserialize SSTable Summary File {}: {}", summariesFile.path(), e.getMessage());
             // corrupted; delete it and fall back to creating a new summary
             FileUtils.closeQuietly(iStream);
-            // delete it and fall back to creating a new summary
-            FileUtils.deleteWithConfirm(summariesFile);
+            if (deleteCorrupted)
+                FileUtils.deleteWithConfirm(summariesFile);
         }
         finally
         {
@@ -362,7 +371,7 @@ public abstract class SSTableReaderBuilder
 
         void initSummary(File dataFilePath, Set<Component> components, StatsMetadata statsMetadata)
         {
-            loadSummary();
+            loadSummary(false);
             if (summary == null)
             {
                 try
@@ -469,7 +478,7 @@ public abstract class SSTableReaderBuilder
             try (FileHandle.Builder ibuilder = defaultIndexHandleBuilder(descriptor, Component.PRIMARY_INDEX, compression);
                  FileHandle.Builder dbuilder = defaultDataHandleBuilder(descriptor, statsMetadata.zeroCopyMetadata).compressed(compression))
             {
-                loadSummary();
+                loadSummary(saveSummaryIfCreated);
                 boolean buildSummary = summary == null || recreateBloomFilter;
                 if (buildSummary)
                     buildSummaryAndBloomFilter(recreateBloomFilter, summary != null, components, statsMetadata);

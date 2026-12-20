@@ -171,6 +171,31 @@ public class IndexSummary extends WrappedSharedCloseable
         identities.add(entries);
     }
 
+    /**
+     * Checks that the first entry is the first key, that the last entry is not after the last key, and that the index
+     * position of the last entry is in the primary index.
+     *
+     * @param first the first key stored after the summary
+     * @param last the last key stored after the summary
+     * @param indexLength the length of the primary index
+     */
+    public void validate(DecoratedKey first, DecoratedKey last, long indexLength) throws IOException
+    {
+        if (offsetCount > 0 && !ByteBuffer.wrap(getKey(0)).equals(first.getKey()))
+            throw new IOException("The first entry does not match the first key");
+        try
+        {
+            if (offsetCount > 0 && last.compareTo(partitioner.decorateKey(ByteBuffer.wrap(getKey(offsetCount - 1)))) < 0)
+                throw new IOException("The last key is before the last entry");
+        }
+        catch (RuntimeException | AssertionError e)
+        {
+            throw new IOException("Unreadable last key", e);
+        }
+        if (offsetCount > 0 && getPosition(offsetCount - 1) >= indexLength)
+            throw new IOException(String.format("The last entry is at index position %d of %d", getPosition(offsetCount - 1), indexLength));
+    }
+
     public long getPosition(int index)
     {
         return entries.getLong(calculateEnd(index) - 8);
@@ -293,8 +318,16 @@ public class IndexSummary extends WrappedSharedCloseable
             out.write(t.entries, 0, t.entriesLength);
         }
 
-        @SuppressWarnings("resource")
         public IndexSummary deserialize(DataInputStream in, IPartitioner partitioner, int expectedMinIndexInterval, int maxIndexInterval) throws IOException
+        {
+            return deserialize(in, partitioner, expectedMinIndexInterval, maxIndexInterval, Long.MAX_VALUE);
+        }
+
+        /**
+         * @param maxSize the size of the input, which the size of the summary is checked against before it is allocated
+         */
+        @SuppressWarnings("resource")
+        public IndexSummary deserialize(DataInputStream in, IPartitioner partitioner, int expectedMinIndexInterval, int maxIndexInterval, long maxSize) throws IOException
         {
             int minIndexInterval = in.readInt();
             if (minIndexInterval != expectedMinIndexInterval)
@@ -308,6 +341,12 @@ public class IndexSummary extends WrappedSharedCloseable
             int samplingLevel = in.readInt();
             int fullSamplingSummarySize = in.readInt();
 
+            // each entry has a 4 byte offset and an 8 byte index position
+            if (offsetCount <= 0 || offheapSize < offsetCount * 12L || offheapSize > maxSize
+                || samplingLevel < 1 || fullSamplingSummarySize < 0)
+                throw new IOException(String.format("Invalid index summary header: %d entries in %d bytes at sampling level %d",
+                                                    offsetCount, offheapSize, samplingLevel));
+
             int effectiveIndexInterval = (int) Math.ceil((BASE_SAMPLING_LEVEL / (double) samplingLevel) * minIndexInterval);
             if (effectiveIndexInterval > maxIndexInterval)
             {
@@ -315,7 +354,7 @@ public class IndexSummary extends WrappedSharedCloseable
                                                     " the current max index interval (%d)", effectiveIndexInterval, maxIndexInterval));
             }
 
-            Memory offsets = Memory.allocate(offsetCount * 4);
+            Memory offsets = Memory.allocate(offsetCount * 4L);
             Memory entries = Memory.allocate(offheapSize - offsets.size());
             try
             {
@@ -335,7 +374,82 @@ public class IndexSummary extends WrappedSharedCloseable
             // In this case subtracting X from each of the offsets.
             for (int i = 0 ; i < offsets.size() ; i += 4)
                 offsets.setInt(i, (int) (offsets.getInt(i) - offsets.size()));
-            return new IndexSummary(partitioner, offsets, offsetCount, entries, entries.size(), fullSamplingSummarySize, minIndexInterval, samplingLevel);
+
+            String error = checkEntries(offsets, offsetCount, entries);
+            if (error != null)
+            {
+                offsets.free();
+                entries.free();
+                throw new IOException("Invalid index summary: " + error);
+            }
+            IndexSummary summary = new IndexSummary(partitioner, offsets, offsetCount, entries, entries.size(), fullSamplingSummarySize, minIndexInterval, samplingLevel);
+            error = checkKeyOrder(summary, partitioner);
+            if (error != null)
+            {
+                summary.close();
+                throw new IOException("Invalid index summary: " + error);
+            }
+            return summary;
+        }
+
+        /**
+         * Checks that the keys of the entries are in increasing order.
+         *
+         * @return a description of the first key out of order, or null if they are in order
+         */
+        private static String checkKeyOrder(IndexSummary summary, IPartitioner partitioner)
+        {
+            try
+            {
+                DecoratedKey previous = null;
+                for (int i = 0; i < summary.size(); i++)
+                {
+                    DecoratedKey key = partitioner.decorateKey(ByteBuffer.wrap(summary.getKey(i)));
+                    if (previous != null && previous.compareTo(key) >= 0)
+                        return String.format("entry %d is not after entry %d", i, i - 1);
+                    previous = key;
+                }
+                return null;
+            }
+            catch (RuntimeException | AssertionError e)
+            {
+                return "unreadable key: " + e;
+            }
+        }
+
+        /**
+         * Checks that the entries follow each other from the start of the entries, that each has room for its index
+         * position, and that the index positions increase from 0, the position of the first partition.
+         *
+         * @return a description of the first invalid entry, or null if they are valid
+         */
+        private static String checkEntries(Memory offsets, int offsetCount, Memory entries)
+        {
+            long previousPosition = -1;
+            for (int i = 0; i < offsetCount; i++)
+            {
+                long start = offsets.getInt(i * 4L);
+                long end = i == offsetCount - 1 ? entries.size() : offsets.getInt((i + 1) * 4L);
+                if (i == 0 && start != 0 || end - start < 8 || end > entries.size())
+                    return String.format("entry %d from %d to %d in %d bytes", i, start, end, entries.size());
+
+                long position = entries.getLong(end - 8);
+                if (i == 0 ? position != 0 : position <= previousPosition)
+                    return String.format("entry %d at index position %d after %d", i, position, previousPosition);
+                previousPosition = position;
+            }
+            return null;
+        }
+
+        /**
+         * Reads the first or last key stored after the summary.
+         */
+        public ByteBuffer deserializeKey(DataInputStream in) throws IOException
+        {
+            int length = in.readInt();
+            if (length < 0 || length > FBUtilities.MAX_UNSIGNED_SHORT)
+                throw new IOException("Invalid key length " + length);
+            return ByteBufferUtil.read(in, length);
         }
 
         /**
