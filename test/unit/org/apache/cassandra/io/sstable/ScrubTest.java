@@ -91,6 +91,7 @@ import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.KeyspaceParams;
@@ -386,6 +387,44 @@ public class ScrubTest
         assertEquals(1, cfs.getLiveSSTables().size());
         // verify that we can read all the rows, and there is now the expected number of rows
         assertOrderedAll(cfs, expectedPartitions);
+    }
+
+    @Test
+    public void testScrubCorruptedPartitionNotInStats() throws IOException
+    {
+        CompactionManager.instance.disableAutoCompaction();
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
+        assumeFalse(cfs.metadata().params.compression.isEnabled());
+
+        List<String> keys = Arrays.asList("0", "1", "2");
+        keys.sort(Comparator.comparing(Util::dk));
+        for (String key : keys)
+        {
+            // the partition in the middle, whose write fails, has a later timestamp than the others
+            UpdateBuilder builder = UpdateBuilder.create(cfs.metadata(), key).withTimestamp(key.equals(keys.get(1)) ? 2 : 1);
+            for (int j = 0; j < 10; j++)
+                builder.newRow("r" + j).add("val", "1");
+            new Mutation(builder.build()).applyUnsafe();
+        }
+        Util.flush(cfs);
+
+        // overwrite the second half of the middle partition, so that scrub writes its first rows before failing
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        long start = sstable.getPosition(Util.dk(keys.get(1)), SSTableReader.Operator.EQ);
+        long end = sstable.getPosition(Util.dk(keys.get(2)), SSTableReader.Operator.EQ);
+        overrideWithGarbage(sstable, (start + end) / 2, end, (byte) 0x7A);
+
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(Collections.singletonList(sstable), OperationType.SCRUB);
+             IScrubber scrubber = sstable.descriptor.getFormat().getScrubber(cfs, txn, new OutputHandler.LogOutput(), new IScrubber.Options.Builder().checkData().skipCorrupted().build()))
+        {
+            scrubber.scrub();
+        }
+
+        assertOrderedAll(cfs, 2);
+        assertThat(cfs.getLiveSSTables()).hasSize(1);
+        StatsMetadata stats = cfs.getLiveSSTables().iterator().next().getSSTableMetadata();
+        assertEquals(20, stats.totalRows);
+        assertEquals(1, stats.maxTimestamp);
     }
 
     @Test
