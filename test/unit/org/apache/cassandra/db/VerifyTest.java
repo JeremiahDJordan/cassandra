@@ -75,6 +75,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.ChecksumType;
@@ -122,6 +123,7 @@ public class VerifyTest
 
     public static final String CF_UUID = "UUIDKeys";
     public static final String BF_ALWAYS_PRESENT = "BfAlwaysPresent";
+    public static final String INDEX_INTERVAL_CF = "IndexInterval1";
 
     private String savedProp;
 
@@ -150,7 +152,8 @@ public class VerifyTest
                        counterCFMD(KEYSPACE, CORRUPTCOUNTER_CF),
                        counterCFMD(KEYSPACE, CORRUPTCOUNTER_CF2),
                        standardCFMD(KEYSPACE, CF_UUID, 0, UUIDType.instance),
-                       standardCFMD(KEYSPACE, BF_ALWAYS_PRESENT).bloomFilterFpChance(1.0));
+                       standardCFMD(KEYSPACE, BF_ALWAYS_PRESENT).bloomFilterFpChance(1.0),
+                       standardCFMD(KEYSPACE, INDEX_INTERVAL_CF));
     }
 
     @Before
@@ -725,6 +728,26 @@ public class VerifyTest
     {
         Assume.assumeThat(SSTableFormat.Type.current(), is(SSTableFormat.Type.BIG));
         testBrokenComponentHelper(Component.SUMMARY);
+    }
+
+    @Test
+    public void testVerifyIndexSummaryAfterIndexIntervalChange()
+    {
+        CompactionManager.instance.disableAutoCompaction();
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(INDEX_INTERVAL_CF);
+
+        System.setProperty(SSTableFormat.FORMAT_DEFAULT_PROP, SSTableFormat.Type.BIG.name);
+        fillCF(cfs, 2);
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        // the live summary keeps the min_index_interval of 128, above the new max_index_interval
+        SchemaTestUtil.announceTableUpdate(cfs.metadata().unbuild().minIndexInterval(64).maxIndexInterval(64).build());
+
+        try (Verifier verifier = new Verifier(cfs, sstable, false, Verifier.options().invokeDiskFailurePolicy(true).build()))
+        {
+            verifier.verify();
+        }
     }
 
     private void testBrokenComponentHelper(Component componentToBreak) throws IOException
