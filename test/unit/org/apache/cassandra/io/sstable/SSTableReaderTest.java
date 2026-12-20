@@ -157,6 +157,7 @@ public class SSTableReaderTest
     public static final String CF_STANDARD_LOW_INDEX_INTERVAL = "StandardLowIndexInterval";
     public static final String CF_STANDARD_SMALL_BLOOM_FILTER = "StandardSmallBloomFilter";
     public static final String CF_STANDARD_PASS_THROUGH_BLOOM_FILTER = "StandardPassThroughBloomFilter";
+    public static final String CF_STANDARD_NO_BLOOM_FILTER = "StandardNoBloomFilter";
 
     private final List<Ref<?>> refsToRelease = new ArrayList<>();
     private IPartitioner partitioner;
@@ -190,7 +191,9 @@ public class SSTableReaderTest
                                                 .maxIndexInterval(4)
                                                 .bloomFilterFpChance(0.99),
                                     SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD_PASS_THROUGH_BLOOM_FILTER)
-                                                .bloomFilterFpChance(1));
+                                                .bloomFilterFpChance(1),
+                                    SchemaLoader.standardCFMD(KEYSPACE1, CF_STANDARD_NO_BLOOM_FILTER)
+                                                .bloomFilterFpChance(1.0));
 
         // All tests in this class assume auto-compaction is disabled.
         CompactionManager.instance.disableAutoCompaction();
@@ -1055,6 +1058,69 @@ public class SSTableReaderTest
             checkOpenedBtiTable(ks, cf, store, desc);
         else
             throw Util.testMustBeImplementedForSSTableFormat();
+    }
+
+    @Test
+    public void testComponentsRebuiltOnOpenAreAddedToTOCBig() throws Exception
+    {
+        testComponentsRebuiltOnOpenAreAddedToTOC(BigFormat.NAME);
+    }
+
+    @Test
+    public void testComponentsRebuiltOnOpenAreAddedToTOCBti() throws Exception
+    {
+        testComponentsRebuiltOnOpenAreAddedToTOC(BtiFormat.NAME);
+    }
+
+    private void testComponentsRebuiltOnOpenAreAddedToTOC(String formatName) throws Exception
+    {
+        ColumnFamilyStore store = discardSSTables(KEYSPACE1, CF_STANDARD_NO_BLOOM_FILTER);
+        executeInternal(format("ALTER TABLE \"%s\".\"%s\" WITH bloom_filter_fp_chance = 1.0", KEYSPACE1, CF_STANDARD_NO_BLOOM_FILTER));
+        SSTableFormat<?, ?> savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(DatabaseDescriptor.getSSTableFormats().get(formatName));
+        try
+        {
+            for (int j = 0; j < 10; j++)
+            {
+                new RowUpdateBuilder(store.metadata(), j, String.valueOf(j))
+                .clustering("0")
+                .add("val", ByteBufferUtil.EMPTY_BYTE_BUFFER)
+                .build()
+                .applyUnsafe();
+            }
+            Util.flush(store);
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
+        }
+        Descriptor desc = store.getLiveSSTables().iterator().next().descriptor;
+        assertFalse(desc.fileFor(Components.FILTER).exists());
+
+        Set<Component> rebuilt = Sets.newHashSet(Components.FILTER);
+        if (BigFormat.NAME.equals(formatName))
+        {
+            // an sstable whose TOC does not list its summary
+            rebuilt.add(Components.SUMMARY);
+            desc.fileFor(Components.SUMMARY).delete();
+            TOCComponent.rewriteTOC(desc, Sets.difference(TOCComponent.loadTOC(desc), rebuilt));
+        }
+
+        executeInternal(format("ALTER TABLE \"%s\".\"%s\" WITH bloom_filter_fp_chance = 0.01", KEYSPACE1, CF_STANDARD_NO_BLOOM_FILTER));
+        SSTableReader target = SSTableReader.open(store, desc, store.metadata);
+        try
+        {
+            for (Component component : rebuilt)
+            {
+                assertTrue(desc.fileFor(component).exists());
+                assertTrue(target.components().contains(component));
+            }
+            assertTrue(TOCComponent.loadTOC(desc).containsAll(rebuilt));
+        }
+        finally
+        {
+            target.selfRef().close();
+        }
     }
 
     private static void checkOpenedBigTable(String ks, String cf, ColumnFamilyStore store, Descriptor desc) throws Exception
