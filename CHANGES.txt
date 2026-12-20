@@ -91,6 +91,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix nodetool verify reporting healthy BIG sstables as corrupt after min_index_interval or max_index_interval change (CASSANDRA-XXXXX)
  * Ensure Pessimistic Locking in SkipList memtable locks the correct object (CASSANDRA-21948)
  * ADD IDENTITY validates ALTER permission on the target role (CASSANDRA-21969)
  * Republish local index status map when gossip is re-enabled (CASSANDRA-21950)

@@ -40,6 +40,7 @@ import org.apache.cassandra.io.sstable.IndexInfo;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SortedTableVerifier;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
+import org.apache.cassandra.io.sstable.indexsummary.IndexSummary;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.OutputHandler;
 
@@ -201,9 +202,16 @@ public class BigTableVerifier extends SortedTableVerifier<BigTableReader> implem
         return Instant.ofEpochMilli(TimeUnit.MICROSECONDS.toMillis(time)).toString();
     }
 
-    private void deserializeIndexSummary(SSTableReader sstable) throws IOException
+    private void deserializeIndexSummary(BigTableReader sstable) throws IOException
     {
-        IndexSummaryComponent summaryComponent = IndexSummaryComponent.load(sstable.descriptor.fileFor(Components.SUMMARY), cfs.metadata());
+        // A live summary is kept when the table's index intervals change until it is resampled, so check the file
+        // against the intervals of the summary in use rather than those of the table.
+        IndexSummary liveSummary = sstable.getIndexSummary();
+        int maxIndexInterval = Math.max(cfs.metadata().params.maxIndexInterval, (int) Math.ceil(liveSummary.getEffectiveIndexInterval()));
+        IndexSummaryComponent summaryComponent = IndexSummaryComponent.load(sstable.descriptor.fileFor(Components.SUMMARY),
+                                                                            cfs.metadata(),
+                                                                            liveSummary.getMinIndexInterval(),
+                                                                            maxIndexInterval);
         if (summaryComponent == null)
             throw new NoSuchFileException("Index summary component of sstable " + sstable.descriptor + " is missing");
         FileUtils.closeQuietly(summaryComponent.indexSummary);
