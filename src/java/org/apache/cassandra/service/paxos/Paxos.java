@@ -121,7 +121,6 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.PAXOS_LOG_TTL_LINEARIZABILITY_VIOLATIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.PAXOS_MODERN_RELEASE;
 import static org.apache.cassandra.config.Config.PaxosVariant.v2_without_linearizable_reads_or_rejected_writes;
-import static org.apache.cassandra.db.Keyspace.openAndGetStore;
 import static org.apache.cassandra.exceptions.RequestFailureReason.TIMEOUT;
 import static org.apache.cassandra.gms.ApplicationState.RELEASE_VERSION;
 import static org.apache.cassandra.config.DatabaseDescriptor.*;
@@ -1012,7 +1011,9 @@ public class Paxos
         if (failedAttemptsDueToContention > 0)
         {
             metrics.casWriteMetrics.contention.update(failedAttemptsDueToContention);
-            openAndGetStore(metadata).metric.topCasPartitionContention.addSample(partitionKey.getKey(), failedAttemptsDueToContention);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
+            if (cfs != null)
+                cfs.metric.topCasPartitionContention.addSample(partitionKey.getKey(), failedAttemptsDueToContention);
         }
 
         metrics.casWriteMetrics.executionTimeMetrics.addNano(latency);
