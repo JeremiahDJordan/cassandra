@@ -142,6 +142,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Replay a commit log mutation that ends at the start of an sstable's commit log interval (CASSANDRA-XXXXX)
  * Fix SELECT JSON of empty boolean and user type values, and INSERT JSON of empty varint, tuple and user type values (CASSANDRA-XXXXX)
  * Keep the scale and precision of decimal values in INSERT JSON and from_json (CASSANDRA-XXXXX)
  * Fix avg of double failing when NaN or infinity follows an overflowed sum (CASSANDRA-XXXXX)
