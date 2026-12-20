@@ -60,6 +60,7 @@ public class IndexAvailabilityTest extends TestBaseImpl
     private static final String CREATE_TABLE = "CREATE TABLE %s.%s (pk text primary key, v1 int, v2 text) " +
                                                "WITH compaction = {'class' : 'SizeTieredCompactionStrategy', 'enabled' : false }";
     private static final String CREATE_INDEX = "CREATE CUSTOM INDEX %s ON %s.%s(%s) USING 'StorageAttachedIndex'";
+    private static final String CREATE_LEGACY_INDEX = "CREATE INDEX %s ON %s.%s(%s)";
 
     private static final Map<NodeIndex, Index.Status> expectedNodeIndexQueryability = new ConcurrentHashMap<>();
     private List<String> keyspaces;
@@ -333,6 +334,51 @@ public class IndexAvailabilityTest extends TestBaseImpl
         }
     }
 
+    @Test
+    public void indexStatusIsGossipedAfterRestart() throws Exception
+    {
+        try (Cluster cluster = init(Cluster.build(3).withConfig(config -> config.with(GOSSIP).with(NETWORK)).start()))
+        {
+            String cf = "cf1";
+            String index = "cf1_idx1";
+            cluster.schemaChange(String.format(CREATE_TABLE, KEYSPACE, cf));
+            // a legacy index, as it has no pre-join task that publishes the index statuses again after gossip starts
+            cluster.schemaChange(String.format(CREATE_LEGACY_INDEX, index, KEYSPACE, cf, "v1"));
+            waitForIndexingStatus(cluster, KEYSPACE, index, Index.Status.BUILD_SUCCEEDED);
+
+            markIndexNonQueryable(cluster.get(2), KEYSPACE, cf, index);
+            for (IInvokableInstance node : cluster.get(1, 3))
+                waitForIndexingStatus(node, KEYSPACE, index, cluster.get(2), Index.Status.BUILD_FAILED);
+
+            cluster.get(2).shutdown().get();
+            cluster.get(2).startup();
+
+            // all nodes observe node 2's index as BUILD_SUCCEEDED after its restart
+            waitForIndexingStatus(cluster, KEYSPACE, index, Index.Status.BUILD_SUCCEEDED);
+        }
+    }
+
+    @Test
+    public void indexStatusChangedWhileGossipDisabledIsGossipedOnEnable() throws Exception
+    {
+        try (Cluster cluster = init(Cluster.build(3).withConfig(config -> config.with(GOSSIP).with(NETWORK)).start()))
+        {
+            String cf = "cf1";
+            String index = "cf1_idx1";
+            cluster.schemaChange(String.format(CREATE_TABLE, KEYSPACE, cf));
+            cluster.schemaChange(String.format(CREATE_INDEX, index, KEYSPACE, cf, "v1"));
+            waitForIndexingStatus(cluster, KEYSPACE, index, Index.Status.BUILD_SUCCEEDED);
+
+            cluster.get(2).nodetoolResult("disablegossip").asserts().success();
+            markIndexNonQueryable(cluster.get(2), KEYSPACE, cf, index);
+            cluster.get(2).nodetoolResult("enablegossip").asserts().success();
+
+            // peers observe that node 2's index is not queryable
+            for (IInvokableInstance node : cluster.get(1, 3))
+                waitForIndexingStatus(node, KEYSPACE, index, cluster.get(2), Index.Status.BUILD_FAILED);
+        }
+    }
+
     private void markIndexNonQueryable(IInvokableInstance node, String keyspace, String table, String indexName)
     {
         expectedNodeIndexQueryability.put(NodeIndex.create(keyspace, indexName, node), Index.Status.BUILD_FAILED);
@@ -405,6 +451,13 @@ public class IndexAvailabilityTest extends TestBaseImpl
         {
             throw new RuntimeException(e);
         }
+    }
+
+    private static void waitForIndexingStatus(Cluster cluster, String keyspace, String index, Index.Status status)
+    {
+        for (IInvokableInstance node : cluster)
+            for (IInvokableInstance replica : cluster)
+                waitForIndexingStatus(node, keyspace, index, replica, status);
     }
 
     private static void waitForIndexingStatus(IInvokableInstance node, String keyspace, String index, IInvokableInstance replica, Index.Status status)

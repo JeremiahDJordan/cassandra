@@ -524,6 +524,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Gossiper.instance.forceNewerGeneration();
             Gossiper.instance.start((int) (System.currentTimeMillis() / 1000));
             gossipActive = true;
+
+            // Publish any index status changes made while gossip was disabled
+            SecondaryIndexManager.republishLocalIndexStatus();
         }
     }
 
@@ -1157,6 +1160,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Gossiper.instance.register(this);
             Gossiper.instance.start(Nodes.local().incrementAndGetGeneration(), appStates); // needed for node-ring gathering.
             gossipActive = true;
+
+            // Publish the index statuses set before gossip started
+            SecondaryIndexManager.republishLocalIndexStatus();
 
             sstablesTracker.register((notification, o) -> {
                 if (!(notification instanceof SSTablesVersionsInUseChangeNotification))
