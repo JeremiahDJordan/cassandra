@@ -130,7 +130,7 @@ public class CommitLogReaderTest extends CQLTester
                 Assert.assertEquals("Mutations read in mode " + mode, samples, testHandler.seenMutationCount());
                 confirmReadOrder(testHandler, 0);
                 Assert.assertEquals("Commit log version in mode " + mode,
-                                    CommitLogDescriptor.currentVersion(mode.storageMessagingVersion()),
+                                    CommitLogDescriptor.currentVersion(mode.commitLogMessagingVersion()),
                                     testHandler.seenVersion);
             }
         }

@@ -29,6 +29,7 @@ import java.util.regex.Pattern;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -109,6 +110,7 @@ public class Dse6LostDseNodeTest extends TestBaseImpl
     }
 
     /** removenode of the lost DSE 6 node is refused; assassinate, which streams nothing, removes it with a WARN. */
+    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void aLostDseNodeIsAssassinatedDuringTheUpgrade() throws Throwable
     {

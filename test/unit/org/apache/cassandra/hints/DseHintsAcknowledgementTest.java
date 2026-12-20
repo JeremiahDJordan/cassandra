@@ -42,6 +42,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
+import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -672,7 +673,7 @@ public class DseHintsAcknowledgementTest
         {
             Message<?> message = Message.serializer.deserialize(in, from, VERSION_3014);
             assertSame(Verb.FAILURE_RSP, message.verb());
-            assertSame(RequestFailureReason.UNKNOWN, message.payload);
+            assertSame(RequestFailureReason.UNKNOWN, ((RequestFailure) message.payload).reason);
         }
         return bytes;
     }

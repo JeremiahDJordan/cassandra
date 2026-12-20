@@ -22,6 +22,7 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLIENT_STORAGE_COMPATIBILITY_MODE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DSE_MODES_ENABLED;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -35,7 +36,7 @@ public class CQLSSTableWriterBadModeClientTest
     @Test
     public void testRefusedMode()
     {
-        try (WithProperties properties = new WithProperties().set(CLIENT_STORAGE_COMPATIBILITY_MODE, "dse6"))
+        try (WithProperties properties = new WithProperties().set(CLIENT_STORAGE_COMPATIBILITY_MODE, "dse6").clear(TEST_DSE_MODES_ENABLED))
         {
             assertThatThrownBy(CQLSSTableWriter::builder)
             .isInstanceOf(ExceptionInInitializerError.class)

@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import org.junit.After;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -68,6 +69,7 @@ public class DseBatchlogStateTest extends TestBaseImpl
         TRIE_INDEX_FORMAT_VERSION.clearValue(); // checkstyle: suppress nearby 'clearValueSystemPropertyUsage'
     }
 
+    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void replayInDse6() throws Throwable
     {

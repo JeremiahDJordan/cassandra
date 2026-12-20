@@ -29,6 +29,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
@@ -39,6 +40,7 @@ import org.apache.cassandra.tcm.log.SystemKeyspaceStorage;
 import org.apache.cassandra.tcm.transformations.cms.PreInitialize;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DSE_MODES_ENABLED;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -88,9 +90,12 @@ public class UpgradeSourceRecordTest
         file().delete();
         assertEquals(StorageCompatibilityMode.HCD_2, UpgradeSourceRecord.atStartup());
 
-        for (StorageCompatibilityMode target : new StorageCompatibilityMode[]{ StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE,
-                                                                                StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_5_1 })
-            assertThatThrownBy(() -> UpgradeSourceRecord.record(target)).isInstanceOf(IllegalArgumentException.class);
+        try (WithProperties properties = new WithProperties().clear(TEST_DSE_MODES_ENABLED))
+        {
+            for (StorageCompatibilityMode target : new StorageCompatibilityMode[]{ StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE,
+                                                                                    StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_5_1 })
+                assertThatThrownBy(() -> UpgradeSourceRecord.record(target)).isInstanceOf(IllegalArgumentException.class);
+        }
         assertNull(UpgradeSourceRecord.read());
     }
 
@@ -129,11 +134,14 @@ public class UpgradeSourceRecordTest
         UpgradeSourceRecord.record(StorageCompatibilityMode.CASSANDRA_4);
         assertEquals(StorageCompatibilityMode.CASSANDRA_4, UpgradeSourceRecord.read());
 
-        for (String value : new String[]{ "NONE", "HCD_3", "DSE_6_8", "DSE_6_9", "DSE_5_1" })
+        try (WithProperties properties = new WithProperties().clear(TEST_DSE_MODES_ENABLED))
         {
-            FileUtils.write(file(), Collections.singletonList(value));
-            assertThatThrownBy(UpgradeSourceRecord::read).isInstanceOf(ConfigurationException.class)
-                                                         .hasMessageContaining("holds '" + value + "', not a storage_compatibility_mode a node upgrades from");
+            for (String value : new String[]{ "NONE", "HCD_3", "DSE_6_8", "DSE_6_9", "DSE_5_1" })
+            {
+                FileUtils.write(file(), Collections.singletonList(value));
+                assertThatThrownBy(UpgradeSourceRecord::read).isInstanceOf(ConfigurationException.class)
+                                                             .hasMessageContaining("holds '" + value + "', not a storage_compatibility_mode a node upgrades from");
+            }
         }
     }
 

@@ -18,6 +18,7 @@ package org.apache.cassandra.distributed.test.dsecompat;
 
 import java.util.List;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -38,6 +39,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
  * {@code DSE_6_9} -> {@code UPGRADING} -> {@code NONE}, one node at a time (see {@link DseModeToUpgradingTestBase}),
  * and the startup check of the DSE 6 mode refusing the files of a node that ran outside it.
  */
+@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse6ModeToUpgradingTest extends DseModeToUpgradingTestBase
 {

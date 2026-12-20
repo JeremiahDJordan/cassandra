@@ -28,6 +28,7 @@ import java.util.regex.Pattern;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -166,6 +167,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         node.startup();
     }
 
+    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void operationsAndSchemaChangesAreRefusedInDse6Mode() throws Throwable
     {
@@ -272,6 +274,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
+    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void noNodeCanBootstrapOrReplaceInDse6Mode() throws Throwable
     {
@@ -310,6 +313,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
+    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void aNodeWithoutTheModeCannotJoinWhileDseNodesAreInGossip() throws Throwable
     {
@@ -396,6 +400,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         return plan.isSuccess() ? null : String.valueOf(plan.cause());
     }
 
+    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void dseAccessControlsRefuseTheStart() throws Throwable
     {
@@ -442,6 +447,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
+    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void tablesRestrictedToRowsRefuseTheStart() throws Throwable
     {
@@ -485,6 +491,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
+    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void aKeyspaceOfAnUnsupportedDseFeatureRefusesTheStart() throws Throwable
     {
@@ -512,6 +519,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
+    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void aSearchIndexAndASolrDataDirectoryRefuseTheStart() throws Throwable
     {

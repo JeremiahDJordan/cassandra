@@ -19,9 +19,11 @@ package org.apache.cassandra.config;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.index.sai.disk.format.Version;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DSE_MODES_ENABLED;
 import static org.apache.cassandra.config.StorageCompatibilityModeForks.run;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -53,11 +55,14 @@ public class StorageCompatibilityModeUnsetTest
         @Test
         public void refused()
         {
-            assertThatThrownBy(DatabaseDescriptor::clientInitialization)
-            .isInstanceOf(ConfigurationException.class)
-            .hasMessage("storage_compatibility_mode DSE_6_8 is not supported by this release: DSE clusters upgrade " +
-                        "to HCD 2.0 (DataStax 5.0) first, and from there to this release in " +
-                        "storage_compatibility_mode HCD_2");
+            try (WithProperties properties = new WithProperties().clear(TEST_DSE_MODES_ENABLED))
+            {
+                assertThatThrownBy(DatabaseDescriptor::clientInitialization)
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessage("storage_compatibility_mode DSE_6_8 is not supported by this release: DSE clusters upgrade " +
+                            "to HCD 2.0 (DataStax 5.0) first, and from there to this release in " +
+                            "storage_compatibility_mode HCD_2");
+            }
         }
     }
 

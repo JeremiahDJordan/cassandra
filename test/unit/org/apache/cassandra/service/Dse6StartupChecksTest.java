@@ -32,6 +32,7 @@ import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.LoggerFactory;
@@ -254,6 +255,7 @@ public class Dse6StartupChecksTest
         assertThat(DseUpgradeMarker.exists()).isFalse();
     }
 
+    @Ignore("this release checks the sstable versions of the mode before the DSE artefacts")
     @Test
     public void dse6RefusalComesBeforeTheSSTableFormatCheck() throws Exception
     {

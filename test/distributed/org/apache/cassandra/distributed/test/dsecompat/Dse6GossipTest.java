@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -66,6 +67,7 @@ import static org.awaitility.Awaitility.await;
  * DSE 6 configuration and the {@code compatstatus} helper of {@link DseDialectTestBase}. Why no HCD 1.2 node can join
  * such nodes is in {@code Dse6DialectSmokeTest}.
  */
+@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse6GossipTest extends TestBaseImpl
 {

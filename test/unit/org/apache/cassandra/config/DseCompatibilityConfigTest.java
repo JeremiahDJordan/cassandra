@@ -42,6 +42,7 @@ import ch.qos.logback.core.read.ListAppender;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLIENT_STORAGE_COMPATIBILITY_MODE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DSE_MODES_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.config.DseCompatibilityConfig.DSE_6_TRIE_INDEX_FORMAT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -187,6 +188,7 @@ public class DseCompatibilityConfigTest
         }
     }
 
+    /** Without -Dcassandra.test.dse_modes_enabled, which the tests set, the DSE modes are refused. */
     @Test
     public void dseModesAreRefused()
     {
@@ -199,12 +201,19 @@ public class DseCompatibilityConfigTest
             config.storage_compatibility_mode = mode;
             if (mode.isDse51())
                 config.sstable.selected_format = "big";
-            assertThatThrownBy(() -> DseCompatibilityConfig.apply(config))
-            .as(mode.name())
-            .isInstanceOf(ConfigurationException.class)
-            .hasMessage("storage_compatibility_mode " + mode + " is not supported by this release: DSE clusters " +
-                        "upgrade to HCD 2.0 (DataStax 5.0) first, and from there to this release in " +
-                        "storage_compatibility_mode HCD_2");
+            try (WithProperties properties = new WithProperties().clear(TEST_DSE_MODES_ENABLED))
+            {
+                assertThatThrownBy(() -> DseCompatibilityConfig.apply(config))
+                .as(mode.name())
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessage("storage_compatibility_mode " + mode + " is not supported by this release: DSE clusters " +
+                            "upgrade to HCD 2.0 (DataStax 5.0) first, and from there to this release in " +
+                            "storage_compatibility_mode HCD_2");
+            }
+            try (WithProperties properties = new WithProperties().set(TEST_DSE_MODES_ENABLED, true))
+            {
+                DseCompatibilityConfig.apply(config);
+            }
         }
     }
 
@@ -594,7 +603,8 @@ public class DseCompatibilityConfigTest
                 assertThat(DseCompatibilityConfig.clientStorageCompatibilityMode()).isEqualTo(mode);
             }
         }
-        try (WithProperties properties = new WithProperties().set(CLIENT_STORAGE_COMPATIBILITY_MODE, "dse6"))
+        try (WithProperties properties = new WithProperties().set(CLIENT_STORAGE_COMPATIBILITY_MODE, "dse6")
+                                                             .clear(TEST_DSE_MODES_ENABLED))
         {
             assertThatThrownBy(DseCompatibilityConfig::clientStorageCompatibilityMode)
             .isInstanceOf(ConfigurationException.class)

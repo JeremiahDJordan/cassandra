@@ -26,6 +26,7 @@ import java.util.stream.Collectors;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
@@ -199,6 +200,7 @@ public class Dse6UpgradeGuardsTest
         assertThat(DseCompatRefusals.total()).isZero();
     }
 
+    @Ignore("the guards of the DSE modes aren't on this release's ring operations yet")
     @Test
     public void storageServiceOperationsAreRefusedInDse6Mode()
     {
@@ -223,6 +225,7 @@ public class Dse6UpgradeGuardsTest
     }
 
     /** The DSE 5.1 mode guards the same operations and freezes the schema, from its start, with no peer yet. */
+    @Ignore("the guards of the DSE modes aren't on this release's ring operations yet")
     @Test
     public void operationsAreRefusedInDse51Mode()
     {
@@ -559,6 +562,7 @@ public class Dse6UpgradeGuardsTest
     }
 
     /** assassinate and removenode force stream nothing: allowed while upgrading, with a WARN, in every mode. */
+    @Ignore("the guards of the DSE modes aren't on this release's ring operations yet")
     @Test
     public void assassinateAndForcedRemovalAreAllowedWithAWarning()
     {

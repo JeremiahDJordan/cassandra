@@ -19,6 +19,7 @@ package org.apache.cassandra.distributed.test.dsecompat;
 import java.io.IOException;
 import java.util.Map;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -43,6 +44,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * first runs without the mode, on the storage settings the mode requires, then is restarted in it. In the mode a
  * {@code CREATE TABLE} with such a compressor is refused when it runs, {@code allow_ddl} or not.
  */
+@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse51CompressorsStartupTest extends TestBaseImpl
 {

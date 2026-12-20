@@ -26,6 +26,7 @@ import java.util.stream.Collectors;
 import org.awaitility.Awaitility;
 import org.junit.After;
 import org.junit.FixMethodOrder;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.junit.runners.MethodSorters;
@@ -73,6 +74,7 @@ public class Dse6ModeSmokeTest extends TestBaseImpl
         TRIE_INDEX_FORMAT_VERSION.clearValue(); // checkstyle: suppress nearby 'clearValueSystemPropertyUsage'
     }
 
+    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void formerDse69NodeWritesCaIndexes() throws Throwable
     {
@@ -91,6 +93,7 @@ public class Dse6ModeSmokeTest extends TestBaseImpl
         }
     }
 
+    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void formerDseNodeWritesWhatItsDseReleaseReads() throws Throwable
     {

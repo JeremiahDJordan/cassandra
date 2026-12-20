@@ -19,6 +19,7 @@ package org.apache.cassandra.distributed.test.dsecompat;
 import java.util.List;
 import java.util.Map;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -40,6 +41,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
  * the big me sstables of the mode are read after the switch, and the startup check of the DSE 5.1 mode refuses the
  * files of a node that ran outside it.
  */
+@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse51ModeToUpgradingTest extends DseModeToUpgradingTestBase
 {

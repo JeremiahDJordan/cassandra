@@ -30,7 +30,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.dsecompat.DseFixtures;
+import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -67,6 +69,7 @@ public class Dse6RefusedVerbTest
     public static void startup()
     {
         DatabaseDescriptor.daemonInitialization();
+        ClusterMetadataTestHelper.setInstanceForTest();
     }
 
     @AfterClass
@@ -266,9 +269,10 @@ public class Dse6RefusedVerbTest
                 return true;
             }
 
-            public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
+            @Override
+            public void onFailure(InetAddressAndPort from, RequestFailure failed)
             {
-                failure.complete(failureReason);
+                failure.complete(failed.reason);
             }
         };
     }

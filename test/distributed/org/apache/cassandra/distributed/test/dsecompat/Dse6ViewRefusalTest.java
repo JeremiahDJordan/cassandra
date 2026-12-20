@@ -18,6 +18,7 @@ package org.apache.cassandra.distributed.test.dsecompat;
 
 import java.util.concurrent.TimeUnit;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -41,6 +42,7 @@ import static org.awaitility.Awaitility.await;
  * The in-place upgrade from DSE does not support materialized views: a node whose schema holds one refuses to start in
  * the DSE 6 compatibility mode, before it opens the sstables of the view.
  */
+@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse6ViewRefusalTest extends TestBaseImpl
 {

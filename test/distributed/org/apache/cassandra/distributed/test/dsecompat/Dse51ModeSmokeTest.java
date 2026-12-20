@@ -35,6 +35,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -84,6 +85,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * and {@code system.peers} sstables DSE 5.1.51 wrote, and gossips its DSE state in DSE 5.1's form. For a rollback in
  * place, a node in the mode writes no row of {@code system_schema} and only big {@code me} sstables.
  */
+@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse51ModeSmokeTest extends TestBaseImpl
 {

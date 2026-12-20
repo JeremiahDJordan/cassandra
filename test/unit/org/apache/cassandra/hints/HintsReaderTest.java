@@ -52,6 +52,7 @@ import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
@@ -273,8 +274,10 @@ public class HintsReaderTest
                     continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 descriptor = new HintsDescriptor(new UUID(0, 100), System.currentTimeMillis());
+                // the DSE modes write the hints files of DSE 5.1
+                int writtenAt = mode.isDse() ? MessagingService.VERSION_3014 : mode.storageMessagingVersion();
                 assertEquals("Hints version in mode " + mode,
-                             HintsDescriptor.hintsVersionFromMessagingVersion(mode.storageMessagingVersion()),
+                             HintsDescriptor.hintsVersionFromMessagingVersion(writtenAt),
                              descriptor.version);
 
                 directory = new File(Files.createTempDirectory(null));

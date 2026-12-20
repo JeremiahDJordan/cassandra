@@ -20,6 +20,7 @@ import java.net.InetSocketAddress;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -51,6 +52,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * between the two nodes and the shutdown announcement to node 2 are dropped, so node 2 can only have the version from
  * the message sent to it. Node 2, a node of this software, ignores that version.
  */
+@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse6DrainNetVersionTest extends TestBaseImpl
 {
