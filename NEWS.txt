@@ -81,6 +81,20 @@ not materialized during reads, `tombstone_warn_threshold`,
 `tombstone_failure_threshold`, and read tombstone metrics count only tombstones
 actually visited by the read.
 
+TRIE NATIVE PROTOCOL NOTICE
+---------------------------
+An opt-in trie native protocol extension (`trie_native_protocol_enabled`,
+default `false`) is available on native protocol V5+ connections when clients
+negotiate `TRIE_FORMAT=1` in `STARTUP`. When enabled alongside
+`trie_read_path_enabled: true`, eligible `SELECT` responses are returned as
+`ResultMessage.Kind.TRIE_ROWS` (kind 6) carrying inline layout metadata and
+live trie segments directly without coordinator row reserialization. Prepared
+eligible `INSERT`, `UPDATE`, and `DELETE` statements attach a `TrieWriteTemplate`
+(`PreparedMetadata` flag `0x10`) so clients may submit pre-encoded
+`TriePartitionUpdate` payloads via `TRIE_MUTATION` (opcode 17). Clients that do
+not negotiate `TRIE_FORMAT=1` or run older protocol versions continue to use
+standard `ROWS` and `EXECUTE`/`BATCH` framing unchanged.
+
 Snapshotting is fast (especially if you have JNA installed) and takes
 effectively zero disk space until you start compacting the live data
 files again.  Thus, best practice is to ALWAYS snapshot before any
