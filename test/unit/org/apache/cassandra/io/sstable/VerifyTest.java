@@ -63,6 +63,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.sstable.format.SortedTableVerifier.RangeOwnHelper;
@@ -77,6 +78,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.ChecksumType;
@@ -124,6 +126,7 @@ public class VerifyTest
 
     public static final String CF_UUID = "UUIDKeys";
     public static final String BF_ALWAYS_PRESENT = "BfAlwaysPresent";
+    public static final String INDEX_INTERVAL_CF = "IndexInterval1";
 
     private String savedProp;
 
@@ -152,7 +155,8 @@ public class VerifyTest
                        counterCFMD(KEYSPACE, CORRUPTCOUNTER_CF),
                        counterCFMD(KEYSPACE, CORRUPTCOUNTER_CF2),
                        standardCFMD(KEYSPACE, CF_UUID, 0, UUIDType.instance),
-                       standardCFMD(KEYSPACE, BF_ALWAYS_PRESENT).bloomFilterFpChance(1.0));
+                       standardCFMD(KEYSPACE, BF_ALWAYS_PRESENT).bloomFilterFpChance(1.0),
+                       standardCFMD(KEYSPACE, INDEX_INTERVAL_CF));
     }
 
     @Test
@@ -720,6 +724,34 @@ public class VerifyTest
     {
         Assume.assumeTrue(BigFormat.isSelected());
         testBrokenComponentHelper(Components.SUMMARY);
+    }
+
+    @Test
+    public void testVerifyIndexSummaryAfterIndexIntervalChange()
+    {
+        CompactionManager.instance.disableAutoCompaction();
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(INDEX_INTERVAL_CF);
+
+        SSTableFormat<?, ?> savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(DatabaseDescriptor.getSSTableFormats().get(BigFormat.NAME));
+        try
+        {
+            fillCF(cfs, 2);
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
+        }
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        // the live summary keeps the min_index_interval of 128, above the new max_index_interval
+        SchemaTestUtil.announceTableUpdate(cfs.metadata().unbuild().minIndexInterval(64).maxIndexInterval(64).build());
+
+        try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().invokeDiskFailurePolicy(true).build()))
+        {
+            verifier.verify();
+        }
     }
 
     private void testBrokenComponentHelper(Component componentToBreak) throws IOException
