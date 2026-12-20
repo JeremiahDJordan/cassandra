@@ -1073,7 +1073,9 @@ public abstract class ReadCommand extends AbstractReadQuery
      */
     boolean hasTransientReplicas()
     {
-        return Keyspace.open(metadata().keyspace).getReplicationStrategy().hasTransientReplicas();
+        // the keyspace can be dropped while the read waits for replicas
+        Keyspace keyspace = Keyspace.openIfExists(metadata().keyspace);
+        return keyspace != null && keyspace.getReplicationStrategy().hasTransientReplicas();
     }
 
     static UnfilteredPartitionIterator withDigestedRows(UnfilteredPartitionIterator data, Function<Row, Row> digestedRow)

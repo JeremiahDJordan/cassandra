@@ -178,6 +178,10 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
             if (recompute == null)
                 return true;
 
+            // the keyspace was dropped during the request, so there are no replicas left to check the responses against
+            if (keyspace.getMetadata() == null)
+                return true;
+
             ForRead<?, ?> newPlan = recompute.apply(newMetadata);
 
             if (liveAndDown().equals(newPlan.liveAndDown()))
@@ -378,6 +382,10 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
 
             // If we can't decide, return.
             if (recompute == null)
+                return true;
+
+            // the keyspace was dropped during the request, so there are no replicas left to check the responses against
+            if (keyspace.getMetadata() == null)
                 return true;
 
             ForWrite newPlan = recompute.apply(newMetadata);

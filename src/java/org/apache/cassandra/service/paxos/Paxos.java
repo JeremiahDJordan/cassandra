@@ -441,6 +441,10 @@ public class Paxos
             if (newMetadata.epoch.equals(epoch))
                 return true;
 
+            // the keyspace was dropped during the operation, so there is no electorate left to compare with
+            if (keyspace.getMetadata() == null)
+                return true;
+
             Participants newParticipants = recompute.apply(newMetadata);
             return newParticipants.electorate.equals(electorate);
         }
@@ -572,7 +576,7 @@ public class Paxos
 
         public boolean isUrgent()
         {
-            return keyspace.getMetadata().params.replication.isMeta();
+            return replicationStrategy instanceof MetaStrategy;
         }
     }
 
