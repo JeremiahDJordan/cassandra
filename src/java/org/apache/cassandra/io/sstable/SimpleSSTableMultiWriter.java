@@ -19,17 +19,22 @@ package org.apache.cassandra.io.sstable;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.function.BooleanSupplier;
 
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -47,6 +52,23 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
     public void append(UnfilteredRowIterator partition)
     {
         writer.append(partition);
+    }
+
+    @Override
+    public boolean supportsTrieWrite()
+    {
+        return writer instanceof TrieTableWriter;
+    }
+
+    @Override
+    public boolean writeTrie(DeletionAwareTrie<Object, TrieTombstoneMarker> sourceTrie,
+                             TableMetadata sourceMetadata,
+                             BooleanSupplier isAborting)
+    {
+        if (isAborting.getAsBoolean())
+            return false;
+        ((TrieTableWriter) writer).writeTrie(sourceTrie, sourceMetadata);
+        return !isAborting.getAsBoolean();
     }
 
     public Collection<SSTableReader> finish(boolean openResult, StorageHandler storageHandler)

@@ -290,9 +290,9 @@ public class DseBatchlogReplayTest extends CQLTester
         {
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             boolean current = mode == StorageCompatibilityMode.NONE || mode == StorageCompatibilityMode.UPGRADING;
-            int storage = current ? MessagingService.current_version : MessagingService.VERSION_40;
+            int storage = current ? Math.min(MessagingService.current_version, MessagingService.VERSION_DS_21) : MessagingService.VERSION_40;
             assertEquals(mode.name(), storage, mode.storageMessagingVersion());
-            int kept = mode.isDse6() || storage == MessagingService.current_version ? storage : -1;
+            int kept = mode.isDse6() ? storage : (MessagingService.isMutationWireCompatible(MessagingService.current_version, storage) ? MessagingService.current_version : -1);
             int k = mode.ordinal();
             Mutation mutation = receivedBatchMutation(metadata, k);
             List<Integer> versions = new ArrayList<>(List.of(MessagingService.current_version,

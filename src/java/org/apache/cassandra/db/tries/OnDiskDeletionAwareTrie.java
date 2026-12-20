@@ -39,14 +39,23 @@ implements DeletionAwareTrie<T, D>
 {
     final OnDiskCursor.DataDeserializer<D> deletionDeserializer;
 
-    OnDiskDeletionAwareTrie(RebuffererFactory rebuffererFactory,
-                            OnDiskCursor.DataDeserializer<T> contentDeserializer,
-                            OnDiskCursor.DataDeserializer<D> deletionDeserializer,
-                            ByteComparable.Version byteComparableVersion,
-                            long root)
+    public OnDiskDeletionAwareTrie(RebuffererFactory rebuffererFactory,
+                                   OnDiskCursor.DataDeserializer<T> contentDeserializer,
+                                   OnDiskCursor.DataDeserializer<D> deletionDeserializer,
+                                   ByteComparable.Version byteComparableVersion,
+                                   long root)
     {
         super(rebuffererFactory, contentDeserializer, byteComparableVersion, root);
         this.deletionDeserializer = deletionDeserializer;
+    }
+
+    public static <T, D extends RangeState<D>> OnDiskDeletionAwareTrie<T, D> open(RebuffererFactory rebuffererFactory,
+                                                                                  OnDiskCursor.DataDeserializer<T> contentDeserializer,
+                                                                                  OnDiskCursor.DataDeserializer<D> deletionDeserializer,
+                                                                                  ByteComparable.Version version,
+                                                                                  long root)
+    {
+        return new OnDiskDeletionAwareTrie<>(rebuffererFactory, contentDeserializer, deletionDeserializer, version, root);
     }
 
     @Override
@@ -67,6 +76,16 @@ implements DeletionAwareTrie<T, D>
     public long sizeInBytes()
     {
         return rebuffererFactory.fileLength();
+    }
+
+    /// Returns the on-disk root node position of a tail trie returned by an on-disk cursor, or `-1` if unavailable.
+    public static long tailRootNodePosition(DeletionAwareTrie<?, ?> trie)
+    {
+        if (trie instanceof OnDiskDeletionAwareCursor.OnDiskTailTrie)
+            return ((OnDiskDeletionAwareCursor.OnDiskTailTrie<?, ?>) trie).rootNodePosition();
+        if (trie instanceof OnDiskDeletionAwareTrie)
+            return ((OnDiskDeletionAwareTrie<?, ?>) trie).root;
+        return -1L;
     }
 
     /// Open a trie that is already fully in memory — a commit-log record or a message payload —

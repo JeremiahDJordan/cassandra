@@ -46,6 +46,8 @@ import org.apache.cassandra.io.FSDiskFullWriteError;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.Clock;
@@ -141,7 +143,7 @@ public class Flushing
                                                       descriptor,
                                                       flushSet.partitionCount());
 
-        return new FlushRunnable(flushSet, writer, cfs.metric, true);
+        return new FlushRunnable(flushSet, writer, cfs.metric, true, cfs.metadata());
     }
 
     public static Throwable abortRunnables(List<FlushRunnable> runnables, Throwable t)
@@ -176,6 +178,7 @@ public class Flushing
         private final TableMetrics metrics;
         private final boolean isBatchLogTable;
         private final boolean logCompletion;
+        private final TableMetadata currentMetadata;
         private final AtomicReference<FlushRunnableWriterState> state;
 
         public FlushRunnable(Memtable.FlushablePartitionSet<?> flushSet,
@@ -183,11 +186,21 @@ public class Flushing
                              TableMetrics metrics,
                              boolean logCompletion)
         {
+            this(flushSet, writer, metrics, logCompletion, flushSet.metadata());
+        }
+
+        public FlushRunnable(Memtable.FlushablePartitionSet<?> flushSet,
+                             SSTableMultiWriter writer,
+                             TableMetrics metrics,
+                             boolean logCompletion,
+                             TableMetadata currentMetadata)
+        {
             this.toFlush = flushSet;
             this.writer = writer;
             this.metrics = metrics;
             this.isBatchLogTable = toFlush.metadata() == SystemKeyspace.Batches;
             this.logCompletion = logCompletion;
+            this.currentMetadata = currentMetadata;
             this.state = new AtomicReference<>(FlushRunnableWriterState.IDLE);
         }
 
@@ -206,26 +219,39 @@ public class Flushing
 
             try
             {
-                // (we can't clear out the map as-we-go to free up memory,
-                //  since the memtable is being used for queries in the "pending flush" category)
-                for (Partition partition : toFlush)
+                if (!isBatchLogTable
+                    && writer.supportsTrieWrite()
+                    && toFlush.memtable() instanceof TrieMemtable
+                    && canDirectFlushTrie((TrieMemtable) toFlush.memtable(), currentMetadata))
                 {
-                    if (state.get() == FlushRunnableWriterState.ABORTING)
-                        break;
-
-                    // Each batchlog partition is a separate entry in the log. And for an entry, we only do 2
-                    // operations: 1) we insert the entry and 2) we delete it. Further, BL data is strictly local,
-                    // we don't need to preserve tombstones for repair. So if both operation are in this
-                    // memtable (which will almost always be the case if there is no ongoing failure), we can
-                    // just skip the entry (CASSANDRA-4667).
-                    if (isBatchLogTable && !partition.partitionLevelDeletion().isLive() && partition.hasRows())
-                        continue;
-
-                    if (!partition.isEmpty())
+                    TrieMemtable trieMemtable = (TrieMemtable) toFlush.memtable();
+                    writer.writeTrie(trieMemtable.mergedSubtrie(toFlush.from(), toFlush.to()),
+                                     trieMemtable.actualMetadata(),
+                                     () -> state.get() == FlushRunnableWriterState.ABORTING);
+                }
+                else
+                {
+                    // (we can't clear out the map as-we-go to free up memory,
+                    //  since the memtable is being used for queries in the "pending flush" category)
+                    for (Partition partition : toFlush)
                     {
-                        try (UnfilteredRowIterator iter = partition.unfilteredIterator())
+                        if (state.get() == FlushRunnableWriterState.ABORTING)
+                            break;
+
+                        // Each batchlog partition is a separate entry in the log. And for an entry, we only do 2
+                        // operations: 1) we insert the entry and 2) we delete it. Further, BL data is strictly local,
+                        // we don't need to preserve tombstones for repair. So if both operation are in this
+                        // memtable (which will almost always be the case if there is no ongoing failure), we can
+                        // just skip the entry (CASSANDRA-4667).
+                        if (isBatchLogTable && !partition.partitionLevelDeletion().isLive() && partition.hasRows())
+                            continue;
+
+                        if (!partition.isEmpty())
                         {
-                            writer.append(iter);
+                            try (UnfilteredRowIterator iter = partition.unfilteredIterator())
+                            {
+                                writer.append(iter);
+                            }
                         }
                     }
                 }
@@ -260,6 +286,15 @@ public class Flushing
                     }
                 }
             }
+        }
+
+        private static boolean canDirectFlushTrie(TrieMemtable memtable, TableMetadata currentMetadata)
+        {
+            return memtable.actualMetadata().regularAndStaticColumns().equals(currentMetadata.regularAndStaticColumns())
+                   && !TrieSchemaNormalizer.mayHoldDroppedData(
+                          currentMetadata,
+                          memtable.actualMetadata().regularAndStaticColumns(),
+                          memtable.getMinTimestamp());
         }
 
         @Override

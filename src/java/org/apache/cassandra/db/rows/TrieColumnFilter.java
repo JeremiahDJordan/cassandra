@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.rows;
 
 import java.nio.ByteBuffer;
+import java.util.Comparator;
 import java.util.Map;
 import java.util.SortedSet;
 import java.util.function.Predicate;
@@ -150,19 +151,33 @@ public class TrieColumnFilter
                 SortedSet<ColumnSubselection> subselection = subselections != null ? subselections.get(column.name) : null;
                 if (subselection != null && !subselection.isEmpty())
                 {
-                    // include only the subselection
+                    // Merge overlapping or touching subselections so boundaries put into the range trie are disjoint.
+                    Comparator<CellPath> cmp = column.cellPathComparator();
+                    CellPath curStart = null;
+                    CellPath curEnd = null;
                     for (ColumnSubselection ss : subselection)
                     {
                         CellPath start = ss.startInclusive();
                         CellPath end = ss.endInclusive();
-                        if (start != end)
+                        if (curStart == null)
                         {
-                            trie.putSingleton(TrieBackedRow.cellKey(id, column, start), INCLUDED_START, false, TrieColumnFilter::addNew);
-                            trie.putSingleton(TrieBackedRow.cellKey(id, column, end), INCLUDED_END, true, TrieColumnFilter::addNew);
+                            curStart = start;
+                            curEnd = end;
+                        }
+                        else if (compareCellPath(cmp, start, curEnd) <= 0)
+                        {
+                            if (compareCellPath(cmp, end, curEnd) > 0)
+                                curEnd = end;
                         }
                         else
-                            trie.putSingleton(TrieBackedRow.cellKey(id, column, start), INCLUDED_START, INCLUDED_END, TrieColumnFilter::addNew);
+                        {
+                            addSubselectionRange(id, column, cmp, curStart, curEnd);
+                            curStart = start;
+                            curEnd = end;
+                        }
                     }
+                    if (curStart != null)
+                        addSubselectionRange(id, column, cmp, curStart, curEnd);
 
                     // preserve column marker and deletion
                     trie.putSingleton(columnKey, MARKER, MARKER, TrieColumnFilter::addNew);
@@ -185,6 +200,34 @@ public class TrieColumnFilter
                 trie.putSingleton(columnKey, dropValueStart, dropValueEnd, TrieColumnFilter::addNew);
             }
         }
+    }
+
+    private void addSubselectionRange(int columnId,
+                                      ColumnMetadata column,
+                                      Comparator<CellPath> cmp,
+                                      CellPath start,
+                                      CellPath end) throws TrieSpaceExhaustedException
+    {
+        if (compareCellPath(cmp, start, end) != 0)
+        {
+            trie.putSingleton(TrieBackedRow.cellKey(columnId, column, start), INCLUDED_START, false, TrieColumnFilter::addNew);
+            trie.putSingleton(TrieBackedRow.cellKey(columnId, column, end), INCLUDED_END, true, TrieColumnFilter::addNew);
+        }
+        else
+        {
+            trie.putSingleton(TrieBackedRow.cellKey(columnId, column, start), INCLUDED_START, INCLUDED_END, TrieColumnFilter::addNew);
+        }
+    }
+
+    private static int compareCellPath(Comparator<CellPath> cmp, CellPath a, CellPath b)
+    {
+        if (a == b)
+            return 0;
+        if (a == CellPath.BOTTOM || b == CellPath.TOP)
+            return -1;
+        if (a == CellPath.TOP || b == CellPath.BOTTOM)
+            return 1;
+        return cmp.compare(a, b);
     }
 
     /// Apply dropping columns by applying a deletion over them with the drop time. Everything of the column at or below

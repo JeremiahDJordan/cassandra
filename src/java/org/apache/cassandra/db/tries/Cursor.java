@@ -129,7 +129,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 /// adds skipping and tail cursors.
 ///
 /// Also see [Trie.md](./Trie.md) for further documentation.
-interface Cursor<T> extends BasicCursor<T>
+public interface Cursor<T> extends BasicCursor<T>
 {
     /// The depth is stored in the high-order 32-bits of the long.
     int DEPTH_SHIFT = 32;

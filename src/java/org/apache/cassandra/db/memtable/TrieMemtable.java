@@ -543,6 +543,52 @@ public class TrieMemtable extends AbstractShardedMemtable
         return min;
     }
 
+    public boolean hasDeletionOrExpiringTimestamp()
+    {
+        for (MemtableShard shard : shards)
+            if (shard.hasDeletionOrExpiringTs)
+                return true;
+        return false;
+    }
+
+    public long maxDeletionOrExpiringTimestamp()
+    {
+        boolean found = false;
+        long max = Long.MIN_VALUE;
+        for (MemtableShard shard : shards)
+        {
+            if (shard.hasDeletionOrExpiringTs)
+            {
+                long ts = shard.maxDeletionOrExpiringTs;
+                if (!found || ts > max)
+                {
+                    max = ts;
+                    found = true;
+                }
+            }
+        }
+        return found ? max : Long.MIN_VALUE;
+    }
+
+    /// Returns a direct view over the merged trie restricted to `[from, to)` (inclusive/exclusive matching
+    /// [#getFlushSet]) for zero-conversion flushing and direct trie reads.
+    public DeletionAwareTrie<Object, TrieTombstoneMarker> mergedSubtrie(PartitionPosition from, PartitionPosition to)
+    {
+        return mergedTrie.subtrie(toComparableBound(from, true), toComparableBound(to, true));
+    }
+
+    /// Returns the tail trie for a single partition key from the owning shard, or null if absent.
+    public DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie(DecoratedKey key)
+    {
+        return shards[boundaries.getShardForKey(key)].data.tailTrie(key);
+    }
+
+    /// Returns the table metadata with which this memtable's column indices are numbered.
+    public TableMetadata actualMetadata()
+    {
+        return actualMetadata;
+    }
+
     @Override
     public DecoratedKey minPartitionKey()
     {
@@ -701,6 +747,14 @@ public class TrieMemtable extends AbstractShardedMemtable
 
     static final int PARTITIONDATA_OFFSET_ROW_COUNT = 0;
     static final int PARTITIONDATA_OFFSET_TOMBSTONE_COUNT = 4;
+    static final int PARTITIONDATA_OFFSET_MAX_DELETION_TS = 8;
+    static final int PARTITIONDATA_OFFSET_DELETION_MARKER_COUNT = 16;
+    static final int PARTITIONDATA_OFFSET_FLAGS = 20;
+
+    public static final int PARTITION_FLAG_HAS_DELETION_BRANCH = 1 << 0;
+    public static final int PARTITION_FLAG_HAS_CELL_OR_EXPIRING = 1 << 1;
+    public static final int PARTITION_FLAG_HAS_MAX_DELETION_TS = 1 << 2;
+    public static final int PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION = 1 << 3;
 
     /// Metadata object signifying the root node of a partition. Stores row and tombstone counts in a trie cell,
     /// as well as a link to the owning subrange, which is used for compiling encoding statistics and column sets.
@@ -731,6 +785,11 @@ public class TrieMemtable extends AbstractShardedMemtable
             return owner.columns;
         }
 
+        public boolean hasStaticColumns()
+        {
+            return owner.metadata.hasStaticColumns();
+        }
+
         public EncodingStats stats()
         {
             return owner.stats;
@@ -746,6 +805,29 @@ public class TrieMemtable extends AbstractShardedMemtable
             return buffer.getInt(inBufferPos + PARTITIONDATA_OFFSET_TOMBSTONE_COUNT);
         }
 
+        public int totalDeletionBranchMarkers()
+        {
+            return buffer.getIntVolatile(inBufferPos + PARTITIONDATA_OFFSET_DELETION_MARKER_COUNT);
+        }
+
+        public int deletionFlags()
+        {
+            return buffer.getIntVolatile(inBufferPos + PARTITIONDATA_OFFSET_FLAGS);
+        }
+
+        public boolean hasMaxDeletionOrExpiringTimestamp()
+        {
+            return (deletionFlags() & PARTITION_FLAG_HAS_MAX_DELETION_TS) != 0;
+        }
+
+        public long maxDeletionOrExpiringTimestamp()
+        {
+            int flags = buffer.getIntVolatile(inBufferPos + PARTITIONDATA_OFFSET_FLAGS);
+            if ((flags & PARTITION_FLAG_HAS_MAX_DELETION_TS) == 0)
+                return Long.MIN_VALUE;
+            return buffer.getLongVolatile(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TS);
+        }
+
         public void markInsertedRows(int howMany)
         {
             buffer.addIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_ROW_COUNT, howMany);
@@ -754,6 +836,31 @@ public class TrieMemtable extends AbstractShardedMemtable
         public void markAddedTombstones(int howMany)
         {
             buffer.addIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_TOMBSTONE_COUNT, howMany);
+        }
+
+        public void markAddedDeletionBranchMarkers(int howMany)
+        {
+            buffer.addIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_DELETION_MARKER_COUNT, howMany);
+        }
+
+        public void recordDeletionTimestamp(long ts, int extraFlags)
+        {
+            int flags = buffer.getInt(inBufferPos + PARTITIONDATA_OFFSET_FLAGS);
+            boolean hasMax = (flags & PARTITION_FLAG_HAS_MAX_DELETION_TS) != 0;
+            if (!hasMax || ts > buffer.getLong(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TS))
+                buffer.putLongVolatile(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TS, ts);
+            int newFlags = flags | extraFlags | PARTITION_FLAG_HAS_MAX_DELETION_TS;
+            if (newFlags != flags)
+                buffer.putIntVolatile(inBufferPos + PARTITIONDATA_OFFSET_FLAGS, newFlags);
+            owner.recordMaxDeletionOrExpiringTimestamp(ts);
+        }
+
+        public void setDeletionFlags(int extraFlags)
+        {
+            int flags = buffer.getInt(inBufferPos + PARTITIONDATA_OFFSET_FLAGS);
+            int newFlags = flags | extraFlags;
+            if (newFlags != flags)
+                buffer.putIntVolatile(inBufferPos + PARTITIONDATA_OFFSET_FLAGS, newFlags);
         }
 
         @Override
@@ -876,6 +983,18 @@ public class TrieMemtable extends AbstractShardedMemtable
         volatile RegularAndStaticColumns columns;
 
         volatile EncodingStats stats;
+
+        volatile boolean hasDeletionOrExpiringTs;
+        volatile long maxDeletionOrExpiringTs = Long.MIN_VALUE;
+
+        void recordMaxDeletionOrExpiringTimestamp(long ts)
+        {
+            if (!hasDeletionOrExpiringTs || ts > maxDeletionOrExpiringTs)
+            {
+                maxDeletionOrExpiringTs = ts;
+                hasDeletionOrExpiringTs = true;
+            }
+        }
 
         @Unmetered  // total pool size should not be included in memtable's deep size
         private final MemtableAllocator allocator;
@@ -1436,6 +1555,9 @@ public class TrieMemtable extends AbstractShardedMemtable
                 // We are making a copy of another PartitionData object.
                 buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_ROW_COUNT, partitionData.rowCountIncludingStatic());
                 buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_TOMBSTONE_COUNT, partitionData.tombstoneCount());
+                buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TS, partitionData.maxDeletionOrExpiringTimestamp());
+                buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_DELETION_MARKER_COUNT, partitionData.totalDeletionBranchMarkers());
+                buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_FLAGS, partitionData.deletionFlags());
             }
             return TYPE_PARTITION_DATA;
         }

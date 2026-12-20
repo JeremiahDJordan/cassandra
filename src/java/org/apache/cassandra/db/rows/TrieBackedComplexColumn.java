@@ -26,12 +26,15 @@ import com.google.common.collect.Iterators;
 
 import org.apache.cassandra.db.DeletionPurger;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.tries.BasicCursor;
+import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieEntriesIterator;
 import org.apache.cassandra.db.tries.TrieEntriesWalker;
+import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.BiLongAccumulator;
@@ -71,27 +74,68 @@ public class TrieBackedComplexColumn extends ComplexColumnData
         // If this class is used by multiple threads (which would be quite rare), the code below can race but the race
         // is benign -- at worst we can walk the trie multiple times.
         if (cellCount < 0)
-            cellCount = Iterators.size(data.contentOnlyTrie().filteredValuesIterator(Direction.FORWARD, CellData.class));
+            cellCount = Iterators.size(TrieBackedRow.cellsTrie(data).filteredValuesIterator(Direction.FORWARD, CellData.class));
         return cellCount;
     }
 
     @Override
     public Cell<?> getCell(CellPath path)
     {
-        Object cell = data.get(TrieBackedRow.cellKey(-1, column, path));
-        if (cell == null || cell instanceof Cell)
-            return (Cell<?>) cell;
-        return ((CellData<?, ?>) cell).toCell(column, path);
+        ByteComparable key = TrieBackedRow.cellKey(-1, column, path);
+        Object cell = data.get(key);
+        if (cell != null)
+        {
+            if (cell instanceof Cell)
+                return (Cell<?>) cell;
+            return ((CellData<?, ?>) cell).toCell(column, path);
+        }
+        if (data instanceof InMemoryDeletionAwareTrie && data.deletionAtRoot() == null)
+            return null;
+        CellData<?, ?> cellTombstone = TrieBackedRow.cellTombstoneFromMarker(data.deletionBranchAtRoot().get(key));
+        return cellTombstone != null ? cellTombstone.toCell(column, path) : null;
     }
 
     /// @inheritDoc The implementation is O(idx) as it has to walk the trie to find the value. Use sparingly.
     @Override
     public Cell<?> getCellByIndex(int idx)
     {
-        var entry = Iterators.get(data.contentOnlyTrie().filteredEntryIterator(Direction.FORWARD, CellData.class), idx, null);
-        if (entry == null)
+        if (idx < 0)
             throw new IndexOutOfBoundsException();
-        return cellDataToCell(entry.getValue(), entry.getKey());
+        int seen = 0;
+        try (Cursor<Object> cursor = TrieBackedRow.cellsTrie(data).cursor(Direction.FORWARD))
+        {
+            TriePathReconstructor path = new TriePathReconstructor();
+            long pos = cursor.getPositionAndAssertFresh();
+            while (true)
+            {
+                Object content = BasicCursor.content(cursor, pos);
+                if (content instanceof CellData && !Cursor.isOnReturnPath(pos))
+                {
+                    if (seen == idx)
+                        return cellDataToCell((CellData<?, ?>) content, path.keyBytes, path.keyPos);
+                    ++seen;
+                }
+                long next = cursor.advanceMultiple(path);
+                if (Cursor.isExhausted(next))
+                    throw new IndexOutOfBoundsException();
+                if (Cursor.ascended(next, pos))
+                {
+                    int depth = Cursor.depth(next);
+                    if (depth > 0)
+                    {
+                        path.resetPathLength(depth - 1);
+                        path.addPathByte(Cursor.incomingTransition(next));
+                    }
+                    else
+                        path.resetPathLength(0);
+                }
+                else
+                {
+                    path.addPathByte(Cursor.incomingTransition(next));
+                }
+                pos = next;
+            }
+        }
     }
 
     private Cell<?> cellDataToCell(CellData<?, ?> value, byte[] keyBytes, int keyLength)
@@ -140,13 +184,13 @@ public class TrieBackedComplexColumn extends ComplexColumnData
     @Override
     public Iterator<Cell<?>> iterator()
     {
-        return new CellsWithPath(data.contentOnlyTrie(), Direction.FORWARD);
+        return new CellsWithPath(TrieBackedRow.cellsTrie(data), Direction.FORWARD);
     }
 
     @Override
     public Iterator<Cell<?>> reverseIterator()
     {
-        return new CellsWithPath(data.contentOnlyTrie(), Direction.REVERSE);
+        return new CellsWithPath(TrieBackedRow.cellsTrie(data), Direction.REVERSE);
     }
 
     @Override
@@ -172,7 +216,7 @@ public class TrieBackedComplexColumn extends ComplexColumnData
                 return this;
             }
         }
-        return data.process(Direction.FORWARD, new Accumulator()).longValue;
+        return TrieBackedRow.cellsTrie(data).process(Direction.FORWARD, new Accumulator()).longValue;
     }
 
     @Override
@@ -198,7 +242,7 @@ public class TrieBackedComplexColumn extends ComplexColumnData
                 return this;
             }
         }
-        return data.process(Direction.FORWARD, new Accumulator()).longValue;
+        return TrieBackedRow.cellsTrie(data).process(Direction.FORWARD, new Accumulator()).longValue;
     }
 
     @Override

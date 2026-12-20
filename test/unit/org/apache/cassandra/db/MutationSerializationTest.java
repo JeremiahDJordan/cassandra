@@ -61,7 +61,9 @@ public class MutationSerializationTest extends CQLTester
 {
     private static final long LIMIT = CassandraRelevantProperties.CACHEABLE_MUTATION_SIZE_LIMIT.getLong();
     private static final int MAX_RECYCLE_BYTES = CassandraRelevantProperties.DOB_MAX_RECYCLE_BYTES.getInt();
-    private static final List<Integer> VERSIONS = Arrays.asList(MessagingService.VERSION_40, MessagingService.VERSION_DS_21);
+    private static final List<Integer> VERSIONS = Arrays.asList(MessagingService.VERSION_40,
+                                                                MessagingService.VERSION_DS_21,
+                                                                MessagingService.VERSION_DS_23);
 
     private static final AtomicInteger payloadsLaidOut = new AtomicInteger();
 

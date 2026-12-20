@@ -337,6 +337,34 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         return scratch.toByteArray();
     }
 
+    /// Completes a leaf node whose subtree has already been written to `out` at `prewrittenPosition`.
+    /// The pre-written node must not itself be a relay node (e.g. a partition root carrying payload), so any relay
+    /// emitted to reach it will point directly to a real node.
+    void completePrewritten(long prewrittenPosition, byte[] path, int chainStart, int chainEnd) throws IOException
+    {
+        assert prewrittenPosition > 0 : "Pre-written position must be positive: " + prewrittenPosition;
+        Buffered leaf = new Buffered();
+        leaf.position = prewrittenPosition;
+        if (chainEnd == chainStart)
+        {
+            lastCompleted = leaf;
+            return;
+        }
+
+        // Attach the pre-written subtree under the last transition of the chain, with any preceding transitions
+        // written as a chain above it.
+        leaf.transition = path[chainEnd - 1] & 0xFF;
+        Buffered node = new Buffered();
+        node.children = new Buffered[]{ leaf };
+        if (chainEnd - 1 > chainStart)
+            node.chain = Arrays.copyOfRange(path, chainStart, chainEnd - 1);
+
+        sizeAt(node, out.position());
+        if (needsLayout(node))
+            layout(node, reusableLayoutSet);
+        lastCompleted = node;
+    }
+
     @Override
     void attachCompleted(Node<T> parent, int transition)
     {

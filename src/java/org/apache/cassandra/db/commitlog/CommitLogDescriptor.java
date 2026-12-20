@@ -300,6 +300,7 @@ public class CommitLogDescriptor
             case MessagingService.VERSION_DS_20:
                 return VERSION_DS_20;
             case MessagingService.VERSION_DS_21:
+            case MessagingService.VERSION_DS_23:
                 return VERSION_DS_21;
             default:
                 throw new IllegalStateException("Unknown messaging version " + messagingVersion);

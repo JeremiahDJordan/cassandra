@@ -84,7 +84,15 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 /// before the children, to keep the last of them adjacent to the node.)
 public class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> extends OnDiskBaseTrieWriter<T>
 {
+    /// Callback allowing callers to finalize descent content of a node once all its children and deletion branch
+    /// have been walked, immediately before the node is serialized.
+    public interface CompletionHook<T>
+    {
+        T finalizeContent(T currentContent, byte[] path, int pathLength);
+    }
+
     final OnDiskTrieWriter.DataSerializer<D> deletionSerializer;
+    final CompletionHook<T> completionHook;
 
     /// The writer for each deletion branch in turn. Null until the first deletion branch, so that a trie without
     /// any does not allocate it.
@@ -95,10 +103,25 @@ public class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> extends O
     OnDiskDeletionAwareTrieWriter(OnDiskNodeWriter<T> nodeWriter,
                                   OnDiskTrieWriter.DataSerializer<D> deletionSerializer)
     {
+        this(nodeWriter, deletionSerializer, null);
+    }
+
+    OnDiskDeletionAwareTrieWriter(OnDiskNodeWriter<T> nodeWriter,
+                                  OnDiskTrieWriter.DataSerializer<D> deletionSerializer,
+                                  CompletionHook<T> completionHook)
+    {
         // As OnDiskDeletionAwareTrie reads it: live content in the descent-side slot, never swapped, and the branch
         // pointer in the ascent-side one.
         super(nodeWriter, OnDiskCursor.ContentStyle.ALTERNATE_BRANCH);
         this.deletionSerializer = deletionSerializer;
+        this.completionHook = completionHook;
+    }
+
+    @Override
+    void beforeComplete(OnDiskNodeWriter.Node<T> node, byte[] path, int pathLength)
+    {
+        if (completionHook != null)
+            node.descentContent = completionHook.finalizeContent(node.descentContent, path, pathLength);
     }
 
     /// Serialize a deletion-aware trie, writing each node as soon as it is complete.
@@ -123,7 +146,26 @@ public class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> extends O
                                                           DataOutputPlus out,
                                                           OnDiskNodeWriter.Type nodeWriterType) throws IOException
     {
-        return new OnDiskDeletionAwareTrieWriter<>(nodeWriterType.create(out, contentSerializer), deletionSerializer).writeFrom(trie);
+        return write(trie, contentSerializer, deletionSerializer, out, nodeWriterType, null);
+    }
+
+    public static <T, D extends RangeState<D>> OnDiskDeletionAwareTrieWriter<T, D> create(OnDiskTrieWriter.DataSerializer<T> contentSerializer,
+                                                                                          OnDiskTrieWriter.DataSerializer<D> deletionSerializer,
+                                                                                          DataOutputPlus out,
+                                                                                          OnDiskNodeWriter.Type nodeWriterType,
+                                                                                          CompletionHook<T> completionHook)
+    {
+        return new OnDiskDeletionAwareTrieWriter<>(nodeWriterType.create(out, contentSerializer), deletionSerializer, completionHook);
+    }
+
+    public static <T, D extends RangeState<D>> long write(DeletionAwareTrie<T, D> trie,
+                                                          OnDiskTrieWriter.DataSerializer<T> contentSerializer,
+                                                          OnDiskTrieWriter.DataSerializer<D> deletionSerializer,
+                                                          DataOutputPlus out,
+                                                          OnDiskNodeWriter.Type nodeWriterType,
+                                                          CompletionHook<T> completionHook) throws IOException
+    {
+        return create(contentSerializer, deletionSerializer, out, nodeWriterType, completionHook).writeFrom(trie);
     }
 
     /// Serialize the given trie. A writer can write several tries this way, one after the other.
@@ -136,7 +178,7 @@ public class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> extends O
     /// is read from the end of the stream.
     ///
     /// @return the position of the root, which is where the output is left, or 0 if the trie is empty.
-    long writeFrom(DeletionAwareTrie<T, D> trie) throws IOException
+    public long writeFrom(DeletionAwareTrie<T, D> trie) throws IOException
     {
         start();
         try (DeletionAwareCursor<T, D> c = trie.cursor(Direction.REVERSE))

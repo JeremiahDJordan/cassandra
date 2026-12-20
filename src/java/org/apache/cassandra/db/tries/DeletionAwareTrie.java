@@ -690,7 +690,7 @@ extends BaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>>, BasicDe
             {
                 int next = bytes.next();
                 if (next == ByteSource.END_OF_STREAM)
-                    return c::tailCursor;
+                    return c instanceof OnDiskDeletionAwareCursor ? ((OnDiskDeletionAwareCursor<T, D>) c).snapshotTailTrie() : c::tailCursor;
 
                 RangeCursor<D> deletionBranch = DeletionAwareCursor.deletionBranchCursor(c, currPosition);
                 if (deletionBranch != null)

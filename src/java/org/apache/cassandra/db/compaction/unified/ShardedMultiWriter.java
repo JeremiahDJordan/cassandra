@@ -19,6 +19,7 @@ package org.apache.cassandra.db.compaction.unified;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 import javax.annotation.Nullable;
 
@@ -26,23 +27,35 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.ShardTracker;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.tries.BasicCursor;
+import org.apache.cassandra.db.tries.Cursor;
+import org.apache.cassandra.db.tries.DeletionAwareCursor;
+import org.apache.cassandra.db.tries.DeletionAwareTrie;
+import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.StorageHandler;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
  * A {@link SSTableMultiWriter} that splits the output sstable at the partition boundaries of the compaction
@@ -145,6 +158,79 @@ public class ShardedMultiWriter implements SSTableMultiWriter
         }
 
         writers[currentWriter].append(partition);
+    }
+
+    @Override
+    public boolean supportsTrieWrite()
+    {
+        return writers[0] instanceof TrieTableWriter;
+    }
+
+    @Override
+    public boolean writeTrie(DeletionAwareTrie<Object, TrieTombstoneMarker> sourceTrie,
+                             TableMetadata sourceMetadata,
+                             BooleanSupplier isAborting)
+    {
+        if (boundaries.count() <= 1)
+        {
+            if (isAborting.getAsBoolean())
+                return false;
+            ((TrieTableWriter) writers[0]).writeTrie(sourceTrie, sourceMetadata);
+            return !isAborting.getAsBoolean();
+        }
+
+        // Walk each shard boundary in ascending order, slicing sourceTrie directly into per-shard TrieTableWriters.
+        // The first shard is unbounded below and the last shard is unbounded above so keys outside local ownership
+        // boundaries are never silently omitted, matching append().
+        int totalShards = boundaries.count();
+        boolean wroteAny = false;
+        boolean isFirstShard = true;
+        while (true)
+        {
+            if (isAborting.getAsBoolean())
+                return false;
+
+            Token start = boundaries.shardStart();
+            Token end = boundaries.shardEnd();
+            int shardIdx = boundaries.shardIndex();
+            boolean isLastShard = end == null || shardIdx + 1 >= totalShards;
+
+            PartitionPosition leftPos = isFirstShard || start == null || start.isMinimum() ? null : start.maxKeyBound();
+            PartitionPosition rightPos = isLastShard || end == null || end.isMinimum() ? null : end.maxKeyBound();
+            ByteComparable leftBound = leftPos != null ? leftPos.asComparableBound(false) : null;
+            ByteComparable rightBound = rightPos != null ? rightPos.asComparableBound(false) : null;
+
+            DeletionAwareTrie<Object, TrieTombstoneMarker> shardSubtrie = sourceTrie.subtrie(leftBound, rightBound);
+            if (hasAnyPartition(shardSubtrie))
+            {
+                if (wroteAny)
+                    writers[++currentWriter] = createWriter();
+                ((TrieTableWriter) writers[currentWriter]).writeTrie(shardSubtrie, sourceMetadata);
+                wroteAny = true;
+            }
+
+            isFirstShard = false;
+            if (isLastShard || !boundaries.advanceToNextShard())
+                break;
+        }
+        return !isAborting.getAsBoolean();
+    }
+
+    private static boolean hasAnyPartition(DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
+    {
+        try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = trie.cursor(Direction.FORWARD))
+        {
+            long pos = cursor.getPositionAndAssertFresh();
+            while (true)
+            {
+                Object content = BasicCursor.content(cursor, pos);
+                if (TrieBackedPartition.isPartitionBoundary(content))
+                    return true;
+                pos = cursor.advance();
+                if (Cursor.isExhausted(pos))
+                    return false;
+            }
+        }
     }
 
     @Override

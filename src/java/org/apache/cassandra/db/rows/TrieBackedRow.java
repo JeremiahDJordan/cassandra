@@ -47,10 +47,12 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.MultiCellCapableType;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
-import org.apache.cassandra.db.tries.BaseTrie;
+import org.apache.cassandra.db.tries.BasicCursor;
+import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
+import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieEntriesIterator;
@@ -61,6 +63,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.BiLongAccumulator;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.LongAccumulator;
 import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -235,8 +238,10 @@ public class TrieBackedRow extends AbstractRow
             else
                 minLocalDeletionTime = accumulate(minLocalDeletionTime, TrieBackedRow::mergeMinLocalDeletionTime, TrieBackedRow::mergeMinLocalDeletionTime, TrieBackedRow::mergeMinLocalDeletionTime, data);
         }
-        else
+        else if (data instanceof InMemoryDeletionAwareTrie)
             minLocalDeletionTime = accumulate(minLocalDeletionTime, TrieBackedRow::mergeMinLocalDeletionTime, TrieBackedRow::mergeMinLocalDeletionTime, data.contentOnlyTrie());
+        else
+            minLocalDeletionTime = accumulate(minLocalDeletionTime, TrieBackedRow::mergeMinLocalDeletionTime, TrieBackedRow::mergeMinLocalDeletionTime, TrieBackedRow::mergeMinLocalDeletionTime, data);
 
         return new TrieBackedRow(columns,
                                  columnIds,
@@ -368,6 +373,12 @@ public class TrieBackedRow extends AbstractRow
         @Override
         public void deletionMarker(TrieTombstoneMarker marker)
         {
+            TrieTombstoneMarker.Covering pt = marker.pointDeletion();
+            if (pt != null && pt.deletionKind() == TrieTombstoneMarker.Kind.CELL)
+            {
+                value = cellAccumulator.apply(cellTombstoneFromMarker(marker), value);
+                return;
+            }
             if (marker.isBoundary())
             {
                 // We only apply the function to one side of the marker; the other has to be already seen as a
@@ -477,8 +488,53 @@ public class TrieBackedRow extends AbstractRow
         else
         {
             // The row deletion marker may remain even if the data is deleted/filtered out.
-            // Check for the existence of a deletion boundary
-            return !data.deletionBranchAtRoot().filteredValuesIterator(Direction.FORWARD, TrieTombstoneMarker.Boundary.class).hasNext();
+            // Check for the existence of a deletion boundary or on-disk point deletion.
+            return !hasDeletionBoundaryOrPoint(data.deletionBranchAtRoot());
+        }
+    }
+
+    private static boolean hasDeletionBoundaryOrPoint(RangeTrie<TrieTombstoneMarker> deletionBranch)
+    {
+        try (RangeCursor<TrieTombstoneMarker> cursor = deletionBranch.cursor(Direction.FORWARD))
+        {
+            long pos = cursor.getPositionAndAssertFresh();
+            while (true)
+            {
+                TrieTombstoneMarker m = BasicCursor.content(cursor, pos);
+                if (m instanceof TrieTombstoneMarker.Boundary || m instanceof TrieTombstoneMarker.Point)
+                    return true;
+                pos = cursor.advance();
+                if (Cursor.isExhausted(pos))
+                    return false;
+            }
+        }
+    }
+
+    public boolean columnsMatch(TableMetadata metadata)
+    {
+        return columns.equals(metadata.regularAndStaticColumns().columns(isStatic()));
+    }
+
+    public boolean hasOnDiskCellOrColumnMarkers()
+    {
+        try (RangeCursor<TrieTombstoneMarker> cursor = data.deletionBranchAtRoot().cursor(Direction.FORWARD))
+        {
+            long pos = cursor.getPositionAndAssertFresh();
+            while (true)
+            {
+                TrieTombstoneMarker m = BasicCursor.content(cursor, pos);
+                if (m != null)
+                {
+                    if (m.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN))
+                        return true;
+                    TrieTombstoneMarker.Covering pt = m.pointDeletion();
+                    if (pt != null && pt.deletionKind() == TrieTombstoneMarker.Kind.CELL)
+                        return true;
+                }
+                pos = cursor.advance();
+                if (Cursor.isExhausted(pos))
+                    return false;
+            }
         }
     }
 
@@ -505,7 +561,18 @@ public class TrieBackedRow extends AbstractRow
                 return false;
 
             // - a cell
-            return !data.contentOnlyTrie().filteredValuesIterator(Direction.FORWARD, CellData.class).hasNext();
+            try (Cursor<Object> cursor = data.contentOnlyTrie().cursor(Direction.FORWARD))
+            {
+                long pos = cursor.getPositionAndAssertFresh();
+                while (true)
+                {
+                    if (BasicCursor.content(cursor, pos) instanceof CellData)
+                        return false;
+                    pos = cursor.advance();
+                    if (Cursor.isExhausted(pos))
+                        return true;
+                }
+            }
         }
     }
 
@@ -639,11 +706,47 @@ public class TrieBackedRow extends AbstractRow
 
     private Cell<?> getCellInternal(ColumnMetadata c, CellPath path)
     {
-        Object o = data.get(cellKey(c, path));
-        if (o == null || o instanceof Cell)
-            return (Cell<?>) o;
-        CellData<?, ?> cellData = (CellData<?, ?>) o;
-        return cellData.toCell(c, path);
+        ByteComparable key = cellKey(c, path);
+        Object o = data.get(key);
+        if (o != null)
+        {
+            if (o instanceof Cell)
+                return (Cell<?>) o;
+            return ((CellData<?, ?>) o).toCell(c, path);
+        }
+        if (data instanceof InMemoryDeletionAwareTrie && data.deletionAtRoot() == null)
+            return null;
+        TrieTombstoneMarker del = data.deletionBranchAtRoot().get(key);
+        CellData<?, ?> cellTombstone = cellTombstoneFromMarker(del);
+        return cellTombstone != null ? cellTombstone.toCell(c, path) : null;
+    }
+
+    static Trie<Object> cellsTrie(DeletionAwareTrie<Object, TrieTombstoneMarker> data)
+    {
+        if (data instanceof InMemoryDeletionAwareTrie && data.deletionAtRoot() == null)
+            return data.contentOnlyTrie();
+        return data.mergedTrie(TrieBackedRow::cellOrCellTombstone);
+    }
+
+    static CellData<?, ?> cellTombstoneFromMarker(TrieTombstoneMarker marker)
+    {
+        if (marker == null)
+            return null;
+        TrieTombstoneMarker.Covering pt = marker.pointDeletion();
+        if (pt == null || pt.deletionKind() != TrieTombstoneMarker.Kind.CELL)
+            return null;
+        return new BufferCellData(ByteBufferUtil.EMPTY_BYTE_BUFFER,
+                                  pt.markedForDeleteAt(),
+                                  pt.localDeletionTime(),
+                                  CellData.NO_TTL,
+                                  false);
+    }
+
+    static Object cellOrCellTombstone(Object content, TrieTombstoneMarker marker)
+    {
+        if (content instanceof CellData)
+            return content;
+        return cellTombstoneFromMarker(marker);
     }
 
     @Override
@@ -666,8 +769,20 @@ public class TrieBackedRow extends AbstractRow
             return false; // in-memory trie will drop the marker
         if (TrieTombstoneMarker.applicableDeletionAtRoot(tail) != null)
             return false;
-        // otherwise it's empty if it has no cells
-        return !tail.filteredValuesIterator(Direction.FORWARD, CellData.class).hasNext();
+        // otherwise it's empty if it has no cells (live or on-disk Kind.CELL tombstones)
+        try (Cursor<Object> cursor = tail.mergedTrie(TrieBackedRow::cellOrCellTombstone).cursor(Direction.FORWARD))
+        {
+            long pos = cursor.getPositionAndAssertFresh();
+            while (true)
+            {
+                Object c = BasicCursor.content(cursor, pos);
+                if (c instanceof CellData)
+                    return false;
+                pos = cursor.advance();
+                if (Cursor.isExhausted(pos))
+                    return true;
+            }
+        }
     }
 
     @Override
@@ -702,9 +817,14 @@ public class TrieBackedRow extends AbstractRow
         // We may also have a complex column in the deletion trie, introducing a COLUMN-level deletion.
         if (marker == null)
             return null; // any other content in the live part of the trie is not a column root
+        if (marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN))
+            return COMPLEX_COLUMN_MARKER;
         TrieTombstoneMarker.Covering introducedDeletion = marker.succedingState(direction);
         if (introducedDeletion != null && introducedDeletion.deletionKind() == TrieTombstoneMarker.Kind.COLUMN)
             return COMPLEX_COLUMN_MARKER;
+        CellData<?, ?> cellTombstone = cellTombstoneFromMarker(marker);
+        if (cellTombstone != null)
+            return cellTombstone;
         // This is a complex column deletion marker. Return it as a complex column, which will also result in skipping
         // the return path marker.
         return null;
@@ -741,6 +861,8 @@ public class TrieBackedRow extends AbstractRow
             if (value != COMPLEX_COLUMN_MARKER)
                 return cellFromCellData((CellData<?, ?>) value, bytes, byteLength, columns);
 
+            if (isColumnDataTrieEmpty(tailTrie))
+                return null;
             return new TrieBackedComplexColumn(columnMetadataFromPath(bytes, byteLength, columns), tailTrie);
         }
 
@@ -774,21 +896,30 @@ public class TrieBackedRow extends AbstractRow
     /// columns, including fully deleted ones.
     public static int countColumns(DeletionAwareTrie<Object, TrieTombstoneMarker> data)
     {
-        class Counter implements BaseTrie.ValueConsumer<Object>
+        int count = 0;
+        try (TrieTailsIterator.DeletionAware<Object, TrieTombstoneMarker, Object, Boolean> it =
+                 new TrieTailsIterator.DeletionAware<Object, TrieTombstoneMarker, Object, Boolean>(
+                     data,
+                     Direction.FORWARD,
+                     TrieBackedRow::combineDataAndDeletionForColumnIteratorForward,
+                     false)
+                 {
+                     @Override
+                     protected Boolean mapContent(Object value, DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie, byte[] bytes, int byteLength)
+                     {
+                         if (value == COMPLEX_COLUMN_MARKER && isColumnDataTrieEmpty(tailTrie))
+                             return null;
+                         return Boolean.TRUE;
+                     }
+                 })
         {
-            int count = 0;
-
-            @Override
-            public void content(Object content)
+            while (it.hasNext())
             {
+                it.next();
                 ++count;
             }
         }
-
-        Counter counter = new Counter();
-        data.mergedTrie(TrieBackedRow::combineDataAndDeletionForColumnIteratorForward)
-            .processSkippingBranches(Direction.FORWARD, counter);
-        return counter.count;
+        return count;
     }
 
     @Override
@@ -806,13 +937,13 @@ public class TrieBackedRow extends AbstractRow
     @Override
     public Iterable<Cell<?>> cells()
     {
-        return () -> new CellsWithPath(data.contentOnlyTrie(), Direction.FORWARD);
+        return () -> new CellsWithPath(cellsTrie(data), Direction.FORWARD);
     }
 
     @Override
     public int cellsCount()
     {
-        class Counter implements BaseTrie.ValueConsumer<Object>
+        class Counter implements DeletionAwareTrie.ValueConsumer<Object, TrieTombstoneMarker>
         {
             int count = 0;
 
@@ -822,10 +953,18 @@ public class TrieBackedRow extends AbstractRow
                 if (content instanceof CellData)
                     ++count;
             }
+
+            @Override
+            public void deletionMarker(TrieTombstoneMarker marker)
+            {
+                TrieTombstoneMarker.Covering pt = marker.pointDeletion();
+                if (pt != null && pt.deletionKind() == TrieTombstoneMarker.Kind.CELL)
+                    ++count;
+            }
         }
 
         Counter counter = new Counter();
-        data.process(Direction.FORWARD, counter);  // process only the live path
+        data.process(Direction.FORWARD, counter);
         return counter.count;
     }
 
@@ -959,14 +1098,23 @@ public class TrieBackedRow extends AbstractRow
     @Override
     public boolean hasComplexDeletion()
     {
-        for (Iterator<TrieTombstoneMarker> it = data.deletionBranchAtRoot().valueIterator(); it.hasNext();)
+        try (RangeCursor<TrieTombstoneMarker> cursor = data.deletionBranchAtRoot().cursor(Direction.FORWARD))
         {
-            TrieTombstoneMarker marker = it.next();
-            TrieTombstoneMarker.Covering introducedDeletion = marker.rightDeletion();
-            if (introducedDeletion != null && introducedDeletion.deletionKind() == TrieTombstoneMarker.Kind.COLUMN)
-                return true;
+            long pos = cursor.getPositionAndAssertFresh();
+            while (true)
+            {
+                TrieTombstoneMarker marker = BasicCursor.content(cursor, pos);
+                if (marker != null)
+                {
+                    TrieTombstoneMarker.Covering introducedDeletion = marker.rightDeletion();
+                    if (introducedDeletion != null && introducedDeletion.deletionKind() == TrieTombstoneMarker.Kind.COLUMN)
+                        return true;
+                }
+                pos = cursor.advance();
+                if (Cursor.isExhausted(pos))
+                    return false;
+            }
         }
-        return false;
     }
 
     @Override
@@ -1228,6 +1376,14 @@ public class TrieBackedRow extends AbstractRow
         /// ranges) are not needed.
         private void addComplexDeletion(TrieTombstoneMarker marker, byte[] bytes, int byteLength)
         {
+            CellData<?, ?> cellTombstone = cellTombstoneFromMarker(marker);
+            if (cellTombstone != null)
+            {
+                builder.addCell(cellFromCellData(cellTombstone, bytes, byteLength, columns, cloner));
+                return;
+            }
+            if (marker.pointDeletion() != null)
+                return;
             TrieTombstoneMarker.Covering introducedDeletion = marker.succedingState(Direction.FORWARD);
             if (introducedDeletion != null && introducedDeletion.deletionKind() == TrieTombstoneMarker.Kind.COLUMN)
                 builder.addComplexDeletion(columnMetadataFromPath(bytes, byteLength, columns), introducedDeletion);

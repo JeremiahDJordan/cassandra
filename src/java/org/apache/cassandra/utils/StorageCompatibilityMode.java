@@ -138,6 +138,10 @@ public enum StorageCompatibilityMode
             throw new ConfigurationException(String.format("Selected sstable format '%s' is not available when in storage compatibility mode '%s'.",
                                                            selectedFormat.name(),
                                                            this));
+        if (selectedFormat.name().equals("trie") && this != StorageCompatibilityMode.NONE)
+            throw new ConfigurationException(String.format("Selected sstable format '%s' is only available when storage_compatibility_mode is 'NONE' (current: '%s').",
+                                                           selectedFormat.name(),
+                                                           this));
     }
 
     /**
@@ -161,7 +165,7 @@ public enum StorageCompatibilityMode
             case UPGRADING:
             case NONE:
             default:
-                return MessagingService.current_version;
+                return Math.min(MessagingService.current_version, MessagingService.VERSION_DS_21);
         }
     }
 

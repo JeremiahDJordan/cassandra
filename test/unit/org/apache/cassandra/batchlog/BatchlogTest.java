@@ -121,7 +121,7 @@ public class BatchlogTest
         assertEquals(batch1.creationTime, batch2.creationTime);
         assertEquals(batch1.decodedMutations.size(), batch2.size());
         // the mutations stay encoded only when the current and the storage versions agree
-        assertEquals(version == StorageCompatibilityMode.current().storageMessagingVersion(), !batch2.isLocal());
+        assertEquals(MessagingService.isMutationWireCompatible(version, StorageCompatibilityMode.current().storageMessagingVersion()), !batch2.isLocal());
 
         Iterator<Mutation> it1 = batch1.decodedMutations.iterator();
         Iterator<Mutation> it2 = batch2.decodedMutations.iterator();

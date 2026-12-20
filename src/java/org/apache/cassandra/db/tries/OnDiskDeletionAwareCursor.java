@@ -46,6 +46,18 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
         this.deletionDeserializer = source.deletionDeserializer;
     }
 
+    OnDiskDeletionAwareCursor(OnDiskCursor.DataDeserializer<T> contentDeserializer,
+                              OnDiskCursor.DataDeserializer<D> deletionDeserializer,
+                              RebuffererFactory rebuffererFactory,
+                              ByteComparable.Version byteComparableVersion,
+                              Direction direction,
+                              long postCodePos,
+                              int nodeCode)
+    {
+        super(contentDeserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.ALTERNATE_BRANCH, postCodePos, nodeCode);
+        this.deletionDeserializer = deletionDeserializer;
+    }
+
     @Override
     public RangeCursor<D> deletionBranchCursor(Direction direction)
     {
@@ -59,5 +71,77 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
     public DeletionAwareCursor<T, D> tailCursor(Direction direction)
     {
         return new OnDiskDeletionAwareCursor<>(this, direction);
+    }
+
+    @Override
+    public DeletionAwareTrie<T, D> snapshotTailTrie()
+    {
+        boolean hasDeletionBranch = (encodedPosition() & MAY_HAVE_DELETION_BRANCH_BIT) != 0;
+        return new OnDiskTailTrie<>(rdr.deserializer,
+                                    deletionDeserializer,
+                                    rebuffererFactory,
+                                    byteComparableVersion,
+                                    currentFullNodePostCodePos,
+                                    currentFullNodeCode,
+                                    hasDeletionBranch);
+    }
+
+    static final class OnDiskTailTrie<T, D extends RangeState<D>> implements DeletionAwareTrie<T, D>
+    {
+        private final OnDiskCursor.DataDeserializer<T> contentDeserializer;
+        private final OnDiskCursor.DataDeserializer<D> deletionDeserializer;
+        private final RebuffererFactory rebuffererFactory;
+        private final ByteComparable.Version byteComparableVersion;
+        private final long postCodePos;
+        private final int nodeCode;
+        private final boolean hasDeletionBranch;
+
+        OnDiskTailTrie(OnDiskCursor.DataDeserializer<T> contentDeserializer,
+                       OnDiskCursor.DataDeserializer<D> deletionDeserializer,
+                       RebuffererFactory rebuffererFactory,
+                       ByteComparable.Version byteComparableVersion,
+                       long postCodePos,
+                       int nodeCode,
+                       boolean hasDeletionBranch)
+        {
+            this.contentDeserializer = contentDeserializer;
+            this.deletionDeserializer = deletionDeserializer;
+            this.rebuffererFactory = rebuffererFactory;
+            this.byteComparableVersion = byteComparableVersion;
+            this.postCodePos = postCodePos;
+            this.nodeCode = nodeCode;
+            this.hasDeletionBranch = hasDeletionBranch;
+        }
+
+        long rootNodePosition()
+        {
+            return postCodePos + 1;
+        }
+
+        @Override
+        public DeletionAwareCursor<T, D> makeCursor(Direction direction)
+        {
+            return new OnDiskDeletionAwareCursor<>(contentDeserializer,
+                                                   deletionDeserializer,
+                                                   rebuffererFactory,
+                                                   byteComparableVersion,
+                                                   direction,
+                                                   postCodePos,
+                                                   nodeCode);
+        }
+
+        @Override
+        public boolean hasDeletionBranchAtRoot()
+        {
+            return hasDeletionBranch;
+        }
+
+        @Override
+        public D deletionAtRoot()
+        {
+            if (!hasDeletionBranch)
+                return null;
+            return DeletionAwareTrie.super.deletionAtRoot();
+        }
     }
 }
