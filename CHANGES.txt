@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Validate Summary.db when it is loaded and check its entries against Index.db in verify (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
  * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
  * Journal compaction did not get a reference to segments, segfault due to use-after-free (CASSANDRA-21412)

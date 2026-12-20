@@ -425,6 +425,14 @@ public class IndexSummary extends WrappedSharedCloseable
 
         public <T extends InputStream & DataInputPlus> IndexSummary deserialize(T in, IPartitioner partitioner, int expectedMinIndexInterval, int maxIndexInterval) throws IOException
         {
+            return deserialize(in, partitioner, expectedMinIndexInterval, maxIndexInterval, Long.MAX_VALUE);
+        }
+
+        /**
+         * @param maxSize the size of the input, which the size of the summary is checked against before it is allocated
+         */
+        public <T extends InputStream & DataInputPlus> IndexSummary deserialize(T in, IPartitioner partitioner, int expectedMinIndexInterval, int maxIndexInterval, long maxSize) throws IOException
+        {
             int minIndexInterval = in.readInt();
             if (minIndexInterval != expectedMinIndexInterval)
             {
@@ -437,6 +445,12 @@ public class IndexSummary extends WrappedSharedCloseable
             int samplingLevel = in.readInt();
             int fullSamplingSummarySize = in.readInt();
 
+            // each entry has a 4 byte offset and an 8 byte index position
+            if (offsetCount <= 0 || offheapSize < offsetCount * 12L || offheapSize > maxSize
+                || samplingLevel < 1 || fullSamplingSummarySize < 0)
+                throw new IOException(String.format("Invalid index summary header: %d entries in %d bytes at sampling level %d",
+                                                    offsetCount, offheapSize, samplingLevel));
+
             int effectiveIndexInterval = (int) Math.ceil((BASE_SAMPLING_LEVEL / (double) samplingLevel) * minIndexInterval);
             if (effectiveIndexInterval > maxIndexInterval)
             {
@@ -444,7 +458,7 @@ public class IndexSummary extends WrappedSharedCloseable
                                                     " the current max index interval (%d)", effectiveIndexInterval, maxIndexInterval));
             }
 
-            Memory offsets = Memory.allocate(offsetCount * 4);
+            Memory offsets = Memory.allocate(offsetCount * 4L);
             Memory entries = Memory.allocate(offheapSize - offsets.size());
             try
             {
@@ -466,8 +480,12 @@ public class IndexSummary extends WrappedSharedCloseable
                 int offset = offsets.getInt(0);
                 int offsetReversed = Integer.reverseBytes(offset);
                 if (offsetReversed > 0 && offset > offsetReversed || offset - offsets.size() < 0)
+                {
+                    offsets.free();
+                    entries.free();
                     throw new IOException(String.format("Rebuilding index summary because offset value (%d) at position: %d " +
                                                         "is Big Endian while Little Endian is expected", offset, 0));
+                }
             }
             // our on-disk representation treats the offsets and the summary data as one contiguous structure,
             // in which the offsets are based from the start of the structure. i.e., if the offsets occupy
@@ -476,7 +494,71 @@ public class IndexSummary extends WrappedSharedCloseable
             // In this case subtracting X from each of the offsets.
             for (int i = 0 ; i < offsets.size() ; i += 4)
                 offsets.setInt(i, (int) (offsets.getInt(i) - offsets.size()));
-            return new IndexSummary(partitioner, offsets, offsetCount, entries, entries.size(), fullSamplingSummarySize, minIndexInterval, samplingLevel);
+
+            String error = checkEntries(offsets, offsetCount, entries);
+            if (error != null)
+            {
+                offsets.free();
+                entries.free();
+                throw new IOException("Invalid index summary: " + error);
+            }
+            IndexSummary summary = new IndexSummary(partitioner, offsets, offsetCount, entries, entries.size(), fullSamplingSummarySize, minIndexInterval, samplingLevel);
+            error = checkKeyOrder(summary, partitioner);
+            if (error != null)
+            {
+                summary.close();
+                throw new IOException("Invalid index summary: " + error);
+            }
+            return summary;
+        }
+
+        /**
+         * Checks that the keys of the entries are in increasing order.
+         *
+         * @return a description of the first key out of order, or null if they are in order
+         */
+        private static String checkKeyOrder(IndexSummary summary, IPartitioner partitioner)
+        {
+            try
+            {
+                DecoratedKey previous = null;
+                for (int i = 0; i < summary.size(); i++)
+                {
+                    DecoratedKey key = partitioner.decorateKey(ByteBuffer.wrap(summary.getKey(i)));
+                    if (previous != null && previous.compareTo(key) >= 0)
+                        return String.format("entry %d is not after entry %d", i, i - 1);
+                    previous = key;
+                }
+                return null;
+            }
+            catch (RuntimeException | AssertionError e)
+            {
+                return "unreadable key: " + e;
+            }
+        }
+
+        /**
+         * Checks that the entries follow each other from the start of the entries, that each has room for its index
+         * position, and that the index positions increase from 0, the position of the first partition.
+         *
+         * @return a description of the first invalid entry, or null if they are valid
+         */
+        private static String checkEntries(Memory offsets, int offsetCount, Memory entries)
+        {
+            long previousPosition = -1;
+            for (int i = 0; i < offsetCount; i++)
+            {
+                long start = offsets.getInt(i * 4L);
+                long end = i == offsetCount - 1 ? entries.size() : offsets.getInt((i + 1) * 4L);
+                if (i == 0 && start != 0 || end - start < 8 || end > entries.size())
+                    return String.format("entry %d from %d to %d in %d bytes", i, start, end, entries.size());
+
+                long position = entries.getLong(end - 8);
+                if (i == 0 ? position != 0 : position <= previousPosition)
+                    return String.format("entry %d at index position %d after %d", i, position, previousPosition);
+                previousPosition = position;
+            }
+            return null;
         }
 
         /**
