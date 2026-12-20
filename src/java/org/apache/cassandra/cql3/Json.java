@@ -18,10 +18,16 @@
 package org.apache.cassandra.cql3;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.*;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.io.JsonStringEncoder;
+import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.deser.std.StdDeserializer;
+import com.fasterxml.jackson.databind.module.SimpleModule;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.cql3.functions.Function;
@@ -33,7 +39,16 @@ import org.apache.cassandra.serializers.MarshalException;
 /** Term-related classes for INSERT JSON support. */
 public class Json
 {
+    /**
+     * Reads CQL values. A number with a fraction or an exponent is read as a {@link Double} if that keeps its digits
+     * and scale, and as a {@link BigDecimal} otherwise, so that decimal values keep them.
+     */
     public static final ObjectMapper JSON_OBJECT_MAPPER = new ObjectMapper();
+
+    static
+    {
+        JSON_OBJECT_MAPPER.registerModule(new SimpleModule().addDeserializer(Number.class, new CqlNumberDeserializer()));
+    }
 
     public static final ColumnIdentifier JSON_COLUMN_ID = new ColumnIdentifier("[json]", true);
 
@@ -353,6 +368,38 @@ public class Json
             String lowered = mapKey.toLowerCase(Locale.US);
             if (!mapKey.equals(lowered))
                 valueMap.put(lowered, valueMap.remove(mapKey));
+        }
+    }
+
+    private static final class CqlNumberDeserializer extends StdDeserializer<Number>
+    {
+        private CqlNumberDeserializer()
+        {
+            super(Number.class);
+        }
+
+        @Override
+        public Number deserialize(JsonParser parser, DeserializationContext context) throws IOException
+        {
+            if (parser.currentToken() != JsonToken.VALUE_NUMBER_FLOAT)
+                return parser.getNumberValue();
+
+            double value = parser.getDoubleValue();
+            BigDecimal decimal;
+            try
+            {
+                decimal = new BigDecimal(parser.getText());
+            }
+            catch (NumberFormatException e)
+            {
+                // the exponent is out of the range of BigDecimal
+                return value;
+            }
+            // a BigDecimal can't hold -0.0
+            if ((Double.isFinite(value) && BigDecimal.valueOf(value).equals(decimal))
+                || (decimal.signum() == 0 && Double.compare(value, -0.0d) == 0))
+                return value;
+            return decimal;
         }
     }
 }
