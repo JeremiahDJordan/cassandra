@@ -155,7 +155,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             try
             {
                 FilterTree filterTree = analyzeFilter();
-                maybeTriggerReferencedIndexesGuardrail(filterTree);
+                maybeTriggerReferencedIndexesGuardrail(filterTree, command);
 
                 plan = controller.buildPlan();
 
@@ -211,7 +211,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
     }
 
-    private void maybeTriggerReferencedIndexesGuardrail(FilterTree filterTree)
+    static void maybeTriggerReferencedIndexesGuardrail(FilterTree filterTree, ReadCommand command)
     {
         if (!Guardrails.saiSSTableIndexesPerQuery.enabled())
             return;

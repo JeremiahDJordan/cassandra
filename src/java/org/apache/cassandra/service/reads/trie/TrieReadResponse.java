@@ -67,6 +67,9 @@ public abstract class TrieReadResponse
     public static final int FLAG_REVERSED = 1 << 1;
     public static final int FLAG_HAS_MORE_DATA = 1 << 2;
     public static final int FLAG_SUMMARY_IS_EXACT = 1 << 3;
+    /// Data responses to SAI `ORDER BY` reads carry one `(score, scoreTimestamp)` pair per CQL result row.
+    public static final int FLAG_HAS_ROW_SCORES = 1 << 4;
+    public static final int KNOWN_FLAGS_MASK = 0x1F;
 
     public static final byte OMITTED_CELL_TOMBSTONE = 0;
     public static final byte OMITTED_EXPIRED_CELL = 1;
@@ -316,6 +319,12 @@ public abstract class TrieReadResponse
         private volatile ByteBuffer ownedPoolBuffer;
         public final long liveTrieRootPos;
         public final DeletionSummary deletionSummary;
+        /// Exact ordering score of each CQL result row in trie order, set iff [#FLAG_HAS_ROW_SCORES] is set.
+        @Nullable
+        public final float[] rowScores;
+        /// Write timestamp of the cell each entry of [#rowScores] was computed from.
+        @Nullable
+        public final long[] rowScoreTimestamps;
         private volatile ByteBuffer cachedDigest;
 
         public TrieDataResponse(int flags,
@@ -352,10 +361,55 @@ public abstract class TrieReadResponse
                  staticColumnIndexes,
                  regularColumnNames,
                  regularColumnIndexes,
+                 liveTrieBytes,
+                 liveTrieRootPos,
+                 deletionSummary,
+                 null,
+                 null);
+        }
+
+        public TrieDataResponse(int flags,
+                                UUID tableSchemaVersion,
+                                long viewGeneration,
+                                long truncateGeneration,
+                                int rowCount,
+                                long logicalLiveDataSize,
+                                @Nullable ByteBuffer singlePartitionKey,
+                                @Nullable ByteBuffer lastPartitionKey,
+                                @Nullable byte[] lastClusteringPath,
+                                List<TruncatedPartition> truncatedPartitions,
+                                EncodingStats liveEncodingStats,
+                                ByteBuffer[] staticColumnNames,
+                                int[] staticColumnIndexes,
+                                ByteBuffer[] regularColumnNames,
+                                int[] regularColumnIndexes,
+                                byte[] liveTrieBytes,
+                                long liveTrieRootPos,
+                                DeletionSummary deletionSummary,
+                                @Nullable float[] rowScores,
+                                @Nullable long[] rowScoreTimestamps)
+        {
+            this(flags,
+                 tableSchemaVersion,
+                 viewGeneration,
+                 truncateGeneration,
+                 rowCount,
+                 logicalLiveDataSize,
+                 singlePartitionKey,
+                 lastPartitionKey,
+                 lastClusteringPath,
+                 truncatedPartitions,
+                 liveEncodingStats,
+                 staticColumnNames,
+                 staticColumnIndexes,
+                 regularColumnNames,
+                 regularColumnIndexes,
                  liveTrieBytes != null && liveTrieBytes.length > 0 ? ByteBuffer.wrap(liveTrieBytes) : ByteBufferUtil.EMPTY_BYTE_BUFFER,
                  false,
                  liveTrieRootPos,
-                 deletionSummary);
+                 deletionSummary,
+                 rowScores,
+                 rowScoreTimestamps);
         }
 
         public TrieDataResponse(int flags,
@@ -378,6 +432,54 @@ public abstract class TrieReadResponse
                                 long liveTrieRootPos,
                                 DeletionSummary deletionSummary)
         {
+            this(flags,
+                 tableSchemaVersion,
+                 viewGeneration,
+                 truncateGeneration,
+                 rowCount,
+                 logicalLiveDataSize,
+                 singlePartitionKey,
+                 lastPartitionKey,
+                 lastClusteringPath,
+                 truncatedPartitions,
+                 liveEncodingStats,
+                 staticColumnNames,
+                 staticColumnIndexes,
+                 regularColumnNames,
+                 regularColumnIndexes,
+                 liveTrieBuffer,
+                 ownsPooledLiveTrieBuffer,
+                 liveTrieRootPos,
+                 deletionSummary,
+                 null,
+                 null);
+        }
+
+        public TrieDataResponse(int flags,
+                                UUID tableSchemaVersion,
+                                long viewGeneration,
+                                long truncateGeneration,
+                                int rowCount,
+                                long logicalLiveDataSize,
+                                @Nullable ByteBuffer singlePartitionKey,
+                                @Nullable ByteBuffer lastPartitionKey,
+                                @Nullable byte[] lastClusteringPath,
+                                List<TruncatedPartition> truncatedPartitions,
+                                EncodingStats liveEncodingStats,
+                                ByteBuffer[] staticColumnNames,
+                                int[] staticColumnIndexes,
+                                ByteBuffer[] regularColumnNames,
+                                int[] regularColumnIndexes,
+                                @Nullable ByteBuffer liveTrieBuffer,
+                                boolean ownsPooledLiveTrieBuffer,
+                                long liveTrieRootPos,
+                                DeletionSummary deletionSummary,
+                                @Nullable float[] rowScores,
+                                @Nullable long[] rowScoreTimestamps)
+        {
+            assert ((flags & FLAG_HAS_ROW_SCORES) != 0) == (rowScores != null);
+            assert (rowScores == null) == (rowScoreTimestamps == null);
+            assert rowScores == null || (rowScores.length == rowCount && rowScoreTimestamps.length == rowCount);
             this.flags = flags;
             this.tableSchemaVersion = tableSchemaVersion;
             this.viewGeneration = viewGeneration;
@@ -397,6 +499,13 @@ public abstract class TrieReadResponse
             this.ownedPoolBuffer = ownsPooledLiveTrieBuffer ? liveTrieBuffer : null;
             this.liveTrieRootPos = liveTrieRootPos;
             this.deletionSummary = deletionSummary;
+            this.rowScores = rowScores;
+            this.rowScoreTimestamps = rowScoreTimestamps;
+        }
+
+        public boolean hasRowScores()
+        {
+            return (flags & FLAG_HAS_ROW_SCORES) != 0;
         }
 
         private ByteBuffer requireLiveTrieBuffer()
@@ -957,6 +1066,15 @@ public abstract class TrieReadResponse
                     out.writeByte(span.spanFlags);
                 }
             }
+
+            if (data.hasRowScores())
+            {
+                for (int i = 0; i < data.rowCount; i++)
+                {
+                    out.writeFloat(data.rowScores[i]);
+                    out.writeLong(data.rowScoreTimestamps[i]);
+                }
+            }
         }
 
         @Override
@@ -972,10 +1090,14 @@ public abstract class TrieReadResponse
             }
 
             int flags = in.readByte() & 0xFF;
+            if ((flags & ~KNOWN_FLAGS_MASK) != 0)
+                throw new IOException(String.format("Unknown trie read response flags 0x%02x", flags));
             UUID schemaVersion = UUIDSerializer.serializer.deserialize(in, version);
             long viewGen = in.readVInt();
             long truncateGen = in.readVInt();
             int rowCount = in.readUnsignedVInt32();
+            if (rowCount < 0)
+                throw new IOException("Invalid trie read response row count " + rowCount);
             long logicalLiveDataSize = in.readUnsignedVInt();
 
             boolean singlePart = (flags & FLAG_SINGLE_PARTITION) != 0;
@@ -1043,6 +1165,21 @@ public abstract class TrieReadResponse
                 ds = DeletionSummary.summarized(spans);
             }
 
+            float[] scores = null;
+            long[] scoreTimestamps = null;
+            if ((flags & FLAG_HAS_ROW_SCORES) != 0)
+            {
+                if (rowCount > liveTrieBytes.length)
+                    throw new IOException("Trie read response row count " + rowCount + " exceeds live trie length " + liveTrieBytes.length);
+                scores = new float[rowCount];
+                scoreTimestamps = new long[rowCount];
+                for (int i = 0; i < rowCount; i++)
+                {
+                    scores[i] = in.readFloat();
+                    scoreTimestamps[i] = in.readLong();
+                }
+            }
+
             return new TrieDataResponse(flags,
                                         schemaVersion,
                                         viewGen,
@@ -1060,7 +1197,9 @@ public abstract class TrieReadResponse
                                         regularIndexes,
                                         liveTrieBytes,
                                         liveTrieRootPos,
-                                        ds);
+                                        ds,
+                                        scores,
+                                        scoreTimestamps);
         }
 
         @Override
@@ -1126,6 +1265,8 @@ public abstract class TrieReadResponse
                     size += 1L;
                 }
             }
+            if (data.hasRowScores())
+                size += (long) data.rowCount * (TypeSizes.FLOAT_SIZE + TypeSizes.LONG_SIZE);
             return size;
         }
 

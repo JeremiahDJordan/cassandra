@@ -68,10 +68,13 @@ import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -93,6 +96,7 @@ import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -167,6 +171,20 @@ public final class TrieLocalReadExecutor
                                             boolean poolLiveTrieBuffer)
     {
         assert controller != null;
+        if (command.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan)
+        {
+            TrieReadResponse.TrieDataResponse rsp = TrieSaiReadExecutor.executeData(command, cfs, controller, poolLiveTrieBuffer && !digestOnly);
+            if (!digestOnly)
+                return rsp;
+            try
+            {
+                return rsp.toDigestResponse();
+            }
+            finally
+            {
+                rsp.release();
+            }
+        }
         if (command instanceof SinglePartitionReadCommand)
             return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, poolLiveTrieBuffer);
         if (command instanceof PartitionRangeReadCommand)
@@ -552,6 +570,9 @@ public final class TrieLocalReadExecutor
         final long maxDeletionOrExpiringTs;
         final int estimatedDeletionBranchMarkers;
         final int deletionFlags;
+        // The Memtable or SSTableId the data comes from, when known; used to validate SAI index entries.
+        @Nullable
+        Object sourceId;
 
         PartitionSource(DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
                         @Nullable TrieMemtable.PartitionData memtablePartitionData,
@@ -862,6 +883,8 @@ public final class TrieLocalReadExecutor
         byte[] curRowCkBuf = new byte[128];
         final EncodingStats.Collector liveStats = new EncodingStats.Collector();
         boolean hasAnyLiveOutput;
+        // Set while only the deletions of a partition are recorded (see CandidatePartition#emitDeletions).
+        boolean suppressLiveOutput;
 
         int rowCount;
         long logicalLiveDataSize;
@@ -905,6 +928,22 @@ public final class TrieLocalReadExecutor
                          ColumnFamilyStore.ViewFragment view,
                          boolean digestOnly,
                          boolean poolLiveTrieBuffer)
+        {
+            this(command, cfs, controller, currentMeta, viewGen, truncGen, singlePartition, singlePartitionKey, view, digestOnly, poolLiveTrieBuffer, true);
+        }
+
+        ExecutionContext(ReadCommand command,
+                         ColumnFamilyStore cfs,
+                         ReadExecutionController controller,
+                         TableMetadata currentMeta,
+                         long viewGen,
+                         long truncGen,
+                         boolean singlePartition,
+                         @Nullable DecoratedKey singlePartitionKey,
+                         ColumnFamilyStore.ViewFragment view,
+                         boolean digestOnly,
+                         boolean poolLiveTrieBuffer,
+                         boolean allowStreaming)
         {
             this.command = command;
             this.cfs = cfs;
@@ -966,8 +1005,9 @@ public final class TrieLocalReadExecutor
                 rIdx++;
             }
 
-            this.staticColNames = new ByteBuffer[fetchedStatics.size()];
-            this.staticColIndexes = new int[fetchedStatics.size()];
+            // Synthetic columns such as the SAI score are fetched but have no trie column index.
+            this.staticColNames = new ByteBuffer[countFetched(fetchedStaticIdx)];
+            this.staticColIndexes = new int[staticColNames.length];
             int outS = 0;
             for (int i = 0; i < staticByIdx.length; i++)
             {
@@ -979,8 +1019,8 @@ public final class TrieLocalReadExecutor
                 }
             }
 
-            this.regularColNames = new ByteBuffer[fetchedRegulars.size()];
-            this.regularColIndexes = new int[fetchedRegulars.size()];
+            this.regularColNames = new ByteBuffer[countFetched(fetchedRegularIdx)];
+            this.regularColIndexes = new int[regularColNames.length];
             int outR = 0;
             for (int i = 0; i < regularByIdx.length; i++)
             {
@@ -994,7 +1034,7 @@ public final class TrieLocalReadExecutor
 
             this.digestOnly = digestOnly;
             this.poolLiveTrieBuffer = poolLiveTrieBuffer;
-            boolean streaming = !command.isReversed();
+            boolean streaming = allowStreaming && !command.isReversed();
             this.liveDigest = digestOnly && streaming ? new TrieReadResponse.LiveDigestAccumulator() : null;
             this.streamingStats = streaming && !digestOnly ? streamingStatsLowerBound(view) : EncodingStats.NO_STATS;
             if (streaming && !digestOnly)
@@ -1074,6 +1114,17 @@ public final class TrieLocalReadExecutor
         boolean retainsLiveEntries()
         {
             return liveOutTrie != null;
+        }
+
+        private static int countFetched(boolean[] fetched)
+        {
+            int count = 0;
+            for (boolean f : fetched)
+            {
+                if (f)
+                    count++;
+            }
+            return count;
         }
 
         private static long computeOldestUnrepaired(ColumnFamilyStore cfs, ColumnFamilyStore.ViewFragment view)
@@ -1855,6 +1906,8 @@ public final class TrieLocalReadExecutor
 
         private void putLiveEntrySlice(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value)
         {
+            if (suppressLiveOutput)
+                return;
             hasAnyLiveOutput = true;
             if (liveDigest != null)
             {
@@ -2421,6 +2474,16 @@ public final class TrieLocalReadExecutor
 
         TrieReadResponse buildResponse()
         {
+            if (digestOnly)
+            {
+                recordMetricsAndWarnings();
+                return buildDigestResponse();
+            }
+            return buildDataResponse(null, null);
+        }
+
+        private void recordMetricsAndWarnings()
+        {
             // Record read metrics for live rows and actually-visited tombstones.
             cfs.metric.liveScannedHistogram.update(rowCount);
             cfs.metric.tombstoneScannedHistogram.update(visitedTombstones);
@@ -2431,9 +2494,11 @@ public final class TrieLocalReadExecutor
                 logger.warn("Read {} live rows and {} tombstone cells for query {}",
                             rowCount, visitedTombstones, command.toCQLString(Redaction.REDACT));
             }
+        }
 
-            if (digestOnly)
-                return buildDigestResponse();
+        TrieReadResponse.TrieDataResponse buildDataResponse(@Nullable float[] rowScores, @Nullable long[] rowScoreTimestamps)
+        {
+            recordMetricsAndWarnings();
 
             EncodingStats liveEncodingStats = hasAnyLiveOutput ? liveStats.get() : EncodingStats.NO_STATS;
             ByteBuffer liveTrieBuffer = ByteBufferUtil.EMPTY_BYTE_BUFFER;
@@ -2504,6 +2569,8 @@ public final class TrieLocalReadExecutor
                     flags |= TrieReadResponse.FLAG_HAS_MORE_DATA;
                 if (summary.mode == TrieSummaryMode.EXACT)
                     flags |= TrieReadResponse.FLAG_SUMMARY_IS_EXACT;
+                if (rowScores != null)
+                    flags |= TrieReadResponse.FLAG_HAS_ROW_SCORES;
 
                 UUID schemaVersion = TrieReadMergeResolver.tableSchemaVersion(currentMeta);
                 return new TrieReadResponse.TrieDataResponse(
@@ -2525,7 +2592,9 @@ public final class TrieLocalReadExecutor
                     liveTrieBuffer,
                     ownsPooledBuffer,
                     liveTrieRoot,
-                    summary);
+                    summary,
+                    rowScores,
+                    rowScoreTimestamps);
             }
             catch (Throwable t)
             {
@@ -2715,5 +2784,524 @@ public final class TrieLocalReadExecutor
         return branches.size() == 1
                ? branches.get(0)
                : RangeTrie.merge(branches, TrieTombstoneMarker::merge);
+    }
+
+    /// Reads the rows of SAI candidate keys into one [TrieReadResponse.TrieDataResponse]. The caller opens each
+    /// candidate partition, inspects its reconciled rows, then emits the accepted rows, or only the deletions of the
+    /// rejected ones, through the same path as [#executeData].
+    public static final class IndexedReadSession implements AutoCloseable
+    {
+        private final ReadCommand command;
+        private final TableMetadata metadata;
+        private final ColumnFamilyStore.ViewFragment view;
+        private final ExecutionContext ctx;
+        private final boolean[] inspectedStatics;
+        private final boolean[] inspectedRegulars;
+
+        /// @param view the memtables and sstables to read, referenced by the caller for the whole session
+        /// @param inspectedColumns the columns [CandidateRow] keeps cells for, in addition to the row liveness
+        public IndexedReadSession(ReadCommand command,
+                                  ColumnFamilyStore cfs,
+                                  ReadExecutionController controller,
+                                  ColumnFamilyStore.ViewFragment view,
+                                  Iterable<ColumnMetadata> inspectedColumns)
+        {
+            this(command, cfs, controller, view, inspectedColumns, false);
+        }
+
+        public IndexedReadSession(ReadCommand command,
+                                  ColumnFamilyStore cfs,
+                                  ReadExecutionController controller,
+                                  ColumnFamilyStore.ViewFragment view,
+                                  Iterable<ColumnMetadata> inspectedColumns,
+                                  boolean poolLiveTrieBuffer)
+        {
+            this.command = command;
+            this.metadata = cfs.metadata();
+            this.view = view;
+            boolean singlePartition = command instanceof SinglePartitionReadCommand;
+            DecoratedKey key = singlePartition ? ((SinglePartitionReadCommand) command).partitionKey() : null;
+            this.ctx = new ExecutionContext(command, cfs, controller, metadata, TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN,
+                                            cfs.getTrieTruncateGeneration(), singlePartition, key, view, false, poolLiveTrieBuffer, false);
+            this.inspectedStatics = new boolean[ctx.staticByIdx.length];
+            this.inspectedRegulars = new boolean[ctx.regularByIdx.length];
+            for (ColumnMetadata column : inspectedColumns)
+            {
+                int idx = columnIndex(column);
+                if (idx >= 0)
+                    (column.isStatic() ? inspectedStatics : inspectedRegulars)[idx] = true;
+            }
+        }
+
+        @Override
+        public void close()
+        {
+            ctx.close();
+        }
+
+        /// Returns the index of `column` in the trie column numbering, or -1 if it is not a static or regular column.
+        public int columnIndex(ColumnMetadata column)
+        {
+            ColumnMetadata[] byIdx = column.isStatic() ? ctx.staticByIdx : ctx.regularByIdx;
+            for (int i = 0; i < byIdx.length; i++)
+            {
+                if (byIdx[i].equals(column))
+                    return i;
+            }
+            return -1;
+        }
+
+        /// Collects the sources holding `key`, restricted to `slices` for sources that are not tries.
+        public CandidatePartition open(DecoratedKey key, Slices slices)
+        {
+            List<PartitionSource> sources = new ArrayList<>();
+            ColumnFilter allColumns = ColumnFilter.all(metadata);
+            for (Memtable memtable : view.memtables)
+            {
+                PartitionSource ps;
+                if (memtable instanceof TrieMemtable)
+                {
+                    TrieMemtable tm = (TrieMemtable) memtable;
+                    DeletionAwareTrie<Object, TrieTombstoneMarker> raw = tm.partitionTrie(key);
+                    ps = raw == null ? null : wrapTrieMemtablePartition(tm, raw, metadata);
+                }
+                else
+                {
+                    UnfilteredRowIterator iter = memtable.rowIterator(key, slices, allColumns, false, SSTableReadsListener.NOOP_LISTENER);
+                    ps = fromConverted(LegacySourceToTrieAdapter.convertSinglePartition(iter, metadata), true, Long.MAX_VALUE);
+                }
+                if (ps != null)
+                {
+                    ps.sourceId = memtable;
+                    sources.add(ps);
+                }
+            }
+
+            for (SSTableReader sstable : view.sstables)
+            {
+                PartitionSource ps;
+                if (sstable instanceof TrieTableReader)
+                {
+                    TrieTableReader ttr = (TrieTableReader) sstable;
+                    if (!ttr.mayContain(key))
+                        continue;
+                    DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = ttr.normalizedPartitionTrie(key, metadata);
+                    ps = normalized == null ? null : wrapTrieTablePartition(ttr, normalized);
+                }
+                else
+                {
+                    UnfilteredRowIterator iter = sstable.rowIterator(key, slices, allColumns, false, SSTableReadsListener.NOOP_LISTENER);
+                    ps = fromConverted(LegacySourceToTrieAdapter.convertSinglePartition(iter, metadata), false, sstable.getMaxTimestamp());
+                }
+                if (ps != null)
+                {
+                    ps.sourceId = sstable.descriptor.id;
+                    sources.add(ps);
+                }
+            }
+            byte[] pkPrefix = ctx.singlePartition ? EMPTY_BYTES : TrieReadMergeResolver.toOss50Bytes(key);
+            return new CandidatePartition(this, key, pkPrefix, sources);
+        }
+
+        @Nullable
+        private static PartitionSource fromConverted(@Nullable LegacySourceToTrieAdapter.ConvertedPartition conv, boolean fromMemtable, long maxTimestamp)
+        {
+            if (conv == null)
+                return null;
+            return new PartitionSource(conv.trie, null, fromMemtable, maxTimestamp, conv.hasDeletionOrExpiring,
+                                       conv.maxDeletionOrExpiringTs, conv.estimatedDeletionBranchMarkers, conv.deletionFlags);
+        }
+
+        /// Whether the command's row limit has been reached by the emitted rows.
+        public boolean isLimitReached()
+        {
+            return ctx.stopAll;
+        }
+
+        /// The number of CQL rows emitted so far.
+        public int rowCount()
+        {
+            return ctx.rowCount;
+        }
+
+        /// The partition key of the last emitted row.
+        public DecoratedKey lastEmittedKey()
+        {
+            return ctx.lastPartitionKey;
+        }
+
+        /// The clustering path of the last emitted row (the static clustering byte for a static-only row).
+        public byte[] lastEmittedClustering()
+        {
+            return ctx.lastCkLen > 0 ? Arrays.copyOf(ctx.lastCkBuf, ctx.lastCkLen) : EMPTY_BYTES;
+        }
+
+        /// The response key of the last emitted row.
+        public byte[] lastEmittedPath()
+        {
+            byte[] lastCk = lastEmittedClustering();
+            return ctx.singlePartition
+                   ? lastCk
+                   : TrieReadMergeResolver.concat(TrieReadMergeResolver.toOss50Bytes(ctx.lastPartitionKey), lastCk);
+        }
+
+        /// Builds the response. With `complete`, the response never reports more data, as for a top-k read whose
+        /// rows were emitted out of key order, and `lastKey`/`lastClustering` name its last row in key order.
+        public TrieReadResponse.TrieDataResponse buildResponse(@Nullable float[] rowScores,
+                                                               @Nullable long[] rowScoreTimestamps,
+                                                               boolean complete,
+                                                               @Nullable DecoratedKey lastKey,
+                                                               @Nullable byte[] lastClustering)
+        {
+            try
+            {
+                if (complete)
+                {
+                    ctx.hasMoreData = false;
+                    ctx.stopAll = true;
+                    ctx.truncatedPartitions.clear();
+                    if (lastKey != null)
+                    {
+                        if (lastClustering != null)
+                            ctx.setLastClustering(lastKey, lastClustering, lastClustering.length);
+                        else
+                        {
+                            ctx.lastPartitionKey = lastKey;
+                            ctx.lastCkLen = 0;
+                        }
+                    }
+                }
+                return ctx.buildDataResponse(rowScores, rowScoreTimestamps);
+            }
+            finally
+            {
+                ctx.recordLocalReadSizeMetric();
+            }
+        }
+    }
+
+    /// The sources of one candidate partition and their reconciled content.
+    public static final class CandidatePartition
+    {
+        private final IndexedReadSession session;
+        public final DecoratedKey key;
+        private final byte[] pkPrefix;
+        private final List<PartitionSource> sources;
+        @Nullable
+        private DeletionAwareTrie<Object, TrieTombstoneMarker> merged;
+        private final int[] colEnd = new int[1];
+
+        private CandidatePartition(IndexedReadSession session, DecoratedKey key, byte[] pkPrefix, List<PartitionSource> sources)
+        {
+            this.session = session;
+            this.key = key;
+            this.pkPrefix = pkPrefix;
+            this.sources = sources;
+        }
+
+        public boolean isEmpty()
+        {
+            return sources.isEmpty();
+        }
+
+        @Nullable
+        private DeletionAwareTrie<Object, TrieTombstoneMarker> merged()
+        {
+            if (merged == null && !sources.isEmpty())
+            {
+                if (sources.size() == 1)
+                {
+                    merged = sources.get(0).trie;
+                }
+                else
+                {
+                    List<DeletionAwareTrie<Object, TrieTombstoneMarker>> tries = new ArrayList<>(sources.size());
+                    for (int i = 0; i < sources.size(); i++)
+                        tries.add(sources.get(i).trie);
+                    merged = DeletionAwareTrie.merge(tries, TrieReadMergeResolver.INSTANCE);
+                }
+            }
+            return merged;
+        }
+
+        /// Returns the reconciled row at `clustering` ([Clustering#STATIC_CLUSTERING] for the static row), keeping
+        /// cells of the session's inspected columns only.
+        public CandidateRow row(Clustering<?> clustering)
+        {
+            boolean isStatic = clustering == Clustering.STATIC_CLUSTERING;
+            byte[] rowPath = isStatic
+                             ? STATIC_CLUSTERING_BYTES
+                             : TrieReadMergeResolver.toOss50Bytes(session.metadata.comparator.asByteComparable(clustering));
+            CandidateRow row = new CandidateRow(clustering, isStatic, rowPath, isStatic ? session.ctx.staticByIdx : session.ctx.regularByIdx);
+            DeletionAwareTrie<Object, TrieTombstoneMarker> trie = merged();
+            if (trie != null)
+                readRow(trie, rowPath, row, isStatic ? session.inspectedStatics : session.inspectedRegulars);
+            return row;
+        }
+
+        private void readRow(DeletionAwareTrie<Object, TrieTombstoneMarker> trie, byte[] rowPath, CandidateRow row, boolean[] inspected)
+        {
+            DeletionAwareTrie<Object, TrieTombstoneMarker> tail = trie.tailTrie(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, rowPath), false);
+            if (tail == null)
+                return;
+            long nowInSec = session.ctx.nowInSec;
+            try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = tail.cursor(Direction.FORWARD))
+            {
+                TriePathReconstructor path = new TriePathReconstructor();
+                long pos = cursor.getPositionAndAssertFresh();
+                while (true)
+                {
+                    Object content = BasicCursor.content(cursor, pos);
+                    if (path.keyPos == 0 && content instanceof LivenessInfo)
+                    {
+                        LivenessInfo liveness = (LivenessInfo) content;
+                        row.exists = true;
+                        if (!liveness.isEmpty() && liveness.isLive(nowInSec))
+                        {
+                            row.liveness = liveness;
+                            row.hasLiveData = true;
+                        }
+                    }
+                    else if (path.keyPos > 0 && content instanceof CellData)
+                    {
+                        CellData<?, ?> cell = (CellData<?, ?>) content;
+                        row.exists = true;
+                        if (cell.isLive(nowInSec))
+                            row.hasLiveData = true;
+                        int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, 0, path.keyPos, colEnd);
+                        if (colIdx >= 0 && colIdx < inspected.length && inspected[colIdx])
+                        {
+                            ColumnMetadata col = row.byIdx[colIdx];
+                            CellPath cellPath = null;
+                            if (col.isComplex() && colEnd[0] < path.keyPos)
+                                cellPath = TrieBackedRow.cellPath(col, ByteSource.peekable(ByteSource.preencoded(path.keyBytes, colEnd[0], path.keyPos - colEnd[0])));
+                            row.add(colIdx, cellPath, cell);
+                        }
+                    }
+                    long next = cursor.advanceMultiple(path);
+                    if (Cursor.isExhausted(next))
+                        break;
+                    TrieReadMergeResolver.advancePath(path, pos, next);
+                    pos = next;
+                }
+            }
+        }
+
+        /// Returns the sources whose own copy of the simple column `column` of `row` is `cell`.
+        public List<Object> sourcesOf(CandidateRow row, ColumnMetadata column, CellData<?, ?> cell)
+        {
+            int target = session.columnIndex(column);
+            List<Object> out = new ArrayList<>(1);
+            for (int i = 0; i < sources.size(); i++)
+            {
+                PartitionSource ps = sources.get(i);
+                if (ps.sourceId == null)
+                    continue;
+                CandidateRow own = new CandidateRow(row.clustering, row.isStatic, row.rowPath, row.byIdx);
+                boolean[] only = new boolean[row.byIdx.length];
+                only[target] = true;
+                readRow(ps.trie, row.rowPath, own, only);
+                CellData<?, ?> c = own.cell(target);
+                if (c != null && c.timestamp() == cell.timestamp() && c.buffer().equals(cell.buffer()))
+                    out.add(ps.sourceId);
+            }
+            return out;
+        }
+
+        /// Returns the clusterings of the rows selected by `filter`, in query direction.
+        public List<Clustering<?>> rowClusterings(ClusteringIndexFilter filter)
+        {
+            List<Clustering<?>> out = new ArrayList<>();
+            DeletionAwareTrie<Object, TrieTombstoneMarker> trie = merged();
+            if (trie == null)
+                return out;
+            TableMetadata metadata = session.metadata;
+            Direction dir = filter.isReversed() ? Direction.REVERSE : Direction.FORWARD;
+            try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = trie.cursor(dir))
+            {
+                TriePathReconstructor path = new TriePathReconstructor();
+                long pos = cursor.getPositionAndAssertFresh();
+                while (true)
+                {
+                    Object content = BasicCursor.content(cursor, pos);
+                    if (content instanceof LivenessInfo && path.keyPos > 0)
+                    {
+                        if (!TrieBackedPartition.isStaticClusteringPath(path.keyBytes, 0, path.keyPos))
+                        {
+                            byte[] ckBytes = Arrays.copyOf(path.keyBytes, path.keyPos);
+                            Clustering<?> clustering = metadata.comparator.clusteringFromByteComparable(
+                                ByteBufferAccessor.instance,
+                                v -> ByteSource.preencoded(ckBytes, 0, ckBytes.length),
+                                TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+                            if (filter.selects(clustering))
+                                out.add(clustering);
+                        }
+                        long next = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
+                        if (Cursor.isExhausted(next))
+                            break;
+                        TrieReadMergeResolver.advancePath(path, pos, next);
+                        pos = next;
+                        continue;
+                    }
+                    long next = cursor.advanceMultiple(path);
+                    if (Cursor.isExhausted(next))
+                        break;
+                    TrieReadMergeResolver.advancePath(path, pos, next);
+                    pos = next;
+                }
+            }
+            return out;
+        }
+
+        /// Emits the live rows and deletions of this partition selected by `filter`, returning the number of CQL rows
+        /// added to the response.
+        public int emit(ClusteringIndexFilter filter)
+        {
+            int before = session.ctx.rowCount;
+            if (!sources.isEmpty())
+                session.ctx.processPartition(key, pkPrefix, filter, sources);
+            return session.ctx.rowCount - before;
+        }
+
+        /// Records the deletions of the part of this partition selected by `filter` without emitting its live rows.
+        public void emitDeletions(ClusteringIndexFilter filter)
+        {
+            if (sources.isEmpty())
+                return;
+            ExecutionContext ctx = session.ctx;
+            int rowCount = ctx.rowCount;
+            long logicalLiveDataSize = ctx.logicalLiveDataSize;
+            long localReadSizeBytes = ctx.localReadSizeBytes;
+            boolean hasMoreData = ctx.hasMoreData;
+            boolean stopAll = ctx.stopAll;
+            DecoratedKey lastPartitionKey = ctx.lastPartitionKey;
+            byte[] savedLastCk = ctx.lastCkLen > 0 ? Arrays.copyOf(ctx.lastCkBuf, ctx.lastCkLen) : null;
+            int truncated = ctx.truncatedPartitions.size();
+            ctx.suppressLiveOutput = true;
+            ctx.rowCount = 0;
+            ctx.logicalLiveDataSize = 0L;
+            ctx.hasMoreData = false;
+            ctx.stopAll = false;
+            try
+            {
+                ctx.processPartition(key, pkPrefix, filter, sources);
+            }
+            finally
+            {
+                ctx.suppressLiveOutput = false;
+                ctx.rowCount = rowCount;
+                ctx.logicalLiveDataSize = logicalLiveDataSize;
+                ctx.localReadSizeBytes = localReadSizeBytes;
+                ctx.hasMoreData = hasMoreData;
+                ctx.stopAll = stopAll;
+                if (savedLastCk != null)
+                {
+                    ctx.setLastClustering(lastPartitionKey, savedLastCk, savedLastCk.length);
+                }
+                else
+                {
+                    ctx.lastPartitionKey = lastPartitionKey;
+                    ctx.lastCkLen = 0;
+                }
+                while (ctx.truncatedPartitions.size() > truncated)
+                    ctx.truncatedPartitions.remove(ctx.truncatedPartitions.size() - 1);
+            }
+        }
+    }
+
+    /// A reconciled row of a [CandidatePartition], holding the cells of the session's inspected columns only.
+    public static final class CandidateRow
+    {
+        public final Clustering<?> clustering;
+        public final boolean isStatic;
+        /// The byte-comparable clustering of the row (the static clustering byte for the static row).
+        public final byte[] rowPath;
+        private final ColumnMetadata[] byIdx;
+        private boolean exists;
+        private boolean hasLiveData;
+        private LivenessInfo liveness = LivenessInfo.EMPTY;
+        private final List<InspectedCell> cells = new ArrayList<>();
+
+        private CandidateRow(Clustering<?> clustering, boolean isStatic, byte[] rowPath, ColumnMetadata[] byIdx)
+        {
+            this.clustering = clustering;
+            this.isStatic = isStatic;
+            this.rowPath = rowPath;
+            this.byIdx = byIdx;
+        }
+
+        private void add(int colIdx, @Nullable CellPath path, CellData<?, ?> cell)
+        {
+            cells.add(new InspectedCell(colIdx, path, cell));
+        }
+
+        /// Whether the sources hold anything at this row, live or not.
+        public boolean exists()
+        {
+            return exists;
+        }
+
+        /// Whether the row has live liveness info or any live cell, of any column.
+        public boolean isLive()
+        {
+            return hasLiveData;
+        }
+
+        @Nullable
+        private CellData<?, ?> cell(int colIdx)
+        {
+            for (int i = 0; i < cells.size(); i++)
+            {
+                InspectedCell c = cells.get(i);
+                if (c.colIdx == colIdx && c.path == null)
+                    return c.cell;
+            }
+            return null;
+        }
+
+        /// Returns the reconciled cell of the simple inspected `column`, live or not, or null if there is none.
+        @Nullable
+        public CellData<?, ?> cell(ColumnMetadata column)
+        {
+            for (int i = 0; i < byIdx.length; i++)
+            {
+                if (byIdx[i].equals(column))
+                    return cell(i);
+            }
+            return null;
+        }
+
+        /// Builds a row with the liveness info and the live cells of the inspected columns.
+        public Row toRow(long nowInSec)
+        {
+            Row.Builder builder = BTreeRow.unsortedBuilder();
+            builder.newRow(clustering);
+            if (!liveness.isEmpty())
+                builder.addPrimaryKeyLivenessInfo(liveness);
+            for (int i = 0; i < cells.size(); i++)
+            {
+                InspectedCell c = cells.get(i);
+                if (!c.cell.isLive(nowInSec))
+                    continue;
+                // Memtable and converted sources may hold the cells themselves.
+                builder.addCell(c.cell instanceof Cell ? (Cell<?>) c.cell : c.cell.toCell(byIdx[c.colIdx], c.path));
+            }
+            return builder.build();
+        }
+    }
+
+    private static final class InspectedCell
+    {
+        final int colIdx;
+        @Nullable
+        final CellPath path;
+        final CellData<?, ?> cell;
+
+        InspectedCell(int colIdx, @Nullable CellPath path, CellData<?, ?> cell)
+        {
+            this.colIdx = colIdx;
+            this.path = path;
+            this.cell = cell;
+        }
     }
 }

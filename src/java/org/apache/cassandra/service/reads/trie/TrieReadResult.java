@@ -64,15 +64,28 @@ public final class TrieReadResult implements AutoCloseable
     private final ReadCommand command;
     private final TableMetadata metadata;
     private final List<TrieReadResponse.TrieDataResponse> segments;
+    /// For a top-k read, result position `i` holds the row at key order `rowOrder[i]` of the only segment.
+    @Nullable
+    private final int[] rowOrder;
     private boolean released;
 
     public TrieReadResult(ReadCommand command,
                           TableMetadata metadata,
                           List<TrieReadResponse.TrieDataResponse> segments)
     {
+        this(command, metadata, segments, null);
+    }
+
+    public TrieReadResult(ReadCommand command,
+                          TableMetadata metadata,
+                          List<TrieReadResponse.TrieDataResponse> segments,
+                          @Nullable int[] rowOrder)
+    {
+        assert rowOrder == null || (segments.size() == 1 && rowOrder.length == segments.get(0).rowCount);
         this.command = command;
         this.metadata = metadata;
         this.segments = segments;
+        this.rowOrder = rowOrder;
     }
 
     public static TrieReadResult single(ReadCommand command,
@@ -97,6 +110,12 @@ public final class TrieReadResult implements AutoCloseable
         if (released)
             throw new IllegalStateException("TrieReadResult has already been released");
         return segments;
+    }
+
+    @Nullable
+    public int[] rowOrder()
+    {
+        return rowOrder;
     }
 
     /// Releases any pooled off-heap buffers owned by segments in this result. Idempotent.
@@ -129,12 +148,53 @@ public final class TrieReadResult implements AutoCloseable
             for (int i = 0; i < segments.size(); i++)
                 decodeSegmentInto(segments.get(i), selectsFullPartition, partitions);
 
-            return new ListPartitionIterator(partitions);
+            return new ListPartitionIterator(rowOrder == null ? partitions : reorder(partitions, rowOrder));
         }
         finally
         {
             release();
         }
+    }
+
+    /// Returns the rows of `partitions` in `rowOrder` order, grouping consecutive rows of the same partition.
+    private List<MaterializedPartition> reorder(List<MaterializedPartition> partitions, int[] rowOrder)
+    {
+        List<MaterializedPartition> rowPartitions = new ArrayList<>(rowOrder.length);
+        List<Row> rows = new ArrayList<>(rowOrder.length);
+        for (int p = 0; p < partitions.size(); p++)
+        {
+            MaterializedPartition partition = partitions.get(p);
+            if (partition.rows.isEmpty())
+            {
+                rowPartitions.add(partition);
+                rows.add(null);
+            }
+            for (int r = 0; r < partition.rows.size(); r++)
+            {
+                rowPartitions.add(partition);
+                rows.add(partition.rows.get(r));
+            }
+        }
+        if (rows.size() != rowOrder.length)
+            throw new IllegalStateException("Trie read result has " + rows.size() + " rows but a row order of " + rowOrder.length);
+
+        List<MaterializedPartition> out = new ArrayList<>(rowOrder.length);
+        MaterializedPartition current = null;
+        List<Row> currentRows = null;
+        for (int i = 0; i < rowOrder.length; i++)
+        {
+            MaterializedPartition partition = rowPartitions.get(rowOrder[i]);
+            Row row = rows.get(rowOrder[i]);
+            if (current == null || !current.key.equals(partition.key) || row == null || currentRows.isEmpty())
+            {
+                currentRows = new ArrayList<>(1);
+                current = new MaterializedPartition(metadata, partition.key, partition.staticRow, currentRows, partition.reversed);
+                out.add(current);
+            }
+            if (row != null)
+                currentRows.add(row);
+        }
+        return out;
     }
 
     private void decodeSegmentInto(TrieReadResponse.TrieDataResponse segment,

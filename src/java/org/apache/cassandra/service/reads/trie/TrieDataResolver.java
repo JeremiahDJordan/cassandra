@@ -195,8 +195,19 @@ public final class TrieDataResolver
                                                          List<ReplicaResponse> initialResponses,
                                                          FollowUpFetcher followUpFetcher)
     {
-        ResolverState state = new ResolverState(command, metadata, consistencyLevel, requestTime, initialResponses, followUpFetcher);
+        ResolverState state = new ResolverState(command, metadata, consistencyLevel, requestTime, initialResponses, followUpFetcher, true);
         return state.run();
+    }
+
+    public static TrieReadResponse.TrieDataResponse resolveWithoutReadRepair(ReadCommand command,
+                                                                             TableMetadata metadata,
+                                                                             ConsistencyLevel consistencyLevel,
+                                                                             Dispatcher.RequestTime requestTime,
+                                                                             List<ReplicaResponse> initialResponses,
+                                                                             FollowUpFetcher followUpFetcher)
+    {
+        ResolverState state = new ResolverState(command, metadata, consistencyLevel, requestTime, initialResponses, followUpFetcher, false);
+        return state.run().response;
     }
 
     private static final class ByteArrayKey implements Comparable<ByteArrayKey>
@@ -581,7 +592,8 @@ public final class TrieDataResolver
                       ConsistencyLevel consistencyLevel,
                       Dispatcher.RequestTime requestTime,
                       List<ReplicaResponse> initialResponses,
-                      FollowUpFetcher followUpFetcher)
+                      FollowUpFetcher followUpFetcher,
+                      boolean allowReadRepair)
         {
             this.command = command;
             this.metadata = metadata;
@@ -593,7 +605,7 @@ public final class TrieDataResolver
             this.deadlineNanos = requestTime.computeDeadline(command.getTimeout(NANOSECONDS));
             this.rowLimit = command.limits().count();
             this.bytesLimit = command.limits().bytes();
-            this.readRepairEnabled = metadata.params.readRepair != ReadRepairStrategy.NONE;
+            this.readRepairEnabled = allowReadRepair && metadata.params.readRepair != ReadRepairStrategy.NONE;
 
             this.staticByIdx = toArray(metadata.regularAndStaticColumns().statics);
             this.regularByIdx = toArray(metadata.regularAndStaticColumns().regulars);
