@@ -793,7 +793,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                     {
                         // If there are no regular rows, return the static row only
                         if (!clusters.hasNext())
-                            return new PrimaryKeyIterator(partition, staticRow, null, sourceKey, syntheticScoreColumn, controller.getOrderer(), nowInSec);
+                            return new PrimaryKeyIterator(partition, staticRow, null, sourceKey, syntheticScoreColumn, controller.getOrderer());
 
                         isStaticValid = true;
                         break;
@@ -816,7 +816,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                             // We can only count the pk as processed once we know it was valid for one of the
                             // scored keys.
                             processedKeys.add(pk);
-                            return new PrimaryKeyIterator(partition, staticRow, row, sourceKey, syntheticScoreColumn, controller.getOrderer(), nowInSec);
+                            return new PrimaryKeyIterator(partition, staticRow, row, sourceKey, syntheticScoreColumn, controller.getOrderer());
                         }
                     }
                 }
@@ -848,8 +848,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                       @Nullable Unfiltered content,
                                       PrimaryKeyWithSortKey primaryKeyWithSortKey,
                                       ColumnMetadata syntheticScoreColumn,
-                                      Orderer orderer,
-                                      long nowInSec)
+                                      Orderer orderer)
             {
                 super(partition.metadata(),
                       partition.partitionKey(),
@@ -878,10 +877,12 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 for (var cd : originalRow)
                     columnData.add(cd instanceof ComplexColumnData ? BTreeComplexColumn.from((ComplexColumnData) cd) : cd);
 
-                // inject +score as a new column
+                // inject +score as a new column, with the timestamp of the ordered cell it is computed from. With an
+                // older timestamp, a row deletion that the row's data supersedes (a row deleted and written again)
+                // would shadow the score, and the coordinator would drop it when it deserializes the row.
                 float score = ((PrimaryKeyWithScore) primaryKeyWithSortKey).getExactScore(orderer, originalRow);
                 columnData.add(BufferCell.live(syntheticScoreColumn,
-                                               nowInSec,
+                                               originalRow.getCell(orderer.context.getDefinition()).timestamp(),
                                                FloatType.instance.decompose(score)));
 
                 this.row = BTreeRow.create(originalRow.clustering(),
