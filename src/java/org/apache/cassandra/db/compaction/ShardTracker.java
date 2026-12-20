@@ -41,6 +41,13 @@ public interface ShardTracker
     /// shard, and false otherwise.
     boolean advanceTo(Token nextToken);
 
+    /// Advance directly to the immediately following shard without needing an intermediate token.
+    /// Returns false if already on the final shard.
+    default boolean advanceToNextShard()
+    {
+        return false;
+    }
+
     /// Returns the number of shards tracked by this tracker. This is not necessarily the number of shards requested
     /// when [ShardManager#boundaries] was called, because this requests the per-disk number.
     int count();

@@ -219,6 +219,21 @@ public class ShardManagerDiskAware extends ShardManagerNoDisks
             return true;
         }
 
+        @Override
+        public boolean advanceToNextShard()
+        {
+            ensureInitialized();
+            if (currentEnd == null)
+                return false;
+            currentStart = currentEnd;
+            if (nextShardIndex == countPerDisk)
+                enterDisk(diskIndex + 1);
+            else
+                ++nextShardIndex;
+            setEndToken();
+            return true;
+        }
+
         private void setEndToken()
         {
             if (nextShardIndex == countPerDisk)
@@ -261,6 +276,7 @@ public class ShardManagerDiskAware extends ShardManagerNoDisks
 
         public int shardIndex()
         {
+            ensureInitialized();
             return diskIndex * countPerDisk + nextShardIndex - 1;
         }
     }

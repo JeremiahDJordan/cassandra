@@ -19,12 +19,16 @@
 package org.apache.cassandra.io.sstable;
 
 import java.util.Collection;
+import java.util.function.BooleanSupplier;
 
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Transactional;
 
@@ -37,6 +41,21 @@ public interface SSTableMultiWriter extends Transactional
      * @return true if the partition was written, false otherwise
      */
     void append(UnfilteredRowIterator partition);
+
+    /// Returns true if this writer can ingest a [DeletionAwareTrie] directly without row conversion.
+    default boolean supportsTrieWrite()
+    {
+        return false;
+    }
+
+    /// Directly writes a multi-partition deletion-aware trie (e.g. a memtable flush subtrie) into the underlying
+    /// `TrieTableWriter`(s). Returns false if aborted via `isAborting` before completion.
+    default boolean writeTrie(DeletionAwareTrie<Object, TrieTombstoneMarker> sourceTrie,
+                              TableMetadata sourceMetadata,
+                              BooleanSupplier isAborting)
+    {
+        throw new UnsupportedOperationException(getClass().getName() + " does not support direct trie writes");
+    }
 
     Collection<SSTableReader> finish(boolean openResult, @Nullable StorageHandler handler);
     Collection<SSTableReader> finished();
