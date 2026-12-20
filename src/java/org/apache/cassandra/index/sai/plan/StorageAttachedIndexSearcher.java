@@ -507,11 +507,12 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
          */
         private @Nonnull UnfilteredRowIterator iteratePartition(@Nonnull UnfilteredRowIterator startIter)
         {
+            // The first keys' read can be empty and declare no columns, so declare every fetched column.
             return new AbstractUnfilteredRowIterator(
                 startIter.metadata(),
                 startIter.partitionKey(),
                 startIter.partitionLevelDeletion(),
-                startIter.columns(),
+                command.columnFilter().fetchedColumns(),
                 startIter.staticRow(),
                 startIter.isReverseOrder(),
                 startIter.stats())
@@ -903,12 +904,10 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 if (isOrderedColumnPrimaryKey)
                     return readPrimaryKeyOrderedRow(pk, partition, staticRow, clusters, validStaticKey);
 
-                // If there are no regular rows, return the static row only
+                // A regular ordered column's key is that of a row, so without rows nothing matches: the static row can't
+                // satisfy the filter, which has the ordering expression, on its own
                 if (!clusters.hasNext())
-                {
-                    countReturnedRow(partition.partitionKey());
-                    return new PrimaryKeyIterator(partition, staticRow, Collections.emptyList(), validStaticKey, syntheticScoreColumn, controller.getOrderer());
-                }
+                    return null;
 
                 var row = clusters.next();
                 if (!row.isRangeTombstoneMarker())
