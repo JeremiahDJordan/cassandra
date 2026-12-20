@@ -1349,7 +1349,7 @@ public final class SystemKeyspace
                 break;
 
             case repaired:
-                ColumnFamilyStore cfs = Keyspace.openAndGetStoreIfExists(metadata);
+                ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
                 if (cfs != null)
                 {
                     long paxosPurgeGraceMicros = DatabaseDescriptor.getPaxosPurgeGrace(MICROSECONDS);
