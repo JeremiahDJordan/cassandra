@@ -865,6 +865,14 @@ public abstract class DataLimits
             @Override
             public void applyToPartition(DecoratedKey partitionKey, Row staticRow)
             {
+                // Index queries can read a partition in several batches, applying the counter to it once per batch.
+                // Continue counting the current partition, whose static row has already been considered.
+                if (partitionKey.equals(currentPartitionKey))
+                {
+                    hasLiveStaticRow = false;
+                    return;
+                }
+
                 if (partitionKey.getKey().equals(state.partitionKey()))
                 {
                     // The only case were we could have state.partitionKey() equals to the partition key
