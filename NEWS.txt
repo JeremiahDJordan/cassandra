@@ -663,6 +663,10 @@ Upgrading
     - SAI ORDER BY queries (ANN, BM25 and generic ORDER BY) with PER PARTITION LIMIT return the best ranked rows of
       each partition, up to LIMIT rows. Earlier releases could return the first rows of a partition in clustering
       order instead, or fewer rows than the limit.
+    - ANN queries on a storage-attached index on a static vector column return every row of a matching partition, in
+      clustering order, all with the score of the partition's vector, as Apache Cassandra does (CASSANDRA-20086).
+      Earlier releases returned the first row of each partition; PER PARTITION LIMIT 1 returns one row per partition.
+      A matching partition with its static row alone is returned as a row with null clustering columns.
     - Breaking change in CQL LIKE patterns: every '%' is now a wildcard wherever it appears (previously only the
       leading and trailing ones), '_' is now a single-character wildcard (previously a literal character), and a
       pattern without wildcards matches only equal values. Queries whose pattern contains '_' or an inner '%' may
