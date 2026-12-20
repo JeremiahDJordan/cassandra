@@ -117,6 +117,7 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
                 IFilter filter = buildBloomFilter(statsComponent.statsMetadata());
                 builder.setFilter(filter);
                 FilterComponent.save(filter, descriptor, false);
+                addGeneratedComponent(builder, Components.FILTER);
             }
 
             if (builder.getFilter() == null)
