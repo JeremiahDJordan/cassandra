@@ -488,6 +488,9 @@ public class TupleType extends MultiElementType<ByteBuffer>
     @Override
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
+        if (parsed instanceof String && ((String) parsed).isEmpty())
+            return MultiElements.Value.fromSerialized(ByteBufferUtil.EMPTY_BYTE_BUFFER, this);
+
         if (parsed instanceof String)
             parsed = JsonUtils.decodeJson((String) parsed);
 
