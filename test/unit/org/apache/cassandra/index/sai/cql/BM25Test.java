@@ -109,6 +109,23 @@ public class BM25Test extends SAITester
     }
 
     @Test
+    public void testClusteringRestrictionWithoutIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
+        createAnalyzedIndex();
+        // the lower the clustering, the better the score
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 0, 'apple apple apple')");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 1, 'apple apple pear')");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 2, 'apple pear pear')");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 3, 'apple pear pear pear')");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT c FROM %s WHERE k = 0 AND c >= 1 ORDER BY v BM25 OF 'apple' LIMIT 2"), row(1), row(2));
+            assertRows(execute("SELECT c FROM %s WHERE k = 0 AND c IN (3, 2) ORDER BY v BM25 OF 'apple' LIMIT 1"), row(2));
+        });
+    }
+
+    @Test
     public void testDeletedColumn() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
@@ -831,7 +848,7 @@ public class BM25Test extends SAITester
                              "SELECT * FROM %s ORDER BY bodyset BM25 OF ? LIMIT 10");
 
         // Discussion of message incosistency CNDB-13526
-        assertInvalidMessage("Ordering on non-clustering column requires each restricted column to be indexed except for fully-specified partition keys",
+        assertInvalidMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE,
                              "SELECT * FROM %s WHERE map_body CONTAINS KEY 'Climate' ORDER BY body BM25 OF ? LIMIT 10");
     }
 

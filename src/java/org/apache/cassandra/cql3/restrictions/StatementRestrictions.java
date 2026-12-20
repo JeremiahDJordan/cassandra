@@ -126,7 +126,8 @@ public class StatementRestrictions
     public static final String NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE =
     "Ordering on non-clustering column %s requires the column to be indexed with a non-analyzed index.";
     public static final String NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE =
-    "Ordering on non-clustering column requires each restricted column to be indexed except for fully-specified partition keys";
+    "Ordering on non-clustering column requires each restricted column to be indexed except for fully-specified partition keys " +
+    "and, in a single fully-specified partition, clustering columns restricted by =, IN or a range that doesn't require filtering";
 
     public static final String VECTOR_INDEX_PRESENT_NOT_SUPPORT_GEO_DISTANCE_MESSAGE =
     "Vector index present, but configuration does not support GEO_DISTANCE queries. GEO_DISTANCE requires similarity_function 'euclidean'";
@@ -166,6 +167,12 @@ public class StatementRestrictions
      * The restrictions used to build the row filter
      */
     private final IndexRestrictions filterRestrictions;
+
+    /**
+     * <code>true</code> if the clustering column restrictions are applied by the clustering index filter of the query
+     * rather than its row filter (see {@code Builder#clusteringRestrictionsAppliedBySlices})
+     */
+    private final boolean clusteringRestrictionsAppliedBySlices;
 
     /**
      * <code>true</code> if these restrictions form part of an OR query, <code>false</code> otherwise
@@ -211,6 +218,7 @@ public class StatementRestrictions
         this.nonPrimaryKeyRestrictions = RestrictionSet.builder().build();
         this.notNullColumns = ImmutableSet.of();
         this.filterRestrictions = IndexRestrictions.of();
+        this.clusteringRestrictionsAppliedBySlices = false;
         this.children = Collections.emptyList();
     }
 
@@ -238,6 +246,7 @@ public class StatementRestrictions
                                          isKeyRange,
                                          hasRegularColumnsRestrictions,
                                          newIndexRestrictions,
+                                         clusteringRestrictionsAppliedBySlices,
                                          children);
     }
 
@@ -265,6 +274,7 @@ public class StatementRestrictions
                                          isKeyRange,
                                          hasRegularColumnsRestrictions,
                                          newIndexRestrictions.build(),
+                                         clusteringRestrictionsAppliedBySlices,
                                          children);
     }
 
@@ -279,6 +289,7 @@ public class StatementRestrictions
                                   boolean isKeyRange,
                                   boolean hasRegularColumnsRestrictions,
                                   IndexRestrictions filterRestrictions,
+                                  boolean clusteringRestrictionsAppliedBySlices,
                                   List<StatementRestrictions> children)
     {
         this.table = table;
@@ -292,6 +303,7 @@ public class StatementRestrictions
         this.usesSecondaryIndexing = usesSecondaryIndexing;
         this.isKeyRange = isKeyRange;
         this.hasRegularColumnsRestrictions = hasRegularColumnsRestrictions;
+        this.clusteringRestrictionsAppliedBySlices = clusteringRestrictionsAppliedBySlices;
         this.children = children;
     }
 
@@ -668,11 +680,21 @@ public class StatementRestrictions
                 usesSecondaryIndexing = true;
 
             // Because an ANN queries limit the result set based within the SAI, clustering column restrictions
-            // must be added to the filter restrictions.
-            if (orderings.stream().anyMatch(o -> o.expression.hasNonClusteredOrdering()))
+            // must be added to the filter restrictions, unless the clustering index filter of the query applies them:
+            // see clusteringRestrictionsAppliedBySlices (CASSANDRA-19544).
+            boolean hasNonClusteredOrdering = false;
+            for (Ordering ordering : orderings)
+                hasNonClusteredOrdering |= ordering.expression.hasNonClusteredOrdering();
+            if (hasNonClusteredOrdering)
                 usesSecondaryIndexing = true;
 
-            if (usesSecondaryIndexing || clusteringColumnsRestrictions.needFiltering())
+            boolean clusteringRestrictionsAppliedBySlices = hasNonClusteredOrdering
+                                                            && clusteringRestrictionsAppliedBySlices(partitionKeyRestrictions,
+                                                                                                     clusteringColumnsRestrictions,
+                                                                                                     isKeyRange,
+                                                                                                     indexRegistry);
+
+            if ((usesSecondaryIndexing && !clusteringRestrictionsAppliedBySlices) || clusteringColumnsRestrictions.needFiltering())
                 filterRestrictionsBuilder.add(clusteringColumnsRestrictions);
 
             // Even if usesSecondaryIndexing is false at this point, we'll still have to use one if
@@ -745,7 +767,37 @@ public class StatementRestrictions
                                              isKeyRange,
                                              hasRegularColumnsRestrictions,
                                              filterRestrictionsBuilder.build(),
+                                             clusteringRestrictionsAppliedBySlices,
                                              children.build());
+        }
+
+        /**
+         * Whether the clustering column restrictions of a query ordered by an index (ANN, BM25 or generic ORDER BY) are
+         * left to the clustering index filter of the query rather than added to its row filter: in a single, fully
+         * specified partition, when they are all EQ, IN or slice restrictions that don't need filtering and some has no
+         * supporting index. The ordered index search skips the keys that the clustering index filter doesn't select
+         * before counting them (see {@code QueryController#selects}).
+         */
+        private boolean clusteringRestrictionsAppliedBySlices(PartitionKeyRestrictions partitionKeyRestrictions,
+                                                              ClusteringColumnRestrictions clusteringColumnsRestrictions,
+                                                              boolean isKeyRange,
+                                                              IndexRegistry indexRegistry)
+        {
+            if (isKeyRange
+                || clusteringColumnsRestrictions.isEmpty()
+                || clusteringColumnsRestrictions.needFiltering()
+                || partitionKeyRestrictions.hasUnrestrictedPartitionKeyComponents(table)
+                || partitionKeyRestrictions.needFiltering(table))
+                return false;
+
+            boolean hasRestrictionWithoutIndex = false;
+            for (SingleRestriction restriction : clusteringColumnsRestrictions.restrictions())
+            {
+                if (!restriction.isEQ() && !restriction.isIN() && !restriction.isSlice())
+                    return false;
+                hasRestrictionWithoutIndex |= !restriction.hasSupportingIndex(indexRegistry, indexHints);
+            }
+            return hasRestrictionWithoutIndex;
         }
 
         /**
@@ -1299,13 +1351,18 @@ public class StatementRestrictions
     }
 
     /**
-     * Checks if the query has any cluster column restrictions that do not also have a supporting index.
+     * Checks if the query has any cluster column restrictions in its row filter that do not also have a supporting index.
+     * Clustering column restrictions that are applied by the clustering index filter of the query rather than its row
+     * filter (see {@code Builder#clusteringRestrictionsAppliedBySlices}) don't need an index.
      * @param table the table metadata
      * @return <code>true</code> if the query has any cluster column restrictions that do not also have a supporting index,
      * <code>false</code> otherwise.
      */
     public boolean hasClusterColumnRestrictionWithoutSupportingIndex(TableMetadata table)
     {
+        if (clusteringRestrictionsAppliedBySlices)
+            return false;
+
         IndexRegistry registry = IndexRegistry.obtain(table);
         for (Restriction restriction : clusteringColumnsRestrictions.restrictions())
             if (!restriction.hasSupportingIndex(registry, indexHints))
