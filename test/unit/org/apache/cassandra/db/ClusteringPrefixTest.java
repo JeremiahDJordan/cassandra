@@ -32,6 +32,7 @@ import org.junit.Test;
 import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.ValueAccessor;
+import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 import org.apache.cassandra.utils.memory.MemtablePool;
@@ -165,6 +166,39 @@ public class ClusteringPrefixTest
                            x -> x.kind() == ClusteringPrefix.Kind.CLUSTERING
                                 ? new NativeClustering(allocator, null, (Clustering<?>) x)
                                 : x);
+        }
+        finally
+        {
+            pool.shutdownAndWait(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testRangeTombstoneBoundMarkerOfNativeClustering() throws InterruptedException, TimeoutException
+    {
+        MemtablePool pool = new NativePool(1L << 24,1L << 24, 1.0f, () -> ImmediateFuture.success(false));
+        NativeAllocator allocator = (NativeAllocator) pool.newAllocator("test");
+        try
+        {
+            Clustering<?> clustering = Clustering.make(ByteBufferUtil.bytes("test"));
+            Clustering<?> nativeClustering = new NativeClustering(allocator, null, clustering);
+            DeletionTime deletion = DeletionTime.build(1, 1);
+            for (boolean reversed : new boolean[]{ false, true })
+            {
+                RangeTombstoneBoundMarker[] expected = { RangeTombstoneBoundMarker.inclusiveOpen(reversed, clustering, deletion),
+                                                         RangeTombstoneBoundMarker.exclusiveOpen(reversed, clustering, deletion),
+                                                         RangeTombstoneBoundMarker.inclusiveClose(reversed, clustering, deletion),
+                                                         RangeTombstoneBoundMarker.exclusiveClose(reversed, clustering, deletion) };
+                RangeTombstoneBoundMarker[] actual = { RangeTombstoneBoundMarker.inclusiveOpen(reversed, nativeClustering, deletion),
+                                                       RangeTombstoneBoundMarker.exclusiveOpen(reversed, nativeClustering, deletion),
+                                                       RangeTombstoneBoundMarker.inclusiveClose(reversed, nativeClustering, deletion),
+                                                       RangeTombstoneBoundMarker.exclusiveClose(reversed, nativeClustering, deletion) };
+                for (int i = 0; i < expected.length; i++)
+                {
+                    assertEquals(expected[i], actual[i]);
+                    assertFalse(actual[i].clustering().bufferAt(0).isDirect());
+                }
+            }
         }
         finally
         {

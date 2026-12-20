@@ -21,10 +21,12 @@ import java.util.Objects;
 
 import org.apache.cassandra.db.AbstractArrayClusteringPrefix;
 import org.apache.cassandra.db.ArrayClusteringBound;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.Digest;
+import org.apache.cassandra.db.marshal.NativeAccessor;
 import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ObjectSizes;
@@ -53,6 +55,9 @@ public class RangeTombstoneBoundMarker extends AbstractRangeTombstoneMarker<Clus
 
     public static <V> RangeTombstoneBoundMarker inclusiveOpen(boolean reversed, ClusteringPrefix<V> from,  DeletionTime deletion)
     {
+        // NativeAccessor has no factory: a memtable clustering is copied to the heap
+        if (from.accessor() instanceof NativeAccessor)
+            return inclusiveOpen(reversed, ((Clustering<?>) from).ensureAccessorFactorySupport(), deletion);
         return inclusiveOpen(reversed, from.getRawValues(), from.accessor(), deletion);
     }
 
@@ -64,6 +69,8 @@ public class RangeTombstoneBoundMarker extends AbstractRangeTombstoneMarker<Clus
 
     public static <V> RangeTombstoneBoundMarker exclusiveOpen(boolean reversed, ClusteringPrefix<V> from, DeletionTime deletion)
     {
+        if (from.accessor() instanceof NativeAccessor)
+            return exclusiveOpen(reversed, ((Clustering<?>) from).ensureAccessorFactorySupport(), deletion);
         return exclusiveOpen(reversed, from.getRawValues(), from.accessor(), deletion);
     }
 
@@ -75,6 +82,8 @@ public class RangeTombstoneBoundMarker extends AbstractRangeTombstoneMarker<Clus
 
     public static <V> RangeTombstoneBoundMarker inclusiveClose(boolean reversed, ClusteringPrefix<V> from, DeletionTime deletion)
     {
+        if (from.accessor() instanceof NativeAccessor)
+            return inclusiveClose(reversed, ((Clustering<?>) from).ensureAccessorFactorySupport(), deletion);
         return inclusiveClose(reversed, from.getRawValues(), from.accessor(), deletion);
     }
 
@@ -86,6 +95,8 @@ public class RangeTombstoneBoundMarker extends AbstractRangeTombstoneMarker<Clus
 
     public static <V> RangeTombstoneBoundMarker exclusiveClose(boolean reversed, ClusteringPrefix<V> from, DeletionTime deletion)
     {
+        if (from.accessor() instanceof NativeAccessor)
+            return exclusiveClose(reversed, ((Clustering<?>) from).ensureAccessorFactorySupport(), deletion);
         return exclusiveClose(reversed, from.getRawValues(), from.accessor(), deletion);
     }
 
