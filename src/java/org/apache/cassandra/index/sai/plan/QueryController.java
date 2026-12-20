@@ -1063,12 +1063,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         Tracing.logAndTrace(logger, "SAI predicates produced {} keys", sourceKeys.size());
 
+        List<PrimaryKey> keys = orderer.context.getDefinition().isStatic() ? toStaticRowKeys(sourceKeys) : sourceKeys;
         MemtableSearcher memtableSearcher = index -> List.of(index.orderResultsBy(queryContext,
-                                                                                  sourceKeys,
+                                                                                  keys,
                                                                                   orderer,
                                                                                   softLimit));
         SSTableSearcher ssTableSearcher = (index, totalRows) -> index.orderResultsBy(queryContext,
-                                                                                     sourceKeys,
+                                                                                     keys,
                                                                                      orderer,
                                                                                      softLimit,
                                                                                      totalRows);
@@ -1108,6 +1109,29 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         return new FeatureNeedsIndexRebuildException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
                                                                    orderer.context.getIndexName()));
+    }
+
+    /**
+     * An index on a static column only has the static rows, so it looks up the keys of the static rows of the
+     * partitions of the given sorted keys, without duplicates. The bounds of its sstable segments are static row keys
+     * too.
+     */
+    private List<PrimaryKey> toStaticRowKeys(List<PrimaryKey> keys)
+    {
+        List<PrimaryKey> staticKeys = new ArrayList<>(keys.size());
+        PrimaryKey last = null;
+        for (int i = 0; i < keys.size(); i++)
+        {
+            queryContext.checkpointPeriodically(i);
+            PrimaryKey key = keys.get(i);
+            // the keys of a partition are consecutive
+            if (last == null || !last.partitionKey().equals(key.partitionKey()))
+            {
+                last = key.forStaticRow();
+                staticKeys.add(last);
+            }
+        }
+        return staticKeys;
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> searchTopKRows(MemtableSearcher memtableSearcher, SSTableSearcher ssTableSearcher)
