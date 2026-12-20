@@ -22,6 +22,8 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableMap;
@@ -38,6 +40,7 @@ import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
@@ -68,6 +71,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.DataOutputBufferFixed;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableId;
@@ -93,6 +97,13 @@ public final class TriePartitionUpdateValidator
     private static final int MAX_CLUSTERING_BYTES = FBUtilities.MAX_UNSIGNED_SHORT;
     private static final int MAX_TRIE_DEPTH = MAX_CLUSTERING_BYTES + 1024;
 
+    /// Length of the `Mutation` envelope written before the partition update of a single-update mutation: the update
+    /// count (1), the table id and the partition update format byte (1 = TRIE).
+    public static final int SINGLE_UPDATE_MUTATION_PREFIX_LENGTH = 1 + 16 + 1;
+
+    /// Upper bound of the serialized flags, row and tombstone counts, data size and `EncodingStats` of a header.
+    private static final int MAX_PATCHED_HEADER_LENGTH = 1 + 3 * 5 + 9 + 2 * 9;
+
     private TriePartitionUpdateValidator()
     {
     }
@@ -108,8 +119,16 @@ public final class TriePartitionUpdateValidator
         public final int tombstoneCount;
         public final int dataSize;
         public final byte[] rawSourceBytes;
+        public final int payloadOffset;
+        public final boolean hasMutationPrefix;
+        public final int patchOffset;
+        public final int patchLength;
+        private static final AtomicIntegerFieldUpdater<ValidatedEntry> IN_PLACE_CONSUMED_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(ValidatedEntry.class, "inPlaceConsumed");
+
         public final int trieOffset;
         public final int trieLength;
+        private volatile int inPlaceConsumed;
 
         ValidatedEntry(TableMetadata metadata,
                        DecoratedKey key,
@@ -120,6 +139,10 @@ public final class TriePartitionUpdateValidator
                        int tombstoneCount,
                        int dataSize,
                        byte[] rawSourceBytes,
+                       int payloadOffset,
+                       boolean hasMutationPrefix,
+                       int patchOffset,
+                       int patchLength,
                        int trieOffset,
                        int trieLength)
         {
@@ -132,8 +155,17 @@ public final class TriePartitionUpdateValidator
             this.tombstoneCount = tombstoneCount;
             this.dataSize = dataSize;
             this.rawSourceBytes = rawSourceBytes;
+            this.payloadOffset = payloadOffset;
+            this.hasMutationPrefix = hasMutationPrefix;
+            this.patchOffset = patchOffset;
+            this.patchLength = patchLength;
             this.trieOffset = trieOffset;
             this.trieLength = trieLength;
+        }
+
+        boolean claimInPlacePatch()
+        {
+            return hasMutationPrefix && IN_PLACE_CONSUMED_UPDATER.compareAndSet(this, 0, 1);
         }
     }
 
@@ -150,6 +182,33 @@ public final class TriePartitionUpdateValidator
     {
         if (rawUpdateBytes == null || rawUpdateBytes.length == 0)
             throw new InvalidRequestException("Empty trie partition update payload");
+        return validateAndRelocate(rawUpdateBytes, 0, rawUpdateBytes.length, false, metadata, template, clientState,
+                                   serverTs, serverNowInSec, hasClientTimestamp, hasClientNowInSec);
+    }
+
+    /// As [#validateAndRelocate(byte[], TableMetadata, TrieWriteTemplate, ClientState, long, long, boolean, boolean)],
+    /// for an update stored at `payloadOffset` in `rawSourceBytes`. With `hasMutationPrefix`, the update fills the rest
+    /// of `rawSourceBytes` and follows a single-update `Mutation` envelope for `metadata` (see
+    /// [#writeSingleUpdateMutationPrefix]), so that [#buildPreSerializedMutation] can use the array as the mutation's
+    /// serialization.
+    public static ValidatedEntry validateAndRelocate(byte[] rawSourceBytes,
+                                                     int payloadOffset,
+                                                     int payloadLength,
+                                                     boolean hasMutationPrefix,
+                                                     TableMetadata metadata,
+                                                     TrieWriteTemplate template,
+                                                     ClientState clientState,
+                                                     long serverTs,
+                                                     long serverNowInSec,
+                                                     boolean hasClientTimestamp,
+                                                     boolean hasClientNowInSec)
+    {
+        if (rawSourceBytes == null || payloadLength <= 0)
+            throw new InvalidRequestException("Empty trie partition update payload");
+        if (payloadOffset < 0 || payloadOffset > rawSourceBytes.length || payloadLength > rawSourceBytes.length - payloadOffset)
+            throw new IllegalArgumentException("Payload [" + payloadOffset + ", " + payloadLength + ") outside of " + rawSourceBytes.length + " bytes");
+        if (hasMutationPrefix && (payloadOffset != SINGLE_UPDATE_MUTATION_PREFIX_LENGTH || payloadOffset + payloadLength != rawSourceBytes.length))
+            throw new IllegalArgumentException("Payload of a prefixed update must follow the prefix and fill the array");
         if (serverTs == Long.MIN_VALUE || serverTs == LivenessInfo.NO_TIMESTAMP)
             throw new InvalidRequestException("Invalid sentinel client timestamp: " + serverTs);
 
@@ -157,27 +216,34 @@ public final class TriePartitionUpdateValidator
         SerializationHeader rawHeader;
         int[] staticIndexes;
         int[] regularIndexes;
+        int patchOffset;
+        int patchLength;
         int trieOffset;
         int trieLength;
 
-        try (DataInputBuffer in = new DataInputBuffer(rawUpdateBytes))
+        int payloadEnd = payloadOffset + payloadLength;
+        try (DataInputBuffer in = new DataInputBuffer(rawSourceBytes, payloadOffset, payloadLength))
         {
             pkBytes = readBoundedBytes(in, "partition key");
-            in.readUnsignedByte(); // client flags (recomputed from verified contents)
+            // Flags, counts and stats are recomputed from the verified contents.
+            patchOffset = payloadEnd - in.available();
+            in.readUnsignedByte();
             int clientRows = in.readUnsignedVInt32();
             int clientTombstones = in.readUnsignedVInt32();
             int clientDataSize = in.readUnsignedVInt32();
             if (clientRows < 0 || clientTombstones < 0 || clientDataSize < 0)
                 throw new InvalidRequestException("Negative counts in trie partition update header");
 
-            rawHeader = deserializeBoundedHeader(in, metadata);
+            EncodingStats stats = EncodingStats.serializer.deserialize(in);
+            patchLength = payloadEnd - in.available() - patchOffset;
+            rawHeader = deserializeBoundedHeader(in, metadata, stats);
             staticIndexes = TriePartitionUpdateSerializer.deserializeColumnIndexes(in, rawHeader.columns().statics);
             regularIndexes = TriePartitionUpdateSerializer.deserializeColumnIndexes(in, rawHeader.columns().regulars);
 
             trieLength = in.readUnsignedVInt32();
             if (trieLength <= 0 || trieLength > in.available())
                 throw new InvalidRequestException("Invalid or truncated trie bytes length: " + trieLength);
-            trieOffset = rawUpdateBytes.length - in.available();
+            trieOffset = payloadEnd - in.available();
             if (in.available() != trieLength)
                 throw new InvalidRequestException("Trailing bytes (" + (in.available() - trieLength) + ") after trie partition update payload");
         }
@@ -235,7 +301,7 @@ public final class TriePartitionUpdateValidator
         }
 
         // 2. Strict O(N) iterative on-disk trie structure check (disjoint post-order tree, ascending transitions, root-only deletion branch).
-        ByteBuffer trieSlice = ByteBuffer.wrap(rawUpdateBytes, trieOffset, trieLength).slice();
+        ByteBuffer trieSlice = ByteBuffer.wrap(rawSourceBytes, trieOffset, trieLength).slice();
         try
         {
             OnDiskTrieValidator.validateDeletionAwareStructure(trieSlice.duplicate(),
@@ -247,7 +313,7 @@ public final class TriePartitionUpdateValidator
             throw new InvalidRequestException("Invalid on-disk trie structure: " + e.getMessage());
         }
 
-        // 3. Open trie directly over rawUpdateBytes slice with raw stats and validate every node, key, value, and timestamp.
+        // 3. Open trie directly over rawSourceBytes slice with raw stats and validate every node, key, value, and timestamp.
         EncodingStats rawStats = rawHeader.stats();
         DeserializationHelper desHelper = new DeserializationHelper(metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
         OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> rawTrie =
@@ -905,19 +971,51 @@ public final class TriePartitionUpdateValidator
                                   recomputedRows,
                                   recomputedTombstones,
                                   finalDataSize,
-                                  rawUpdateBytes,
+                                  rawSourceBytes,
+                                  payloadOffset,
+                                  hasMutationPrefix,
+                                  patchOffset,
+                                  patchLength,
                                   trieOffset,
                                   trieLength);
+    }
+
+    /// Writes the `Mutation` envelope of a single-update mutation of table `tableId` into the first
+    /// [#SINGLE_UPDATE_MUTATION_PREFIX_LENGTH] bytes of `dest`.
+    public static void writeSingleUpdateMutationPrefix(byte[] dest, UUID tableId)
+    {
+        ByteBuffer.wrap(dest, 0, SINGLE_UPDATE_MUTATION_PREFIX_LENGTH)
+                  .put((byte) 1)
+                  .putLong(tableId.getMostSignificantBits())
+                  .putLong(tableId.getLeastSignificantBits())
+                  .put((byte) 1);
     }
 
     /// Assembles a complete [Mutation] for one `(keyspace, partitionKey)` group from one or more validated entries,
     /// serializing the `Mutation` wire envelope (`VERSION_DS_21..VERSION_DS_23`) ONCE into an owned `byte[]`,
     /// opening each entry's [OnDiskDeletionAwareTrie] in place over its exact slice in that owned `byte[]`, and
     /// attaching the owned `byte[]` via [Mutation#withPreSerializedTrieBytes].
+    ///
+    /// A single entry validated with its `Mutation` envelope already in place has its recomputed flags, counts and
+    /// stats written over the client's in its source array, which then serves as the mutation's serialization,
+    /// provided the rewritten fields take the client's bytes exactly and the rest of the client's header is
+    /// serialized as this node would serialize it.
     public static Mutation buildPreSerializedMutation(String keyspace, DecoratedKey key, List<ValidatedEntry> entries)
     {
         if (entries.isEmpty())
             throw new IllegalArgumentException("Cannot build mutation from zero validated entries");
+
+        if (entries.size() == 1 && entries.get(0).hasMutationPrefix)
+        {
+            ValidatedEntry e = entries.get(0);
+            if (e.claimInPlacePatch() && patchHeaderInPlace(e))
+            {
+                Mutation mutation = new Mutation(keyspace, key, ImmutableMap.of(e.metadata.id, openValidatedUpdate(e, e.rawSourceBytes, e.trieOffset)),
+                                                 MonotonicClock.Global.approxTime.now());
+                mutation.withPreSerializedTrieBytes(e.rawSourceBytes);
+                return mutation;
+            }
+        }
 
         int[] trieOffsets = new int[entries.size()];
         byte[] ownedMutationBytes;
@@ -955,24 +1053,7 @@ public final class TriePartitionUpdateValidator
         for (int i = 0; i < entries.size(); i++)
         {
             ValidatedEntry e = entries.get(i);
-            SerializationHeader relocatedHeader = new SerializationHeader(false, e.metadata, e.columns, e.relocatedStats);
-            DeserializationHelper desHelper = new DeserializationHelper(e.metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
-            ByteBuffer ownedTrieSlice = ByteBuffer.wrap(ownedMutationBytes, trieOffsets[i], e.trieLength).slice();
-            OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> inPlaceTrie =
-                OnDiskDeletionAwareTrie.open(ownedTrieSlice,
-                                             new TriePartitionUpdateSerializer.ContentSerDe(relocatedHeader, desHelper, false),
-                                             new TriePartitionUpdateSerializer.MarkerSerDe(relocatedHeader),
-                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                             -1);
-            TriePartitionUpdate pu = TriePartitionUpdate.fromValidatedTrie(e.metadata,
-                                                                           e.key,
-                                                                           e.columns,
-                                                                           e.relocatedStats,
-                                                                           e.rowCountIncludingStatic,
-                                                                           e.tombstoneCount,
-                                                                           e.dataSize,
-                                                                           inPlaceTrie);
-            modifications.put(e.metadata.id, pu);
+            modifications.put(e.metadata.id, openValidatedUpdate(e, ownedMutationBytes, trieOffsets[i]));
         }
 
         Mutation mutation = new Mutation(keyspace, key, modifications.build(), MonotonicClock.Global.approxTime.now());
@@ -980,9 +1061,78 @@ public final class TriePartitionUpdateValidator
         return mutation;
     }
 
-    private static SerializationHeader deserializeBoundedHeader(DataInputBuffer in, TableMetadata metadata) throws IOException
+    private static TriePartitionUpdate openValidatedUpdate(ValidatedEntry e, byte[] ownedMutationBytes, int trieOffset)
     {
-        EncodingStats stats = EncodingStats.serializer.deserialize(in);
+        SerializationHeader relocatedHeader = new SerializationHeader(false, e.metadata, e.columns, e.relocatedStats);
+        DeserializationHelper desHelper = new DeserializationHelper(e.metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
+        ByteBuffer ownedTrieSlice = ByteBuffer.wrap(ownedMutationBytes, trieOffset, e.trieLength).slice();
+        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> inPlaceTrie =
+            OnDiskDeletionAwareTrie.open(ownedTrieSlice,
+                                         new TriePartitionUpdateSerializer.ContentSerDe(relocatedHeader, desHelper, false),
+                                         new TriePartitionUpdateSerializer.MarkerSerDe(relocatedHeader),
+                                         TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                         -1);
+        return TriePartitionUpdate.fromValidatedTrie(e.metadata,
+                                                     e.key,
+                                                     e.columns,
+                                                     e.relocatedStats,
+                                                     e.rowCountIncludingStatic,
+                                                     e.tombstoneCount,
+                                                     e.dataSize,
+                                                     inPlaceTrie);
+    }
+
+    /// Writes `e`'s recomputed flags, counts and stats over the client's in `e.rawSourceBytes`, if they serialize to
+    /// exactly as many bytes and the rest of the header is in the form this node writes, so that the array is what
+    /// the fallback path of [#buildPreSerializedMutation] would serialize. Returns false, leaving the array unchanged,
+    /// otherwise.
+    private static boolean patchHeaderInPlace(ValidatedEntry e)
+    {
+        byte[] raw = e.rawSourceBytes;
+        if (e.payloadOffset != SINGLE_UPDATE_MUTATION_PREFIX_LENGTH
+            || e.trieOffset + e.trieLength != raw.length
+            || raw[0] != 1
+            || raw[SINGLE_UPDATE_MUTATION_PREFIX_LENGTH - 1] != 1
+            || ByteBufferUtil.toLong(ByteBuffer.wrap(raw, 1, 8)) != e.metadata.id.asUUID().getMostSignificantBits()
+            || ByteBufferUtil.toLong(ByteBuffer.wrap(raw, 9, 8)) != e.metadata.id.asUUID().getLeastSignificantBits())
+        {
+            return false;
+        }
+
+        // Every unsigned vint read from the client takes at least as many bytes as this node writes for its value, so
+        // a header no longer than this node's has each of them in this node's form.
+        long unpatchedLength = ByteBufferUtil.serializedSizeWithVIntLength(e.key.getKey())
+                               + Columns.serializer.serializedSize(e.columns.statics)
+                               + Columns.serializer.serializedSize(e.columns.regulars)
+                               + TriePartitionUpdateSerializer.columnIndexesSerializedSize(e.metadata, e.columns)
+                               + TypeSizes.sizeofUnsignedVInt(e.trieLength);
+        if (e.trieOffset - e.payloadOffset - e.patchLength != unpatchedLength)
+            return false;
+
+        byte[] patch = new byte[MAX_PATCHED_HEADER_LENGTH];
+        int patchLength;
+        try (DataOutputBufferFixed out = new DataOutputBufferFixed(ByteBuffer.wrap(patch)))
+        {
+            out.writeByte(e.isEmpty ? UnfilteredRowIteratorSerializer.IS_EMPTY : 0);
+            out.writeUnsignedVInt32(e.rowCountIncludingStatic);
+            out.writeUnsignedVInt32(e.tombstoneCount);
+            out.writeUnsignedVInt32(e.dataSize);
+            EncodingStats.serializer.serialize(e.relocatedStats, out);
+            patchLength = out.getLength();
+        }
+        catch (IOException ex)
+        {
+            throw new InvalidRequestException("Failed assembling pre-serialized trie mutation: " + ex.getMessage());
+        }
+        if (patchLength != e.patchLength)
+            return false;
+
+        System.arraycopy(patch, 0, raw, e.patchOffset, patchLength);
+        return true;
+    }
+
+    private static SerializationHeader deserializeBoundedHeader(DataInputBuffer in, TableMetadata metadata, EncodingStats stats) throws IOException
+    {
         RegularAndStaticColumns.Builder builder = RegularAndStaticColumns.builder();
         readBoundedColumns(in, metadata, true, builder);
         readBoundedColumns(in, metadata, false, builder);

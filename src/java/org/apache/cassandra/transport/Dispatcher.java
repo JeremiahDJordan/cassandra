@@ -365,7 +365,14 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
                     FlushItem<?> toFlush;
                     if (ex == null)
                     {
-                        toFlush = forFlusher.toFlushItem(channel, request, response);
+                        try
+                        {
+                            toFlush = forFlusher.toFlushItem(channel, request, response);
+                        }
+                        finally
+                        {
+                            response.release();
+                        }
 
                         if (logger.isTraceEnabled())
                             Message.logger.trace("Responding: {}, v={}", response.toString(Redaction.REDACT), connection.getVersion());

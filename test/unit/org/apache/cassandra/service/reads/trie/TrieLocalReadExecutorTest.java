@@ -17,15 +17,22 @@
 package org.apache.cassandra.service.reads.trie;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import com.dynatrace.hash4j.hashing.HashStream128;
+import com.dynatrace.hash4j.hashing.Hashing;
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.Clustering;
@@ -36,6 +43,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
@@ -45,18 +53,29 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.TrieBackedRow;
+import org.apache.cassandra.db.tries.OnDiskTrie;
+import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.dht.ExcludingBounds;
+import org.apache.cassandra.io.compress.DeflateCompressor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.ReplicaUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -637,10 +656,475 @@ public class TrieLocalReadExecutorTest extends CQLTester
         assertTrue(byteRsp.hasMoreData());
     }
 
+    @Test
+    public void testDigestMatchesAcrossStorageLayoutsAndDigestQueries() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s text static, a text, b int, m map<text, int>, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+
+        execute("INSERT INTO %s (pk, s) VALUES (1, 's1') USING TIMESTAMP 1000");
+        execute("INSERT INTO %s (pk, ck, a, b) VALUES (1, 1, 'a1', 1) USING TIMESTAMP 1000");
+        execute("INSERT INTO %s (pk, ck, a, m) VALUES (1, 2, 'a2', {'x': 1, 'y': 2}) USING TIMESTAMP 1100 AND TTL 100000");
+        execute("UPDATE %s USING TIMESTAMP 1200 SET b = 3 WHERE pk = 1 AND ck = 3");
+        execute("INSERT INTO %s (pk, ck, a) VALUES (2, 1, 'p2') USING TIMESTAMP 1300");
+        String[] newer = { "INSERT INTO %s (pk, ck, a, b) VALUES (1, 4, 'a4', 4) USING TIMESTAMP 5000",
+                           "UPDATE %s USING TIMESTAMP 5100 SET m['z'] = 26 WHERE pk = 1 AND ck = 1",
+                           "INSERT INTO %s (pk, ck, b) VALUES (3, 7, 7) USING TIMESTAMP 5200" };
+        for (String query : newer)
+            execute(query);
+
+        long now = FBUtilities.nowInSeconds();
+        DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
+        ColumnMetadata aCol = meta.getColumn(ByteBuffer.wrap("a".getBytes()));
+        ColumnMetadata mCol = meta.getColumn(ByteBuffer.wrap("m".getBytes()));
+        ColumnFilter subSelection = ColumnFilter.allRegularColumnsBuilder(meta, false)
+                                                .add(aCol)
+                                                .select(mCol, CellPath.create(UTF8Type.instance.decompose("z")))
+                                                .build();
+        ReadCommand[] commands = {
+            SinglePartitionReadCommand.create(meta, now, ColumnFilter.all(meta), RowFilter.none(), DataLimits.NONE, dk,
+                                              new ClusteringIndexSliceFilter(Slices.ALL, false)),
+            SinglePartitionReadCommand.create(meta, now, ColumnFilter.all(meta), RowFilter.none(), DataLimits.NONE, dk,
+                                              new ClusteringIndexSliceFilter(Slices.ALL, true)),
+            SinglePartitionReadCommand.create(meta, now, subSelection, RowFilter.none(), DataLimits.cqlLimits(2), dk,
+                                              new ClusteringIndexSliceFilter(Slices.ALL, false)),
+            PartitionRangeReadCommand.create(meta, now, ColumnFilter.all(meta), RowFilter.none(), DataLimits.NONE,
+                                             DataRange.allData(meta.partitioner)),
+            PartitionRangeReadCommand.create(meta, now, ColumnFilter.all(meta), RowFilter.none(), DataLimits.cqlLimits(3),
+                                             DataRange.allData(meta.partitioner))
+        };
+
+        // All in the memtable.
+        ByteBuffer[] expected = new ByteBuffer[commands.length];
+        for (int i = 0; i < commands.length; i++)
+            expected[i] = checkedDigest(commands[i], cfs);
+
+        // One sstable.
+        flush();
+        assertDigests(commands, cfs, expected);
+
+        // The same sstable and the newer writes again in the memtable.
+        for (String query : newer)
+            execute(query);
+        assertDigests(commands, cfs, expected);
+
+        // Two sstables with different minimum timestamps.
+        flush();
+        assertEquals(2, cfs.getLiveSSTables().size());
+        assertDigests(commands, cfs, expected);
+    }
+
+    @Test
+    public void testDigestIndependentOfLiveEncodingStats() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, a text, m map<text, int>, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+
+        execute("INSERT INTO %s (pk, ck, a) VALUES (1, 1, 'a1') USING TIMESTAMP 1000");
+        execute("INSERT INTO %s (pk, ck, a, m) VALUES (1, 2, 'a2', {'x': 1}) USING TIMESTAMP 2000 AND TTL 100000");
+
+        DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
+        ReadCommand cmd = SinglePartitionReadCommand.create(meta,
+                                                            FBUtilities.nowInSeconds(),
+                                                            ColumnFilter.all(meta),
+                                                            RowFilter.none(),
+                                                            DataLimits.NONE,
+                                                            dk,
+                                                            new ClusteringIndexSliceFilter(Slices.ALL, false));
+        TrieReadResponse.TrieDataResponse rsp;
+        try (ReadExecutionController controller = cmd.executionController(false))
+        {
+            rsp = TrieLocalReadExecutor.executeData(cmd, cfs, controller);
+        }
+
+        // The same live entries encoded against other stats.
+        EncodingStats otherStats = new EncodingStats(1, 1, 0);
+        OnDiskTrie<Object> live = OnDiskTrie.open(rsp.liveTrieBuffer(),
+                                                  new TrieTableSerDe.ContentSerDe(rsp.liveHeaderFor(meta)),
+                                                  TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                  false,
+                                                  rsp.liveTrieRootPos);
+        byte[] otherBytes;
+        long otherRoot;
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            SerializationHeader otherHeader = new SerializationHeader(false, meta, meta.regularAndStaticColumns(), otherStats);
+            otherRoot = OnDiskTrieWriter.write(live, false, new TrieTableSerDe.ContentSerDe(otherHeader), out);
+            otherBytes = out.toByteArray();
+        }
+        assertFalse(Arrays.equals(rsp.liveTrieBytesCopy(), otherBytes));
+
+        TrieReadResponse.TrieDataResponse other = new TrieReadResponse.TrieDataResponse(rsp.flags,
+                                                                                        rsp.tableSchemaVersion,
+                                                                                        rsp.viewGeneration,
+                                                                                        rsp.truncateGeneration,
+                                                                                        rsp.rowCount,
+                                                                                        rsp.logicalLiveDataSize,
+                                                                                        rsp.singlePartitionKey,
+                                                                                        rsp.lastPartitionKey,
+                                                                                        rsp.lastClusteringPath,
+                                                                                        rsp.truncatedPartitions,
+                                                                                        otherStats,
+                                                                                        rsp.staticColumnNames,
+                                                                                        rsp.staticColumnIndexes,
+                                                                                        rsp.regularColumnNames,
+                                                                                        rsp.regularColumnIndexes,
+                                                                                        otherBytes,
+                                                                                        otherRoot,
+                                                                                        rsp.deletionSummary);
+        assertEquals(rsp.digest(), other.digest());
+    }
+
+    @Test
+    public void testForwardReadMatchesReversedRead() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s text static, a text, b int, m map<text, int>, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+
+        execute("INSERT INTO %s (pk, s) VALUES (1, 's1') USING TIMESTAMP 1000");
+        execute("INSERT INTO %s (pk, ck, a, b) VALUES (1, 1, 'a1', 1) USING TIMESTAMP 1000");
+        execute("INSERT INTO %s (pk, ck, a, m) VALUES (1, 2, 'a2', {'x': 1, 'y': 2}) USING TIMESTAMP 1100 AND TTL 100000");
+        execute("UPDATE %s USING TIMESTAMP 1200 SET b = 3 WHERE pk = 1 AND ck = 3");
+        execute("UPDATE %s USING TIMESTAMP 1200 SET m['q'] = 9 WHERE pk = 1 AND ck = 4");
+        execute("INSERT INTO %s (pk, ck, a) VALUES (1, 5, 'gone') USING TIMESTAMP 1300 AND TTL 1");
+        execute("UPDATE %s USING TIMESTAMP 1400 SET a = 'expiring', b = 6 WHERE pk = 1 AND ck = 6");
+        execute("UPDATE %s USING TTL 1 AND TIMESTAMP 1500 SET a = 'gone' WHERE pk = 1 AND ck = 6");
+        execute("DELETE b FROM %s USING TIMESTAMP 1600 WHERE pk = 1 AND ck = 1");
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 2000 SET a = 'mem' WHERE pk = 1 AND ck = 7");
+        execute("DELETE m['y'] FROM %s USING TIMESTAMP 2100 WHERE pk = 1 AND ck = 2");
+
+        long later = FBUtilities.nowInSeconds() + 10;
+        DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
+        ColumnMetadata aCol = meta.getColumn(ByteBuffer.wrap("a".getBytes()));
+        ColumnMetadata mCol = meta.getColumn(ByteBuffer.wrap("m".getBytes()));
+        ColumnFilter[] filters = { ColumnFilter.all(meta),
+                                   ColumnFilter.allRegularColumnsBuilder(meta, false)
+                                               .add(aCol)
+                                               .select(mCol, CellPath.create(UTF8Type.instance.decompose("x")))
+                                               .build() };
+        for (ColumnFilter filter : filters)
+        {
+            List<String> forward = readRows(SinglePartitionReadCommand.create(meta, later, filter, RowFilter.none(), DataLimits.NONE, dk,
+                                                                              new ClusteringIndexSliceFilter(Slices.ALL, false)), cfs);
+            List<String> reversed = readRows(SinglePartitionReadCommand.create(meta, later, filter, RowFilter.none(), DataLimits.NONE, dk,
+                                                                               new ClusteringIndexSliceFilter(Slices.ALL, true)), cfs);
+            Collections.reverse(reversed.subList(1, reversed.size()));
+            assertEquals(reversed, forward);
+
+            List<String> limited = readRows(SinglePartitionReadCommand.create(meta, later, filter, RowFilter.none(), DataLimits.cqlLimits(3), dk,
+                                                                              new ClusteringIndexSliceFilter(Slices.ALL, false)), cfs);
+            assertEquals(forward.subList(0, 4), limited);
+
+            List<String> range = readRows(PartitionRangeReadCommand.create(meta, later, filter, RowFilter.none(), DataLimits.NONE,
+                                                                           DataRange.allData(meta.partitioner)), cfs);
+            assertEquals(forward, range);
+        }
+    }
+
+    @Test
+    public void testLiveEncodingStatsBoundEveryValue() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+
+        // The memtable's minimum timestamp ignores a write at exactly TIMESTAMP_EPOCH, and the later row comes first.
+        long epoch = EncodingStats.TIMESTAMP_EPOCH;
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 2) USING TIMESTAMP ?", epoch);
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1) USING TIMESTAMP ?", epoch + 10);
+
+        DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
+        ReadCommand cmd = SinglePartitionReadCommand.create(meta,
+                                                            FBUtilities.nowInSeconds(),
+                                                            ColumnFilter.all(meta),
+                                                            RowFilter.none(),
+                                                            DataLimits.NONE,
+                                                            dk,
+                                                            new ClusteringIndexSliceFilter(Slices.ALL, false));
+        TrieReadResponse.TrieDataResponse rsp;
+        try (ReadExecutionController controller = cmd.executionController(false))
+        {
+            rsp = TrieLocalReadExecutor.executeData(cmd, cfs, controller);
+        }
+        assertTrue(rsp.liveEncodingStats.minTimestamp <= epoch);
+        ColumnMetadata vCol = meta.getColumn(ByteBuffer.wrap("v".getBytes()));
+        long[] expectedTimestamps = { epoch + 10, epoch };
+        int rowIndex = 0;
+        try (PartitionIterator pi = TrieReadResult.single(cmd, meta, rsp).toPartitionIterator();
+             RowIterator ri = pi.next())
+        {
+            while (ri.hasNext())
+            {
+                Row row = ri.next();
+                assertEquals(expectedTimestamps[rowIndex], row.primaryKeyLivenessInfo().timestamp());
+                assertEquals(expectedTimestamps[rowIndex], row.getCell(vCol).timestamp());
+                assertEquals(rowIndex + 1, Int32Type.instance.compose(row.getCell(vCol).buffer()).intValue());
+                rowIndex++;
+            }
+        }
+        assertEquals(2, rowIndex);
+        checkedDigest(cmd, cfs);
+    }
+
+    private static void assertDigests(ReadCommand[] commands, ColumnFamilyStore cfs, ByteBuffer[] expected)
+    {
+        for (int i = 0; i < commands.length; i++)
+            assertEquals("Digest of command " + i, expected[i], checkedDigest(commands[i], cfs));
+    }
+
+    /// Returns the digest of the data response to `cmd`, checking that a digest query gets the same.
+    private static ByteBuffer checkedDigest(ReadCommand cmd, ColumnFamilyStore cfs)
+    {
+        TrieReadResponse.TrieDataResponse data;
+        try (ReadExecutionController controller = cmd.executionController(false))
+        {
+            data = TrieLocalReadExecutor.executeData(cmd, cfs, controller);
+        }
+        ReadCommand digestCmd = cmd.copyAsDigestQuery(ReplicaUtils.full(FBUtilities.getBroadcastAddressAndPort()));
+        TrieReadResponse digest;
+        try (ReadExecutionController controller = digestCmd.executionController(false))
+        {
+            digest = TrieLocalReadExecutor.execute(digestCmd, cfs, controller);
+        }
+        assertTrue(digest.isDigestResponse());
+        assertEquals(data.hasMoreData(), digest.hasMoreData());
+        assertEquals(data.summaryMode(), digest.summaryMode());
+        assertEquals(data.digest(), digest.digest());
+        return data.digest();
+    }
+
+    private static List<String> readRows(ReadCommand cmd, ColumnFamilyStore cfs)
+    {
+        TrieReadResponse.TrieDataResponse rsp;
+        try (ReadExecutionController controller = cmd.executionController(false))
+        {
+            rsp = TrieLocalReadExecutor.executeData(cmd, cfs, controller);
+        }
+        return rows(cmd, cfs.metadata(), rsp);
+    }
+
+    /// The rows of `rsp` for partition key 1 as text, the static row first, with their liveness and cells.
+    private static List<String> rows(ReadCommand cmd, TableMetadata meta, TrieReadResponse.TrieDataResponse rsp)
+    {
+        List<String> rows = new ArrayList<>();
+        try (PartitionIterator pi = TrieReadResult.single(cmd, meta, rsp).toPartitionIterator())
+        {
+            while (pi.hasNext())
+            {
+                try (RowIterator ri = pi.next())
+                {
+                    if (Int32Type.instance.compose(ri.partitionKey().getKey()) != 1)
+                        continue;
+                    rows.add("static: " + cells(ri.staticRow()));
+                    while (ri.hasNext())
+                    {
+                        Row row = ri.next();
+                        rows.add(row.clustering().toString(meta) + ": ts=" + row.primaryKeyLivenessInfo().timestamp()
+                                 + " ttl=" + row.primaryKeyLivenessInfo().ttl() + ' ' + cells(row));
+                    }
+                }
+            }
+        }
+        return rows;
+    }
+
+    private static String cells(Row row)
+    {
+        List<String> cells = new ArrayList<>();
+        for (Cell<?> cell : row.cells())
+            cells.add(cell.column().name + (cell.path() == null ? "" : "[" + ByteBufferUtil.bytesToHex(cell.path().get(0)) + ']')
+                      + '=' + ByteBufferUtil.bytesToHex(cell.buffer()) + '@' + cell.timestamp() + '/' + cell.ttl());
+        return cells.toString();
+    }
+
     private static byte[] clusteringBytes(TableMetadata meta, int ck)
     {
         Clustering<?> clustering = Clustering.make(Int32Type.instance.decompose(ck));
         return TrieReadMergeResolver.toOss50Bytes(meta.comparator.asByteComparable(clustering));
+    }
+
+    @Test
+    public void testPooledOffHeapReadZeroLeakAndXxh3DigestBufferParity() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        byte[] payload = new byte[512];
+        for (int i = 0; i < payload.length; i++)
+            payload[i] = (byte) (i * 31 + 7);
+        for (int ck = 0; ck < 40; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, ByteBuffer.wrap(payload));
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
+        ReadCommand cmd = SinglePartitionReadCommand.create(meta,
+                                                            FBUtilities.nowInSeconds(),
+                                                            ColumnFilter.all(meta),
+                                                            RowFilter.none(),
+                                                            DataLimits.NONE,
+                                                            dk,
+                                                            new ClusteringIndexSliceFilter(Slices.ALL, false));
+
+        long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+        ByteBuffer firstDigest = null;
+        for (int i = 0; i < 20; i++)
+        {
+            TrieReadResponse.TrieDataResponse rsp;
+            try (ReadExecutionController controller = cmd.executionController(false))
+            {
+                rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executePooled(cmd, cfs, controller);
+            }
+            try
+            {
+                assertTrue(rsp.liveTrieBuffer().isDirect());
+                assertEquals(40, rsp.rowCount);
+                ByteBuffer d = rsp.digest();
+                assertEquals(16, d.remaining());
+                if (firstDigest == null)
+                    firstDigest = d;
+                else
+                    assertEquals(firstDigest, d);
+            }
+            finally
+            {
+                rsp.release();
+            }
+            try
+            {
+                rsp.liveTrieBuffer();
+                throw new AssertionError("Expected IllegalStateException after release");
+            }
+            catch (IllegalStateException expected)
+            {
+                // expected
+            }
+        }
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+
+        // Verify XXH3-128 ByteBuffer hashing matches across byte[], big-endian/little-endian heap, and direct buffers.
+        ByteBuffer heapBe = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN);
+        ByteBuffer heapLe = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer directBe = ByteBuffer.allocateDirect(payload.length).order(ByteOrder.BIG_ENDIAN);
+        directBe.put(payload).flip();
+        ByteBuffer directLe = ByteBuffer.allocateDirect(payload.length).order(ByteOrder.LITTLE_ENDIAN);
+        directLe.put(payload).flip();
+
+        HashStream128 hArr = Hashing.xxh3_128().hashStream();
+        hArr.putInt(payload.length).putBytes(payload);
+        HashStream128 hHeapBe = Hashing.xxh3_128().hashStream();
+        TrieReadResponse.LiveDigestAccumulator.putBufferWithLength(hHeapBe, heapBe);
+        HashStream128 hHeapLe = Hashing.xxh3_128().hashStream();
+        TrieReadResponse.LiveDigestAccumulator.putBufferWithLength(hHeapLe, heapLe);
+        HashStream128 hDirectBe = Hashing.xxh3_128().hashStream();
+        TrieReadResponse.LiveDigestAccumulator.putBufferWithLength(hDirectBe, directBe);
+        HashStream128 hDirectLe = Hashing.xxh3_128().hashStream();
+        TrieReadResponse.LiveDigestAccumulator.putBufferWithLength(hDirectLe, directLe);
+
+        assertEquals(hArr.get(), hHeapBe.get());
+        assertEquals(hArr.get(), hHeapLe.get());
+        assertEquals(hArr.get(), hDirectBe.get());
+        assertEquals(hArr.get(), hDirectLe.get());
+    }
+
+    @Test
+    public void testDeflateStaticRowAcrossChunkBoundaryNoCorruption() throws Throwable
+    {
+        // Force table DeflateCompressor on flush (bypassing LZ4 fast flush) and disable ChunkCache so the SSTable
+        // reads through an on-heap BufferManagingRebufferer, verifying static cells spanning 4 KiB chunks stay intact.
+        Config.FlushCompression prevFlushComp = DatabaseDescriptor.getFlushCompression();
+        boolean prevCacheEnabled = ChunkCache.instance != null && ChunkCache.instance.isEnabled();
+        DatabaseDescriptor.setFlushCompression(Config.FlushCompression.table);
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.enable(false);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, s1 blob static, s2 blob static, s3 blob static, s4 blob static, v blob, PRIMARY KEY (pk, ck)) "
+                        + "WITH memtable = 'trie' AND compression = {'class': 'DeflateCompressor', 'chunk_length_in_kb': 4}");
+
+            byte[][] statics = new byte[4][3072];
+            for (int s = 0; s < statics.length; s++)
+            {
+                for (int i = 0; i < statics[s].length; i++)
+                    statics[s][i] = (byte) ((s + 1) * 53 + (i * 17));
+            }
+            byte[] reg = new byte[5120];
+            for (int i = 0; i < reg.length; i++)
+                reg[i] = (byte) (i * 29 + 11);
+
+            execute("INSERT INTO %s (pk, ck, s1, s2, s3, s4, v) VALUES (1, 1, ?, ?, ?, ?, ?)",
+                    ByteBuffer.wrap(statics[0]),
+                    ByteBuffer.wrap(statics[1]),
+                    ByteBuffer.wrap(statics[2]),
+                    ByteBuffer.wrap(statics[3]),
+                    ByteBuffer.wrap(reg));
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, ?)", ByteBuffer.wrap(reg));
+            flush();
+
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            TrieTableReader sstable = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+            assertTrue("Expected DeflateCompressor on flushed SSTable",
+                       sstable.getCompressionMetadata().compressor() instanceof DeflateCompressor);
+
+            TableMetadata meta = cfs.metadata();
+            DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
+            ReadCommand cmd = SinglePartitionReadCommand.create(meta,
+                                                                FBUtilities.nowInSeconds(),
+                                                                ColumnFilter.all(meta),
+                                                                RowFilter.none(),
+                                                                DataLimits.NONE,
+                                                                dk,
+                                                                new ClusteringIndexSliceFilter(Slices.ALL, false));
+
+            long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+            TrieReadResponse.TrieDataResponse rsp;
+            try (ReadExecutionController controller = cmd.executionController(false))
+            {
+                rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executePooled(cmd, cfs, controller);
+            }
+            TrieReadResult result = TrieReadResult.single(cmd, meta, rsp);
+            try (PartitionIterator pi = result.toPartitionIterator())
+            {
+                assertTrue(pi.hasNext());
+                try (RowIterator ri = pi.next())
+                {
+                    Row staticRow = ri.staticRow();
+                    for (int s = 0; s < statics.length; s++)
+                    {
+                        ColumnMetadata col = meta.getColumn(ByteBufferUtil.bytes("s" + (s + 1)));
+                        assertEquals(ByteBuffer.wrap(statics[s]), staticRow.getCell(col).buffer());
+                    }
+                    int count = 0;
+                    ColumnMetadata colV = meta.getColumn(ByteBufferUtil.bytes("v"));
+                    while (ri.hasNext())
+                    {
+                        Row r = ri.next();
+                        assertEquals(ByteBuffer.wrap(reg), r.getCell(colV).buffer());
+                        count++;
+                    }
+                    assertEquals(2, count);
+                }
+            }
+            assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+            try
+            {
+                result.toPartitionIterator();
+                throw new AssertionError("Expected IllegalStateException on second toPartitionIterator()");
+            }
+            catch (IllegalStateException expected)
+            {
+                // expected
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setFlushCompression(prevFlushComp);
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.enable(prevCacheEnabled);
+        }
     }
 
     private static byte[] cellBytes(TableMetadata meta, int ck, String colName)

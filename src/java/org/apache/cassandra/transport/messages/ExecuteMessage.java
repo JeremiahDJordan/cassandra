@@ -226,9 +226,10 @@ public class ExecuteMessage extends Message.Request
 
     private Response handleRequest(QueryState queryState, Dispatcher.RequestTime requestTime, QueryHandler queryHandler, QueryOptions queryOptions, CQLStatement statement, QueryHandler.Prepared prepared, long requestStartMillisTime)
     {
+        Response response = null;
         try
         {
-            Response response = queryHandler.processPrepared(statement, queryState, queryOptions, getCustomPayload(), requestTime);
+            response = queryHandler.processPrepared(statement, queryState, queryOptions, getCustomPayload(), requestTime);
 
             QueryEvents.instance.notifyExecuteSuccess(prepared.statement, options, queryState,
                                                       requestStartMillisTime, response);
@@ -267,7 +268,15 @@ public class ExecuteMessage extends Message.Request
         }
         catch (Exception e)
         {
+            if (response != null)
+                response.release();
             return handleException(queryState, prepared, e);
+        }
+        catch (Throwable t)
+        {
+            if (response != null)
+                response.release();
+            throw t;
         }
         finally
         {

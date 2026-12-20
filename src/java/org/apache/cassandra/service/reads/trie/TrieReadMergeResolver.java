@@ -17,15 +17,22 @@
 package org.apache.cassandra.service.reads.trie;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import javax.annotation.Nullable;
 
+import com.dynatrace.hash4j.hashing.ByteAccess;
+import com.dynatrace.hash4j.hashing.HashStream128;
+import com.dynatrace.hash4j.hashing.HashValue128;
+import com.dynatrace.hash4j.hashing.Hashing;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.LoadingCache;
 import org.agrona.collections.Int2IntHashMap;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Columns;
@@ -61,6 +68,11 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
 {
     public static final TrieReadMergeResolver INSTANCE = new TrieReadMergeResolver();
     public static final int UNMAPPED_COLUMN = -1;
+
+    private static final ByteAccess<ByteBuffer> BB_BE = ByteAccess.forByteBuffer(ByteOrder.BIG_ENDIAN);
+    private static final ByteAccess<ByteBuffer> BB_LE = ByteAccess.forByteBuffer(ByteOrder.LITTLE_ENDIAN);
+    private static final LoadingCache<TableMetadata, UUID> SCHEMA_VERSION_CACHE =
+        Caffeine.newBuilder().weakKeys().build(TrieReadMergeResolver::computeTableSchemaVersion);
 
     private TrieReadMergeResolver()
     {
@@ -243,70 +255,55 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
     }
 
     /// Computes a deterministic per-table schema UUID covering table ID, PK/clustering columns, regular/static columns
-    /// and their types/indices, and dropped columns.
+    /// and their types/indices, and dropped columns. Cached weakly per [TableMetadata] instance.
     public static UUID tableSchemaVersion(TableMetadata metadata)
     {
-        try
-        {
-            MessageDigest md = MessageDigest.getInstance("MD5");
-            updateLong(md, metadata.id.asUUID().getMostSignificantBits());
-            updateLong(md, metadata.id.asUUID().getLeastSignificantBits());
-            updateColumnsDigest(md, metadata.partitionKeyColumns());
-            updateColumnsDigest(md, metadata.clusteringColumns());
-            updateColumnsDigest(md, metadata.staticColumns());
-            updateColumnsDigest(md, metadata.regularColumns());
-            md.update((byte) 0xFE);
-            for (DroppedColumn dc : metadata.droppedColumns.values())
-            {
-                updateBytes(md, dc.column.name.bytes);
-                updateLong(md, dc.droppedTime);
-            }
-            byte[] digest = md.digest();
-            long msb = 0;
-            long lsb = 0;
-            for (int i = 0; i < 8; i++)
-                msb = (msb << 8) | (digest[i] & 0xFFL);
-            for (int i = 8; i < 16; i++)
-                lsb = (lsb << 8) | (digest[i] & 0xFFL);
-            return new UUID(msb, lsb);
-        }
-        catch (NoSuchAlgorithmException e)
-        {
-            throw new AssertionError(e);
-        }
+        return SCHEMA_VERSION_CACHE.get(metadata);
     }
 
-    private static void updateColumnsDigest(MessageDigest md, Iterable<ColumnMetadata> cols)
+    private static UUID computeTableSchemaVersion(TableMetadata metadata)
     {
-        md.update((byte) 0xFF);
+        HashStream128 h = Hashing.xxh3_128().hashStream();
+        h.putLong(metadata.id.asUUID().getMostSignificantBits());
+        h.putLong(metadata.id.asUUID().getLeastSignificantBits());
+        updateColumnsDigest(h, metadata.partitionKeyColumns());
+        updateColumnsDigest(h, metadata.clusteringColumns());
+        updateColumnsDigest(h, metadata.staticColumns());
+        updateColumnsDigest(h, metadata.regularColumns());
+        h.putByte((byte) 0xFE);
+        if (!metadata.droppedColumns.isEmpty())
+        {
+            List<DroppedColumn> dropped = new ArrayList<>(metadata.droppedColumns.values());
+            dropped.sort((a, b) -> ByteBufferUtil.compareUnsigned(a.column.name.bytes, b.column.name.bytes));
+            for (int i = 0; i < dropped.size(); i++)
+            {
+                DroppedColumn dc = dropped.get(i);
+                updateBytes(h, dc.column.name.bytes);
+                h.putLong(dc.droppedTime);
+            }
+        }
+        HashValue128 digest = h.get();
+        return new UUID(digest.getMostSignificantBits(), digest.getLeastSignificantBits());
+    }
+
+    private static void updateColumnsDigest(HashStream128 h, Iterable<ColumnMetadata> cols)
+    {
+        h.putByte((byte) 0xFF);
         for (ColumnMetadata col : cols)
         {
-            updateBytes(md, col.name.bytes);
+            updateBytes(h, col.name.bytes);
             byte[] typeBytes = col.type.toString().getBytes(StandardCharsets.UTF_8);
-            updateInt(md, typeBytes.length);
-            md.update(typeBytes);
+            h.putInt(typeBytes.length);
+            h.putBytes(typeBytes);
         }
     }
 
-    private static void updateBytes(MessageDigest md, ByteBuffer buf)
+    private static void updateBytes(HashStream128 h, ByteBuffer buf)
     {
-        byte[] arr = ByteBufferUtil.getArray(buf);
-        updateInt(md, arr.length);
-        md.update(arr);
-    }
-
-    private static void updateInt(MessageDigest md, int v)
-    {
-        md.update((byte) (v >>> 24));
-        md.update((byte) (v >>> 16));
-        md.update((byte) (v >>> 8));
-        md.update((byte) v);
-    }
-
-    private static void updateLong(MessageDigest md, long v)
-    {
-        updateInt(md, (int) (v >>> 32));
-        updateInt(md, (int) v);
+        int len = buf.remaining();
+        h.putInt(len);
+        if (len > 0)
+            h.putBytes(buf, buf.position(), len, buf.order() == ByteOrder.BIG_ENDIAN ? BB_BE : BB_LE);
     }
 
     public static ByteComparable[] slicesToBounds(TableMetadata metadata, Slices slices)

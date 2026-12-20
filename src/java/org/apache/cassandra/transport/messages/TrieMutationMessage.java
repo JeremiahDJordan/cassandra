@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 import io.netty.buffer.ByteBuf;
 import org.apache.cassandra.auth.Permission;
@@ -91,20 +92,50 @@ public class TrieMutationMessage extends Message.Request
 
     public static final class Entry
     {
+        private static final AtomicIntegerFieldUpdater<Entry> PREFIX_CLAIMED_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(Entry.class, "prefixClaimed");
+
         public final MD5Digest statementId;
         public final long templateSchemaFingerprint;
         public final UUID tableId;
-        public final byte[] triePartitionUpdateBytes;
+        /// Holds the entry's `TriePartitionUpdateSerializer` bytes at [#payloadOffset]. With [#hasMutationPrefix],
+        /// they follow the `Mutation` envelope of a single update of the table and fill the rest of the array.
+        public final byte[] rawFramedBytes;
+        public final int payloadOffset;
+        public final int payloadLength;
+        public final boolean hasMutationPrefix;
+        private volatile int prefixClaimed;
 
         public Entry(MD5Digest statementId,
                      long templateSchemaFingerprint,
                      UUID tableId,
                      byte[] triePartitionUpdateBytes)
         {
+            this(statementId, templateSchemaFingerprint, tableId, triePartitionUpdateBytes, 0, triePartitionUpdateBytes.length, false);
+        }
+
+        public Entry(MD5Digest statementId,
+                     long templateSchemaFingerprint,
+                     UUID tableId,
+                     byte[] rawFramedBytes,
+                     int payloadOffset,
+                     int payloadLength,
+                     boolean hasMutationPrefix)
+        {
             this.statementId = statementId;
             this.templateSchemaFingerprint = templateSchemaFingerprint;
             this.tableId = tableId;
-            this.triePartitionUpdateBytes = triePartitionUpdateBytes;
+            this.rawFramedBytes = rawFramedBytes;
+            this.payloadOffset = payloadOffset;
+            this.payloadLength = payloadLength;
+            this.hasMutationPrefix = hasMutationPrefix;
+        }
+
+        /// Claims exclusive permission to patch [#rawFramedBytes] in place for a single-entry mutation.
+        /// Returns `true` at most once when [#hasMutationPrefix] is set; subsequent callers fall back to copying.
+        public boolean claimMutationPrefix()
+        {
+            return hasMutationPrefix && PREFIX_CLAIMED_UPDATER.compareAndSet(this, 0, 1);
         }
     }
 
@@ -140,9 +171,11 @@ public class TrieMutationMessage extends Message.Request
                 int updateLen = TrieLayoutDescriptor.readUnsignedVInt32(body);
                 if (updateLen <= 0 || body.readableBytes() < updateLen)
                     throw new ProtocolException("Invalid or truncated triePartitionUpdateBytes length: " + updateLen);
-                byte[] updateBytes = new byte[updateLen];
-                body.readBytes(updateBytes);
-                entries.add(new Entry(stmtId, fingerprint, tableId, updateBytes));
+                int prefixLength = TriePartitionUpdateValidator.SINGLE_UPDATE_MUTATION_PREFIX_LENGTH;
+                byte[] framedBytes = new byte[prefixLength + updateLen];
+                TriePartitionUpdateValidator.writeSingleUpdateMutationPrefix(framedBytes, tableId);
+                body.readBytes(framedBytes, prefixLength, updateLen);
+                entries.add(new Entry(stmtId, fingerprint, tableId, framedBytes, prefixLength, updateLen, true));
             }
             return new TrieMutationMessage(cl, flags, defaultTs, nowInSec, serialCl, entries);
         }
@@ -167,8 +200,8 @@ public class TrieMutationMessage extends Message.Request
                 dest.writeLong(e.templateSchemaFingerprint);
                 dest.writeLong(e.tableId.getMostSignificantBits());
                 dest.writeLong(e.tableId.getLeastSignificantBits());
-                TrieLayoutDescriptor.writeUnsignedVInt32(e.triePartitionUpdateBytes.length, dest);
-                dest.writeBytes(e.triePartitionUpdateBytes);
+                TrieLayoutDescriptor.writeUnsignedVInt32(e.payloadLength, dest);
+                dest.writeBytes(e.rawFramedBytes, e.payloadOffset, e.payloadLength);
             }
         }
 
@@ -190,8 +223,8 @@ public class TrieMutationMessage extends Message.Request
                 size += CBUtil.sizeOfBytes(e.statementId.bytes)
                         + 8
                         + 16
-                        + TrieLayoutDescriptor.sizeOfUnsignedVInt(e.triePartitionUpdateBytes.length)
-                        + e.triePartitionUpdateBytes.length;
+                        + TrieLayoutDescriptor.sizeOfUnsignedVInt(e.payloadLength)
+                        + e.payloadLength;
             }
             return size;
         }
@@ -329,7 +362,10 @@ public class TrieMutationMessage extends Message.Request
                 clientState.ensureTablePermission(metadata, Permission.MODIFY);
 
                 TriePartitionUpdateValidator.ValidatedEntry validated =
-                    TriePartitionUpdateValidator.validateAndRelocate(entry.triePartitionUpdateBytes,
+                    TriePartitionUpdateValidator.validateAndRelocate(entry.rawFramedBytes,
+                                                                     entry.payloadOffset,
+                                                                     entry.payloadLength,
+                                                                     entry.claimMutationPrefix(),
                                                                      metadata,
                                                                      template,
                                                                      clientState,

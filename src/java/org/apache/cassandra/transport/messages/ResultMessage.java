@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
@@ -37,7 +38,9 @@ import org.apache.cassandra.transport.Event;
 import org.apache.cassandra.transport.Message;
 import org.apache.cassandra.transport.ProtocolException;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.MD5Digest;
+import org.apache.cassandra.utils.memory.BufferPools;
 
 public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.Response
 {
@@ -460,8 +463,13 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
             public final int[] staticLayoutColIds;
             public final int[] regularTrieColIds;
             public final int[] regularLayoutColIds;
+            private static final AtomicReferenceFieldUpdater<Segment, ByteBuffer> OWNED_POOL_BUFFER_UPDATER =
+                AtomicReferenceFieldUpdater.newUpdater(Segment.class, ByteBuffer.class, "ownedPoolBuffer");
+
             public final long liveTrieRootPos;
-            public final byte[] liveTrieBytes;
+            private volatile ByteBuffer liveTrieBuffer;
+            @Nullable
+            private volatile ByteBuffer ownedPoolBuffer;
 
             public Segment(byte segmentFlags,
                            int segmentRowCount,
@@ -474,6 +482,31 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                            long liveTrieRootPos,
                            byte[] liveTrieBytes)
             {
+                this(segmentFlags,
+                     segmentRowCount,
+                     singlePartitionKey,
+                     encodingStats,
+                     staticTrieColIds,
+                     staticLayoutColIds,
+                     regularTrieColIds,
+                     regularLayoutColIds,
+                     liveTrieRootPos,
+                     liveTrieBytes != null && liveTrieBytes.length > 0 ? ByteBuffer.wrap(liveTrieBytes) : ByteBufferUtil.EMPTY_BYTE_BUFFER,
+                     null);
+            }
+
+            public Segment(byte segmentFlags,
+                           int segmentRowCount,
+                           @Nullable ByteBuffer singlePartitionKey,
+                           EncodingStats encodingStats,
+                           int[] staticTrieColIds,
+                           int[] staticLayoutColIds,
+                           int[] regularTrieColIds,
+                           int[] regularLayoutColIds,
+                           long liveTrieRootPos,
+                           @Nullable ByteBuffer liveTrieBuffer,
+                           @Nullable ByteBuffer ownedPoolBuffer)
+            {
                 this.segmentFlags = segmentFlags;
                 this.segmentRowCount = segmentRowCount;
                 this.singlePartitionKey = singlePartitionKey;
@@ -483,7 +516,48 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                 this.regularTrieColIds = regularTrieColIds;
                 this.regularLayoutColIds = regularLayoutColIds;
                 this.liveTrieRootPos = liveTrieRootPos;
-                this.liveTrieBytes = liveTrieBytes;
+                this.liveTrieBuffer = liveTrieBuffer != null ? liveTrieBuffer : ByteBufferUtil.EMPTY_BYTE_BUFFER;
+                this.ownedPoolBuffer = ownedPoolBuffer;
+            }
+
+            private ByteBuffer requireLiveTrieBuffer()
+            {
+                ByteBuffer buf = liveTrieBuffer;
+                if (buf == null)
+                    throw new IllegalStateException("TrieRows.Segment liveTrieBuffer has already been released");
+                return buf;
+            }
+
+            public ByteBuffer liveTrieBuffer()
+            {
+                return requireLiveTrieBuffer().duplicate();
+            }
+
+            public int liveTrieLength()
+            {
+                return requireLiveTrieBuffer().remaining();
+            }
+
+            public byte[] liveTrieBytesCopy()
+            {
+                ByteBuffer buf = requireLiveTrieBuffer();
+                int len = buf.remaining();
+                if (len == 0)
+                    return new byte[0];
+                byte[] out = new byte[len];
+                buf.duplicate().get(out);
+                return out;
+            }
+
+            /// Returns any owned pooled off-heap buffer back to [BufferPools#forNetworking()]. Idempotent.
+            public void release()
+            {
+                ByteBuffer owned = OWNED_POOL_BUFFER_UPDATER.getAndSet(this, null);
+                if (owned != null)
+                {
+                    liveTrieBuffer = null;
+                    BufferPools.forNetworking().put(owned);
+                }
             }
 
             public boolean isSinglePartition()
@@ -560,6 +634,10 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
 
             public void encode(ResultMessage msg, ByteBuf dest, ProtocolVersion version)
             {
+                // TRIE_ROWS is V5-only so Dispatcher.processRequest encodes synchronously in toFlushItem
+                // before releasing pooled segment buffers in finally.
+                if (!version.isGreaterOrEqualTo(ProtocolVersion.V5))
+                    throw new ProtocolException("TRIE_ROWS requires protocol version V5 or higher");
                 assert msg instanceof TrieRows;
                 TrieRows trieRows = (TrieRows) msg;
                 ResultSet.ResultMetadata.codec.encode(trieRows.metadata, dest, version);
@@ -596,9 +674,10 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                     }
 
                     TrieLayoutDescriptor.writeUnsignedVInt(seg.liveTrieRootPos, dest);
-                    TrieLayoutDescriptor.writeUnsignedVInt32(seg.liveTrieBytes.length, dest);
-                    if (seg.liveTrieBytes.length > 0)
-                        dest.writeBytes(seg.liveTrieBytes);
+                    int trieLen = seg.liveTrieLength();
+                    TrieLayoutDescriptor.writeUnsignedVInt32(trieLen, dest);
+                    if (trieLen > 0)
+                        dest.writeBytes(seg.liveTrieBuffer());
                 }
             }
 
@@ -637,7 +716,8 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                     }
 
                     size += TrieLayoutDescriptor.sizeOfUnsignedVInt(seg.liveTrieRootPos);
-                    size += TrieLayoutDescriptor.sizeOfUnsignedVInt(seg.liveTrieBytes.length) + seg.liveTrieBytes.length;
+                    int trieLen = seg.liveTrieLength();
+                    size += TrieLayoutDescriptor.sizeOfUnsignedVInt(trieLen) + trieLen;
                 }
                 return size;
             }
@@ -653,6 +733,13 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
             this.metadata = metadata;
             this.layout = layout;
             this.segments = Collections.unmodifiableList(new ArrayList<>(segments));
+        }
+
+        @Override
+        public void release()
+        {
+            for (int i = 0; i < segments.size(); i++)
+                segments.get(i).release();
         }
 
         public int totalRowCount()

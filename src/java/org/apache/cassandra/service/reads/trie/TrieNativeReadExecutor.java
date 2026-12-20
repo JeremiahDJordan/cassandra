@@ -233,9 +233,11 @@ public final class TrieNativeReadExecutor
         long startNanos = Clock.Global.nanoTime();
         boolean fellBack = false;
         boolean errored = false;
+        List<TrieReadResponse.TrieDataResponse> rawSegments = null;
+        List<ResultMessage.TrieRows.Segment> wireSegments = null;
+        boolean returnedTrieRows = false;
         try
         {
-            List<TrieReadResponse.TrieDataResponse> rawSegments;
             if (isSingle)
             {
                 rawSegments = executeSinglePartitionGroup((SinglePartitionReadCommand.Group) query,
@@ -286,7 +288,7 @@ public final class TrieNativeReadExecutor
             boolean[] queriedRegulars = new boolean[table.regularAndStaticColumns().regulars.size()];
             int duplicateProjectionFactor = computeQueriedFlags(layout, queriedStatics, queriedRegulars);
 
-            List<ResultMessage.TrieRows.Segment> wireSegments = new ArrayList<>(rawSegments.size());
+            wireSegments = new ArrayList<>(rawSegments.size());
             int totalRows = 0;
             long totalProjectedBytes = 0L;
             TrieReadResponse.TrieDataResponse lastWithRows = null;
@@ -295,7 +297,10 @@ public final class TrieNativeReadExecutor
             {
                 TrieReadResponse.TrieDataResponse rsp = rawSegments.get(i);
                 if (rsp.rowCount == 0)
+                {
+                    rsp.release();
                     continue;
+                }
 
                 totalRows += rsp.rowCount;
                 totalProjectedBytes += estimateProjectedSegmentBytes(rsp, duplicateProjectionFactor);
@@ -335,7 +340,9 @@ public final class TrieNativeReadExecutor
 
             recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
             ClientRequestSizeMetrics.recordReadResponseMetrics(totalRows, restrictions, selection);
-            return new ResultMessage.TrieRows(resultMetadata, layout, wireSegments);
+            ResultMessage.TrieRows result = new ResultMessage.TrieRows(resultMetadata, layout, wireSegments);
+            returnedTrieRows = true;
+            return result;
         }
         catch (UnavailableException e)
         {
@@ -402,6 +409,11 @@ public final class TrieNativeReadExecutor
         }
         finally
         {
+            if (!returnedTrieRows)
+            {
+                releaseDataResponses(rawSegments);
+                releaseWireSegments(wireSegments);
+            }
             if (fellBack)
             {
                 RequestTracker.instance.set(previousSensors);
@@ -415,11 +427,20 @@ public final class TrieNativeReadExecutor
             {
                 try
                 {
-                    CostCalculator.populateCostSensors(requestSensors);
+                    try
+                    {
+                        CostCalculator.populateCostSensors(requestSensors);
+                    }
+                    finally
+                    {
+                        readTracker.onDone();
+                    }
                 }
-                finally
+                catch (Throwable t)
                 {
-                    readTracker.onDone();
+                    if (returnedTrieRows)
+                        releaseWireSegments(wireSegments);
+                    throw t;
                 }
             }
         }
@@ -490,59 +511,70 @@ public final class TrieNativeReadExecutor
 
         int remainingRows = defaultLimits.count();
 
-        for (int i = startIdx; i < commands.size(); i++)
+        try
         {
-            if (remainingRows <= 0)
-                break;
+            for (int i = startIdx; i < commands.size(); i++)
+            {
+                if (remainingRows <= 0)
+                    break;
 
-            SinglePartitionReadCommand origCmd = commands.get(i);
-            SinglePartitionReadCommand cmd;
-            if (i == startIdx && incomingPaging != null)
-            {
-                int remInPart = userPerPartitionLimit == DataLimits.NO_LIMIT
-                                ? DataLimits.NO_LIMIT
-                                : Math.min(userPerPartitionLimit, incomingPaging.remainingInPartition);
-                if (pagingClustering == null || remInPart == 0)
-                    continue;
+                SinglePartitionReadCommand origCmd = commands.get(i);
+                SinglePartitionReadCommand cmd;
+                if (i == startIdx && incomingPaging != null)
+                {
+                    int remInPart = userPerPartitionLimit == DataLimits.NO_LIMIT
+                                    ? DataLimits.NO_LIMIT
+                                    : Math.min(userPerPartitionLimit, incomingPaging.remainingInPartition);
+                    if (pagingClustering == null || remInPart == 0)
+                        continue;
 
-                PageSize clamped = clampPageSize(pageSize, remainingGlobal);
-                DataLimits pagedLimits = baseLimits.forPaging(clamped, origCmd.partitionKey().getKey(), remInPart);
-                ClusteringIndexFilter nextFilter = origCmd.clusteringIndexFilter().forPaging(table.comparator, pagingClustering, false);
-                cmd = SinglePartitionReadCommand.create(table,
-                                                        origCmd.nowInSec(),
-                                                        origCmd.columnFilter(),
-                                                        origCmd.rowFilter(),
-                                                        pagedLimits,
-                                                        origCmd.partitionKey(),
-                                                        nextFilter);
-                if (origCmd.isTrackingWarnings())
-                    cmd.trackWarnings();
-            }
-            else if (i > startIdx)
-            {
-                DataLimits cmdLimits = DataLimits.cqlLimits(remainingRows, defaultLimits.perPartitionCount());
-                cmd = origCmd.withUpdatedLimit(cmdLimits);
-                if (origCmd.isTrackingWarnings())
-                    cmd.trackWarnings();
-            }
-            else
-            {
-                cmd = origCmd.withUpdatedLimit(defaultLimits);
-                if (origCmd.isTrackingWarnings())
-                    cmd.trackWarnings();
-            }
+                    PageSize clamped = clampPageSize(pageSize, remainingGlobal);
+                    DataLimits pagedLimits = baseLimits.forPaging(clamped, origCmd.partitionKey().getKey(), remInPart);
+                    ClusteringIndexFilter nextFilter = origCmd.clusteringIndexFilter().forPaging(table.comparator, pagingClustering, false);
+                    cmd = SinglePartitionReadCommand.create(table,
+                                                            origCmd.nowInSec(),
+                                                            origCmd.columnFilter(),
+                                                            origCmd.rowFilter(),
+                                                            pagedLimits,
+                                                            origCmd.partitionKey(),
+                                                            nextFilter);
+                    if (origCmd.isTrackingWarnings())
+                        cmd.trackWarnings();
+                }
+                else if (i > startIdx)
+                {
+                    DataLimits cmdLimits = DataLimits.cqlLimits(remainingRows, defaultLimits.perPartitionCount());
+                    cmd = origCmd.withUpdatedLimit(cmdLimits);
+                    if (origCmd.isTrackingWarnings())
+                        cmd.trackWarnings();
+                }
+                else
+                {
+                    cmd = origCmd.withUpdatedLimit(defaultLimits);
+                    if (origCmd.isTrackingWarnings())
+                        cmd.trackWarnings();
+                }
 
-            TrieReadResult res = TrieCoordinatorExecutor.tryExecuteSinglePartition(cmd, cl, requestTime, readTracker);
-            if (res == null)
-                return null;
-            for (int s = 0; s < res.segments().size(); s++)
-            {
-                TrieReadResponse.TrieDataResponse seg = res.segments().get(s);
-                out.add(seg);
-                remainingRows -= seg.rowCount;
+                TrieReadResult res = TrieCoordinatorExecutor.tryExecuteSinglePartition(cmd, cl, requestTime, readTracker);
+                if (res == null)
+                {
+                    releaseDataResponses(out);
+                    return null;
+                }
+                for (int s = 0; s < res.segments().size(); s++)
+                {
+                    TrieReadResponse.TrieDataResponse seg = res.segments().get(s);
+                    out.add(seg);
+                    remainingRows -= seg.rowCount;
+                }
             }
+            return out;
         }
-        return out;
+        catch (Throwable t)
+        {
+            releaseDataResponses(out);
+            throw t;
+        }
     }
 
     @Nullable
@@ -585,32 +617,43 @@ public final class TrieNativeReadExecutor
         int remainingRows = limits.count();
         boolean firstRange = true;
 
-        while (rangePlans.hasNext() && remainingRows > 0)
+        try
         {
-            ReplicaPlan.ForRangeRead plan = rangePlans.next();
-            PartitionRangeReadCommand subCmd = effectiveCmd.forSubRange(plan.range(), firstRange);
-            firstRange = false;
-            if (remainingRows != subCmd.limits().count())
+            while (rangePlans.hasNext() && remainingRows > 0)
             {
-                DataLimits subLimits = DataLimits.cqlLimits(remainingRows, limits.perPartitionCount());
-                subCmd = subCmd.withUpdatedLimit(subLimits);
-            }
-            if (command.isTrackingWarnings())
-                subCmd.trackWarnings();
+                ReplicaPlan.ForRangeRead plan = rangePlans.next();
+                PartitionRangeReadCommand subCmd = effectiveCmd.forSubRange(plan.range(), firstRange);
+                firstRange = false;
+                if (remainingRows != subCmd.limits().count())
+                {
+                    DataLimits subLimits = DataLimits.cqlLimits(remainingRows, limits.perPartitionCount());
+                    subCmd = subCmd.withUpdatedLimit(subLimits);
+                }
+                if (command.isTrackingWarnings())
+                    subCmd.trackWarnings();
 
-            boolean trackRepaired = DatabaseDescriptor.getRepairedDataTrackingForRangeReadsEnabled()
-                                    && plan.contacts().filter(Replica::isFull).size() > 1;
-            TrieReadResult res = TrieCoordinatorExecutor.tryExecuteRangeSubQuery(subCmd, plan, trackRepaired, requestTime);
-            if (res == null)
-                return null;
-            for (int s = 0; s < res.segments().size(); s++)
-            {
-                TrieReadResponse.TrieDataResponse seg = res.segments().get(s);
-                out.add(seg);
-                remainingRows -= seg.rowCount;
+                boolean trackRepaired = DatabaseDescriptor.getRepairedDataTrackingForRangeReadsEnabled()
+                                        && plan.contacts().filter(Replica::isFull).size() > 1;
+                TrieReadResult res = TrieCoordinatorExecutor.tryExecuteRangeSubQuery(subCmd, plan, trackRepaired, requestTime);
+                if (res == null)
+                {
+                    releaseDataResponses(out);
+                    return null;
+                }
+                for (int s = 0; s < res.segments().size(); s++)
+                {
+                    TrieReadResponse.TrieDataResponse seg = res.segments().get(s);
+                    out.add(seg);
+                    remainingRows -= seg.rowCount;
+                }
             }
+            return out;
         }
-        return out;
+        catch (Throwable t)
+        {
+            releaseDataResponses(out);
+            throw t;
+        }
     }
 
     private static PageSize clampPageSize(PageSize pageSize, int remainingGlobal)
@@ -654,9 +697,9 @@ public final class TrieNativeReadExecutor
 
     private static boolean hasStaticRootEntry(TrieReadResponse.TrieDataResponse rsp)
     {
-        if (rsp.liveTrieBytes.length == 0 || rsp.liveTrieRootPos <= 0)
+        if (rsp.liveTrieLength() == 0 || rsp.liveTrieRootPos <= 0)
             return false;
-        OnDiskTrie<Object> trie = OnDiskTrie.open(ByteBuffer.wrap(rsp.liveTrieBytes),
+        OnDiskTrie<Object> trie = OnDiskTrie.open(rsp.liveTrieBuffer(),
                                                   (in, len) -> null,
                                                   TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                                   false,
@@ -727,6 +770,8 @@ public final class TrieNativeReadExecutor
         if (sCount > 0 && (!rsp.isSinglePartition() || hasStaticRootEntry(rsp)))
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW;
 
+        ByteBuffer liveBuf = rsp.liveTrieBuffer();
+        ByteBuffer ownedBuf = rsp.detachOwnedPoolBuffer();
         return new ResultMessage.TrieRows.Segment(
             segFlags,
             rsp.rowCount,
@@ -737,13 +782,30 @@ public final class TrieNativeReadExecutor
             rTrie,
             rLayout,
             rsp.liveTrieRootPos,
-            rsp.liveTrieBytes);
+            liveBuf,
+            ownedBuf);
     }
 
     private static long estimateProjectedSegmentBytes(TrieReadResponse.TrieDataResponse rsp, int dupFactor)
     {
-        long base = Math.max(rsp.logicalLiveDataSize, rsp.liveTrieBytes.length);
+        long base = Math.max(rsp.logicalLiveDataSize, rsp.liveTrieLength());
         return base * Math.max(1, dupFactor);
+    }
+
+    private static void releaseDataResponses(@Nullable List<TrieReadResponse.TrieDataResponse> responses)
+    {
+        if (responses == null)
+            return;
+        for (int i = 0; i < responses.size(); i++)
+            responses.get(i).release();
+    }
+
+    private static void releaseWireSegments(@Nullable List<ResultMessage.TrieRows.Segment> segments)
+    {
+        if (segments == null)
+            return;
+        for (int i = 0; i < segments.size(); i++)
+            segments.get(i).release();
     }
 
     private static void enforceCoordinatorReadSize(TableMetadata table,
