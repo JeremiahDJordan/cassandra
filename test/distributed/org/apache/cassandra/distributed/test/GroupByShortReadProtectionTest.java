@@ -30,6 +30,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.net.Verb;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -353,6 +354,50 @@ public class GroupByShortReadProtectionTest extends TestBaseImpl
             // one short read protection request to nodes 1 and 3, and one replica filtering protection request
             if (requests > 3)
                 mismatches.add(query + ": " + requests + " short read or replica filtering protection requests");
+        }
+        assertThat(mismatches).isEmpty();
+    }
+
+    /**
+     * A row written on node 2 as short read protection asks node 2 for the rows after its last returned row, before the
+     * range tombstone bound that ended its response. Node 2 has as many rows as the limit before and after a range
+     * tombstone at c = 2 and 3, and node 1 has newer deletions of the rows before it.
+     */
+    @Test
+    public void testRowWrittenBeforeRangeTombstoneBound()
+    {
+        List<String> mismatches = new ArrayList<>();
+        try
+        {
+            String[] limits = { "LIMIT", "PER PARTITION LIMIT" };
+            for (int limit = 1; limit <= 2; limit++)
+            {
+                for (int l = 0; l < limits.length; l++)
+                {
+                    String table = "written_before_bound_" + limit + '_' + l;
+                    CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (k int, c int, v int, PRIMARY KEY (k, c))" +
+                                                      " WITH read_repair = 'NONE' AND speculative_retry = 'NONE'"));
+                    write(table, new int[]{ 2 }, "DELETE FROM %s USING TIMESTAMP 2 WHERE k = 0 AND c >= 2 AND c <= 3");
+                    for (int i = 0; i < limit; i++)
+                    {
+                        write(table, new int[]{ 2 }, "INSERT INTO %s (k, c, v) VALUES (0, ?, 0) USING TIMESTAMP 1", 1 - i);
+                        write(table, new int[]{ 2 }, "INSERT INTO %s (k, c, v) VALUES (0, ?, 0) USING TIMESTAMP 1", 4 + i);
+                        write(table, new int[]{ 1 }, "DELETE FROM %s USING TIMESTAMP 2 WHERE k = 0 AND c = ?", 1 - i);
+                    }
+                    CLUSTER.filters().reset();
+                    CLUSTER.filters().verbs(Verb.READ_REQ.id).from(1).to(2).messagesMatching((from, to, message) -> {
+                        write(table, new int[]{ 2 }, "INSERT INTO %s (k, c, v) VALUES (0, 2, 0) USING TIMESTAMP 3");
+                        return false;
+                    }).drop();
+
+                    Object[][] expected = limit == 1 ? new Object[][]{ row(0, 4) } : new Object[][]{ row(0, 4), row(0, 5) };
+                    checkAll(table, "SELECT k, c FROM %s GROUP BY k, c " + limits[l] + ' ' + limit, "", new int[]{ 0 }, mismatches, expected);
+                }
+            }
+        }
+        finally
+        {
+            CLUSTER.filters().reset();
         }
         assertThat(mismatches).isEmpty();
     }

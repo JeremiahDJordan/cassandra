@@ -64,6 +64,7 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
 
     private int lastCounted = 0; // last seen recorded # before attempting to fetch more rows
     private int lastFetched = 0; // # rows returned by last attempt to get more (or by the original read command)
+    private int lastSkipped = 0; // # live rows that RowsAfterClosingBound skipped in the last attempt to get more
     private int lastQueried = 0; // # extra rows requested from the replica last time
 
     ShortReadRowsProtection(DecoratedKey partitionKey, ReadCommand command, Replica source,
@@ -168,7 +169,7 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
         if (lastClustering != null && lastClustering.isEmpty())
             return null;
 
-        lastFetched = singleResultCounter.rowsCountedInCurrentPartition() - lastCounted;
+        lastFetched = singleResultCounter.rowsCountedInCurrentPartition() - lastCounted + lastSkipped;
         lastCounted = singleResultCounter.rowsCountedInCurrentPartition();
 
         // getting back fewer rows than we asked for means the partition on the replica has been fully consumed
@@ -215,6 +216,7 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
         Tracing.trace("Requesting {} extra rows from {} for short read protection", lastQueried, source);
 
         SinglePartitionReadCommand cmd = makeFetchAdditionalRowsReadCommand(lastQueried);
+        lastSkipped = 0;
         UnfilteredRowIterator rows = UnfilteredPartitionIterators.getOnlyElement(commandExecutor.apply(cmd), cmd);
         return null == lastClosingBound ? rows : new RowsAfterClosingBound(rows, lastClosingBound);
     }
@@ -240,8 +242,11 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
      * row and that closing bound: the bound where the RT ends, or the bound that RTBoundCloser adds where the replica
      * stopped in the RT, which can be right before a row that the replica read without returning it. An RT that is
      * still open at that closing bound is opened again at the same position.
+     * <p>
+     * Rows in that range were written after the replica's previous response. They count toward the row limit of the
+     * response, and the next short read protection request starts after them.
      */
-    private static final class RowsAfterClosingBound implements WrappingUnfilteredRowIterator
+    private final class RowsAfterClosingBound implements WrappingUnfilteredRowIterator
     {
         private final UnfilteredRowIterator wrapped;
         private final ClusteringBound<?> closingBound;
@@ -309,6 +314,13 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
                 {
                     RangeTombstoneMarker marker = (RangeTombstoneMarker) unfiltered;
                     openDeletion = marker.isOpen(isReverseOrder()) ? marker.openDeletionTime(isReverseOrder()) : null;
+                }
+                else
+                {
+                    Row row = (Row) unfiltered;
+                    lastClustering = row.clustering();
+                    if (row.hasLiveData(command.nowInSec(), metadata().enforceStrictLiveness()))
+                        lastSkipped++;
                 }
             }
         }
