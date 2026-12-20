@@ -575,11 +575,12 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
          */
         private @Nonnull UnfilteredRowIterator iteratePartition(@Nonnull UnfilteredRowIterator startIter)
         {
+            // The first keys' read can be empty and declare no columns, so declare every fetched column.
             return new AbstractUnfilteredRowIterator(
                 startIter.metadata(),
                 startIter.partitionKey(),
                 startIter.partitionLevelDeletion(),
-                startIter.columns(),
+                command.columnFilter().fetchedColumns(),
                 startIter.staticRow(),
                 startIter.isReverseOrder(),
                 startIter.stats())
