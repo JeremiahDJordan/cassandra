@@ -145,6 +145,26 @@ public class TOCComponent
     }
 
     /**
+     * Replaces the TOC component with one listing the provided components. The new TOC is written to a temporary file
+     * and moved over the existing one, so the TOC is never partial and the file that snapshots and backups link to is
+     * left as it was.
+     */
+    public static void replaceTOC(Descriptor descriptor, Collection<Component> components)
+    {
+        File tmpFile = descriptor.tmpFileFor(Components.TOC);
+        try
+        {
+            FileUtils.write(tmpFile, new ArrayList<>(new TreeSet<>(Collections2.transform(components, Component::name))), CREATE, TRUNCATE_EXISTING, SYNC);
+        }
+        catch (RuntimeException ex)
+        {
+            throw new RuntimeException("Exception occurred while writing to " + tmpFile,
+                                       ex.getCause() != null ? ex.getCause() : ex);
+        }
+        tmpFile.move(descriptor.fileFor(Components.TOC));
+    }
+
+    /**
      * Rewrites the TOC component by deleting and recreating it only with provided component names.
      */
     public static void rewriteTOC(Descriptor descriptor, Collection<Component> components)
