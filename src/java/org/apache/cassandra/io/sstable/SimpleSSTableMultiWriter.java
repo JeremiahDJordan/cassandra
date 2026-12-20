@@ -57,7 +57,7 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
     @Override
     public boolean supportsTrieWrite()
     {
-        return writer instanceof TrieTableWriter;
+        return writer instanceof TrieTableWriter && ((TrieTableWriter) writer).supportsTrieWrite();
     }
 
     @Override

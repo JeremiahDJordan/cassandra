@@ -162,6 +162,7 @@ public class TrieTableScrubber implements IScrubber
                                                                       .sstableLevel(sstable.getSSTableLevel()))
                                                 .setSerializationHeader(sstable.header)
                                                 .addDefaultComponents(cfs.indexManager.listIndexGroups())
+                                                .setSecondaryIndexGroups(cfs.indexManager.listIndexGroups())
                                                 .build(transaction, cfs);
 
             writer.switchWriter(sstableWriter);
@@ -220,6 +221,9 @@ public class TrieTableScrubber implements IScrubber
                                 catch (Throwable t)
                                 {
                                     throwIfFatal(t);
+                                    // The indexes of the output can no longer be completed; abort it.
+                                    if (sstableWriter instanceof TrieTableWriter && ((TrieTableWriter) sstableWriter).observerFailed())
+                                        throw new IOError(t);
                                     if (!partitionAppended)
                                         sstableWriter.resetAndTruncate();
                                     ++badPartitions;

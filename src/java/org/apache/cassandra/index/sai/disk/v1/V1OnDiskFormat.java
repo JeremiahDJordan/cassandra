@@ -57,6 +57,8 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.utils.Throwables;
@@ -158,6 +160,9 @@ public class V1OnDiskFormat implements OnDiskFormat
     @Override
     public PrimaryKeyMap.Factory newPrimaryKeyMapFactory(IndexComponents.ForRead perSSTableComponents, PrimaryKey.Factory primaryKeyFactory, SSTableReader sstable) throws IOException
     {
+        // This version maps rows to their positions in the data file, which trie sstables do not have.
+        if (sstable instanceof TrieTableReader)
+            throw new UnsupportedOperationException("Storage-attached index version " + Version.AA + " does not support trie SSTable " + sstable.descriptor);
         return new PartitionAwarePrimaryKeyMap.PartitionAwarePrimaryKeyMapFactory(perSSTableComponents, sstable, primaryKeyFactory);
     }
 
@@ -184,6 +189,8 @@ public class V1OnDiskFormat implements OnDiskFormat
     @Override
     public PerSSTableWriter newPerSSTableWriter(IndexDescriptor indexDescriptor) throws IOException
     {
+        if (indexDescriptor.descriptor.getFormat() instanceof TrieTableFormat)
+            throw new UnsupportedOperationException("Storage-attached index version " + Version.AA + " does not support trie SSTable " + indexDescriptor.descriptor);
         return new V1SSTableComponentsWriter(indexDescriptor.newPerSSTableComponentsForWrite());
     }
 
