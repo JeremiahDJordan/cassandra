@@ -107,6 +107,69 @@ public class MetadataTest extends SAIRandomizedTester
     }
 
     @Test
+    public void shouldFailWhenComponentCountIsNegative() throws IOException
+    {
+        try (IndexOutputWriter out = indexDescriptor.openPerIndexOutput(IndexComponent.META, indexIdentifier))
+        {
+            SAICodecUtils.writeHeader(out);
+            out.writeInt(-1);
+            SAICodecUtils.writeFooter(out);
+        }
+
+        expectedException.expect(CorruptIndexException.class);
+        expectedException.expectMessage("Invalid component count -1");
+        MetadataSource.loadColumnMetadata(indexDescriptor, indexIdentifier);
+    }
+
+    @Test
+    public void shouldFailWhenComponentCountIsTooLarge() throws IOException
+    {
+        try (IndexOutputWriter out = indexDescriptor.openPerIndexOutput(IndexComponent.META, indexIdentifier))
+        {
+            SAICodecUtils.writeHeader(out);
+            out.writeInt(4);
+            SAICodecUtils.writeFooter(out);
+        }
+
+        expectedException.expect(CorruptIndexException.class);
+        expectedException.expectMessage("Invalid component count 4");
+        MetadataSource.loadColumnMetadata(indexDescriptor, indexIdentifier);
+    }
+
+    @Test
+    public void shouldFailWhenComponentNameLengthIsCorrupted() throws IOException
+    {
+        try (IndexOutputWriter out = indexDescriptor.openPerIndexOutput(IndexComponent.META, indexIdentifier))
+        {
+            SAICodecUtils.writeHeader(out);
+            out.writeInt(1);
+            out.writeVInt(Integer.MAX_VALUE);
+            SAICodecUtils.writeFooter(out);
+        }
+
+        expectedException.expect(CorruptIndexException.class);
+        expectedException.expectMessage("Invalid length " + Integer.MAX_VALUE);
+        MetadataSource.loadColumnMetadata(indexDescriptor, indexIdentifier);
+    }
+
+    @Test
+    public void shouldFailWhenComponentLengthIsCorrupted() throws IOException
+    {
+        try (IndexOutputWriter out = indexDescriptor.openPerIndexOutput(IndexComponent.META, indexIdentifier))
+        {
+            SAICodecUtils.writeHeader(out);
+            out.writeInt(1);
+            out.writeString("name");
+            out.writeInt(Integer.MAX_VALUE);
+            SAICodecUtils.writeFooter(out);
+        }
+
+        expectedException.expect(CorruptIndexException.class);
+        expectedException.expectMessage("Invalid length " + Integer.MAX_VALUE);
+        MetadataSource.loadColumnMetadata(indexDescriptor, indexIdentifier);
+    }
+
+    @Test
     public void shouldFailCrcCheckWhenFileIsTruncated() throws IOException
     {
         try (IndexOutputWriter output = writeRandomBytes())
