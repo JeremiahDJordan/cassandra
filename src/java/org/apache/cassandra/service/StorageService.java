@@ -835,6 +835,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         Gossiper.instance.addLocalApplicationState(ApplicationState.NET_VERSION, valueFactory.networkVersion());
         Gossiper.instance.addLocalApplicationState(ApplicationState.SSTABLE_VERSIONS,
                                                    valueFactory.sstableVersions(sstablesTracker.versionsInUse()));
+        // Publish the index statuses set before gossip started
+        IndexStatusManager.instance.republishLocalIndexStatus();
 
         Gossiper.instance.triggerRoundWithCMS();
 
