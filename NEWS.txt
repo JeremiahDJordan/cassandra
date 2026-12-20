@@ -181,6 +181,8 @@ Upgrading
       Compactions and index builds don't index the static rows of an index on a partition key column, so a partition
       with its static row alone isn't returned once its sstable is compacted or its index rebuilt (a rebuild doesn't
       find the partition of the range deletion above either).
+    - Filter-then-sort ANN queries no longer skip a matching row when the lookup of an earlier key that an sstable
+      doesn't have lands on the static row of the matching row's partition.
     - Breaking change in CQL LIKE patterns: every '%' is now a wildcard wherever it appears (previously only the
       leading and trailing ones), '_' is now a single-character wildcard (previously a literal character), and a
       pattern without wildcards matches only equal values. Queries whose pattern contains '_' or an inner '%' may
