@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
@@ -114,6 +115,7 @@ public class VerifyTest
     public static final String COUNTER_CF4 = "Counter4";
     public static final String CORRUPT_CF = "Corrupt1";
     public static final String CORRUPT_CF2 = "Corrupt2";
+    public static final String CORRUPT_SUMMARY_CF = "CorruptSummary";
     public static final String CORRUPT_CF3 = "Corrupt3";
     public static final String CORRUPT_COMPRESSED_CF = "CorruptCompressed";
     public static final int CORRUPT_COMPRESSED_CF_CHUNK_LENGTH = 4096;
@@ -141,6 +143,7 @@ public class VerifyTest
                        standardCFMD(KEYSPACE, CF4),
                        standardCFMD(KEYSPACE, CORRUPT_CF),
                        standardCFMD(KEYSPACE, CORRUPT_CF2),
+                       standardCFMD(KEYSPACE, CORRUPT_SUMMARY_CF),
                        standardCFMD(KEYSPACE, CORRUPT_CF3),
                        standardCFMD(KEYSPACE, CORRUPT_COMPRESSED_CF).compression(CompressionParams.lz4(CORRUPT_COMPRESSED_CF_CHUNK_LENGTH)),
                        counterCFMD(KEYSPACE, COUNTER_CF).compression(compressionParameters),
@@ -725,6 +728,40 @@ public class VerifyTest
     {
         Assume.assumeThat(SSTableFormat.Type.current(), is(SSTableFormat.Type.BIG));
         testBrokenComponentHelper(Component.SUMMARY);
+    }
+
+    @Test
+    public void testVerifyIndexSummaryEntryNotInIndex() throws IOException
+    {
+        Assume.assumeThat(SSTableFormat.Type.current(), is(SSTableFormat.Type.BIG));
+        CompactionManager.instance.disableAutoCompaction();
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CORRUPT_SUMMARY_CF);
+
+        fillCF(cfs, 300);
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        assertTrue(sstable.getIndexSummarySize() > 2);
+
+        // move the index position of the second entry, the 8 bytes before the third entry, to the next byte of the
+        // primary index, which is not the start of an entry
+        try (FileChannel fileChannel = sstable.descriptor.fileFor(Component.SUMMARY).newReadWriteChannel())
+        {
+            long position = 24 + 4L * sstable.getIndexSummarySize() + sstable.indexSummary.getPositionInSummary(2) - 8;
+            ByteBuffer buffer = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder());
+            buffer.putLong(0, sstable.indexSummary.getPosition(1) + 1);
+            assertEquals(8, fileChannel.write(buffer, position));
+        }
+
+        try (Verifier verifier = new Verifier(cfs, sstable, false, Verifier.options().invokeDiskFailurePolicy(true).build()))
+        {
+            verifier.verify();
+            fail("should throw exception");
+        }
+        catch (CorruptSSTableException e)
+        {
+            //expected
+        }
     }
 
     private void testBrokenComponentHelper(Component componentToBreak) throws IOException

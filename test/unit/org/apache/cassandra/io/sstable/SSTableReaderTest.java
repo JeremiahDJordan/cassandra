@@ -20,11 +20,13 @@ package org.apache.cassandra.io.sstable;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -125,6 +127,7 @@ import static org.apache.cassandra.io.sstable.format.SSTableReader.selectOnlyBig
 import static org.apache.cassandra.schema.CompressionParams.DEFAULT_CHUNK_LENGTH;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.is;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -1273,6 +1276,83 @@ public class SSTableReaderTest
         }
         SSTableReader reopen = trackReleaseableRef(() -> sstable.descriptor.formatType.info.getReaderFactory().open(sstable.descriptor));
         assert reopen.getIndexSummarySamplingLevel() == sstable.getIndexSummarySamplingLevel() + 1;
+    }
+
+    @Test
+    public void testCorruptSummaryIsRebuilt() throws Exception
+    {
+        Assume.assumeThat(SSTableFormat.Type.current(), is(SSTableFormat.Type.BIG));
+        ColumnFamilyStore store = discardSSTables(KEYSPACE1, CF_STANDARD_LOW_INDEX_INTERVAL);
+        for (int j = 0; j < 100; j++)
+        {
+            new RowUpdateBuilder(store.metadata(), j, String.valueOf(j))
+            .clustering("0")
+            .add("val", ByteBufferUtil.EMPTY_BYTE_BUFFER)
+            .build()
+            .applyUnsafe();
+        }
+        store.forceBlockingFlush(UNIT_TESTS);
+        SSTableReader sstable = store.getLiveSSTables().iterator().next();
+
+        // the first byte of the key of the first entry, after the header and the offsets of the entries
+        testCorruptSummaryIsRebuilt(store, sstable, 24 + 4L * sstable.getIndexSummarySize());
+        // the first byte of the size of the entries, after the min index interval and the number of entries
+        testCorruptSummaryIsRebuilt(store, sstable, 8);
+    }
+
+    @Test
+    public void testSummaryWithEarlierLastKeyIsRebuilt() throws Exception
+    {
+        Assume.assumeThat(SSTableFormat.Type.current(), is(SSTableFormat.Type.BIG));
+        ColumnFamilyStore store = discardSSTables(KEYSPACE1, CF_STANDARD_LOW_INDEX_INTERVAL);
+        for (int j = 0; j < 100; j++)
+        {
+            new RowUpdateBuilder(store.metadata(), j, String.format("%3d", j))
+            .clustering("0")
+            .add("val", ByteBufferUtil.EMPTY_BYTE_BUFFER)
+            .build()
+            .applyUnsafe();
+        }
+        store.forceBlockingFlush(UNIT_TESTS);
+        SSTableReader sstable = store.getLiveSSTables().iterator().next();
+
+        // the last key, at the end of the file, replaced by the first key, which has the same length
+        File summaryFile = sstable.descriptor.fileFor(Component.SUMMARY);
+        try (FileChannel channel = summaryFile.newReadWriteChannel())
+        {
+            ByteBuffer first = sstable.first.getKey().duplicate();
+            assertEquals(3, channel.write(first, channel.size() - 3));
+        }
+
+        SSTableReader reopened = trackReleaseableRef(() -> sstable.descriptor.getFormat().getReaderFactory().open(sstable.descriptor));
+        for (int j = 0; j < 100; j++)
+            assertNotNull(reopened.getPosition(Util.dk(String.format("%3d", j)), SSTableReader.Operator.EQ));
+    }
+
+    private void testCorruptSummaryIsRebuilt(ColumnFamilyStore store, SSTableReader sstable, long position) throws Exception
+    {
+        File summaryFile = sstable.descriptor.fileFor(Component.SUMMARY);
+        try (FileChannel channel = summaryFile.newReadWriteChannel())
+        {
+            ByteBuffer buffer = ByteBuffer.allocate(1);
+            channel.read(buffer, position);
+            buffer.flip();
+            buffer.put(0, (byte) ~buffer.get(0));
+            assertEquals(1, channel.write(buffer, position));
+        }
+        byte[] corrupted = Files.readAllBytes(summaryFile.toPath());
+
+        // offline, the summary is rebuilt in memory and the file is kept
+        SSTableReader offline = trackReleaseableRef(() -> SSTableReader.openNoValidation(sstable.descriptor, store.metadata));
+        for (int j = 0; j < 100; j++)
+            assertNotNull(offline.getPosition(Util.dk(String.valueOf(j)), SSTableReader.Operator.EQ));
+        assertArrayEquals(corrupted, Files.readAllBytes(summaryFile.toPath()));
+
+        // online, the rebuilt summary is saved
+        SSTableReader reopened = trackReleaseableRef(() -> sstable.descriptor.getFormat().getReaderFactory().open(sstable.descriptor));
+        for (int j = 0; j < 100; j++)
+            assertNotNull(reopened.getPosition(Util.dk(String.valueOf(j)), SSTableReader.Operator.EQ));
+        assertFalse(Arrays.equals(corrupted, Files.readAllBytes(summaryFile.toPath())));
     }
 
     private void assertIndexQueryWorks(ColumnFamilyStore indexedCFS)

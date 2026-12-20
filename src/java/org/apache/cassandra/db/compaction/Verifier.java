@@ -490,15 +490,32 @@ public class Verifier implements Closeable
     {
         File file = sstable.descriptor.fileFor(Component.SUMMARY);
         TableMetadata metadata = sstable.metadata();
+        long length = file.length();
         try (DataInputStream iStream = new DataInputStream(Files.newInputStream(file.toPath())))
         {
             try (IndexSummary indexSummary = IndexSummary.serializer.deserialize(iStream,
                                                                                  sstable.getPartitioner(),
                                                                                  metadata.params.minIndexInterval,
-                                                                                 metadata.params.maxIndexInterval))
+                                                                                 metadata.params.maxIndexInterval,
+                                                                                 length);
+                 RandomAccessReader indexReader = sstable.openIndexReader(ReadPattern.RANDOM))
             {
-                ByteBufferUtil.readWithLength(iStream);
-                ByteBufferUtil.readWithLength(iStream);
+                ByteBuffer first = IndexSummary.serializer.deserializeKey(iStream);
+                ByteBuffer last = IndexSummary.serializer.deserializeKey(iStream);
+                if (iStream.read() != -1)
+                    throw new IOException("Unexpected bytes after the last key");
+                if (!first.equals(sstable.first.getKey()) || !last.equals(sstable.last.getKey()))
+                    throw new IOException("The first and last keys do not match the ones of the sstable");
+                indexSummary.validate(sstable.first, sstable.last, sstable.getIndexFile().dataLength());
+
+                // each entry is the key of the primary index entry at its position
+                for (int i = 0; i < indexSummary.size(); i++)
+                {
+                    indexReader.seek(indexSummary.getPosition(i));
+                    ByteBuffer key = ByteBufferUtil.readWithShortLength(indexReader);
+                    if (!key.equals(ByteBuffer.wrap(indexSummary.getKey(i))))
+                        throw new IOException(String.format("Index summary entry %d does not match the primary index entry at position %d", i, indexSummary.getPosition(i)));
+                }
             }
         }
     }
