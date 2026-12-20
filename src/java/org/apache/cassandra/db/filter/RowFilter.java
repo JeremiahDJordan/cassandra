@@ -933,6 +933,14 @@ public class RowFilter
     }
 
     /**
+     * @return {@code true} if this filter has an expression on a static column or a partition key column
+     */
+    public boolean hasPartitionLevelExpression()
+    {
+        return root.hasPartitionLevelExpression();
+    }
+
+    /**
      * Returns a copy of this filter but without first level expressions with the provided column.
      * If this filter doesn't contain the specified expressions this method will just return an identical copy of this filter.
      */
