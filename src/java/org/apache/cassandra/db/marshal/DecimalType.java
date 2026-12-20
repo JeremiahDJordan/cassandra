@@ -300,6 +300,9 @@ public class DecimalType extends NumberType<BigDecimal>
     @Override
     public Term fromJSONObject(Object parsed) throws MarshalException
     {
+        if (parsed instanceof BigDecimal)
+            return new Constants.Value(getSerializer().serialize((BigDecimal) parsed));
+
         try
         {
             return new Constants.Value(fromString(Objects.toString(parsed)));
