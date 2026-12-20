@@ -89,7 +89,9 @@ public class PaxosState
         }
         finally
         {
-            Keyspace.open(toPrepare.update.metadata().keyspace).getColumnFamilyStore(toPrepare.update.metadata().id).metric.casPrepare.addNano(System.nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(toPrepare.update.metadata());
+            if (cfs != null)
+                cfs.metric.casPrepare.addNano(System.nanoTime() - start);
         }
 
     }
@@ -124,7 +126,9 @@ public class PaxosState
         }
         finally
         {
-            Keyspace.open(proposal.update.metadata().keyspace).getColumnFamilyStore(proposal.update.metadata().id).metric.casPropose.addNano(System.nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(proposal.update.metadata());
+            if (cfs != null)
+                cfs.metric.casPropose.addNano(System.nanoTime() - start);
         }
     }
 
@@ -155,7 +159,9 @@ public class PaxosState
         }
         finally
         {
-            Keyspace.open(proposal.update.metadata().keyspace).getColumnFamilyStore(proposal.update.metadata().id).metric.casCommit.addNano(System.nanoTime() - start);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(proposal.update.metadata());
+            if (cfs != null)
+                cfs.metric.casCommit.addNano(System.nanoTime() - start);
         }
     }
 }
