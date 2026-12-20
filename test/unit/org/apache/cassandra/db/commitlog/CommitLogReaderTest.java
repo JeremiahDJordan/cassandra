@@ -188,6 +188,46 @@ public class CommitLogReaderTest extends CQLTester
     }
 
     @Test
+    public void testReadFromPositionInEarlierSegment() throws Throwable
+    {
+        createTable("CREATE TABLE %s (idx INT, data TEXT, PRIMARY KEY(idx));");
+        for (int i = 0; i < 100; i++)
+            execute("INSERT INTO %s (idx, data) VALUES (?, ?)", i, Integer.toString(i));
+
+        CommitLogPosition position = CommitLog.instance.getCurrentPosition();
+        for (int i = 100; i < 110; i++)
+            execute("INSERT INTO %s (idx, data) VALUES (?, ?)", i, Integer.toString(i));
+
+        // the mutations of the next segment end at offsets lower than position
+        AbstractCommitLogSegmentManager segmentManager = CommitLog.instance.getSegmentManager();
+        segmentManager.advanceAllocatingFrom(segmentManager.allocatingFrom());
+        for (int i = 110; i < 120; i++)
+            execute("INSERT INTO %s (idx, data) VALUES (?, ?)", i, Integer.toString(i));
+
+        ArrayList<File> toCheck = getCommitLogs();
+        toCheck.sort(new CommitLogSegment.CommitLogSegmentFileComparator());
+
+        CommitLogReader reader = new CommitLogReader();
+        TestCLRHandler testHandler = new TestCLRHandler(currentTableMetadata());
+        for (File f : toCheck)
+            reader.readCommitLogSegment(testHandler, f, position, CommitLogReader.ALL_MUTATIONS, false);
+
+        Assert.assertEquals(20, testHandler.seenMutationCount());
+        confirmReadOrder(testHandler, 100);
+
+        // a limited read counts the mutations of the next segment
+        TestCLRHandler limitedHandler = new TestCLRHandler();
+        for (File f : toCheck)
+        {
+            if (CommitLogDescriptor.fromFileName(f.name()).id > position.segmentId)
+                reader.readCommitLogSegment(limitedHandler, f, position, 5 - limitedHandler.seenMutationCount(), false);
+        }
+
+        Assert.assertEquals(5, limitedHandler.seenMutationCount());
+        confirmReadOrder(limitedHandler, 110);
+    }
+
+    @Test
     public void testSyncMarkerChecksumReadFailed_ignoreReplayErrorsDisabled() throws Throwable
     {
         File corruptedSegmentFile = createAndWriteCorruptedCommitLogFile();
