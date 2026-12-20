@@ -122,11 +122,6 @@ final class HintsDispatcher implements AutoCloseable
     // to send the hint to all replicas after the page succeeds
     private final Queue<Hint> hintsNeedingRehinting = new LinkedList<>();
 
-    // hints of a DSE 6 file skipped by this dispatch: tables and columns unknown here, and the last such column
-    private int dse6UnknownTables;
-    private int dse6UnknownColumns;
-    private String dse6LastUnknownColumn = "none";
-
     private HintsDispatcher(HintsReader reader, UUID hostId, @Nullable InetAddressAndPort address, int messagingVersion, BooleanSupplier abortRequested)
     {
         checkArgument(address != null ^ hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID), "address must be nonnull or hostId must be " + RETRY_ON_DIFFERENT_SYSTEM_UUID);
@@ -154,10 +149,11 @@ final class HintsDispatcher implements AutoCloseable
     public void close()
     {
         HintDiagnostics.dispatcherClosed(this);
-        if (dse6UnknownTables + dse6UnknownColumns > 0)
+        if (reader.dse6UnknownTables() + reader.dse6UnknownColumns() > 0)
             warnEvery(1, "dse6-skipped-hints-" + reader.descriptor().fileName(),
                       "Skipped {} hints of unknown tables and {} of unknown columns in DSE 6 hints file {}; last: {}",
-                      dse6UnknownTables, dse6UnknownColumns, reader.descriptor().fileName(), dse6LastUnknownColumn);
+                      reader.dse6UnknownTables(), reader.dse6UnknownColumns(), reader.descriptor().fileName(),
+                      reader.dse6LastUnknownColumn());
         reader.close();
     }
 

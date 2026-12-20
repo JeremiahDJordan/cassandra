@@ -40,6 +40,7 @@ import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -513,9 +514,11 @@ final class HintsDispatchExecutor
 
                 // Before the metadata service is initialized, a DataStax 5.0 node without the schema check of
                 // HintVerbHandler acknowledges a hint for a table it doesn't know yet as one for a dropped table, so
-                // hints wait until the node has the schema of this node. Afterwards every node fails such a hint.
+                // hints wait until the node has the schema of this node. Afterwards every node fails such a hint. Not
+                // to a DSE node in a DSE mode, which never has it.
                 if (!isTransfer
                     && ClusterMetadata.current().epoch.isBefore(Epoch.EMPTY)
+                    && !(DseCompat.enabled() && DseCompat.dialectFor(optVersion.get()) < MessagingService.VERSION_40)
                     && !HintsEndpointProvider.instance.isSameSchemaVersion(hostId))
                 {
                     store.offerFirst(descriptor);

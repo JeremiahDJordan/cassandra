@@ -71,6 +71,11 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
     // -1 if none
     private long firstHintFailingItsChecksum = -1;
 
+    // the hints of a DSE 6 file skipped as naming a table or a column unknown here, and the last such column
+    private int dse6UnknownTables;
+    private int dse6UnknownColumns;
+    private String dse6LastUnknownColumn = "none";
+
     protected HintsReader(HintsDescriptor descriptor, File file, ChecksummedDataInput reader, RateLimiter rateLimiter)
     {
         this.descriptor = descriptor;
@@ -113,6 +118,35 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
     public void close()
     {
         input.close();
+    }
+
+    private boolean isDse6File()
+    {
+        return descriptor.version == HintsDescriptor.VERSION_DSE_6;
+    }
+
+    /** How {@link org.apache.cassandra.db.Columns.Serializer} reports a column neither known nor dropped. */
+    private static boolean isUnknownColumn(RuntimeException e)
+    {
+        return e.getClass() == RuntimeException.class && e.getMessage() != null
+               && e.getMessage().startsWith("Unknown column ");
+    }
+
+    /** The hints of a DSE 6 file read so far that name a table unknown here. */
+    int dse6UnknownTables()
+    {
+        return dse6UnknownTables;
+    }
+
+    /** The hints of a DSE 6 file read so far that name a column unknown here. */
+    int dse6UnknownColumns()
+    {
+        return dse6UnknownColumns;
+    }
+
+    String dse6LastUnknownColumn()
+    {
+        return dse6LastUnknownColumn;
     }
 
     public HintsDescriptor descriptor()
@@ -279,14 +313,27 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
             catch (UnknownTableException | CoordinatorBehindException e)
             {
                 TableId id = ((UnknownTableException) (e instanceof CoordinatorBehindException ? e.getCause() : e)).id;
-                logger.warn("Failed to read a hint for {}: {} - table with id {} is unknown in file {}",
-                            HintsEndpointProvider.instance.endpointForHost(descriptor.hostId),
-                            descriptor.hostId,
-                            id,
-                            descriptor.fileName());
+                if (isDse6File())
+                    dse6UnknownTables++;
+                else
+                    logger.warn("Failed to read a hint for {}: {} - table with id {} is unknown in file {}",
+                                HintsEndpointProvider.instance.endpointForHost(descriptor.hostId),
+                                descriptor.hostId,
+                                id,
+                                descriptor.fileName());
                 input.skipBytes(Ints.checkedCast(size - input.bytesPastLimit()));
 
                 hint = null; // set the return value to null and let following code to update/check the CRC
+            }
+            catch (RuntimeException e)
+            {
+                // DSE writes the columns of its own tables, which this node may not have, as for an unknown table
+                if (!isDse6File() || !isUnknownColumn(e))
+                    throw e;
+                dse6UnknownColumns++;
+                dse6LastUnknownColumn = e.getMessage();
+                input.skipBytes(Ints.checkedCast(size - input.bytesPastLimit()));
+                hint = null;
             }
 
             if (input.checkCrc())
