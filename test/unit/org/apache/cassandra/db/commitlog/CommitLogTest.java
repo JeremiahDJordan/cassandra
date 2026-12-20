@@ -1152,6 +1152,25 @@ public abstract class CommitLogTest
     }
 
     @Test
+    public void testReplayMutationEndingAtPersistedIntervalStart() throws IOException
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STANDARD1);
+        CommitLog.instance.add(new RowUpdateBuilder(cfs.metadata(), 0, "k1").clustering("c").add("val", bytes("v")).build());
+        CommitLogPosition lowerBound = CommitLog.instance.add(new RowUpdateBuilder(cfs.metadata(), 0, "k2").clustering("c").add("val", bytes("v")).build());
+        CommitLogPosition upperBound = CommitLog.instance.add(new RowUpdateBuilder(cfs.metadata(), 0, "k3").clustering("c").add("val", bytes("v")).build());
+        CommitLog.instance.sync(true);
+
+        // an sstable with this commit log interval holds the mutation ending at upperBound, not the one ending at lowerBound
+        Map<TableId, IntervalSet<CommitLogPosition>> cfPersisted = Collections.singletonMap(cfs.metadata().id, new IntervalSet<>(lowerBound, upperBound));
+        List<String> activeSegments = CommitLog.instance.getActiveSegmentNames();
+        File[] files = CommitLog.instance.getSegmentManager().storageDirectory.tryList((file, name) -> activeSegments.contains(name));
+        System.setProperty("cassandra.replayList", KEYSPACE1 + "." + STANDARD1);
+        CommitLogReplayer replayer = new CommitLogReplayer(CommitLog.instance, CommitLogPosition.NONE, cfPersisted, CommitLogReplayer.ReplayFilter.create());
+        replayer.replayFiles(files);
+        assertEquals(2, (long) replayer.blockForWrites(ColumnFamilyStore.FlushReason.UNIT_TESTS).get(Keyspace.open(KEYSPACE1)));
+    }
+
+    @Test
     public void testRecoveryWithCollectionClusteringKeysStatic() throws Exception
     {
 
