@@ -56,6 +56,7 @@ import org.apache.cassandra.db.partitions.TriePartitionUpdateValidator;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.CellPath;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
@@ -150,6 +151,62 @@ public class TrieNativeProtocolWriteTest extends CQLTester
         for (Row r : rows)
             builder.add(r);
         return (TriePartitionUpdate) builder.build();
+    }
+
+    private static byte[] payload(TrieMutationMessage.Entry entry)
+    {
+        return Arrays.copyOfRange(entry.rawFramedBytes, entry.payloadOffset, entry.payloadOffset + entry.payloadLength);
+    }
+
+    private static TrieMutationMessage.Entry decodeEntry(ResultMessage.Prepared prepared, TableMetadata meta, byte[] payload)
+    {
+        TrieMutationMessage.Entry entry = new TrieMutationMessage.Entry(prepared.statementId,
+                                                                        prepared.metadata.trieWriteTemplate.templateSchemaFingerprint,
+                                                                        meta.id.asUUID(),
+                                                                        payload);
+        TrieMutationMessage msg = new TrieMutationMessage(ConsistencyLevel.ONE, 0, 0L, 0L, null, Collections.singletonList(entry));
+        ByteBuf buf = Unpooled.buffer();
+        try
+        {
+            TrieMutationMessage.codec.encode(msg, buf, ProtocolVersion.V5);
+            TrieMutationMessage.Entry decoded = TrieMutationMessage.codec.decode(buf, ProtocolVersion.V5).entries.get(0);
+            assertTrue(decoded.hasMutationPrefix);
+            return decoded;
+        }
+        finally
+        {
+            buf.release();
+        }
+    }
+
+    private static TriePartitionUpdateValidator.ValidatedEntry validate(TrieMutationMessage.Entry entry,
+                                                                        TableMetadata meta,
+                                                                        ResultMessage.Prepared prepared,
+                                                                        QueryState state,
+                                                                        long serverTs,
+                                                                        boolean hasClientTs)
+    {
+        return TriePartitionUpdateValidator.validateAndRelocate(entry.rawFramedBytes, entry.payloadOffset, entry.payloadLength, entry.claimMutationPrefix(),
+                                                                meta, prepared.metadata.trieWriteTemplate, state.getClientState(),
+                                                                serverTs, FBUtilities.nowInSeconds(), hasClientTs, false);
+    }
+
+    private static byte[] serializeMutation(Mutation mutation, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Mutation.serializer.serialize(mutation, out, version);
+            return out.toByteArray();
+        }
+    }
+
+    private static Row liveRow(ColumnMetadata column, int ck, long ts, int value)
+    {
+        Row.Builder rb = BTreeRow.unsortedBuilder();
+        rb.newRow(Clustering.make(ByteBufferUtil.bytes(ck)));
+        rb.addPrimaryKeyLivenessInfo(LivenessInfo.create(ts, FBUtilities.nowInSeconds()));
+        rb.addCell(BufferCell.live(column, ts, ByteBufferUtil.bytes(value)));
+        return rb.build();
     }
 
     private void executeTrieMutation(TrieMutationMessage msg, QueryState state)
@@ -252,8 +309,8 @@ public class TrieNativeProtocolWriteTest extends CQLTester
             assertEquals(2, decoded.entries.size());
             assertEquals(id1, decoded.entries.get(0).statementId);
             assertEquals(0x1122334455667788L, decoded.entries.get(0).templateSchemaFingerprint);
-            assertArrayEquals(new byte[]{ 1, 2, 3 }, decoded.entries.get(0).triePartitionUpdateBytes);
-            assertArrayEquals(new byte[]{ 9, 8, 7, 6 }, decoded.entries.get(1).triePartitionUpdateBytes);
+            assertArrayEquals(new byte[]{ 1, 2, 3 }, payload(decoded.entries.get(0)));
+            assertArrayEquals(new byte[]{ 9, 8, 7, 6 }, payload(decoded.entries.get(1)));
         }
         finally
         {
@@ -465,6 +522,104 @@ public class TrieNativeProtocolWriteTest extends CQLTester
 
         assertRows(execute("SELECT pk, v FROM " + keyspace() + '.' + t1 + " WHERE pk = 5"), row(5, 111));
         assertRows(execute("SELECT pk, w FROM " + keyspace() + '.' + t2 + " WHERE pk = 5"), row(5, "hello"));
+    }
+
+    @Test
+    public void testSingleUpdateMutationReusesDecodedBytes() throws Throwable
+    {
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        TableMetadata meta = currentTableMetadata();
+        ColumnMetadata colV = meta.getColumn(ByteBufferUtil.bytes("v"));
+        QueryState state = newTrieQueryState(true);
+        ResultMessage.Prepared prep = prepareWithState("INSERT INTO " + currentTable() + " (pk, ck, v) VALUES (?, ?, ?)", state);
+        assertNotNull(prep.metadata.trieWriteTemplate);
+
+        long serverTs = ClientState.getTimestamp();
+        // A placeholder timestamp as wide as the server's, the client timestamp itself, and a one-byte placeholder.
+        long[] clientTs = { serverTs - 1000L, serverTs, EncodingStats.TIMESTAMP_EPOCH + 1 };
+        boolean[] hasClientTs = { false, true, false };
+        boolean[] reusesBytes = { true, true, false };
+        for (int i = 0; i < clientTs.length; i++)
+        {
+            byte[] payload = serializeUpdate(buildTrieUpdate(meta, i, liveRow(colV, i, clientTs[i], i)));
+            TrieMutationMessage.Entry entry = decodeEntry(prep, meta, payload);
+
+            TriePartitionUpdateValidator.ValidatedEntry unprefixed = validate(new TrieMutationMessage.Entry(entry.statementId, entry.templateSchemaFingerprint, entry.tableId, payload),
+                                                                              meta, prep, state, serverTs, hasClientTs[i]);
+            Mutation reserialized = TriePartitionUpdateValidator.buildPreSerializedMutation(keyspace(), unprefixed.key, Collections.singletonList(unprefixed));
+            TriePartitionUpdateValidator.ValidatedEntry validated = validate(entry, meta, prep, state, serverTs, hasClientTs[i]);
+            Mutation mutation = TriePartitionUpdateValidator.buildPreSerializedMutation(keyspace(), validated.key, Collections.singletonList(validated));
+
+            byte[] expected = serializeMutation(reserialized, MessagingService.VERSION_DS_23);
+            assertArrayEquals(expected, serializeMutation(mutation, MessagingService.VERSION_DS_23));
+            assertArrayEquals(serializeMutation(reserialized, MessagingService.VERSION_DS_21), serializeMutation(mutation, MessagingService.VERSION_DS_21));
+            if (reusesBytes[i])
+                assertArrayEquals(expected, entry.rawFramedBytes);
+            else
+                assertArrayEquals(payload, payload(entry));
+
+            try (DataInputBuffer in = new DataInputBuffer(expected))
+            {
+                Mutation roundTripped = Mutation.serializer.deserialize(in, MessagingService.VERSION_DS_23);
+                assertEquals(serverTs, roundTripped.getPartitionUpdate(meta).stats().minTimestamp);
+            }
+            mutation.apply();
+            assertRows(execute("SELECT ck, v, WRITETIME(v) FROM %s WHERE pk = ?", i), row(i, i, serverTs));
+        }
+
+        // Revalidating a previously claimed prefixed entry must not overwrite the first mutation's cached bytes.
+        byte[] reusePayload = serializeUpdate(buildTrieUpdate(meta, 99, liveRow(colV, 99, serverTs - 500L, 99)));
+        TrieMutationMessage.Entry sharedEntry = decodeEntry(prep, meta, reusePayload);
+        TriePartitionUpdateValidator.ValidatedEntry firstValidated = validate(sharedEntry, meta, prep, state, serverTs, false);
+        Mutation firstMutation = TriePartitionUpdateValidator.buildPreSerializedMutation(keyspace(), firstValidated.key, Collections.singletonList(firstValidated));
+        byte[] firstBytes = serializeMutation(firstMutation, MessagingService.VERSION_DS_23).clone();
+
+        TriePartitionUpdateValidator.ValidatedEntry secondValidated = validate(sharedEntry, meta, prep, state, serverTs + 5000L, false);
+        Mutation secondMutation = TriePartitionUpdateValidator.buildPreSerializedMutation(keyspace(), secondValidated.key, Collections.singletonList(secondValidated));
+        assertArrayEquals(firstBytes, serializeMutation(firstMutation, MessagingService.VERSION_DS_23));
+        byte[] secondBytes = serializeMutation(secondMutation, MessagingService.VERSION_DS_23);
+        try (DataInputBuffer in = new DataInputBuffer(secondBytes))
+        {
+            Mutation roundTripped = Mutation.serializer.deserialize(in, MessagingService.VERSION_DS_23);
+            assertEquals(serverTs + 5000L, roundTripped.getPartitionUpdate(meta).stats().minTimestamp);
+        }
+    }
+
+    @Test
+    public void testMultiTableMutationForOnePartitionIsReserialized() throws Throwable
+    {
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        String t1 = currentTable();
+        TableMetadata meta1 = currentTableMetadata();
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        String t2 = currentTable();
+        TableMetadata meta2 = currentTableMetadata();
+        QueryState state = newTrieQueryState(true);
+        ResultMessage.Prepared p1 = prepareWithState("INSERT INTO " + t1 + " (pk, ck, v) VALUES (?, ?, ?)", state);
+        ResultMessage.Prepared p2 = prepareWithState("INSERT INTO " + t2 + " (pk, ck, v) VALUES (?, ?, ?)", state);
+
+        long ts = ClientState.getTimestamp();
+        byte[] payload1 = serializeUpdate(buildTrieUpdate(meta1, 1, liveRow(meta1.getColumn(ByteBufferUtil.bytes("v")), 1, ts, 10)));
+        byte[] payload2 = serializeUpdate(buildTrieUpdate(meta2, 1, liveRow(meta2.getColumn(ByteBufferUtil.bytes("v")), 2, ts, 20)));
+        TrieMutationMessage.Entry e1 = decodeEntry(p1, meta1, payload1);
+        TrieMutationMessage.Entry e2 = decodeEntry(p2, meta2, payload2);
+
+        TriePartitionUpdateValidator.ValidatedEntry v1 = validate(e1, meta1, p1, state, ts, true);
+        TriePartitionUpdateValidator.ValidatedEntry v2 = validate(e2, meta2, p2, state, ts, true);
+        Mutation mutation = TriePartitionUpdateValidator.buildPreSerializedMutation(keyspace(), v1.key, Arrays.asList(v1, v2));
+        assertArrayEquals(payload1, payload(e1));
+        assertArrayEquals(payload2, payload(e2));
+
+        try (DataInputBuffer in = new DataInputBuffer(serializeMutation(mutation, MessagingService.VERSION_DS_23)))
+        {
+            Mutation roundTripped = Mutation.serializer.deserialize(in, MessagingService.VERSION_DS_23);
+            assertEquals(2, roundTripped.getTableIds().size());
+            roundTripped.apply();
+        }
+        assertRows(execute("SELECT pk, ck, v FROM " + keyspace() + '.' + t1), row(1, 1, 10));
+        assertRows(execute("SELECT pk, ck, v FROM " + keyspace() + '.' + t2), row(1, 2, 20));
     }
 
     @Test
