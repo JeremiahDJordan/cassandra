@@ -477,6 +477,9 @@ public final class IntegerType extends NumberType<BigInteger>
         if (parsed instanceof BigDecimal)
             parsed = ((BigDecimal) parsed).doubleValue();
 
+        if (parsed instanceof String && ((String) parsed).isEmpty())
+            return new Constants.Value(ByteBufferUtil.EMPTY_BYTE_BUFFER);
+
         try
         {
             return new Constants.Value(getSerializer().serialize(new BigInteger(parsed.toString())));
