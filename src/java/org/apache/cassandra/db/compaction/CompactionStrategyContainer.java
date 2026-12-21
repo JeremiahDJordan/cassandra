@@ -59,6 +59,15 @@ public interface CompactionStrategyContainer extends CompactionStrategy, INotifi
     boolean isActive();
 
     /**
+     * @return {@code true} if compaction is enabled once the underlying compaction strategy is no longer paused or shut
+     *         down, that is {@link #isEnabled()} whatever {@link #isActive()} says.
+     */
+    default boolean isEnabledWhenActive()
+    {
+        return isEnabled();
+    }
+
+    /**
      * The reason for reloading
      */
     enum ReloadReason
