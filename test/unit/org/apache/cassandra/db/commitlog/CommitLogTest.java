@@ -67,6 +67,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.MutationExceededMaxSizeException;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLogReplayer.CommitLogReplayException;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.AsciiType;
@@ -112,6 +113,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.COMMITLOG_
 import static org.apache.cassandra.config.CassandraRelevantProperties.COMMIT_LOG_REPLAY_LIST;
 import static org.apache.cassandra.db.commitlog.CommitLogSegment.ENTRY_OVERHEAD_SIZE;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
+import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -1086,6 +1088,43 @@ public abstract class CommitLogTest
                         cells += Iterables.size(row.cells());
                 }
             }
+        }
+    }
+
+    @Test
+    public void testReplayOfLaterSegmentBelowPersistedPosition() throws IOException
+    {
+        CommitLog.instance.resetUnsafe(true);
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STANDARD1);
+        cfs.clearUnsafe();
+
+        for (int i = 0; i < 100; i++)
+            CommitLog.instance.add(new RowUpdateBuilder(cfs.metadata(), 0, "k" + i).clustering("c").add("val", ByteBuffer.allocate(100)).build());
+
+        // every table is persisted up to this position, so replay starts there
+        CommitLogPosition persisted = CommitLog.instance.getCurrentPosition();
+        try
+        {
+            for (ColumnFamilyStore table : ColumnFamilyStore.all())
+                SystemKeyspace.saveTruncationRecord(table, currentTimeMillis(), persisted);
+
+            CommitLog.instance.add(new RowUpdateBuilder(cfs.metadata(), 0, "later").clustering("c1").add("val", ByteBuffer.allocate(100)).build());
+            CommitLog.instance.segmentManager.advanceAllocatingFrom(CommitLog.instance.segmentManager.allocatingFrom());
+            for (int i = 2; i <= 10; i++)
+                CommitLog.instance.add(new RowUpdateBuilder(cfs.metadata(), 0, "later").clustering("c" + i).add("val", ByteBuffer.allocate(100)).build());
+
+            CommitLogPosition end = CommitLog.instance.getCurrentPosition();
+            assertTrue(end.segmentId > persisted.segmentId);
+            assertTrue(end.position < persisted.position);
+            CommitLog.instance.sync(true);
+
+            CommitLog.instance.resetUnsafe(false);
+            assertEquals(10, Util.getOnlyPartition(Util.cmd(cfs, "later").build()).rowCount());
+        }
+        finally
+        {
+            for (ColumnFamilyStore table : ColumnFamilyStore.all())
+                SystemKeyspace.removeTruncationRecord(table.metadata.id);
         }
     }
 
