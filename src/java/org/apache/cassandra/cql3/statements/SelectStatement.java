@@ -795,8 +795,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
         // Reject the DataStax-only parts of the filter (operators, OR...) while there are nodes that can't
         // deserialize them, or evaluate them differently, such as Apache Cassandra nodes during an upgrade. Local
-        // tables are never sent to them. Other queries that only run locally (e.g. internal ones) are rejected too, as
-        // where they run isn't known here.
+        // tables are never sent to them. Other queries that only run locally (e.g. internal ones) are rejected too unless
+        // at NODE_LOCAL, as where they run isn't known here.
         if (!table.isVirtual() && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
             rowFilter.validateForPeers(table.keyspace, options.getConsistency(), isFilteredBySAI(query));
 

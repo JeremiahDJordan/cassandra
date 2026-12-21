@@ -271,9 +271,9 @@ public class RowFilter
     /**
      * Rejects this filter if a node that the read can contact is, or may be, on a messaging version whose nodes can't
      * read a part of it the same way (see {@link #unsupportedFeature(int, boolean)} and {@link #peerVersions}). LIKE has
-     * its own gate. This doesn't know whether the query is sent to other nodes, so queries that only run locally are
-     * rejected too. A filter that matches no row is accepted, as its query reads nothing. Nothing is checked with
-     * {@code new_feature_peer_version_check: none}.
+     * its own gate. At NODE_LOCAL only this node's own version counts; otherwise this doesn't know whether the query is
+     * sent to other nodes, so queries that only run locally are rejected too. A filter that matches no row is accepted,
+     * as its query reads nothing. Nothing is checked with {@code new_feature_peer_version_check: none}.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI
      * @throws InvalidRequestException if this filter has such a part and such a node may be contacted
@@ -321,15 +321,16 @@ public class RowFilter
      * a node of the given keyspace that a read at the given consistency level can contact (none at NODE_LOCAL, those
      * of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node otherwise), is or may be on,
      * in ascending order. A live node with an unknown version, and a node below DS 10 that refused a filter in the
-     * last second (see {@link #markPeersBelowDS10}), count as nodes on {@link MessagingService#minimum_version}. The
-     * endpoints are checked again after a change of the nodes (see {@link PeerCheckCache}).
+     * last second (see {@link #markPeersBelowDS10}) but at NODE_LOCAL, count as nodes on
+     * {@link MessagingService#minimum_version}. The endpoints are checked again after a change of the nodes (see
+     * {@link PeerCheckCache}).
      */
     private static Set<Integer> peerVersions(String keyspace, ConsistencyLevel consistency)
     {
         Set<Integer> versions = peerChecks.get(keyspace, consistency);
         boolean local = readsFewerFilters(MessagingService.current_version)
                         && !versions.contains(MessagingService.current_version);
-        boolean marked = isMarkedBelowDS10(keyspace);
+        boolean marked = consistency != ConsistencyLevel.NODE_LOCAL && isMarkedBelowDS10(keyspace);
         if (!local && !marked)
             return versions;
 
@@ -356,8 +357,8 @@ public class RowFilter
     }
 
     /**
-     * Counts a node below DS 10 for every scope of the given keyspace for a second, whatever its endpoints say: the
-     * node that refused a filter may be one they don't show, such as a pending replacement.
+     * Counts a node below DS 10 for every scope of the given keyspace but NODE_LOCAL for a second, whatever its
+     * endpoints say: the node that refused a filter may be one they don't show, such as a pending replacement.
      */
     private static void markPeersBelowDS10(String keyspace)
     {

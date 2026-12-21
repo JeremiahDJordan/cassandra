@@ -742,6 +742,25 @@ public class RowFilterPeerGateTest extends CQLTester
         assertStrictness(true);
     }
 
+    /**
+     * A node below DS 10 that refuses a filter doesn't count for a NODE_LOCAL query, which only reads this node.
+     */
+    @Test
+    public void testRefusalMarkAtNodeLocal()
+    {
+        RowFilter strict = rowFilter();
+        assertThatThrownBy(() -> RowFilter.serializer.serialize(strict, new DataOutputBuffer(), MessagingService.VERSION_50))
+            .isInstanceOf(IncompatibleMessagingVersionException.class);
+
+        String or = "SELECT k FROM " + replicatedTable + " WHERE a = 1 OR b = 2 ALLOW FILTERING";
+        SelectStatement select = (SelectStatement) QueryProcessor.parseStatement(or, ClientState.forInternalCalls());
+        select.getQuery(QueryOptions.forInternalCalls(ConsistencyLevel.NODE_LOCAL, Collections.emptyList()), FBUtilities.nowInSeconds());
+        assertThatThrownBy(() -> select.getQuery(QueryOptions.forInternalCalls(ConsistencyLevel.LOCAL_ONE, Collections.emptyList()),
+                                                 FBUtilities.nowInSeconds()))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("The OR operator is not supported");
+    }
+
     @Test
     public void testPeers() throws Throwable
     {
