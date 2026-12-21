@@ -107,15 +107,16 @@ public class MemoryMappedSegment extends CommitLogSegment
             throw new FSWriteError(e, getPath());
         }
 
-        if (!skipFileAdviseToFreePageCache)
+        // everything after the last flush was synced, whatever sections the sync markers split it into
+        if (!skipFileAdviseToFreePageCache && nextMarker > lastSyncedOffset)
         {
-            adviceOnFileToFreePageCache(fd, startMarker, nextMarker, logFile);
+            adviceOnFileToFreePageCache(fd, lastSyncedOffset, nextMarker, logFile);
         }
     }
 
     void adviceOnFileToFreePageCache(int fd, int startMarker, int nextMarker, File logFile)
     {
-        INativeLibrary.instance.trySkipCache(fd, startMarker, nextMarker, logFile.absolutePath());
+        INativeLibrary.instance.trySkipCache(fd, startMarker, nextMarker - startMarker, logFile.absolutePath());
     }
 
     @Override
