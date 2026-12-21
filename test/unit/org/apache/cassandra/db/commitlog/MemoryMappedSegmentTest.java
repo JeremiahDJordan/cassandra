@@ -46,15 +46,17 @@ public class MemoryMappedSegmentTest
         //given
         MemoryMappedSegment.skipFileAdviseToFreePageCache = false;
         MemoryMappedSegment memoryMappedSegment = memoryMappedSegment();
-        int startMarker = 0;
-        int nextMarker = 1024;
+        memoryMappedSegment.lastSyncedOffset = 512;
 
-        //when
-        memoryMappedSegment.flush(startMarker, nextMarker);
+        //when: flushes after a sync marker moved to 1024 since the last flush, without and with a new section
+        memoryMappedSegment.flush(1024, 1024);
+        memoryMappedSegment.flush(1024, 2048);
 
-        //then
+        //then: the whole range synced since the last flush
         verify(memoryMappedSegment)
-                .adviceOnFileToFreePageCache(eq(memoryMappedSegment.fd), eq(startMarker), eq(nextMarker), eq(memoryMappedSegment.logFile));
+                .adviceOnFileToFreePageCache(eq(memoryMappedSegment.fd), eq(512), eq(1024), eq(memoryMappedSegment.logFile));
+        verify(memoryMappedSegment)
+                .adviceOnFileToFreePageCache(eq(memoryMappedSegment.fd), eq(512), eq(2048), eq(memoryMappedSegment.logFile));
     }
 
     @Test
