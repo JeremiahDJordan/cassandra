@@ -27,6 +27,8 @@ public class TestCompactionClass extends SizeTieredCompactionStrategy
     volatile Runnable onPeriodicReport;
     /** Runs at the start of each call to {@link #getMaxOverlapsMap()}, if set. */
     volatile Runnable onGetMaxOverlapsMap;
+    /** Runs at the start of each shutdown, if set. */
+    volatile Runnable onShutdown;
 
     public TestCompactionClass(CompactionStrategyFactory factory, Map<String, String> options)
     {
@@ -50,5 +52,14 @@ public class TestCompactionClass extends SizeTieredCompactionStrategy
         if (action != null)
             action.run();
         return super.getMaxOverlapsMap();
+    }
+
+    @Override
+    public void shutdown()
+    {
+        Runnable action = onShutdown;
+        if (action != null)
+            action.run();
+        super.shutdown();
     }
 }
