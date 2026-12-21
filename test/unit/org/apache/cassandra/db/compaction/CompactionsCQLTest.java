@@ -18,6 +18,9 @@
 package org.apache.cassandra.db.compaction;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
 import java.nio.ByteBuffer;
 import java.nio.file.FileStore;
 import java.util.Arrays;
@@ -27,7 +30,14 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.apache.commons.lang3.StringUtils;
 import org.junit.After;
@@ -244,6 +254,167 @@ public class CompactionsCQLTest extends CQLTester
         cfs.enableAutoCompaction();
         alterTableWithCompactionsDisabled(cfs, String.format(compactionFormat, 2) + ", 'enabled': false");
         assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+    }
+
+    /**
+     * An operation with compactions disabled that ends while a reload replaces the paused container leaves the
+     * replacement active.
+     */
+    @Test
+    public void testResumeDuringReplacementOfPausedContainer() throws Throwable
+    {
+        ColumnFamilyStore cfs = createTableWithTestCompactionClass();
+        CountDownLatch inShutdown = new CountDownLatch(1);
+        // the reload goes on once the end of the operation waits for it
+        blockFirstShutdown(cfs, inShutdown, Thread.currentThread());
+
+        FutureTask<Void> reload = setCompactionParametersAsync(cfs, ImmutableMap.of("class", "UnifiedCompactionStrategy"));
+        Boolean ran = cfs.runWithCompactionsDisabled(() -> {
+                                                         new Thread(reload).start();
+                                                         assertTrue(inShutdown.await(1, TimeUnit.MINUTES));
+                                                         return true;
+                                                     },
+                                                     OperationType.P0,
+                                                     false,
+                                                     false,
+                                                     TableOperation.StopTrigger.UNIT_TESTS);
+        assertEquals(Boolean.TRUE, ran);
+        reload.get(1, TimeUnit.MINUTES);
+
+        assertTrue(cfs.getCompactionStrategyContainer() instanceof UnifiedCompactionContainer);
+        assertTrue(cfs.getCompactionStrategyContainer().isActive());
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+    }
+
+    /**
+     * An operation with compactions disabled that starts while a reload replaces the container pauses the replacement
+     * until it ends.
+     */
+    @Test
+    public void testPauseDuringReplacementOfContainer() throws Throwable
+    {
+        ColumnFamilyStore cfs = createTableWithTestCompactionClass();
+        CountDownLatch inShutdown = new CountDownLatch(1);
+        // the reload goes on once the start of the operation waits for it
+        blockFirstShutdown(cfs, inShutdown, Thread.currentThread());
+
+        FutureTask<Void> reload = setCompactionParametersAsync(cfs, ImmutableMap.of("class", "UnifiedCompactionStrategy"));
+        new Thread(reload).start();
+        assertTrue(inShutdown.await(1, TimeUnit.MINUTES));
+        Boolean ran = cfs.runWithCompactionsDisabled(() -> {
+                                                         reload.get(1, TimeUnit.MINUTES);
+                                                         assertTrue(cfs.getCompactionStrategyContainer() instanceof UnifiedCompactionContainer);
+                                                         assertFalse(cfs.getCompactionStrategyContainer().isActive());
+                                                         return true;
+                                                     },
+                                                     OperationType.P0,
+                                                     false,
+                                                     false,
+                                                     TableOperation.StopTrigger.UNIT_TESTS);
+        assertEquals(Boolean.TRUE, ran);
+
+        assertTrue(cfs.getCompactionStrategyContainer().isActive());
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+    }
+
+    /**
+     * Two concurrent reloads that replace the container leave the last replacement active.
+     */
+    @Test
+    public void testConcurrentReplacementsOfContainer() throws Throwable
+    {
+        ColumnFamilyStore cfs = createTableWithTestCompactionClass();
+        CountDownLatch inShutdown = new CountDownLatch(1);
+        CountDownLatch firstReloadDone = new CountDownLatch(1);
+        FutureTask<Void> first = new FutureTask<>(() -> {
+            try
+            {
+                cfs.setCompactionParameters(ImmutableMap.of("class", "UnifiedCompactionStrategy", "scaling_parameters", "T4"));
+            }
+            finally
+            {
+                firstReloadDone.countDown();
+            }
+        }, null);
+        FutureTask<Void> second = setCompactionParametersAsync(cfs, ImmutableMap.of("class", "UnifiedCompactionStrategy", "scaling_parameters", "T8"));
+        Thread secondThread = new Thread(second);
+        AtomicInteger shutdowns = new AtomicInteger();
+        ((TestCompactionClass) cfs.getCompactionStrategyContainer().getStrategies().get(0)).onShutdown = () -> {
+            if (shutdowns.incrementAndGet() == 1)
+            {
+                // the first reload goes on once the second waits for it
+                inShutdown.countDown();
+                awaitWaitingForCurrentThread(secondThread);
+            }
+            else
+            {
+                // a later shutdown of the same strategy waits until the first reload ends
+                assertTrue(Uninterruptibles.awaitUninterruptibly(firstReloadDone, 1, TimeUnit.MINUTES));
+            }
+        };
+
+        new Thread(first).start();
+        assertTrue(inShutdown.await(1, TimeUnit.MINUTES));
+        secondThread.start();
+        first.get(1, TimeUnit.MINUTES);
+        second.get(1, TimeUnit.MINUTES);
+
+        assertTrue(cfs.getCompactionStrategyContainer() instanceof UnifiedCompactionContainer);
+        assertTrue(cfs.getCompactionStrategyContainer().isActive());
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+    }
+
+    /**
+     * A reload after one that failed once it had shut the container down leaves the replacement active.
+     */
+    @Test
+    public void testReloadAfterFailedReplacement()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY) WITH compaction = {'class': 'UnifiedCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Assertions.assertThatThrownBy(() -> cfs.setCompactionParametersJson("{\"class\": \"UnifiedCompactionStrategy\", \"base_shard_count\": null}"))
+                  .isInstanceOf(IllegalArgumentException.class);
+
+        cfs.setCompactionParameters(ImmutableMap.of("class", "UnifiedCompactionStrategy"));
+        assertTrue(cfs.getCompactionStrategyContainer().isActive());
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+    }
+
+    private ColumnFamilyStore createTableWithTestCompactionClass()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY) WITH compaction = {'class': 'TestCompactionClass'}");
+        return getCurrentColumnFamilyStore();
+    }
+
+    /**
+     * Holds the first shutdown of the table's first strategy until the waiter waits for a lock or a monitor that the
+     * shutting down thread holds.
+     */
+    private static void blockFirstShutdown(ColumnFamilyStore cfs, CountDownLatch inShutdown, Thread waiter)
+    {
+        AtomicBoolean blocked = new AtomicBoolean();
+        ((TestCompactionClass) cfs.getCompactionStrategyContainer().getStrategies().get(0)).onShutdown = () -> {
+            if (blocked.compareAndSet(false, true))
+            {
+                inShutdown.countDown();
+                awaitWaitingForCurrentThread(waiter);
+            }
+        };
+    }
+
+    private static void awaitWaitingForCurrentThread(Thread thread)
+    {
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        Long owner = Thread.currentThread().getId();
+        Util.spinAssertEquals(owner, () -> {
+            ThreadInfo info = threads.getThreadInfo(thread.getId());
+            return info == null ? null : info.getLockOwnerId();
+        }, 60);
+    }
+
+    private static FutureTask<Void> setCompactionParametersAsync(ColumnFamilyStore cfs, Map<String, String> options)
+    {
+        return new FutureTask<>(() -> cfs.setCompactionParameters(options), null);
     }
 
     private void alterTableWithCompactionsDisabled(ColumnFamilyStore cfs, String compaction)
