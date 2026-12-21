@@ -23,6 +23,8 @@ import java.util.Map;
 public class TestCompactionClass extends SizeTieredCompactionStrategy
 {
     int periodicReportsCalled = 0;
+    /** Runs at the start of each periodic report, if set. */
+    volatile Runnable onPeriodicReport;
 
     public TestCompactionClass(CompactionStrategyFactory factory, Map<String, String> options)
     {
@@ -32,6 +34,9 @@ public class TestCompactionClass extends SizeTieredCompactionStrategy
     @Override
     public void periodicReport()
     {
+        Runnable action = onPeriodicReport;
+        if (action != null)
+            action.run();
         super.periodicReport();
         ++periodicReportsCalled;
     }
