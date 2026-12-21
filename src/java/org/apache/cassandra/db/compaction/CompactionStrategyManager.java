@@ -1278,9 +1278,17 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     @Override
     public void periodicReport()
     {
-        for (CompactionStrategy strat : getAllStrategies())
+        readLock.lock();
+        try
         {
-            strat.periodicReport();
+            for (CompactionStrategy strat : getAllStrategies())
+            {
+                strat.periodicReport();
+            }
+        }
+        finally
+        {
+            readLock.unlock();
         }
     }
 
