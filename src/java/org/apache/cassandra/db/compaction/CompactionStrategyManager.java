@@ -269,6 +269,12 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     }
 
     @Override
+    public boolean isEnabledWhenActive()
+    {
+        return enableAutoCompaction && enabled;
+    }
+
+    @Override
     public boolean isActive()
     {
         return isActive;
@@ -311,6 +317,7 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     @Override
     public void startup()
     {
+        boolean logEnabled;
         writeLock.lock();
         try
         {
@@ -323,13 +330,14 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
             supportsEarlyOpen = repaired.first().supportsEarlyOpen();
             maxSSTableSizeBytes = repaired.first().getMaxSSTableBytes();
             name = repaired.first().getName();
+            logEnabled = repaired.first().getOptions().isLogEnabled();
         }
         finally
         {
             writeLock.unlock();
         }
 
-        if (repaired.first().getOptions().isLogEnabled())
+        if (logEnabled)
             compactionLogger.enable();
     }
 
@@ -497,7 +505,13 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
             writeLock.unlock();
         }
         if (previous != this)
+        {
+            // a container that replaces a paused one stays paused until the operation that paused it resumes it
+            boolean previousPaused = !previous.isActive();
             previous.shutdown();
+            if (previousPaused)
+                pause();
+        }
 
         return this;
     }
@@ -573,7 +587,15 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     @Override
     public int getLevelFanoutSize()
     {
-        return repaired.first().getLevelFanoutSize();
+        readLock.lock();
+        try
+        {
+            return repaired.first().getLevelFanoutSize();
+        }
+        finally
+        {
+            readLock.unlock();
+        }
     }
 
     @Override
@@ -1263,9 +1285,17 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     @Override
     public void periodicReport()
     {
-        for (CompactionStrategy strat : getAllStrategies())
+        readLock.lock();
+        try
         {
-            strat.periodicReport();
+            for (CompactionStrategy strat : getAllStrategies())
+            {
+                strat.periodicReport();
+            }
+        }
+        finally
+        {
+            readLock.unlock();
         }
     }
 
@@ -1281,16 +1311,32 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     @VisibleForTesting
     public Set<TimeUUID> pendingRepairs()
     {
-        Set<TimeUUID> ids = new HashSet<>();
-        pendingRepairs.getManagers().forEach(p -> ids.addAll(p.getSessions()));
-        return ids;
+        readLock.lock();
+        try
+        {
+            Set<TimeUUID> ids = new HashSet<>();
+            pendingRepairs.getManagers().forEach(p -> ids.addAll(p.getSessions()));
+            return ids;
+        }
+        finally
+        {
+            readLock.unlock();
+        }
     }
 
     @Override
     public void repairSessionCompleted(TimeUUID sessionID)
     {
-        for (PendingRepairManager manager : pendingRepairs.getManagers())
-            manager.removeSessionIfEmpty(sessionID);
+        readLock.lock();
+        try
+        {
+            for (PendingRepairManager manager : pendingRepairs.getManagers())
+                manager.removeSessionIfEmpty(sessionID);
+        }
+        finally
+        {
+            readLock.unlock();
+        }
     }
 
     //
@@ -1314,9 +1360,17 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     {
         Map<String, String> result = new LinkedHashMap<>();
 
-        for (AbstractStrategyHolder holder : holders)
-            for (LegacyAbstractCompactionStrategy strategy : holder.allStrategies())
-                result.putAll(strategy.getMaxOverlapsMap());
+        readLock.lock();
+        try
+        {
+            for (AbstractStrategyHolder holder : holders)
+                for (LegacyAbstractCompactionStrategy strategy : holder.allStrategies())
+                    result.putAll(strategy.getMaxOverlapsMap());
+        }
+        finally
+        {
+            readLock.unlock();
+        }
 
         return result;
     }

@@ -20,6 +20,7 @@ package org.apache.cassandra.db.compaction;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.FileStore;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -27,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -202,6 +204,68 @@ public class CompactionsCQLTest extends CQLTester
         execute("insert into %s (id) values ('1')");
         flush();
         waitForMinor(KEYSPACE, currentTable(), SLEEP_TIME, false);
+    }
+
+    @Test
+    public void testAlterTableWhileCompactionsArePaused()
+    {
+        testAlterTableWhileCompactionsArePaused("'class': 'SizeTieredCompactionStrategy', 'min_threshold': '%d'");
+        testAlterTableWhileCompactionsArePaused("'class': 'UnifiedCompactionStrategy', 'scaling_parameters': 'T%d'");
+    }
+
+    /**
+     * A change of the compaction strategy between the two kinds of containers while an operation runs with compactions
+     * disabled leaves compaction paused until the operation ends, and enabled after it.
+     */
+    @Test
+    public void testSwitchStrategyWhileCompactionsArePaused()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        alterTableWithCompactionsDisabled(cfs, "'class': 'UnifiedCompactionStrategy'");
+        assertTrue(cfs.getCompactionStrategyContainer() instanceof UnifiedCompactionContainer);
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+
+        alterTableWithCompactionsDisabled(cfs, "'class': 'SizeTieredCompactionStrategy'");
+        assertTrue(cfs.getCompactionStrategyContainer() instanceof CompactionStrategyManager);
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+    }
+
+    /**
+     * A change of the compaction parameters while an operation runs with compactions disabled leaves compaction as it
+     * was before: enabled, disabled by an operator, or enabled by an operator on a table whose parameters disable it.
+     */
+    private void testAlterTableWhileCompactionsArePaused(String compactionFormat)
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY) WITH compaction = {" + String.format(compactionFormat, 4) + '}');
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        alterTableWithCompactionsDisabled(cfs, String.format(compactionFormat, 2));
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+
+        cfs.disableAutoCompaction();
+        alterTableWithCompactionsDisabled(cfs, String.format(compactionFormat, 8));
+        assertFalse(cfs.getCompactionStrategyContainer().isEnabled());
+
+        alterTable("ALTER TABLE %s WITH compaction = {" + String.format(compactionFormat, 4) + ", 'enabled': false}");
+        cfs.enableAutoCompaction();
+        alterTableWithCompactionsDisabled(cfs, String.format(compactionFormat, 2) + ", 'enabled': false");
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+    }
+
+    private void alterTableWithCompactionsDisabled(ColumnFamilyStore cfs, String compaction)
+    {
+        Boolean altered = cfs.runWithCompactionsDisabled(() -> {
+                                                             alterTable("ALTER TABLE %s WITH compaction = {" + compaction + '}');
+                                                             // still paused until the operation ends
+                                                             assertFalse(cfs.getCompactionStrategyContainer().isActive());
+                                                             assertFalse(cfs.getCompactionStrategyContainer().isEnabled());
+                                                             return true;
+                                                         },
+                                                         OperationType.P0,
+                                                         false,
+                                                         false,
+                                                         TableOperation.StopTrigger.UNIT_TESTS);
+        assertEquals(Boolean.TRUE, altered);
     }
 
     @Test
@@ -1097,6 +1161,40 @@ public class CompactionsCQLTest extends CQLTester
             DatabaseDescriptor.getRawConfig().snapshot_before_compaction = snapshotBeforeCompaction;
             SnapshotManager.instance.clearAllSnapshots(KEYSPACE, cfs.name);
         }
+    }
+
+    /**
+     * A table whose periodic compaction report fails doesn't stop the reports of the other tables.
+     */
+    @Test
+    public void testPeriodicCompactionsCallAfterFailingReport()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY) WITH compaction = {'class': 'TestCompactionClass'}");
+        ColumnFamilyStore first = getCurrentColumnFamilyStore();
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY) WITH compaction = {'class': 'TestCompactionClass'}");
+        ColumnFamilyStore second = getCurrentColumnFamilyStore();
+
+        // the report of the table reported first fails, and the other table is still reported after it
+        Thread testThread = Thread.currentThread();
+        AtomicBoolean failed = new AtomicBoolean();
+        AtomicBoolean reportedAfterFailure = new AtomicBoolean();
+        for (ColumnFamilyStore cfs : Arrays.asList(first, second))
+        {
+            for (CompactionStrategy strategy : cfs.getCompactionStrategyContainer().getStrategies())
+            {
+                ((TestCompactionClass) strategy).onPeriodicReport = () -> {
+                    if (Thread.currentThread() != testThread)
+                        return;
+                    if (failed.compareAndSet(false, true))
+                        throw new RuntimeException("Report failure");
+                    reportedAfterFailure.set(true);
+                };
+            }
+        }
+
+        CompactionManager.periodicReports();
+        assertTrue(failed.get());
+        assertTrue(reportedAfterFailure.get());
     }
 
     private void loadTestSStables(ColumnFamilyStore cfs, File ksDir) throws IOException

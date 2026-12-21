@@ -20,68 +20,102 @@ package org.apache.cassandra.db.commitlog;
 
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.jboss.byteman.contrib.bmunit.BMRule;
+import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.junit.BeforeClass;
 import org.junit.Test;
-import org.mockito.Mockito;
+import org.junit.runner.RunWith;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.io.FSWriteError;
-import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Schema;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
 
+@RunWith(BMUnitRunner.class)
+@BMRule(name = "record the page cache advice",
+        targetClass = "org.apache.cassandra.utils.NativeLibrary",
+        targetMethod = "trySkipCache(int, long, int, java.lang.String)",
+        targetLocation = "AT ENTRY",
+        action = "org.apache.cassandra.db.commitlog.MemoryMappedSegmentTest.advised($1, $2, $3)")
 public class MemoryMappedSegmentTest
 {
+    private static final String KEYSPACE = "MemoryMappedSegmentTest";
+    private static final String TABLE = "Standard1";
+    private static final List<long[]> advice = new ArrayList<>();
+
     @BeforeClass
     public static void beforeClass() throws Exception
     {
         SchemaLoader.prepareServer();
+        SchemaLoader.createKeyspace(KEYSPACE, KeyspaceParams.simple(1), SchemaLoader.standardCFMD(KEYSPACE, TABLE));
+    }
+
+    public static synchronized void advised(int fd, long offset, int length)
+    {
+        advice.add(new long[]{ fd, offset, length });
     }
 
     @Test
-    public void shouldNotSkipFileAdviseToFreeSystemCache()
+    public void shouldAdviseTheRangeEachFlushSynced()
     {
-        //given
         MemoryMappedSegment.skipFileAdviseToFreePageCache = false;
-        MemoryMappedSegment memoryMappedSegment = memoryMappedSegment();
-        memoryMappedSegment.lastSyncedOffset = 512;
+        MemoryMappedSegment segment = segment();
+        try
+        {
+            // a sync marker moves without a flush, then a flush finds nothing written after it
+            int start = segment.lastSyncedOffset;
+            int end = append(segment);
+            segment.sync(false);
+            segment.sync(true);
+            assertThat(advice(segment)).containsExactly(new long[]{ start, end - start });
 
-        //when: flushes after a sync marker moved to 1024 since the last flush, without and with a new section
-        memoryMappedSegment.flush(1024, 1024);
-        memoryMappedSegment.flush(1024, 2048);
+            // the same with a mutation written after the marker
+            start = end;
+            append(segment);
+            segment.sync(false);
+            end = append(segment);
+            segment.sync(true);
+            assertThat(advice(segment)).containsExactly(new long[]{ start, end - start });
 
-        //then: the whole range synced since the last flush
-        verify(memoryMappedSegment)
-                .adviceOnFileToFreePageCache(eq(memoryMappedSegment.fd), eq(512), eq(1024), eq(memoryMappedSegment.logFile));
-        verify(memoryMappedSegment)
-                .adviceOnFileToFreePageCache(eq(memoryMappedSegment.fd), eq(512), eq(2048), eq(memoryMappedSegment.logFile));
+            // nothing written since the last flush
+            segment.sync(true);
+            assertThat(advice(segment)).isEmpty();
+        }
+        finally
+        {
+            segment.discard(true);
+        }
     }
 
     @Test
     public void shouldSkipFileAdviseToFreeSystemCache()
     {
-        //given
         MemoryMappedSegment.skipFileAdviseToFreePageCache = true;
-        MemoryMappedSegment memoryMappedSegment = memoryMappedSegment();
-
-        //when
-        memoryMappedSegment.flush(0, 1024);
-
-        //then
-        verify(memoryMappedSegment, never())
-                .adviceOnFileToFreePageCache(anyInt(), anyInt(), anyInt(), any(File.class));
+        MemoryMappedSegment segment = segment();
+        try
+        {
+            append(segment);
+            segment.sync(true);
+            assertThat(advice(segment)).isEmpty();
+        }
+        finally
+        {
+            segment.discard(true);
+        }
     }
 
     @Test
@@ -110,8 +144,35 @@ public class MemoryMappedSegmentTest
         assertThat(path.get()).doesNotExist();
     }
 
-    private MemoryMappedSegment memoryMappedSegment()
+    private static MemoryMappedSegment segment()
     {
-        return Mockito.spy(new MemoryMappedSegment.MemoryMappedSegmentBuilder(CommitLog.instance.getSegmentManager()).build());
+        MemoryMappedSegment segment = new MemoryMappedSegment.MemoryMappedSegmentBuilder(CommitLog.instance.getSegmentManager()).build();
+        segment.writeLogHeader();
+        // the file descriptor of an earlier segment may be reused
+        advice(segment);
+        return segment;
+    }
+
+    /** Appends a mutation to the segment, and returns where it ends. */
+    private static int append(MemoryMappedSegment segment)
+    {
+        Mutation mutation = new RowUpdateBuilder(Schema.instance.getTableMetadata(KEYSPACE, TABLE), 0, "k")
+                            .clustering("c").add("val", ByteBuffer.allocate(100)).build();
+        CommitLogSegment.Allocation allocation = segment.allocate(mutation, 200);
+        allocation.markWritten();
+        return allocation.getCommitLogPosition().position;
+    }
+
+    /** Returns the offset and length of each advice given for the segment since the last call, and forgets them. */
+    private static synchronized List<long[]> advice(MemoryMappedSegment segment)
+    {
+        List<long[]> ranges = new ArrayList<>();
+        for (long[] range : advice)
+        {
+            if (range[0] == segment.fd)
+                ranges.add(new long[]{ range[1], range[2] });
+        }
+        advice.clear();
+        return ranges;
     }
 }
