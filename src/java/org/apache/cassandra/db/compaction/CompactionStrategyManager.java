@@ -492,13 +492,7 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
             writeLock.unlock();
         }
         if (previous != this)
-        {
-            // a container that replaces a paused one stays paused until the operation that paused it resumes it
-            boolean previousPaused = !previous.isActive();
             previous.shutdown();
-            if (previousPaused)
-                pause();
-        }
 
         return this;
     }

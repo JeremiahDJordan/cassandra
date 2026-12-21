@@ -403,8 +403,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     private volatile DefaultValue<Integer> maxCompactionThreshold;
     private volatile DefaultValue<Double> crcCheckChance;
 
+    // also the lock that makes the replacement of the strategy container atomic with the pause and resume of compactions
     private final CompactionStrategyFactory strategyFactory;
     private volatile CompactionStrategyContainer strategyContainer;
+    // guarded by strategyFactory
+    private boolean compactionStrategyPaused;
 
     private final Directories directories;
 
@@ -527,13 +530,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      */
     private void reloadCompactionStrategy(CompactionParams compactionParams, CompactionStrategyContainer.ReloadReason reason)
     {
-        CompactionStrategyContainer previous = strategyContainer;
-        strategyContainer = strategyFactory.reload(strategyContainer, compactionParams, reason, storageHandler.enableAutoCompaction());
-        if (strategyContainer != previous)
+        synchronized (strategyFactory)
         {
-            getTracker().subscribe(strategyContainer);
-            if (previous != null)
-                getTracker().unsubscribe(previous);
+            CompactionStrategyContainer previous = strategyContainer;
+            CompactionStrategyContainer reloaded = strategyFactory.reload(previous, compactionParams, reason, storageHandler.enableAutoCompaction());
+            if (reloaded != previous)
+            {
+                // a container that replaces a paused one stays paused until the operation that paused it resumes it
+                if (compactionStrategyPaused)
+                    reloaded.pause();
+                strategyContainer = reloaded;
+                getTracker().subscribe(reloaded);
+                if (previous != null)
+                    getTracker().unsubscribe(previous);
+            }
         }
     }
 
@@ -3475,7 +3485,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             for (ColumnFamilyStore cfs : toPause)
             {
                 successfullyPaused.ensureCapacity(successfullyPaused.size() + 1); // to avoid OOM:ing after pausing the strategies
-                cfs.getCompactionStrategy().pause();
+                cfs.pauseCompactionStrategy();
                 successfullyPaused.add(cfs);
             }
             return () -> maybeFail(resumeAll(null, toPause));
@@ -3487,13 +3497,31 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
     }
 
+    private void pauseCompactionStrategy()
+    {
+        synchronized (strategyFactory)
+        {
+            strategyContainer.pause();
+            compactionStrategyPaused = true;
+        }
+    }
+
+    private void resumeCompactionStrategy()
+    {
+        synchronized (strategyFactory)
+        {
+            compactionStrategyPaused = false;
+            strategyContainer.resume();
+        }
+    }
+
     private static Throwable resumeAll(Throwable accumulate, Iterable<ColumnFamilyStore> cfss)
     {
         for (ColumnFamilyStore cfs : cfss)
         {
             try
             {
-                cfs.getCompactionStrategy().resume();
+                cfs.resumeCompactionStrategy();
             }
             catch (Throwable t)
             {
