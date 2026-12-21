@@ -696,7 +696,6 @@ def processResults(cell, cell_suffix, logfile, splits) {
     organiseTestResultFiles(cell, cell_suffix)
     // microbench too: .build/sh/jmh-junit-report.py writes a failed benchmark as a failed test
     junit testResults: "test/**/TEST-*.xml,test/**/cqlshlib*.xml,test/**/nosetests*.xml"
-    debugOomKiller()
     compressTestResultFiles()
     archiveArtifacts artifacts: "test/logs/**,test/**/TEST-*.xml.xz,test/**/cqlshlib*.xml.xz,test/**/nosetests*.xml.xz,test/**/jmh-result.json", fingerprint: true
     copyToNightlies("${logfile},test/logs/**,test/**/jmh-result.json", "${cell.step}/${cell.arch}/jdk${cell.jdk}/python${cell.python}/cython_${cell.cython}/" + "split_${cell.split}_${splits}".replace("/", "_"))
@@ -753,10 +752,9 @@ def organiseTestResultFiles(cell, cell_suffix) {
     """
 }
 
-def debugOomKiller() {
-  // check if we had Linux OOM killer active within the test container which could kill forked JUnit JVM processes.
+def compressTestResultFiles() {
   // .build/docker/run-tests.sh saves the container's memory.events before the container is removed
-  sh label: "checking for oom kills...", script: """
+  sh label: "check for oom kills and compress test result files...", script: """${cpusShell}
       { set +x; } 2>/dev/null
       for f in test/logs/memory_events_*.txt ; do
         [ -f "\${f}" ] || continue
@@ -764,13 +762,6 @@ def debugOomKiller() {
         cat "\${f}"
         grep -qE '^oom_kill [1-9]' "\${f}" && echo "WARNING: OOM killer was active in the test container"
       done
-      true
-    """
-}
-
-def compressTestResultFiles() {
-  sh label: "compress test result files...", script: """${cpusShell}
-      { set +x; } 2>/dev/null
       # -n64, not -n1: one xz per file is a fork and an exec for a few kilobytes, and 64 per process still
       # leaves more batches than parallel slots. cpus(), not nproc: see cpusShell.
       find test/output -type f -name "*.xml" -print0 | xargs -0 -r -n64 -P"\$(cpus)" xz -f
