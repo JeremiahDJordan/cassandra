@@ -56,8 +56,6 @@ abstract class AbstractCompactionStrategy implements CompactionStrategy
 
     protected static final Logger logger = LoggerFactory.getLogger(AbstractCompactionStrategy.class);
 
-    private static int logCount = 0;
-
     protected final CompactionStrategyOptions options;
     /** The column family store should only be used when creating writers. However it is currently also used
      * by legacy strategies and compaction tasks.
@@ -66,6 +64,10 @@ abstract class AbstractCompactionStrategy implements CompactionStrategy
 
     protected final CompactionLogger compactionLogger;
     protected final Directories directories;
+
+    /** The number of periodic reports since the statistics were last logged. */
+    private int logCount = 0;
+
     /**
      * This class groups all the compaction tasks that are pending, submitted, in progress and completed.
      */
