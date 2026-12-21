@@ -199,6 +199,68 @@ public class CompactionsCQLTest extends CQLTester
     }
 
     @Test
+    public void testAlterTableWhileCompactionsArePaused()
+    {
+        testAlterTableWhileCompactionsArePaused("'class': 'SizeTieredCompactionStrategy', 'min_threshold': '%d'");
+        testAlterTableWhileCompactionsArePaused("'class': 'UnifiedCompactionStrategy', 'scaling_parameters': 'T%d'");
+    }
+
+    /**
+     * A change of the compaction strategy between the two kinds of containers while an operation runs with compactions
+     * disabled leaves compaction paused until the operation ends, and enabled after it.
+     */
+    @Test
+    public void testSwitchStrategyWhileCompactionsArePaused()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        alterTableWithCompactionsDisabled(cfs, "'class': 'UnifiedCompactionStrategy'");
+        assertTrue(cfs.getCompactionStrategyContainer() instanceof UnifiedCompactionContainer);
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+
+        alterTableWithCompactionsDisabled(cfs, "'class': 'SizeTieredCompactionStrategy'");
+        assertTrue(cfs.getCompactionStrategyContainer() instanceof CompactionStrategyManager);
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+    }
+
+    /**
+     * A change of the compaction parameters while an operation runs with compactions disabled leaves compaction as it
+     * was before: enabled, disabled by an operator, or enabled by an operator on a table whose parameters disable it.
+     */
+    private void testAlterTableWhileCompactionsArePaused(String compactionFormat)
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY) WITH compaction = {" + String.format(compactionFormat, 4) + '}');
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        alterTableWithCompactionsDisabled(cfs, String.format(compactionFormat, 2));
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+
+        cfs.disableAutoCompaction();
+        alterTableWithCompactionsDisabled(cfs, String.format(compactionFormat, 8));
+        assertFalse(cfs.getCompactionStrategyContainer().isEnabled());
+
+        alterTable("ALTER TABLE %s WITH compaction = {" + String.format(compactionFormat, 4) + ", 'enabled': false}");
+        cfs.enableAutoCompaction();
+        alterTableWithCompactionsDisabled(cfs, String.format(compactionFormat, 2) + ", 'enabled': false");
+        assertTrue(cfs.getCompactionStrategyContainer().isEnabled());
+    }
+
+    private void alterTableWithCompactionsDisabled(ColumnFamilyStore cfs, String compaction)
+    {
+        Boolean altered = cfs.runWithCompactionsDisabled(() -> {
+                                                             alterTable("ALTER TABLE %s WITH compaction = {" + compaction + '}');
+                                                             // still paused until the operation ends
+                                                             assertFalse(cfs.getCompactionStrategyContainer().isActive());
+                                                             assertFalse(cfs.getCompactionStrategyContainer().isEnabled());
+                                                             return true;
+                                                         },
+                                                         OperationType.P0,
+                                                         false,
+                                                         false,
+                                                         TableOperation.StopTrigger.UNIT_TESTS);
+        assertEquals(Boolean.TRUE, altered);
+    }
+
+    @Test
     public void testTriggerMinorCompactionSTCSAlterTable() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY)  WITH compaction = {'class':'SizeTieredCompactionStrategy', 'min_threshold':2, 'enabled':false};");
