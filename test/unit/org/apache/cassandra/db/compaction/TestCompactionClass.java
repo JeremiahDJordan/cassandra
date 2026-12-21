@@ -23,6 +23,8 @@ import java.util.Map;
 public class TestCompactionClass extends SizeTieredCompactionStrategy
 {
     int periodicReportsCalled = 0;
+    /** Runs at the start of each shutdown, if set. */
+    volatile Runnable onShutdown;
 
     public TestCompactionClass(CompactionStrategyFactory factory, Map<String, String> options)
     {
@@ -34,5 +36,14 @@ public class TestCompactionClass extends SizeTieredCompactionStrategy
     {
         super.periodicReport();
         ++periodicReportsCalled;
+    }
+
+    @Override
+    public void shutdown()
+    {
+        Runnable action = onShutdown;
+        if (action != null)
+            action.run();
+        super.shutdown();
     }
 }
