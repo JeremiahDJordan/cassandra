@@ -20,12 +20,14 @@ package org.apache.cassandra.db.compaction;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.FileStore;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.commons.lang3.StringUtils;
 import org.junit.After;
@@ -1124,6 +1126,40 @@ public class CompactionsCQLTest extends CQLTester
             DatabaseDescriptor.getRawConfig().snapshot_before_compaction = snapshotBeforeCompaction;
             cfs.clearSnapshot("");
         }
+    }
+
+    /**
+     * A table whose periodic compaction report fails doesn't stop the reports of the other tables.
+     */
+    @Test
+    public void testPeriodicCompactionsCallAfterFailingReport()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY) WITH compaction = {'class': 'TestCompactionClass'}");
+        ColumnFamilyStore first = getCurrentColumnFamilyStore();
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY) WITH compaction = {'class': 'TestCompactionClass'}");
+        ColumnFamilyStore second = getCurrentColumnFamilyStore();
+
+        // the report of the table reported first fails, and the other table is still reported after it
+        Thread testThread = Thread.currentThread();
+        AtomicBoolean failed = new AtomicBoolean();
+        AtomicBoolean reportedAfterFailure = new AtomicBoolean();
+        for (ColumnFamilyStore cfs : Arrays.asList(first, second))
+        {
+            for (CompactionStrategy strategy : cfs.getCompactionStrategyContainer().getStrategies())
+            {
+                ((TestCompactionClass) strategy).onPeriodicReport = () -> {
+                    if (Thread.currentThread() != testThread)
+                        return;
+                    if (failed.compareAndSet(false, true))
+                        throw new RuntimeException("Report failure");
+                    reportedAfterFailure.set(true);
+                };
+            }
+        }
+
+        CompactionManager.periodicReports();
+        assertTrue(failed.get());
+        assertTrue(reportedAfterFailure.get());
     }
 
     private void loadTestSStables(ColumnFamilyStore cfs, File ksDir) throws IOException
