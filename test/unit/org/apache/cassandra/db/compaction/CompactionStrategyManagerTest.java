@@ -27,6 +27,8 @@ import java.util.Set;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
@@ -65,6 +67,7 @@ import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.TimeUUID;
 import org.mockito.Mockito;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
@@ -217,6 +220,25 @@ public class CompactionStrategyManagerTest
     @Test
     public void testReloadDuringPeriodicReport() throws Exception
     {
+        reloadDuringRead((strategy, action) -> strategy.onPeriodicReport = action, CompactionStrategyManager::periodicReport);
+    }
+
+    /**
+     * A reload of the strategies while the maximum overlaps are read from them doesn't make the read fail.
+     */
+    @Test
+    public void testReloadDuringGetMaxOverlapsMap() throws Exception
+    {
+        reloadDuringRead((strategy, action) -> strategy.onGetMaxOverlapsMap = action, CompactionStrategyManager::getMaxOverlapsMap);
+    }
+
+    /**
+     * A reload of the strategies while the end of a repair session goes through the pending repair managers doesn't make
+     * it fail.
+     */
+    @Test
+    public void testReloadDuringRepairSessionCompleted() throws Exception
+    {
         MockCFS cfs = createJBODMockCFS(2);
         MockBoundaryManager boundaryManager = new MockBoundaryManager(cfs, computeBoundaries(100, 2));
         CompactionStrategyManager csm = new CompactionStrategyManager(new CompactionStrategyFactory(cfs),
@@ -226,30 +248,124 @@ public class CompactionStrategyManagerTest
         CompactionParams params = CompactionParams.create(TestCompactionClass.class, Collections.emptyMap());
         csm.reload(csm, params, CompactionStrategyContainer.ReloadReason.FULL);
 
-        // in the first strategy that has the action, of a holder with a strategy per disk, the report runs a reload in
-        // another thread and goes on once the reload is done or has found the manager's write lock taken
-        AtomicBoolean writeLockTaken = new AtomicBoolean();
+        // the end of the session waits for the read lock, or gets the first manager and waits for its monitor, while
+        // the strategies are reloaded
+        PendingRepairManager first = csm.getPendingRepairsUnsafe().getManagers().iterator().next();
+        TimeUUID sessionId = nextTimeUUID();
+        FutureTask<Void> completed = new FutureTask<>(() -> csm.repairSessionCompleted(sessionId), null);
+        Thread completeThread = new Thread(completed);
+        csm.getWriteLock().lock();
+        try
+        {
+            synchronized (first)
+            {
+                completeThread.start();
+                await().atMost(30, TimeUnit.SECONDS).until(() -> completeThread.getState() == Thread.State.BLOCKED
+                                                                 || completeThread.getState() == Thread.State.WAITING);
+                csm.reload(csm, params, CompactionStrategyContainer.ReloadReason.FULL);
+            }
+        }
+        finally
+        {
+            csm.getWriteLock().unlock();
+        }
+
+        completed.get(30, TimeUnit.SECONDS);
+    }
+
+    /**
+     * The level fanout size read during a reload of the strategies is the one of the reloaded strategies.
+     */
+    @Test
+    public void testReloadDuringGetLevelFanoutSize() throws Exception
+    {
+        MockCFS cfs = createJBODMockCFS(2);
+        MockBoundaryManager boundaryManager = new MockBoundaryManager(cfs, computeBoundaries(100, 2));
+        AtomicBoolean pauseNextCreation = new AtomicBoolean();
+        AtomicBoolean paused = new AtomicBoolean();
+        AtomicBoolean resume = new AtomicBoolean();
+        CompactionStrategyFactory strategyFactory = new CompactionStrategyFactory(cfs)
+        {
+            @Override
+            LegacyAbstractCompactionStrategy createLegacyStrategy(CompactionParams compactionParams)
+            {
+                if (pauseNextCreation.compareAndSet(true, false))
+                {
+                    paused.set(true);
+                    await().atMost(30, TimeUnit.SECONDS).untilTrue(resume);
+                }
+                return super.createLegacyStrategy(compactionParams);
+            }
+        };
+        CompactionStrategyManager csm = new CompactionStrategyManager(strategyFactory,
+                                                                      boundaryManager::getBoundaries,
+                                                                      true,
+                                                                      true);
+        csm.reload(csm, CompactionParams.lcs(ImmutableMap.of(LeveledCompactionStrategy.LEVEL_FANOUT_SIZE_OPTION, "5")),
+                   CompactionStrategyContainer.ReloadReason.FULL);
+        assertEquals(5, csm.getLevelFanoutSize());
+
+        // the reload stops after it has dropped the strategies of the repaired holder, before it creates the new ones
+        pauseNextCreation.set(true);
+        CompactionParams params = CompactionParams.lcs(ImmutableMap.of(LeveledCompactionStrategy.LEVEL_FANOUT_SIZE_OPTION, "8"));
+        FutureTask<Void> reload = new FutureTask<>(() -> csm.reload(csm, params, CompactionStrategyContainer.ReloadReason.FULL), null);
+        new Thread(reload).start();
+        await().atMost(30, TimeUnit.SECONDS).untilTrue(paused);
+
+        // the reload goes on once the read is done or waits for the manager's lock
+        FutureTask<Integer> fanoutSize = new FutureTask<>(csm::getLevelFanoutSize);
+        Thread readThread = new Thread(fanoutSize);
+        readThread.start();
+        try
+        {
+            await().atMost(30, TimeUnit.SECONDS).until(() -> fanoutSize.isDone() || readThread.getState() == Thread.State.WAITING);
+        }
+        finally
+        {
+            resume.set(true);
+        }
+
+        reload.get(30, TimeUnit.SECONDS);
+        assertEquals(8, (int) fanoutSize.get(30, TimeUnit.SECONDS));
+    }
+
+    /**
+     * Runs a read of the {@link TestCompactionClass} strategies of a manager over two disks. The first time the read
+     * gets to a strategy, of a holder with a strategy per disk, it runs a reload in another thread and goes on once
+     * the reload is done or has found the write lock unavailable.
+     */
+    private void reloadDuringRead(BiConsumer<TestCompactionClass, Runnable> setAction, Consumer<CompactionStrategyManager> read) throws Exception
+    {
+        MockCFS cfs = createJBODMockCFS(2);
+        MockBoundaryManager boundaryManager = new MockBoundaryManager(cfs, computeBoundaries(100, 2));
+        CompactionStrategyManager csm = new CompactionStrategyManager(new CompactionStrategyFactory(cfs),
+                                                                      boundaryManager::getBoundaries,
+                                                                      true,
+                                                                      true);
+        CompactionParams params = CompactionParams.create(TestCompactionClass.class, Collections.emptyMap());
+        csm.reload(csm, params, CompactionStrategyContainer.ReloadReason.FULL);
+
+        AtomicBoolean writeLockUnavailable = new AtomicBoolean();
         FutureTask<Void> reload = new FutureTask<>(() -> {
             if (csm.getWriteLock().tryLock())
                 csm.getWriteLock().unlock();
             else
-                writeLockTaken.set(true);
+                writeLockUnavailable.set(true);
             csm.reload(csm, params, CompactionStrategyContainer.ReloadReason.FULL);
         }, null);
         Thread reloadThread = new Thread(reload);
         AtomicBoolean started = new AtomicBoolean();
+        Runnable action = () -> {
+            if (started.compareAndSet(false, true))
+            {
+                reloadThread.start();
+                await().atMost(30, TimeUnit.SECONDS).until(() -> reload.isDone() || writeLockUnavailable.get());
+            }
+        };
         for (CompactionStrategy strategy : csm.getStrategies())
-        {
-            ((TestCompactionClass) strategy).onPeriodicReport = () -> {
-                if (started.compareAndSet(false, true))
-                {
-                    reloadThread.start();
-                    await().atMost(30, TimeUnit.SECONDS).until(() -> reload.isDone() || writeLockTaken.get());
-                }
-            };
-        }
+            setAction.accept((TestCompactionClass) strategy, action);
 
-        csm.periodicReport();
+        read.accept(csm);
         assertTrue(started.get());
         reload.get(30, TimeUnit.SECONDS);
     }
