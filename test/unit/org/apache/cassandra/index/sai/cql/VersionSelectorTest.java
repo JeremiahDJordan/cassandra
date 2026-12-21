@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -35,6 +36,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.assertj.core.api.Assertions;
+import org.awaitility.Awaitility;
 
 import static java.lang.String.format;
 
@@ -318,7 +320,17 @@ public class VersionSelectorTest extends SAITester
     @Override
     protected String createIndex(String keyspace, String query)
     {
-        return super.createIndex(keyspace, format(query, keyspace + '.' + TABLE));
+        String index = createIndexAsync(keyspace, format(query, keyspace + '.' + TABLE));
+        Awaitility.await()
+                  .dontCatchUncaughtExceptions()
+                  .pollDelay(0, TimeUnit.MILLISECONDS)
+                  .pollInterval(10, TimeUnit.MILLISECONDS)
+                  .atMost(1, TimeUnit.MINUTES)
+                  .untilAsserted(() -> {
+                      Assertions.assertThat(isIndexQueryable(keyspace, index)).isTrue();
+                      Assertions.assertThat(isIndexBuilding(keyspace, index)).isFalse();
+                  });
+        return index;
     }
 
     private UntypedResultSet execute(String keyspace, String query)
