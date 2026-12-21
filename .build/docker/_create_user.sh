@@ -44,6 +44,8 @@ if grep "^ID=" /etc/os-release | grep -q 'debian\|ubuntu' ; then
    gpasswd -a ${username} sudo >/dev/null
 else
    adduser --no-create-home --uid $uid ${username}
+   # /etc/shadow has mode 0000 here, and an AppArmor profile of the host can keep sudo's account check from reading it
+   chmod u+r /etc/shadow
 fi
 
 # sudo priviledges

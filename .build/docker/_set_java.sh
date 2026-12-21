@@ -43,7 +43,7 @@ fi
 java_version=$1
 
 [ "x${java_version}" != "x" ] || java_version="${java_version_default}"
-regx_java_version="(${java_version_supported//,/|})"
+regx_java_version="^(${java_version_supported//,/|})$"
 if [[ ! "$java_version" =~ $regx_java_version ]]; then
    echo "Error: Java version is not in ${java_version_supported}, it is set to $java_version"
    exit 1
@@ -58,14 +58,20 @@ fi
 if grep "^ID=" /etc/os-release | grep -q 'debian\|ubuntu' ; then
     if [ -d "/usr/lib/jvm/temurin-${java_version}" ] ; then
         # JDKs installed from tarballs (e.g. JDK 21 on debian bullseye) are registered with update-alternatives only
-        sudo update-alternatives --set java /usr/lib/jvm/temurin-${java_version}/bin/java
-        sudo update-alternatives --set javac /usr/lib/jvm/temurin-${java_version}/bin/javac
+        sudo update-alternatives --set java /usr/lib/jvm/temurin-${java_version}/bin/java || exit 1
+        sudo update-alternatives --set javac /usr/lib/jvm/temurin-${java_version}/bin/javac || exit 1
     else
-        sudo update-java-alternatives --set java-1.${java_version}.0-openjdk-$(dpkg --print-architecture)
+        sudo update-java-alternatives --set java-1.${java_version}.0-openjdk-$(dpkg --print-architecture) || exit 1
     fi
 else
-    sudo alternatives --set java $(alternatives --display java | grep "family java-${java_version}-openjdk" | cut -d' ' -f1)
-    sudo alternatives --set javac $(alternatives --display javac | grep "family java-${java_version}-openjdk" | cut -d' ' -f1)
+    sudo alternatives --set java $(alternatives --display java | grep "family java-${java_version}-openjdk" | cut -d' ' -f1) || exit 1
+    sudo alternatives --set javac $(alternatives --display javac | grep "family java-${java_version}-openjdk" | cut -d' ' -f1) || exit 1
+fi
+runtime_version=$(java -version 2>&1 | sed -nE 's/^(openjdk|java) version "(1\.)?([0-9]+)([.+_-][^"]*)?".*/\3/p')
+compiler_version=$(javac -version 2>&1 | sed -nE 's/^javac (1\.)?([0-9]+)([.+_-].*)?$/\2/p')
+if [[ "${runtime_version}" != "${java_version}" || "${compiler_version}" != "${java_version}" ]]; then
+    echo >&2 "Requested JDK ${java_version}, found java ${runtime_version:-unknown} and javac ${compiler_version:-unknown}"
+    exit 1
 fi
 export JAVA_HOME=$(readlink -f /usr/bin/javac | sed "s:/bin/javac::")
 echo "Using Java ${java_version}"
