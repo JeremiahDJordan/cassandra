@@ -594,7 +594,6 @@ def getNodeLabel(command, cell) {
     // those jenkins agents need to be manually configured to have the "cassandra-amd64-large-dedicated" label
     label = "${label}-dedicated"
   }
-  echo "using node label: ${label}"
   return label
 }
 
