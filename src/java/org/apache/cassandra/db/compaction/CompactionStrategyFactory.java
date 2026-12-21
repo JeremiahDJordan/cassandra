@@ -83,9 +83,14 @@ public class CompactionStrategyFactory
         if (reason == CompactionStrategyContainer.ReloadReason.JMX_REQUEST)
             return compactionParams.isEnabled();
         // If the enabled state flag and the params of the previous container differ, compaction was forcefully
-        // enabled/disabled by JMX/nodetool, and we should inherit that setting through the enabled state flag
-        if (previous != null && previous.isEnabled() != previous.getCompactionParams().isEnabled())
-            return previous.isEnabled();
+        // enabled/disabled by JMX/nodetool, and we should inherit that setting through the enabled state flag. A pause,
+        // as for an operation that runs with compactions disabled, isn't such a setting.
+        if (previous != null)
+        {
+            boolean previousEnabled = previous.isEnabledWhenActive();
+            if (previousEnabled != previous.getCompactionParams().isEnabled())
+                return previousEnabled;
+        }
 
         return compactionParams.isEnabled();
     }
