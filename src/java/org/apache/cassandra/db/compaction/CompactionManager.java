@@ -214,12 +214,21 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
 
         for (String keyspace : Schema.instance.getKeyspaces())
         {
-            if (Schema.instance.getKeyspaceInstance(keyspace) != null)
+            Keyspace ks = Schema.instance.getKeyspaceInstance(keyspace);
+            if (ks != null)
             {
-                for (ColumnFamilyStore cfs : Schema.instance.getKeyspaceInstance(keyspace).getColumnFamilyStores())
+                for (ColumnFamilyStore cfs : ks.getColumnFamilyStores())
                 {
-                    CompactionStrategy strat = cfs.getCompactionStrategy();
-                    strat.periodicReport();
+                    try
+                    {
+                        CompactionStrategy strat = cfs.getCompactionStrategy();
+                        strat.periodicReport();
+                    }
+                    catch (Throwable t)
+                    {
+                        JVMStabilityInspector.inspectThrowable(t);
+                        logger.error("Error in the periodic compaction report of {}.{}", keyspace, cfs.name, t);
+                    }
                 }
             }
         }
@@ -232,20 +241,37 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         if (!Keyspace.isInitialized())
             return;
 
-        cleanupControllerConfig();
+        try
+        {
+            cleanupControllerConfig();
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            logger.error("Failed to clean up the compaction controller configuration files", t);
+        }
 
         for (String keyspace : Schema.instance.getKeyspaces())
         {
+            Keyspace ks = Schema.instance.getKeyspaceInstance(keyspace);
             //don't store config files for system tables
-            if (Schema.instance.getKeyspaceInstance(keyspace) != null && !SchemaConstants.isSystemKeyspace(keyspace))
+            if (ks != null && !SchemaConstants.isSystemKeyspace(keyspace))
             {
-                for (ColumnFamilyStore cfs : Schema.instance.getKeyspaceInstance(keyspace).getColumnFamilyStores())
+                for (ColumnFamilyStore cfs : ks.getColumnFamilyStores())
                 {
-                    CompactionStrategy strat = cfs.getCompactionStrategy();
-                    if (strat instanceof UnifiedCompactionContainer)
+                    try
                     {
-                        UnifiedCompactionStrategy ucs = (UnifiedCompactionStrategy) ((UnifiedCompactionContainer) strat).getStrategies().get(0);
-                        ucs.storeControllerConfig();
+                        CompactionStrategy strat = cfs.getCompactionStrategy();
+                        if (strat instanceof UnifiedCompactionContainer)
+                        {
+                            UnifiedCompactionStrategy ucs = (UnifiedCompactionStrategy) ((UnifiedCompactionContainer) strat).getStrategies().get(0);
+                            ucs.storeControllerConfig();
+                        }
+                    }
+                    catch (Throwable t)
+                    {
+                        JVMStabilityInspector.inspectThrowable(t);
+                        logger.error("Error storing the compaction controller config of {}.{}", keyspace, cfs.name, t);
                     }
                 }
             }
@@ -258,9 +284,10 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         Pattern fileNamePattern = Pattern.compile(CONTROLLER_CONFIG_JSON_SUFFIX, Pattern.LITERAL);
         Pattern keyspaceNameSeparator = Pattern.compile("\\.");
         File dir = DatabaseDescriptor.getMetadataDirectory();
-        if (dir != null)
+        File[] files = dir == null ? null : dir.tryList();
+        if (files != null)
         {
-            for (File file : dir.tryList())
+            for (File file : files)
             {
                 if (file.name().contains(CONTROLLER_CONFIG_JSON_SUFFIX))
                 {
@@ -277,12 +304,6 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                             //table does not exist so delete the file
                             logger.debug("Removing {} because it does not correspond to an existing table", file);
                             file.delete();
-                        }
-                        catch (Throwable e)
-                        {
-                            logger.error("Encountered an exception while cleaning up the orphaned compaction settings file ({}) for {}.{}", file, names[0], names[1], e);
-                            logger.error("Encountered an exception while cleaning up the orphaned compaction settings file ({}) for {}.{}", file, names[0], names[1]);
-                            throw e;
                         }
                     }
                     else if (names.length == 3) // if keyspace/table names are long, we include table id as a 3rd component while the keyspace and table names are abbreviated
