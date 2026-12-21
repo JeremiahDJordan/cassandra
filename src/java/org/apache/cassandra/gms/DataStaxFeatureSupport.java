@@ -53,21 +53,30 @@ import org.apache.cassandra.utils.FBUtilities;
 public final class DataStaxFeatureSupport
 {
     /** The results of {@link #checkRead} per keyspace and scope. */
-    private static final PeerCheckCache<Set<InetAddressAndPort>> readChecks = new PeerCheckCache<>(DataStaxFeatureSupport::checkRead);
+    private static final PeerCheckCache<Set<InetAddressAndPort>> readChecks =
+        new PeerCheckCache<>(DataStaxFeatureSupport::checkRead,
+                             () -> nodesNotSupporting(Collections.emptySet(), DataStaxFeatureSupport::supportsLike, false));
     /** The results of {@link #checkRead50} per keyspace and scope. */
-    private static final PeerCheckCache<Set<InetAddressAndPort>> read50Checks = new PeerCheckCache<>(DataStaxFeatureSupport::checkRead50);
+    private static final PeerCheckCache<Set<InetAddressAndPort>> read50Checks =
+        new PeerCheckCache<>(DataStaxFeatureSupport::checkRead50,
+                             () -> nodesNotSupporting(Collections.emptySet(), MessagingService::isVersion50OrLater, false));
 
     /** The results of {@link #checkBytesLimits} per scope. */
-    private static final PeerCheckCache<Boolean> bytesLimitChecks = new PeerCheckCache<>((keyspace, datacenter) -> checkBytesLimits(datacenter));
+    private static final PeerCheckCache<Boolean> bytesLimitChecks =
+        new PeerCheckCache<>((keyspace, datacenter) -> checkBytesLimits(datacenter),
+                             () -> MessagingService.supportsBytesLimit(MessagingService.current_version));
 
     /** The result of {@link #checkDataStax50BytesCount}. */
-    private static final PeerCheckCache<Boolean> bytesCountChecks = new PeerCheckCache<>((keyspace, datacenter) -> checkDataStax50BytesCount());
+    private static final PeerCheckCache<Boolean> bytesCountChecks =
+        new PeerCheckCache<>((keyspace, datacenter) -> checkDataStax50BytesCount(), DataStaxFeatureSupport::checkDataStax50BytesCount);
 
     /** The result of {@link #checkNodesBefore50}. */
-    private static final PeerCheckCache<Boolean> before50Checks = new PeerCheckCache<>((keyspace, datacenter) -> checkNodesBefore50());
+    private static final PeerCheckCache<Boolean> before50Checks =
+        new PeerCheckCache<>((keyspace, datacenter) -> checkNodesBefore50(), DataStaxFeatureSupport::checkNodesBefore50);
 
     /** The result of {@link #checkNodesBefore60}. */
-    private static final PeerCheckCache<Set<InetAddressAndPort>> before60Checks = new PeerCheckCache<>((keyspace, datacenter) -> checkNodesBefore60());
+    private static final PeerCheckCache<Set<InetAddressAndPort>> before60Checks =
+        new PeerCheckCache<>((keyspace, datacenter) -> checkNodesBefore60(), DataStaxFeatureSupport::checkNodesBefore60);
 
     private DataStaxFeatureSupport()
     {
@@ -75,8 +84,9 @@ public final class DataStaxFeatureSupport
 
     /**
      * Returns the nodes that a read of the given keyspace at the given consistency level can contact, plus this node,
-     * that can't be relied on to support the features: those of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and
-     * LOCAL_SERIAL, every node otherwise. The result is reused until the nodes change (see {@link PeerCheckCache}).
+     * that can't be relied on to support the features: none at NODE_LOCAL, those of this node's datacenter at
+     * LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node otherwise. The result is reused until the nodes change (see
+     * {@link PeerCheckCache}).
      */
     public static Set<InetAddressAndPort> nodesNotSupportingRead(String keyspace, ConsistencyLevel consistency)
     {
@@ -131,9 +141,9 @@ public final class DataStaxFeatureSupport
 
     /**
      * Refuses a query option that needs this node and the nodes of the given keyspace that a read at the given
-     * consistency level can contact (those of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL,
-     * every node otherwise) on a messaging version that supports it, as this node's version and its messaging
-     * connections to them show: a node without such a connection isn't refused. Nothing is checked with
+     * consistency level can contact (none at NODE_LOCAL, those of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM
+     * and LOCAL_SERIAL, every node otherwise) on a messaging version that supports it, as this node's version and its
+     * messaging connections to them show: a node without such a connection isn't refused. Nothing is checked with
      * {@code new_feature_peer_version_check: none}.
      *
      * @throws InvalidRequestException with the given message if a node is on a version that doesn't support it
@@ -145,6 +155,9 @@ public final class DataStaxFeatureSupport
 
         if (!accepted.test(MessagingService.current_version))
             throw new InvalidRequestException(message);
+
+        if (consistency == ConsistencyLevel.NODE_LOCAL)
+            return;
 
         MessagingService messaging = MessagingService.instance();
         String datacenter = consistency.isDatacenterLocal() ? DatabaseDescriptor.getLocalDataCenter() : null;
@@ -158,9 +171,9 @@ public final class DataStaxFeatureSupport
     /**
      * Whether a read at the given consistency level can page by bytes: whether this node and every node of the cluster
      * that hasn't left, of this node's datacenter only at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, read the bytes limit
-     * of a page ({@link MessagingService#supportsBytesLimit}). Every node counts, not only the replicas of the keyspace,
-     * so that a page doesn't change unit when the placements change. A node whose messaging version isn't known counts
-     * while it's alive.
+     * of a page ({@link MessagingService#supportsBytesLimit}). At NODE_LOCAL, where the read runs only here, only this
+     * node is checked. Otherwise every node counts, not only the replicas of the keyspace, so that a page doesn't change
+     * unit when the placements change. A node whose messaging version isn't known counts while it's alive.
      */
     public static boolean supportsBytePaging(ConsistencyLevel consistency)
     {

@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -38,7 +39,7 @@ import org.apache.cassandra.tcm.listeners.ChangeListener;
  * peers known to {@link org.apache.cassandra.nodes.Nodes} and their datacenter, the messaging version of a node, its
  * gossip state and liveness, or the keyspace. Each of those changes calls {@link #peersChanged()} once it's made. A
  * read that finds a result older than the last change checks the nodes again, one read at a time for a keyspace and
- * scope; the reads that come meanwhile wait for that result.
+ * scope; the reads that come meanwhile wait for that result. A read at NODE_LOCAL checks this node alone.
  *
  * @param <T> the result of the check
  */
@@ -68,6 +69,7 @@ public final class PeerCheckCache<T>
     private static final AtomicBoolean listeningToSchema = new AtomicBoolean();
 
     private final BiFunction<String, String, T> check;
+    private final Supplier<T> thisNodeCheck;
     private final ConcurrentMap<String, Scope<T>> everyNode = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Scope<T>> localDatacenter = new ConcurrentHashMap<>();
 
@@ -90,10 +92,12 @@ public final class PeerCheckCache<T>
     /**
      * @param check checks the nodes of a keyspace, given its name and the datacenter of the nodes, {@code null} for
      * every node
+     * @param thisNodeCheck checks this node alone, for the reads at NODE_LOCAL
      */
-    public PeerCheckCache(BiFunction<String, String, T> check)
+    public PeerCheckCache(BiFunction<String, String, T> check, Supplier<T> thisNodeCheck)
     {
         this.check = check;
+        this.thisNodeCheck = thisNodeCheck;
         caches.add(this);
     }
 
@@ -124,10 +128,14 @@ public final class PeerCheckCache<T>
 
     /**
      * Returns the result of the check of the nodes that a read of the given keyspace at the given consistency level can
-     * contact: those of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node otherwise.
+     * contact: only this node at NODE_LOCAL, those of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and
+     * LOCAL_SERIAL, every node otherwise.
      */
     public T get(String keyspace, ConsistencyLevel consistency)
     {
+        if (consistency == ConsistencyLevel.NODE_LOCAL)
+            return thisNodeCheck.get();
+
         long changes = peerChanges.get();
         boolean local = consistency.isDatacenterLocal();
         Scope<T> scope = (local ? localDatacenter : everyNode).get(keyspace);

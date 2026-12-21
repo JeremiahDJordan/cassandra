@@ -27,9 +27,12 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.restrictions.LikeRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.exceptions.InvalidPatternException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.FakePeer;
@@ -41,6 +44,7 @@ import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -987,6 +991,36 @@ public class AllowFilteringTest extends SAITester
         {
             DatabaseDescriptor.setNewFeaturePeerVersionCheck(check);
         }
+    }
+
+    /**
+     * A NODE_LOCAL query only reads this node, so a LIKE restriction isn't rejected while another node of this
+     * datacenter may evaluate it with other semantics.
+     */
+    @Test
+    public void testLikeAtNodeLocal() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, i text)");
+        createIndex("CREATE INDEX ON %s(i) USING 'sai'");
+
+        try (FakePeer peer = new FakePeer("127.0.0.2").messagingVersion(MessagingService.VERSION_DS_20))
+        {
+            for (String column : new String[]{ "v", "i" })
+            {
+                String query = "SELECT k FROM %s WHERE " + column + " LIKE 'a%%' ALLOW FILTERING";
+                assertThatThrownBy(() -> getQuery(query, ConsistencyLevel.LOCAL_ONE))
+                        .isInstanceOf(InvalidRequestException.class)
+                        .hasMessage(String.format(LikeRestriction.LIKE_UNSUPPORTED_BY_NODES_MESSAGE,
+                                                  column, Collections.singleton(peer.address)));
+                getQuery(query, ConsistencyLevel.NODE_LOCAL);
+            }
+        }
+    }
+
+    private void getQuery(String query, ConsistencyLevel consistency)
+    {
+        SelectStatement select = (SelectStatement) parseStatement(query);
+        select.getQuery(QueryOptions.forInternalCalls(consistency, Collections.emptyList()), FBUtilities.nowInSeconds());
     }
 
     private void assertLikeAccepted() throws Throwable

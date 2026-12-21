@@ -183,7 +183,8 @@ public class RowFilter
     };
 
     /** The results of {@link #computePeerVersions} per keyspace and scope. */
-    private static final PeerCheckCache<Set<Integer>> peerChecks = new PeerCheckCache<>(RowFilter::computePeerVersions);
+    // at NODE_LOCAL only this node, checked by peerVersions
+    private static final PeerCheckCache<Set<Integer>> peerChecks = new PeerCheckCache<>(RowFilter::computePeerVersions, Collections::emptySet);
 
     /** How long a node below DS 10 that refused a filter counts for its keyspace (see {@link #markPeersBelowDS10}). */
     private static final long PEER_MARK_VALIDITY_NANOS = TimeUnit.SECONDS.toNanos(1);
@@ -317,11 +318,11 @@ public class RowFilter
 
     /**
      * The messaging versions on which nodes read fewer row filters (see {@link #readsFewerFilters}) that this node, or
-     * a node of the given keyspace that a read at the given consistency level can contact (those of this node's
-     * datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node otherwise), is or may be on, in ascending
-     * order. A live node with an unknown version, and a node below DS 10 that refused a filter in the last second (see
-     * {@link #markPeersBelowDS10}), count as nodes on {@link MessagingService#minimum_version}. The endpoints are
-     * checked again after a change of the nodes (see {@link PeerCheckCache}).
+     * a node of the given keyspace that a read at the given consistency level can contact (none at NODE_LOCAL, those
+     * of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node otherwise), is or may be on,
+     * in ascending order. A live node with an unknown version, and a node below DS 10 that refused a filter in the
+     * last second (see {@link #markPeersBelowDS10}), count as nodes on {@link MessagingService#minimum_version}. The
+     * endpoints are checked again after a change of the nodes (see {@link PeerCheckCache}).
      */
     private static Set<Integer> peerVersions(String keyspace, ConsistencyLevel consistency)
     {

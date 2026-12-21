@@ -57,6 +57,7 @@ import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
+import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.MessagingService;
@@ -116,6 +117,19 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     public void showPeers()
     {
         Hiding.reset();
+        checkPeersAgain();
+    }
+
+    private static void hidePeers()
+    {
+        Hiding.hidePeers.set(true);
+        checkPeersAgain();
+    }
+
+    /** Drops the cached checks of the peers, which can come from before a change of {@link Hiding}. */
+    private static void checkPeersAgain()
+    {
+        coordinator().runOnInstance(() -> PeerCheckCache.peersChanged());
     }
 
     /**
@@ -159,7 +173,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     @Test
     public void testStrictFilterRefused() throws Throwable
     {
-        Hiding.hidePeers.set(true);
+        hidePeers();
         int key = keyWithReplicas(cluster, 1, 3);
         String query = "SELECT k FROM %s.t WHERE n = 1 AND a = 'APPLE'";
         String singlePartitionQuery = "SELECT k FROM %s.t WHERE k = " + key + " AND n = 5 AND a = 'APPLE'";
@@ -205,7 +219,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     @Test
     public void testAggregatesReadAgainAfterRefusal() throws Throwable
     {
-        Hiding.hidePeers.set(true);
+        hidePeers();
         String where = " FROM %s.groups WHERE n >= 0 AND a = 'APPLE'";
         List<String> groups = new ArrayList<>();
         for (int k = 0; k < GROUP_PARTITIONS; k++)
@@ -248,7 +262,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     @Test
     public void testReadSizeWarningsOfRefusedRead() throws Throwable
     {
-        Hiding.hidePeers.set(true);
+        hidePeers();
         for (String query : Arrays.asList("SELECT count(*) FROM %s.groups WHERE n >= 0 AND a = 'APPLE'",
                                           "SELECT k FROM %s.groups WHERE n >= 0 AND a = 'APPLE'"))
         {
@@ -275,7 +289,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     @Test
     public void testPageSizeWarningOfRefusedRead() throws Throwable
     {
-        Hiding.hidePeers.set(true);
+        hidePeers();
         String query = String.format("SELECT k FROM %s.groups WHERE n >= 0 AND a = 'APPLE'", KS);
         waitForMarkExpiry();
         long refusals = refusals();
@@ -303,7 +317,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     @Test
     public void testRowPagingOfRefusedBytePagedRead() throws Throwable
     {
-        Hiding.hidePeers.set(true);
+        hidePeers();
         String query = String.format("SELECT k FROM %s.groups WHERE n >= 0 AND a = 'APPLE'", KS);
         waitForMarkExpiry();
         long refusals = refusals();

@@ -930,6 +930,28 @@ public class RowFilterPeerGateTest extends CQLTester
         }
     }
 
+    /**
+     * A NODE_LOCAL query only reads this node, so it isn't rejected while another node of this datacenter is below
+     * DS 10.
+     */
+    @Test
+    public void testNodeLocalBelowDS10() throws Throwable
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        try
+        {
+            addToRing(peer, DatabaseDescriptor.getLocator().local(), "5.0.9");
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_50);
+            assertThat(validateOr(ConsistencyLevel.LOCAL_ONE)).isFalse();
+            assertThat(validateOr(ConsistencyLevel.NODE_LOCAL)).isTrue();
+        }
+        finally
+        {
+            removeFromRing(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
     /** Whether the nodes that a query at the given consistency level can contact accept an OR on the current table. */
     private boolean validateOr(ConsistencyLevel consistency)
     {

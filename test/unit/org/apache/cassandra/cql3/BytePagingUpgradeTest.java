@@ -25,14 +25,17 @@ import java.util.Collections;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -57,6 +60,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class BytePagingUpgradeTest extends CQLTester
 {
     private static final InetAddressAndPort PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.99");
+    private static final InetAddressAndPort LOCAL_PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.98");
+    private static final InetAddressAndPort REMOTE_PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.97");
 
     /**
      * The messaging versions of the nodes that don't read the bytes limit of a page: Apache 4.x and 5.0, and DataStax
@@ -72,6 +77,12 @@ public class BytePagingUpgradeTest extends CQLTester
     public int oldVersion;
 
     private PageSize previousSubPageSize;
+
+    @BeforeClass
+    public static void enableNodeLocalQueries()
+    {
+        CassandraRelevantProperties.ENABLE_NODELOCAL_QUERIES.setBoolean(true);
+    }
 
     @Before
     public void setupUpgrade()
@@ -89,6 +100,8 @@ public class BytePagingUpgradeTest extends CQLTester
     {
         DatabaseDescriptor.setAggregationSubPageSize(previousSubPageSize);
         MessagingService.instance().versions.reset(PEER);
+        MessagingService.instance().versions.reset(LOCAL_PEER);
+        MessagingService.instance().versions.reset(REMOTE_PEER);
     }
 
     @Test
@@ -208,29 +221,58 @@ public class BytePagingUpgradeTest extends CQLTester
         }
     }
 
-    private long aggregationReads(SimpleClient client, String query, PageSize pageSize)
+    @Test
+    public void testAggregationAtNodeLocalChecksOnlyThisNode() throws Exception
     {
-        long before = readCount();
-        ResultMessage.Rows result = rows(client.execute(new QueryMessage(formatQuery(query), options(pageSize))));
-        assertThat(result.result.rows).hasSize(1);
-        assertThat(ByteBufferUtil.toLong(ByteBuffer.wrap(result.result.rows.get(0).get(result.result.rows.get(0).size() - 1)))).isEqualTo(5);
-        return readCount() - before;
+        String query = "SELECT pk, count(*) FROM %s WHERE pk = 0 GROUP BY pk";
+        try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
+        {
+            setPeerVersion(REMOTE_PEER, "dc2", oldVersion);
+            assertThat(aggregationReads(client, query, PageSize.NONE, ConsistencyLevel.ONE)).isEqualTo(1);
+            assertThat(aggregationReads(client, query, PageSize.NONE, ConsistencyLevel.NODE_LOCAL)).isGreaterThanOrEqualTo(5);
+
+            setPeerVersion(LOCAL_PEER, DatabaseDescriptor.getLocalDataCenter(), oldVersion);
+            assertThat(aggregationReads(client, query, PageSize.NONE, ConsistencyLevel.LOCAL_ONE)).isEqualTo(1);
+            assertThat(aggregationReads(client, query, PageSize.NONE, ConsistencyLevel.NODE_LOCAL)).isGreaterThanOrEqualTo(5);
+        }
     }
 
-    private long readCount()
+    private long aggregationReads(SimpleClient client, String query, PageSize pageSize)
     {
-        return Keyspace.open(keyspace()).getColumnFamilyStore(currentTable()).metric.coordinatorReadLatency.tableOrKeyspaceTimer().getCount();
+        return aggregationReads(client, query, pageSize, ConsistencyLevel.ONE);
+    }
+
+    private long aggregationReads(SimpleClient client, String query, PageSize pageSize, ConsistencyLevel consistency)
+    {
+        long before = readCount(consistency);
+        ResultMessage.Rows result = rows(client.execute(new QueryMessage(formatQuery(query), options(pageSize, null, consistency))));
+        assertThat(result.result.rows).hasSize(1);
+        assertThat(ByteBufferUtil.toLong(ByteBuffer.wrap(result.result.rows.get(0).get(result.result.rows.get(0).size() - 1)))).isEqualTo(5);
+        return readCount(consistency) - before;
+    }
+
+    private long readCount(ConsistencyLevel consistency)
+    {
+        TableMetrics metric = Keyspace.open(keyspace()).getColumnFamilyStore(currentTable()).metric;
+        // a NODE_LOCAL read doesn't go through the coordinator
+        return consistency == ConsistencyLevel.NODE_LOCAL ? metric.readRequests.getCount()
+                                                           : metric.coordinatorReadLatency.tableOrKeyspaceTimer().getCount();
     }
 
     private static void setPeerVersion(int messagingVersion)
     {
+        setPeerVersion(PEER, "dc1", messagingVersion);
+    }
+
+    private static void setPeerVersion(InetAddressAndPort peer, String datacenter, int messagingVersion)
+    {
         ClusterMetadata metadata = ClusterMetadata.current();
-        if (metadata.directory.peerId(PEER) == null)
+        if (metadata.directory.peerId(peer) == null)
         {
-            Directory directory = metadata.directory.with(new NodeAddresses(PEER), new Location("dc1", "rack1"), NodeVersion.CURRENT);
+            Directory directory = metadata.directory.with(new NodeAddresses(peer), new Location(datacenter, "rack1"), NodeVersion.CURRENT);
             ClusterMetadataService.instance().commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
         }
-        MessagingService.instance().versions.set(PEER, messagingVersion);
+        MessagingService.instance().versions.set(peer, messagingVersion);
     }
 
     private static ResultMessage.Rows assertRowFallback(Message.Response response, int expectedRows)
@@ -260,7 +302,12 @@ public class BytePagingUpgradeTest extends CQLTester
 
     private static QueryOptions options(PageSize pageSize, PagingState state)
     {
-        return QueryOptions.create(ConsistencyLevel.ONE, Collections.emptyList(), false, pageSize, state, null,
+        return options(pageSize, state, ConsistencyLevel.ONE);
+    }
+
+    private static QueryOptions options(PageSize pageSize, PagingState state, ConsistencyLevel consistency)
+    {
+        return QueryOptions.create(consistency, Collections.emptyList(), false, pageSize, state, null,
                                    ProtocolVersion.CURRENT, null);
     }
 }

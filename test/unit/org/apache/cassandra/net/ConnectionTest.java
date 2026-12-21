@@ -68,6 +68,7 @@ import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.UnknownColumnException;
+import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.hints.Hint;
 import org.apache.cassandra.hints.HintMessage;
 import org.apache.cassandra.hints.SerializableHintMessage;
@@ -1260,11 +1261,55 @@ public class ConnectionTest
         }
     }
 
+    /**
+     * A peer check that reads whether a connection is connected sees it connect, disconnect when the peer closes it,
+     * and close.
+     */
+    @Test
+    public void testPeerChecksSeeConnectionChanges() throws Throwable
+    {
+        doTestManual(Settings.SMALL, (settings, inbound, outbound, endpoint) -> {
+            // the handshake records this version, so it doesn't count as a change of the peers
+            MessagingService.instance().versions.set(endpoint, current_version);
+            PeerCheckCache<Boolean> connected = new PeerCheckCache<>((keyspace, datacenter) -> outbound.isConnected(), () -> false);
+            inbound.open().sync();
+            Assert.assertFalse(connected.get());
+
+            connect(outbound, noPayload);
+            Assert.assertTrue(connected.get());
+
+            inbound.close().get(10, SECONDS);
+            Awaitility.await().atMost(10, SECONDS).untilAsserted(() -> Assert.assertFalse(connected.get()));
+
+            MessagingService.instance().removeInbound(endpoint);
+            InboundSockets reopened = new InboundSockets(settings.inbound.apply(new InboundConnectionSettings()));
+            try
+            {
+                reopened.open().sync();
+                connect(outbound, noPayload);
+                Assert.assertTrue(connected.get());
+
+                outbound.close(false).get(30L, SECONDS);
+                Assert.assertFalse(connected.get());
+            }
+            finally
+            {
+                reopened.close().get(30L, SECONDS);
+            }
+        });
+    }
+
     private void connect(OutboundConnection outbound) throws Throwable
+    {
+        connect(outbound, 0xffffffff);
+    }
+
+    /** Sends the payload on the connection, which connects it, and waits until it's delivered. */
+    private void connect(OutboundConnection outbound, Object payload) throws Throwable
     {
         CountDownLatch latch = new CountDownLatch(1);
         unsafeSetHandler(Verb._TEST_1, () -> message -> latch.countDown());
-        outbound.enqueue(Message.out(Verb._TEST_1, 0xffffffff));
+        outbound.enqueue(Message.out(Verb._TEST_1, payload));
         latch.await(10, SECONDS);
         Assert.assertEquals(0, latch.getCount());
         Assert.assertTrue(outbound.isConnected());

@@ -138,6 +138,7 @@ import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -531,6 +532,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             query = externalQuery;
             checkOrderingWithoutIndex(query);
             query.validateSelectOptions(selectOptions, state.getClientState(), options.getConsistency());
+            checkGroupByFunctionPeers(query, options.getConsistency());
             query.maybeValidateIndexes();
         }
 
@@ -796,22 +798,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         // tables are never sent to them. Other queries that only run locally (e.g. internal ones) are rejected too, as
         // where they run isn't known here.
         if (!table.isVirtual() && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
-        {
             rowFilter.validateForPeers(table.keyspace, options.getConsistency(), isFilteredBySAI(query));
-            // DataStax 4.0 nodes can't deserialize a GROUP BY function
-            if (aggregationSpec != null
-                && aggregationSpec.kind() == AggregationSpecification.Kind.AGGREGATE_BY_PK_PREFIX_WITH_SELECTOR
-                && DatabaseDescriptor.getNewFeaturePeerVersionCheck() != Config.NewFeaturePeerVersionCheck.none)
-            {
-                Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesBefore50ForRead(table.keyspace, options.getConsistency());
-                if (!unsupported.isEmpty())
-                    throw invalidRequest(GROUP_BY_FUNCTION_PEER_VERSION_ERROR, unsupported);
-            }
-        }
 
         guardIntersectFiltering(rowFilter, state);
 
         query.validateSelectOptions(selectOptions, state, options.getConsistency());
+        checkGroupByFunctionPeers(query, options.getConsistency());
 
         // If there's a secondary index that the command can use, have it validate the request parameters.
         query.maybeValidateIndexes();
@@ -831,6 +823,27 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         if (query.limits().bytes() == DataLimits.NO_LIMIT)
             return data;
         return query.limits().filter(data, query.nowInSec(), query.selectsFullPartition(), query.metadata().enforceStrictLiveness());
+    }
+
+    /**
+     * Refuses a query with a GROUP BY function while it can contact a node on a messaging version before 5.0, as
+     * DataStax 4.0 nodes can't deserialize one. In the DSE modes, {@link org.apache.cassandra.service.DseReadGuard}
+     * refuses it instead.
+     */
+    private void checkGroupByFunctionPeers(ReadQuery query, ConsistencyLevel consistency)
+    {
+        AggregationSpecification groupBy = query.limits().groupBySpecification();
+        if (groupBy == null
+            || groupBy.kind() != AggregationSpecification.Kind.AGGREGATE_BY_PK_PREFIX_WITH_SELECTOR
+            || table.isVirtual()
+            || SchemaConstants.isLocalSystemKeyspace(table.keyspace)
+            || DseCompat.enabled()
+            || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
+            return;
+
+        Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesBefore50ForRead(table.keyspace, consistency);
+        if (!unsupported.isEmpty())
+            throw invalidRequest(GROUP_BY_FUNCTION_PEER_VERSION_ERROR, unsupported);
     }
 
     /**

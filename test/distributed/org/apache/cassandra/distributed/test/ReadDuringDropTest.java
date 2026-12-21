@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.UUID;
@@ -33,7 +34,10 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableFunction;
 import org.apache.cassandra.distributed.api.IMessageFilters;
+import org.apache.cassandra.metrics.LatencyMetrics;
+import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.Schema;
 
@@ -41,17 +45,122 @@ import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.net.Verb.MUTATION_RSP;
+import static org.apache.cassandra.net.Verb.PAXOS2_PREPARE_RSP;
+import static org.apache.cassandra.net.Verb.PAXOS2_PROPOSE_REQ;
+import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_RSP;
+import static org.apache.cassandra.net.Verb.PAXOS_PROPOSE_REQ;
 import static org.apache.cassandra.net.Verb.RANGE_RSP;
 import static org.apache.cassandra.net.Verb.READ_RSP;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertTrue;
 
 /**
- * A request whose table or keyspace the coordinator drops while it waits for a replica returns its own result.
+ * A request whose table or keyspace a node drops while the request waits for it returns its own result.
  */
 public class ReadDuringDropTest extends TestBaseImpl
 {
+    @Test
+    public void testSinglePartitionReadDuringDropTable() throws Exception
+    {
+        try (Cluster cluster = startCluster())
+        {
+            testReadDuringDrop(cluster, KEYSPACE, "single_partition", READ_RSP, false, ConsistencyLevel.ALL, m -> m.readLatency.tableOrKeyspaceMetric(), "DROP TABLE " + KEYSPACE + ".single_partition");
+        }
+    }
+
+    @Test
+    public void testRangeReadDuringDropTable() throws Exception
+    {
+        try (Cluster cluster = startCluster())
+        {
+            String name = createTable(cluster, KEYSPACE, "range");
+            Object[][] rows = executeDuringDrop(cluster, RANGE_RSP, false, "SELECT * FROM " + name, ConsistencyLevel.ALL,
+                                                awaitLocalLatency(cluster, KEYSPACE, "range", m -> m.rangeLatency.tableOrKeyspaceMetric()), "DROP TABLE " + name);
+            assertRows(rows, row(1, 1));
+        }
+    }
+
+    @Test
+    public void testSerialReadDuringDropTable() throws Exception
+    {
+        try (Cluster cluster = startCluster())
+        {
+            testReadDuringDrop(cluster, KEYSPACE, "serial", READ_RSP, false, ConsistencyLevel.SERIAL, m -> m.readLatency.tableOrKeyspaceMetric(), "DROP TABLE " + KEYSPACE + ".serial");
+        }
+    }
+
+    @Test
+    public void testPaxosV2SerialReadDuringDropTable() throws Exception
+    {
+        try (Cluster cluster = startCasCluster("v2"))
+        {
+            // node 1 needs the table to deserialize the prepare response, so hold it after it arrives
+            testReadDuringDrop(cluster, KEYSPACE, "serial_v2", PAXOS2_PREPARE_RSP, true, ConsistencyLevel.SERIAL, m -> m.casPrepare.tableOrKeyspaceMetric(), "DROP TABLE " + KEYSPACE + ".serial_v2");
+        }
+    }
+
+    @Test
+    public void testReadDuringDropKeyspace() throws Exception
+    {
+        testReadDuringDropKeyspace(READ_RSP, "SELECT * FROM dropped_read_ks.tbl WHERE pk = 1");
+    }
+
+    @Test
+    public void testRangeReadDuringDropKeyspace() throws Exception
+    {
+        testReadDuringDropKeyspace(RANGE_RSP, "SELECT * FROM dropped_read_ks.tbl");
+    }
+
+    @Test
+    public void testWriteDuringDropKeyspace() throws Exception
+    {
+        try (Cluster cluster = startCluster())
+        {
+            cluster.schemaChange("CREATE KEYSPACE dropped_write_ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+            cluster.schemaChange("CREATE TABLE dropped_write_ks.tbl (pk int PRIMARY KEY, v int)");
+            executeDuringDrop(cluster, MUTATION_RSP, false, "INSERT INTO dropped_write_ks.tbl (pk, v) VALUES (1, 1)", ConsistencyLevel.ALL,
+                              awaitLocalLatency(cluster, "dropped_write_ks", "tbl", m -> m.writeLatency.tableOrKeyspaceMetric()), "DROP KEYSPACE dropped_write_ks");
+        }
+    }
+
+    @Test
+    public void testCasWriteDuringDropTable() throws Exception
+    {
+        try (Cluster cluster = startCluster())
+        {
+            String name = KEYSPACE + ".cas";
+            cluster.schemaChange("CREATE TABLE " + name + " (pk int PRIMARY KEY, v int)");
+            Object[][] rows = executeDuringDrop(cluster, PAXOS_COMMIT_RSP, false, "INSERT INTO " + name + " (pk, v) VALUES (1, 1) IF NOT EXISTS", ConsistencyLevel.QUORUM,
+                                                awaitLocalLatency(cluster, KEYSPACE, "cas", m -> m.casCommit.tableOrKeyspaceMetric()), "DROP TABLE " + name);
+            assertRows(rows, row(true));
+        }
+    }
+
+    @Test
+    public void testCasProposedToReplicaThatDroppedTable() throws Exception
+    {
+        testCasProposedToReplicaThatDroppedTable("v1", PAXOS_PROPOSE_REQ);
+    }
+
+    @Test
+    public void testCasProposedToReplicaThatDroppedTablePaxosV2() throws Exception
+    {
+        testCasProposedToReplicaThatDroppedTable("v2", PAXOS2_PROPOSE_REQ);
+    }
+
+    @Test
+    public void testCasCommittedToReplicaThatDroppedTable() throws Exception
+    {
+        testCasCommittedToReplicaThatDroppedTable("v1");
+    }
+
+    @Test
+    public void testCasCommittedToReplicaThatDroppedTablePaxosV2() throws Exception
+    {
+        testCasCommittedToReplicaThatDroppedTable("v2");
+    }
+
     @Test
     public void testCasWithContentionDuringDropTable() throws Exception
     {
@@ -70,44 +179,13 @@ public class ReadDuringDropTest extends TestBaseImpl
         testCasWithContentionDuringDrop("v2", "dropped_ks", "DROP KEYSPACE dropped_ks");
     }
 
-    @Test
-    public void testWriteDuringDropKeyspace() throws Exception
-    {
-        // the drop runs while the write waits, so give it more time than the default timeout
-        try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.set("auto_snapshot", false)
-                                                                      .set("write_request_timeout", "20s")).start()))
-        {
-            cluster.schemaChange("CREATE KEYSPACE dropped_write_ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
-            cluster.schemaChange("CREATE TABLE dropped_write_ks.tbl (pk int PRIMARY KEY, v int)");
-            executeDuringDrop(cluster, MUTATION_RSP, "INSERT INTO dropped_write_ks.tbl (pk, v) VALUES (1, 1)", ConsistencyLevel.ALL,
-                              () -> await().until(() -> cluster.get(1).callOnInstance(() -> Keyspace.open("dropped_write_ks").getColumnFamilyStore("tbl").metric.writeLatency.tableOrKeyspaceMetric().latency.getCount()) > 0),
-                              "DROP KEYSPACE dropped_write_ks");
-        }
-    }
-
-    @Test
-    public void testReadDuringDropKeyspace() throws Exception
-    {
-        testReadDuringDropKeyspace(READ_RSP, "SELECT * FROM dropped_read_ks.tbl WHERE pk = 1");
-    }
-
-    @Test
-    public void testRangeReadDuringDropKeyspace() throws Exception
-    {
-        testReadDuringDropKeyspace(RANGE_RSP, "SELECT * FROM dropped_read_ks.tbl");
-    }
-
     private static void testReadDuringDropKeyspace(Verb heldResponse, String select) throws Exception
     {
-        // the drop runs while the read waits, so give it more time than the default timeouts
-        try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.set("auto_snapshot", false)
-                                                                      .set("read_request_timeout", "20s")
-                                                                      .set("range_request_timeout", "20s")).start()))
+        try (Cluster cluster = startCluster())
         {
             cluster.schemaChange("CREATE KEYSPACE dropped_read_ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
-            cluster.schemaChange("CREATE TABLE dropped_read_ks.tbl (pk int PRIMARY KEY, v int)");
-            cluster.coordinator(1).execute("INSERT INTO dropped_read_ks.tbl (pk, v) VALUES (1, 1)", ConsistencyLevel.ALL);
-            Object[][] rows = executeDuringDrop(cluster, heldResponse, select, ConsistencyLevel.ALL,
+            createTable(cluster, "dropped_read_ks", "tbl");
+            Object[][] rows = executeDuringDrop(cluster, heldResponse, false, select, ConsistencyLevel.ALL,
                                                 () -> await().until(() -> cluster.get(1).callOnInstance(() -> {
                                                     ColumnFamilyStore store = Keyspace.open("dropped_read_ks").getColumnFamilyStore("tbl");
                                                     return store.metric.readLatency.tableOrKeyspaceMetric().latency.getCount() + store.metric.rangeLatency.tableOrKeyspaceMetric().latency.getCount();
@@ -117,23 +195,95 @@ public class ReadDuringDropTest extends TestBaseImpl
         }
     }
 
+    private static void testCasProposedToReplicaThatDroppedTable(String paxosVariant, Verb propose) throws Exception
+    {
+        try (Cluster cluster = startCasCluster(paxosVariant))
+        {
+            String name = KEYSPACE + ".cas_propose";
+            cluster.schemaChange("CREATE TABLE " + name + " (pk int PRIMARY KEY, v int)");
+            // node 2 needs the table to deserialize the commit, which only node 1 has to apply at ONE
+            cluster.filters().outbound().verbs(PAXOS_COMMIT_REQ.id).from(1).to(2).drop();
+            // and to deserialize the proposal, so hold it after it arrives
+            Object[][] rows = executeDuringDrop(cluster, propose, true, 1, 2, "INSERT INTO " + name + " (pk, v) VALUES (1, 1) IF NOT EXISTS", ConsistencyLevel.ONE,
+                                                () -> {}, "DROP TABLE " + name);
+            assertRows(rows, row(true));
+        }
+    }
+
+    private static void testCasCommittedToReplicaThatDroppedTable(String paxosVariant) throws Exception
+    {
+        try (Cluster cluster = startCasCluster(paxosVariant))
+        {
+            String name = KEYSPACE + ".cas_commit";
+            cluster.schemaChange("CREATE TABLE " + name + " (pk int PRIMARY KEY, v int)");
+            // node 2 needs the table to deserialize the commit, so hold it after it arrives
+            Object[][] rows = executeDuringDrop(cluster, PAXOS_COMMIT_REQ, true, 1, 2, "INSERT INTO " + name + " (pk, v) VALUES (1, 1) IF NOT EXISTS", ConsistencyLevel.QUORUM,
+                                                () -> {}, "DROP TABLE " + name);
+            assertRows(rows, row(true));
+        }
+    }
+
     private static void testCasWithContentionDuringDrop(String paxosVariant, String keyspace, String drop) throws Exception
     {
-        // the drop runs while the CAS waits, so give it more time than the default timeouts
-        try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.set("auto_snapshot", false)
-                                                                      .set("paxos_variant", paxosVariant)
-                                                                      .set("write_request_timeout", "20s")
-                                                                      .set("cas_contention_timeout", "20s")).start()))
+        try (Cluster cluster = startCasCluster(paxosVariant))
         {
             if (!keyspace.equals(KEYSPACE))
                 cluster.schemaChange("CREATE KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
             String name = keyspace + ".cas_contention";
             cluster.schemaChange("CREATE TABLE " + name + " (pk int PRIMARY KEY, v int)");
             promiseLaterBallot(cluster, 2, keyspace, "cas_contention");
-            Object[][] rows = executeDuringDrop(cluster, PAXOS_COMMIT_RSP, "INSERT INTO " + name + " (pk, v) VALUES (1, 1) IF NOT EXISTS", ConsistencyLevel.QUORUM,
-                                                () -> awaitLocalCasCommit(cluster, keyspace, "cas_contention"), drop);
+            Object[][] rows = executeDuringDrop(cluster, PAXOS_COMMIT_RSP, false, "INSERT INTO " + name + " (pk, v) VALUES (1, 1) IF NOT EXISTS", ConsistencyLevel.QUORUM,
+                                                awaitLocalLatency(cluster, keyspace, "cas_contention", m -> m.casCommit.tableOrKeyspaceMetric()), drop);
             assertRows(rows, row(true));
         }
+    }
+
+    /**
+     * The drop runs while the request waits, so give it more time than the default timeouts.
+     */
+    private static Cluster startCluster() throws IOException
+    {
+        return init(Cluster.build(2).withConfig(c -> c.set("auto_snapshot", false)
+                                                     .set("read_request_timeout", "20s")
+                                                     .set("range_request_timeout", "20s")
+                                                     .set("write_request_timeout", "20s")).start());
+    }
+
+    /**
+     * The drop runs while the CAS waits, so give it more time than the default timeouts.
+     */
+    private static Cluster startCasCluster(String paxosVariant) throws IOException
+    {
+        return init(Cluster.build(2).withConfig(c -> c.set("auto_snapshot", false)
+                                                     .set("paxos_variant", paxosVariant)
+                                                     .set("read_request_timeout", "20s")
+                                                     .set("write_request_timeout", "20s")
+                                                     .set("cas_contention_timeout", "20s")).start());
+    }
+
+    private static String createTable(Cluster cluster, String keyspace, String table)
+    {
+        String name = keyspace + '.' + table;
+        cluster.schemaChange("CREATE TABLE " + name + " (pk int PRIMARY KEY, v int)");
+        cluster.coordinator(1).execute("INSERT INTO " + name + " (pk, v) VALUES (1, 1)", ConsistencyLevel.ALL);
+        return name;
+    }
+
+    private static void testReadDuringDrop(Cluster cluster, String keyspace, String table, Verb heldResponse, boolean inbound, ConsistencyLevel consistencyLevel,
+                                           SerializableFunction<TableMetrics, LatencyMetrics> localLatency, String drop) throws Exception
+    {
+        String name = createTable(cluster, keyspace, table);
+        Object[][] rows = executeDuringDrop(cluster, heldResponse, inbound, "SELECT * FROM " + name + " WHERE pk = 1", consistencyLevel,
+                                            awaitLocalLatency(cluster, keyspace, table, localLatency), drop);
+        assertRows(rows, row(1, 1));
+    }
+
+    /**
+     * Waits until node 1 has recorded the latency of its own part of the request, so that the drop doesn't fail it.
+     */
+    private static Runnable awaitLocalLatency(Cluster cluster, String keyspace, String table, SerializableFunction<TableMetrics, LatencyMetrics> latency)
+    {
+        return () -> await().until(() -> cluster.get(1).callOnInstance(() -> latency.apply(Keyspace.open(keyspace).getColumnFamilyStore(table).metric).latency.getCount()) > 0);
     }
 
     /**
@@ -148,22 +298,19 @@ public class ReadDuringDropTest extends TestBaseImpl
                                           Int32Type.instance.decompose(1), tableId);
     }
 
-    /**
-     * Waits until node 1 has committed the CAS locally, so that the drop doesn't fail its own commit.
-     */
-    private static void awaitLocalCasCommit(Cluster cluster, String keyspace, String table)
+    private static Object[][] executeDuringDrop(Cluster cluster, Verb heldResponse, boolean inbound, String query, ConsistencyLevel consistencyLevel, Runnable beforeDrop, String drop) throws Exception
     {
-        await().until(() -> cluster.get(1).callOnInstance(() -> Keyspace.open(keyspace).getColumnFamilyStore(table).metric.casCommit.tableOrKeyspaceMetric().latency.getCount()) > 0);
+        return executeDuringDrop(cluster, heldResponse, inbound, 2, 1, query, consistencyLevel, beforeDrop, drop);
     }
 
     /**
-     * Runs the query on node 1 and holds node 2's response until node 1 has applied the drop.
+     * Runs the query on node 1 and holds a message between the nodes until its receiver has applied the drop.
      */
-    private static Object[][] executeDuringDrop(Cluster cluster, Verb heldResponse, String query, ConsistencyLevel consistencyLevel, Runnable beforeDrop, String drop) throws Exception
+    private static Object[][] executeDuringDrop(Cluster cluster, Verb heldMessage, boolean inbound, int fromNode, int toNode, String query, ConsistencyLevel consistencyLevel, Runnable beforeDrop, String drop) throws Exception
     {
         CountDownLatch held = new CountDownLatch(1);
         CountDownLatch dropped = new CountDownLatch(1);
-        IMessageFilters.Filter filter = cluster.filters().outbound().verbs(heldResponse.id).from(2).to(1).messagesMatching((from, to, msg) -> {
+        IMessageFilters.Filter filter = cluster.filters().inbound(inbound).verbs(heldMessage.id).from(fromNode).to(toNode).messagesMatching((from, to, msg) -> {
             held.countDown();
             Uninterruptibles.awaitUninterruptibly(dropped);
             return false;
@@ -173,7 +320,7 @@ public class ReadDuringDropTest extends TestBaseImpl
             CompletableFuture<Object[][]> result = CompletableFuture.supplyAsync(() -> cluster.coordinator(1).execute(query, consistencyLevel));
             assertTrue(held.await(1, MINUTES));
             beforeDrop.run();
-            cluster.get(1).schemaChangeInternal(drop);
+            cluster.get(toNode).schemaChangeInternal(drop);
             dropped.countDown();
             return result.get(1, MINUTES);
         }

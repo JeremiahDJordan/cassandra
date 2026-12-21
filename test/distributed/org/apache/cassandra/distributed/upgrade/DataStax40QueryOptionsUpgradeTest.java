@@ -19,11 +19,14 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.service.StorageService;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.ENABLE_NODELOCAL_QUERIES;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.LOCAL_ONE;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ONE;
@@ -78,6 +81,33 @@ public class DataStax40QueryOptionsUpgradeTest extends DataStaxUpgradeTestBase
                 assertRows(rows[0], row(0));
             else
                 assertThat(failure).hasStackTraceContaining(ReadTimeoutException.class.getName());
+        }
+    }
+
+    /**
+     * Node 1 runs this release and node 2, in the same datacenter, DataStax 4.0: a NODE_LOCAL query only reads node 1.
+     */
+    @Test
+    public void testOptimizerOptionsAtNodeLocal() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(ENABLE_NODELOCAL_QUERIES, true);
+             UpgradeableCluster cluster = builder(2, dataStax40Version(), config -> {}).start())
+        {
+            cluster.schemaChange("CREATE KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int)"));
+            cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX ON %s.t(v) USING 'StorageAttachedIndex'"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, v) VALUES (0, 1)"), ALL);
+            cluster.get(1).flush(KEYSPACE);
+            restart(cluster, 1, CURRENT_VERSION, "HCD_1");
+
+            // a read at ALL connects node 1 to node 2 again
+            cluster.coordinator(1).execute(withKeyspace("SELECT k FROM %s.t WHERE k = 0"), ALL);
+
+            String select = withKeyspace("SELECT k FROM %s.t WHERE v = 1 WITH optimizer_options = {'intersection_clause_limit': '3'}");
+            await().atMost(60, TimeUnit.SECONDS)
+                   .untilAsserted(() -> assertThatThrownBy(() -> cluster.coordinator(1).execute(select, ONE)).hasMessageContaining(UNSUPPORTED));
+            // a NODE_LOCAL read runs on this node only, as a client's does
+            assertThat(((IInvokableInstance) cluster.get(1)).callOnInstance(() -> QueryProcessor.process(select, org.apache.cassandra.db.ConsistencyLevel.NODE_LOCAL).size())).isEqualTo(1);
         }
     }
 
