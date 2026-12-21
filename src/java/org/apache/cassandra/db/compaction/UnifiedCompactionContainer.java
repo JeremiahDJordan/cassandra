@@ -131,20 +131,15 @@ public class UnifiedCompactionContainer implements CompactionStrategyContainer
             backgroundCompactions = new BackgroundCompactions(strategyFactory.getRealm());
         CompactionParams metadataParams = createMetadataParams(previous, compactionParams, reason);
 
-        // a container that replaces a paused one stays paused until the operation that paused it resumes it
-        boolean previousPaused = previous != null && !previous.isActive();
         if (previous != null)
             previous.shutdown();
 
-        UnifiedCompactionContainer container = new UnifiedCompactionContainer(strategyFactory,
-                                                                               backgroundCompactions,
-                                                                               compactionParams,
-                                                                               metadataParams,
-                                                                               enabled,
-                                                                               enableAutoCompaction);
-        if (previousPaused)
-            container.pause();
-        return container;
+        return new UnifiedCompactionContainer(strategyFactory,
+                                              backgroundCompactions,
+                                              compactionParams,
+                                              metadataParams,
+                                              enabled,
+                                              enableAutoCompaction);
     }
 
     @Override
