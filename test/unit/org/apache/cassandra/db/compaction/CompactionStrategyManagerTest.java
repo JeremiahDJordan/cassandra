@@ -24,6 +24,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
@@ -65,6 +68,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.mockito.Mockito;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -204,6 +208,50 @@ public class CompactionStrategyManagerTest
                 verifySSTableIsAssignedToCorrectStrategy(boundaries, csm, reader);
             }
         }
+    }
+
+    /**
+     * A reload of the strategies, as for a change of the compaction parameters or of the disk boundaries, while the
+     * periodic report goes through them doesn't make the report fail.
+     */
+    @Test
+    public void testReloadDuringPeriodicReport() throws Exception
+    {
+        MockCFS cfs = createJBODMockCFS(2);
+        MockBoundaryManager boundaryManager = new MockBoundaryManager(cfs, computeBoundaries(100, 2));
+        CompactionStrategyManager csm = new CompactionStrategyManager(new CompactionStrategyFactory(cfs),
+                                                                      boundaryManager::getBoundaries,
+                                                                      true,
+                                                                      true);
+        CompactionParams params = CompactionParams.create(TestCompactionClass.class, Collections.emptyMap());
+        csm.reload(csm, params, CompactionStrategyContainer.ReloadReason.FULL);
+
+        // in the first strategy that has the action, of a holder with a strategy per disk, the report runs a reload in
+        // another thread and goes on once the reload is done or has found the manager's write lock taken
+        AtomicBoolean writeLockTaken = new AtomicBoolean();
+        FutureTask<Void> reload = new FutureTask<>(() -> {
+            if (csm.getWriteLock().tryLock())
+                csm.getWriteLock().unlock();
+            else
+                writeLockTaken.set(true);
+            csm.reload(csm, params, CompactionStrategyContainer.ReloadReason.FULL);
+        }, null);
+        Thread reloadThread = new Thread(reload);
+        AtomicBoolean started = new AtomicBoolean();
+        for (CompactionStrategy strategy : csm.getStrategies())
+        {
+            ((TestCompactionClass) strategy).onPeriodicReport = () -> {
+                if (started.compareAndSet(false, true))
+                {
+                    reloadThread.start();
+                    await().atMost(30, TimeUnit.SECONDS).until(() -> reload.isDone() || writeLockTaken.get());
+                }
+            };
+        }
+
+        csm.periodicReport();
+        assertTrue(started.get());
+        reload.get(30, TimeUnit.SECONDS);
     }
 
     private static void assertHolderExclusivity(boolean isRepaired, boolean isPendingRepair, boolean isTransient, Class<? extends AbstractStrategyHolder> expectedType)
