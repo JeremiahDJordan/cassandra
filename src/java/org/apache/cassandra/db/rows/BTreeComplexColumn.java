@@ -221,6 +221,7 @@ public class BTreeComplexColumn extends ComplexColumnData
             boolean isQueriedCell = isQueriedColumn && isFetchedCell && (cellTester == null || cellTester.fetchedCellIsQueried(path));
             boolean isSkippableCell = !isFetchedCell
                                       || (!isQueriedCell && skipsOlderCells
+                                          && DeserializationHelper.dropsOlderNotQueriedCells(filter, rowLiveness)
                                           && cell.timestamp() < rowLiveness.timestamp());
             if (isForDropped || isShadowed || isSkippableCell)
                 return null;
