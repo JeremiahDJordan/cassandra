@@ -89,6 +89,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.TableId;
@@ -984,6 +985,43 @@ public abstract class CommitLogTest
         }
 
         CommitLog.instance.sync(true);
+    }
+
+    @Test
+    public void testReplayOfLaterSegmentBelowPersistedPosition() throws IOException
+    {
+        CommitLog.instance.resetUnsafe(true);
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STANDARD1);
+        cfs.clearUnsafe();
+
+        for (int i = 0; i < 100; i++)
+            CommitLog.instance.add(new RowUpdateBuilder(cfs.metadata(), 0, "k" + i).clustering("c").add("val", ByteBuffer.allocate(100)).build());
+
+        // every table is persisted up to this position, so replay starts there
+        CommitLogPosition persisted = CommitLog.instance.getCurrentPosition();
+        try
+        {
+            for (ColumnFamilyStore table : ColumnFamilyStore.all())
+                Nodes.local().saveTruncationRecord(table, System.currentTimeMillis(), persisted);
+
+            CommitLog.instance.add(new RowUpdateBuilder(cfs.metadata(), 0, "later").clustering("c1").add("val", ByteBuffer.allocate(100)).build());
+            CommitLog.instance.getSegmentManager().advanceAllocatingFrom(CommitLog.instance.getSegmentManager().allocatingFrom());
+            for (int i = 2; i <= 10; i++)
+                CommitLog.instance.add(new RowUpdateBuilder(cfs.metadata(), 0, "later").clustering("c" + i).add("val", ByteBuffer.allocate(100)).build());
+
+            CommitLogPosition end = CommitLog.instance.getCurrentPosition();
+            assertTrue(end.segmentId > persisted.segmentId);
+            assertTrue(end.position < persisted.position);
+            CommitLog.instance.sync(true);
+
+            CommitLog.instance.resetUnsafe(false);
+            assertEquals(10, Util.getOnlyPartition(Util.cmd(cfs, "later").build()).rowCount());
+        }
+        finally
+        {
+            for (ColumnFamilyStore table : ColumnFamilyStore.all())
+                Nodes.local().removeTruncationRecord(table.metadata.id);
+        }
     }
 
     @Test
