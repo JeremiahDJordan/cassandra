@@ -115,7 +115,7 @@ public class MemoryMappedSegment extends CommitLogSegment
 
     void adviceOnFileToFreePageCache(int fd, int startMarker, int nextMarker, File logFile)
     {
-        INativeLibrary.instance.trySkipCache(fd, startMarker, nextMarker, logFile.absolutePath());
+        INativeLibrary.instance.trySkipCache(fd, startMarker, nextMarker - startMarker, logFile.absolutePath());
     }
 
     @Override
