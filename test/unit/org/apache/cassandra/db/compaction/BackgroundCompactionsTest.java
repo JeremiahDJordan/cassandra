@@ -21,15 +21,18 @@ package org.apache.cassandra.db.compaction;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.TreeMap;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.compaction.unified.AdaptiveController;
 import org.apache.cassandra.db.compaction.unified.StaticController;
 import org.apache.cassandra.db.marshal.AsciiType;
@@ -464,6 +467,29 @@ public class BackgroundCompactionsTest
 
         ucs.periodicReport();
         Mockito.verify(compactionLogger, times(1)).statistics(eq(ucs), eq("periodic"), any(CompactionStrategyStatistics.class));
+    }
+
+    @Test
+    public void periodicReportsPerStrategyTest()
+    {
+        CompactionStrategyFactory factory = mock(CompactionStrategyFactory.class);
+        when(factory.getRealm()).thenReturn(cfs);
+        when(factory.getCompactionLogger()).thenReturn(compactionLogger);
+        when(cfs.getDirectories()).thenReturn(mock(Directories.class));
+        Map<String, String> options = ImmutableMap.of(CompactionStrategyOptions.LOG_ALL_OPTION, "true",
+                                                      CompactionStrategyOptions.LOG_PERIOD_MINUTES_OPTION, "2");
+        SizeTieredCompactionStrategy stcs1 = new SizeTieredCompactionStrategy(factory, options);
+        SizeTieredCompactionStrategy stcs2 = new SizeTieredCompactionStrategy(factory, options);
+
+        // each strategy logs its statistics at its own second report, whatever the reports of the other strategies
+        stcs1.periodicReport();
+        stcs2.periodicReport();
+        Mockito.verify(compactionLogger, never()).statistics(any(), eq("periodic"), any(CompactionStrategyStatistics.class));
+
+        stcs1.periodicReport();
+        stcs2.periodicReport();
+        Mockito.verify(compactionLogger, times(1)).statistics(eq(stcs1), eq("periodic"), any(CompactionStrategyStatistics.class));
+        Mockito.verify(compactionLogger, times(1)).statistics(eq(stcs2), eq("periodic"), any(CompactionStrategyStatistics.class));
     }
 
     @Test
