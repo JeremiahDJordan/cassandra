@@ -22,11 +22,14 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
@@ -56,6 +59,8 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.notifications.INotificationConsumer;
+import org.apache.cassandra.notifications.SSTableAddingNotification;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -122,6 +127,40 @@ public class ImportTest extends CQLTester
         List<String> failedDirectories = importer.importNewSSTables(options);
         assertEquals(expectedRows, execute("select * from %s").size());
         return failedDirectories;
+    }
+
+    /**
+     * The compaction strategies can reload for new disk boundaries while an import adds its sstables, for which the
+     * import takes the locks that the reload holds.
+     */
+    @Test
+    public void importDuringDiskBoundariesReloadTest() throws Throwable
+    {
+        File backupDir = prepareBasicImporting();
+        execute("ALTER TABLE %s WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        AtomicBoolean reloaded = new AtomicBoolean();
+        INotificationConsumer consumer = (notification, sender) -> {
+            if (!(notification instanceof SSTableAddingNotification))
+                return;
+
+            cfs.invalidateLocalRangesAndDiskBoundaries();
+            FutureTask<Void> reload = new FutureTask<>(cfs::getSSTableCountPerLevel, null);
+            new Thread(reload).start();
+            FBUtilities.waitOnFuture(reload, Duration.ofMinutes(1));
+            reloaded.set(true);
+        };
+        cfs.getTracker().subscribe(consumer);
+        try
+        {
+            assertTrue(cfs.importNewSSTables(Collections.singleton(backupDir.toString()), false, false, false, false, false, false, false).isEmpty());
+        }
+        finally
+        {
+            cfs.getTracker().unsubscribe(consumer);
+        }
+        assertTrue(reloaded.get());
+        assertEquals(10, execute("select * from %s").size());
     }
 
     @Test
