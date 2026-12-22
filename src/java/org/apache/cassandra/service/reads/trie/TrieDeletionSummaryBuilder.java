@@ -66,6 +66,8 @@ final class TrieDeletionSummaryBuilder
     private boolean exactMode = true;
     private int exactEntryCount;
     private int exactEstimatedBytes;
+    /// The timestamp before which deletions do not matter to the read of the current partition.
+    private long irrelevantBefore = Long.MIN_VALUE;
     private final List<TrieReadResponse.ExactDeletion> exactDeletions = new ArrayList<>();
     private final List<TrieReadResponse.OmittedLiveEntry> exactOmittedEntries = new ArrayList<>();
     private final List<TrieReadResponse.PotentiallyDeletedSpan> summarizedSpans = new ArrayList<>();
@@ -166,15 +168,15 @@ final class TrieDeletionSummaryBuilder
     {
         long markers = 0L;
         for (int i = 0; i < sources.size(); i++)
-            markers += sources.get(i).estimatedDeletionBranchMarkers;
+            markers += sources.get(i).estimatedDeletionBranchMarkers();
         return markers;
     }
 
     /// The deletions in the given bounds of a partition whose deletions were not listed, or null if there are too many.
     @Nullable
-    private PartitionDeletions readDeletions(List<TrieSourceCollector.PartitionSource> sources, byte[][] bounds)
+    private PartitionDeletions readDeletions(List<TrieSourceCollector.PartitionSource> sources, byte[][] bounds, boolean isOneRow)
     {
-        if (estimatedDeletionMarkers(sources) > exactMaxEntries)
+        if (!isOneRow && estimatedDeletionMarkers(sources) > exactMaxEntries)
             return null;
         ByteComparable[] boundaries = new ByteComparable[bounds.length];
         for (int i = 0; i < bounds.length; i++)
@@ -193,10 +195,14 @@ final class TrieDeletionSummaryBuilder
 
     /// Records the deletions in the given slices of a partition. `deletions` has the ones of all its sources, or is null
     /// if they were not listed (see [#admitsListOfDeletions]).
+    ///
+    /// If only one row was read, `row` is given. Deletions that are too old to matter to it are left out, as they can be
+    /// in sstables that some replicas have and others did not need to read.
     void recordPartitionDeletions(byte[] pkPrefix,
                                   Slices slices,
                                   List<TrieSourceCollector.PartitionSource> sources,
-                                  @Nullable PartitionDeletions deletions)
+                                  @Nullable PartitionDeletions deletions,
+                                  @Nullable RequestedRow row)
     {
         if (describesDeletions)
         {
@@ -206,11 +212,19 @@ final class TrieDeletionSummaryBuilder
         }
         byte[][] bounds = bounds(slices);
         if (deletions == null)
-            deletions = readDeletions(sources, bounds);
+            deletions = readDeletions(sources, bounds, row != null);
         if (deletions == null && describesDeletions)
             switchToSummarized();
         if (deletions == null || deletions.size() == 0)
             return;
+
+        irrelevantBefore = Long.MIN_VALUE;
+        if (row != null && describesDeletions)
+        {
+            for (int i = 0; i < sources.size(); i++)
+                row.add(sources.get(i));
+            irrelevantBefore = row.completeSince();
+        }
 
         TrieTombstoneMarker.Covering partitionDeletion = deletions.partitionDeletion();
         if (partitionDeletion != null
@@ -325,7 +339,7 @@ final class TrieDeletionSummaryBuilder
         TrieTombstoneMarker.Covering point = marker.pointDeletion();
         if (point != null && point.deletionKind() == TrieTombstoneMarker.Kind.CELL)
         {
-            if (isPathFetched.test(path))
+            if (isPathFetched.test(path) && point.markedForDeleteAt() >= irrelevantBefore)
                 recordCellDeletion(fullPath(pkPrefix, path), point.markedForDeleteAt(), point.localDeletionTime());
             return exactMode;
         }
@@ -359,13 +373,18 @@ final class TrieDeletionSummaryBuilder
             if (Arrays.compareUnsigned(from, to) >= 0)
                 continue;
             limitTracker.countVisitedTombstone();
-            if (!describesDeletions || deletion.localDeletionTime() < purgeBefore)
+            if (isLeftOut(deletion))
                 continue;
             if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + from.length + to.length))
                 return false;
             exactDeletions.add(new TrieReadResponse.ExactDeletion(deletion, fullPath(pkPrefix, from), fullPath(pkPrefix, to)));
         }
         return true;
+    }
+
+    private boolean isLeftOut(TrieTombstoneMarker.Covering deletion)
+    {
+        return !describesDeletions || deletion.localDeletionTime() < purgeBefore || deletion.markedForDeleteAt() < irrelevantBefore;
     }
 
     private byte[] fullPath(byte[] pkPrefix, byte[] path)
@@ -377,7 +396,7 @@ final class TrieDeletionSummaryBuilder
     private boolean recordExactDeletion(TrieTombstoneMarker.Covering deletion, byte[] path)
     {
         limitTracker.countVisitedTombstone();
-        if (!describesDeletions || deletion.localDeletionTime() < purgeBefore)
+        if (isLeftOut(deletion))
             return true;
         if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + path.length))
             return false;

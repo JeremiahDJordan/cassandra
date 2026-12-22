@@ -17,6 +17,7 @@
 package org.apache.cassandra.service.reads.trie;
 
 import java.io.UncheckedIOException;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
@@ -992,6 +993,169 @@ public class TrieLocalReadExecutorTest extends CQLTester
             compact();
             assertEquals(1, cfs.getLiveSSTables().size());
             assertEquals(expected, readAll(commands, cfs));
+        }
+    }
+
+    @Test
+    public void testReadsOfOneRowMatchCompactedSstable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, s int static, a int, b int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        ColumnFilter withoutStatics = ColumnFilter.selection(new RegularAndStaticColumns(Columns.NONE, meta.regularColumns()));
+        ColumnFilter oneColumn = ColumnFilter.selection(meta, RegularAndStaticColumns.of(meta.getColumn(ByteBufferUtil.bytes("a"))), true);
+        List<ReadCommand> commands = new ArrayList<>();
+        long now = FBUtilities.nowInSeconds();
+        for (long nowInSec : new long[]{ now, now + 20000 })
+            for (ColumnFilter columns : new ColumnFilter[]{ ColumnFilter.all(meta), withoutStatics, oneColumn })
+                for (int pk = 0; pk < 3; pk++)
+                    for (int ck = 0; ck < 4; ck++)
+                        commands.add(SinglePartitionReadCommand.create(meta, nowInSec, columns, RowFilter.none(), DataLimits.NONE,
+                                                                       meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)),
+                                                                       new ClusteringIndexNamesFilter(FBUtilities.singleton(clustering("row" + ck), meta.comparator), false)));
+
+        Random random = new Random(20261223);
+        long timestamp = 1000;
+        for (int round = 0; round < 40; round++)
+        {
+            for (int source = 0; source < 5; source++)
+            {
+                if (source > 0)
+                    flush();
+                for (int i = 0; i < 8; i++)
+                    writeSimpleColumnsAtRandom(random, ++timestamp);
+            }
+            List<List<String>> expected = readAll(commands, cfs);
+            flush();
+            assertEquals(expected, readAll(commands, cfs));
+            compact();
+            assertEquals(1, cfs.getLiveSSTables().size());
+            assertEquals(expected, readAll(commands, cfs));
+        }
+    }
+
+    private void writeSimpleColumnsAtRandom(Random random, long timestamp) throws Throwable
+    {
+        int pk = random.nextInt(3);
+        String ck = "row" + random.nextInt(4);
+        int value = (int) timestamp;
+        switch (random.nextInt(13))
+        {
+            case 0:
+            case 1:
+            case 2:
+                execute("INSERT INTO %s (pk, ck, a, b) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, ck, value, value, timestamp);
+                break;
+            case 3:
+                execute("INSERT INTO %s (pk, ck, a, b) VALUES (?, ?, ?, ?) USING TIMESTAMP ? AND TTL 10000", pk, ck, value, value, timestamp);
+                break;
+            case 4:
+                execute("INSERT INTO %s (pk, ck, a) VALUES (?, ?, ?) USING TIMESTAMP ? AND TTL 10000", pk, ck, value, timestamp);
+                break;
+            case 5:
+                execute("UPDATE %s USING TIMESTAMP ? SET a = ?, b = ? WHERE pk = ? AND ck = ?", timestamp, value, value, pk, ck);
+                break;
+            case 6:
+                execute("UPDATE %s USING TIMESTAMP ? SET b = ? WHERE pk = ? AND ck = ?", timestamp, value, pk, ck);
+                break;
+            case 7:
+                execute("UPDATE %s USING TIMESTAMP ? SET s = ? WHERE pk = ?", timestamp, value, pk);
+                break;
+            case 8:
+                execute("INSERT INTO %s (pk, ck, s, a, b) VALUES (?, ?, ?, ?, null) USING TIMESTAMP ?", pk, ck, value, value, timestamp);
+                break;
+            case 9:
+                execute("DELETE a FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", timestamp, pk, ck);
+                break;
+            case 10:
+                execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", timestamp, pk, ck);
+                break;
+            case 11:
+                execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck >= ? AND ck <= ?", timestamp, pk, ck, "row" + random.nextInt(4));
+                break;
+            case 12:
+                if (random.nextInt(3) == 0)
+                    execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ?", timestamp, pk);
+                break;
+        }
+    }
+
+    @Test
+    public void testOlderSstablesAreNotReadForNewerData() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, a text, b int) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        for (int pk = 0; pk < 5; pk++)
+            execute("INSERT INTO %s (pk, a, b) VALUES (?, 'old', 0) USING TIMESTAMP 10", pk);
+        flush();
+        overwriteData((TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables()));
+        assertThrows(RuntimeException.class, () -> countRows(0));
+
+        execute("INSERT INTO %s (pk, a, b) VALUES (0, 'new', 1) USING TIMESTAMP 20");
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 1");
+        execute("INSERT INTO %s (pk, a, b) VALUES (2, 'new', null) USING TIMESTAMP 20");
+        // These rows can depend on what the older sstable has.
+        execute("UPDATE %s USING TIMESTAMP 20 SET a = 'new', b = 1 WHERE pk = 3");
+        execute("INSERT INTO %s (pk, a) VALUES (4, 'new') USING TIMESTAMP 20");
+        for (int i = 0; i < 2; i++)
+        {
+            assertEquals(1, countRows(0));
+            assertEquals(0, countRows(1));
+            assertEquals(1, countRows(2));
+            assertThrows(RuntimeException.class, () -> countRows(3));
+            assertThrows(RuntimeException.class, () -> countRows(4));
+            flush();
+        }
+    }
+
+    @Test
+    public void testSstablesOlderThanPartitionDeletionAreNotRead() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, a text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        for (int pk = 0; pk < 2; pk++)
+            execute("INSERT INTO %s (pk, ck, a) VALUES (?, 1, 'old') USING TIMESTAMP 10", pk);
+        flush();
+        overwriteData((TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables()));
+
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0");
+        execute("INSERT INTO %s (pk, ck, a) VALUES (0, 2, 'new') USING TIMESTAMP 30");
+        execute("INSERT INTO %s (pk, ck, a) VALUES (1, 2, 'new') USING TIMESTAMP 30");
+        for (int i = 0; i < 2; i++)
+        {
+            assertEquals(1, countRows(0));
+            assertThrows(RuntimeException.class, () -> countRows(1));
+            flush();
+        }
+    }
+
+    /// Makes every read of the partitions of the sstable fail.
+    private static void overwriteData(TrieTableReader sstable) throws IOException
+    {
+        try (FileChannel channel = FileChannel.open(sstable.descriptor.fileFor(SSTableFormat.Components.DATA).toPath(), StandardOpenOption.WRITE))
+        {
+            byte[] data = new byte[(int) channel.size()];
+            Arrays.fill(data, (byte) 0xFF);
+            channel.write(ByteBuffer.wrap(data), 0);
+        }
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFileNow(sstable.descriptor.fileFor(SSTableFormat.Components.DATA));
+    }
+
+    /// The number of rows of a partition, read as by a query that only restricts the partition key.
+    private int countRows(int pk)
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        ClusteringIndexFilter filter = meta.comparator.size() == 0
+                                       ? new ClusteringIndexNamesFilter(FBUtilities.singleton(Clustering.EMPTY, meta.comparator), false)
+                                       : new ClusteringIndexSliceFilter(Slices.ALL, false);
+        ReadCommand cmd = SinglePartitionReadCommand.create(meta, FBUtilities.nowInSeconds(), ColumnFilter.all(meta), RowFilter.none(), DataLimits.NONE,
+                                                            meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)), filter);
+        try (ReadExecutionController controller = cmd.executionController(false))
+        {
+            return TrieLocalReadExecutor.executeData(cmd, cfs, controller).rowCount;
         }
     }
 

@@ -29,6 +29,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -64,10 +65,12 @@ final class TrieSourceCollector
     {
     }
 
+    /// Collects what the memtables and sstables have for a partition. For a command, sstables whose data is too old to
+    /// change its result are left out, most of them without looking the partition up.
     static List<PartitionSource> collectPartitionSources(DecoratedKey key,
                                                          Slices slices,
                                                          ColumnFilter columnFilter,
-                                                         @Nullable ReadCommand commandForIntersection,
+                                                         @Nullable SinglePartitionReadCommand commandForIntersection,
                                                          ColumnFamilyStore.ViewFragment view,
                                                          TableMetadata currentMeta,
                                                          boolean zeroCopySlices,
@@ -98,8 +101,17 @@ final class TrieSourceCollector
                 }
             }
 
+            NewerSources newer = null;
+            if (commandForIntersection != null)
+            {
+                newer = new NewerSources(sources, commandForIntersection, currentMeta);
+                if (view.sstables.size() > 1)
+                    view.sstables.sort(SSTableReader.maxTimestampDescending);
+            }
             for (SSTableReader sstable : view.sstables)
             {
+                if (newer != null && newer.areKnownToShadow(sstable))
+                    break;
                 PartitionSource ps;
                 if (sstable instanceof TrieTableReader)
                 {
@@ -108,6 +120,8 @@ final class TrieSourceCollector
                         continue;
                     if (commandForIntersection != null && !sstableIntersectsCommand(ttr, slices, commandForIntersection))
                         continue;
+                    if (newer != null && newer.shadow(ttr))
+                        break;
                     TrieTableReader.OpenedPartition opened = ttr.openPartitionForRead(key, currentMeta, zeroCopySlices);
                     ps = opened == null ? null : wrapTrieTablePartition(ttr, opened);
                 }
@@ -115,6 +129,8 @@ final class TrieSourceCollector
                 {
                     if (commandForIntersection != null && !sstableIntersectsCommand(sstable, slices, commandForIntersection))
                         continue;
+                    if (newer != null && newer.shadow(sstable))
+                        break;
                     UnfilteredRowIterator iter = sstable.rowIterator(key, slices, columnFilter, false, SSTableReadsListener.NOOP_LISTENER);
                     ps = fromConverted(LegacySourceToTrieAdapter.convertSinglePartition(iter, currentMeta), false, sstable.getMaxTimestamp());
                 }
@@ -125,12 +141,78 @@ final class TrieSourceCollector
                     sources.add(ps);
                 }
             }
+            if (commandForIntersection != null)
+                dropShadowedDeletions(sources);
             return sources;
         }
         catch (Throwable t)
         {
             closeSources(sources);
             throw t;
+        }
+    }
+
+    /// Finds out whether the sources collected so far are newer than all that older sstables can have for a command.
+    private static final class NewerSources
+    {
+        private final List<PartitionSource> sources;
+        private final SinglePartitionReadCommand command;
+        private final TableMetadata metadata;
+        @Nullable
+        private RequestedRow row;
+        private int examined;
+        /// The timestamp such that nothing older matters.
+        private long relevantSince = Long.MIN_VALUE;
+
+        NewerSources(List<PartitionSource> sources, SinglePartitionReadCommand command, TableMetadata metadata)
+        {
+            this.sources = sources;
+            this.command = command;
+            this.metadata = metadata;
+        }
+
+        /// Like [#shadow], but only uses the sources that were examined before.
+        boolean areKnownToShadow(SSTableReader sstable)
+        {
+            return relevantSince > sstable.getMaxTimestamp();
+        }
+
+        /// Whether nothing in the given sstable or in older ones matters.
+        boolean shadow(SSTableReader sstable)
+        {
+            if (examined == sources.size())
+                return false;
+            if (examined == 0)
+                row = RequestedRow.of(command, metadata);
+            for (; examined < sources.size(); examined++)
+            {
+                PartitionSource source = sources.get(examined);
+                relevantSince = Math.max(relevantSince, source.partitionDeletionTimestamp());
+                if (row != null)
+                    row.add(source);
+            }
+            if (row != null)
+                relevantSince = Math.max(relevantSince, row.completeSince());
+            return areKnownToShadow(sstable);
+        }
+    }
+
+    /// Drops the deletions of the sources in which all of them are older than the one of the partition. Other replicas may
+    /// have found out without reading these sources that they are not needed.
+    private static void dropShadowedDeletions(List<PartitionSource> sources)
+    {
+        if (sources.size() < 2)
+            return;
+        long partitionDeletion = Long.MIN_VALUE;
+        for (int i = 0; i < sources.size(); i++)
+            partitionDeletion = Math.max(partitionDeletion, sources.get(i).partitionDeletionTimestamp());
+        if (partitionDeletion == Long.MIN_VALUE)
+            return;
+        for (int i = 0; i < sources.size(); i++)
+        {
+            PartitionSource source = sources.get(i);
+            if (source.currentHasDeletionOrExpiring() && source.currentMaxDeletionOrExpiringTs() < partitionDeletion)
+                source.dropDeletions();
         }
     }
 
@@ -329,7 +411,7 @@ final class TrieSourceCollector
         final long maxTimestamp;
         final boolean hasDeletionOrExpiring;
         final long maxDeletionOrExpiringTs;
-        final int estimatedDeletionBranchMarkers;
+        private final int estimatedDeletionBranchMarkers;
         final int deletionFlags;
         /// What the live content is encoded against if this source is a partition of a [TrieTableReader] as it is on disk.
         @Nullable
@@ -340,6 +422,7 @@ final class TrieSourceCollector
         TrieTableReader.OpenedPartition openedPartition;
         @Nullable
         TrieTableReader sstable;
+        private boolean deletionsDropped;
         /// Set if this source is a partition of [#sstable] that has a summary.
         @Nullable
         LiveSummary liveSummary;
@@ -386,10 +469,35 @@ final class TrieSourceCollector
             return deletionFlags;
         }
 
-        PartitionDeletions readDeletions()
+        boolean mayHaveDeletionBranch()
         {
             // The flags of a partition in a memtable can change after its trie was taken.
-            if (!fromMemtable && (deletionFlags & TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH) == 0)
+            return fromMemtable || (deletionFlags & TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH) != 0;
+        }
+
+        /// The timestamp of the deletion of the whole partition, or `Long.MIN_VALUE`.
+        long partitionDeletionTimestamp()
+        {
+            if (!fromMemtable && (deletionFlags & TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION) == 0)
+                return Long.MIN_VALUE;
+            TrieTombstoneMarker.Covering deletion = TrieTombstoneMarker.applicableDeletionAtRoot(trie);
+            return deletion != null ? deletion.markedForDeleteAt() : Long.MIN_VALUE;
+        }
+
+        /// To be used when all the deletions of this source are older than that of the partition in another one.
+        void dropDeletions()
+        {
+            deletionsDropped = true;
+        }
+
+        int estimatedDeletionBranchMarkers()
+        {
+            return deletionsDropped ? 0 : estimatedDeletionBranchMarkers;
+        }
+
+        PartitionDeletions readDeletions()
+        {
+            if (deletionsDropped || !mayHaveDeletionBranch())
                 return PartitionDeletions.NONE;
             return PartitionDeletions.read(openedPartition != null ? openedPartition.deletions()
                                                                    : trie.deletionBranchAtRoot().cursor(Direction.FORWARD));
