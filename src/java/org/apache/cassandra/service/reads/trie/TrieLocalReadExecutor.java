@@ -79,7 +79,6 @@ import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.memory.HeapCloner;
-import org.apache.cassandra.utils.vint.VIntCoding;
 
 /// Replica-local trie read execution engine for [SinglePartitionReadCommand] and [PartitionRangeReadCommand].
 ///
@@ -961,7 +960,7 @@ public final class TrieLocalReadExecutor
                             if (path.keyPos > 1)
                             {
                                 ByteBuffer raw = BasicCursor.content(cursor, pos);
-                                if (raw != null && raw.hasRemaining() && raw.get(raw.position()) == TrieCellCodec.TYPE_CELL)
+                                if (raw != null && raw.hasRemaining() && TrieCellCodec.type(raw) == TrieCellCodec.TYPE_CELL)
                                 {
                                     int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, 1, path.keyPos, colEndScratch);
                                     if (colIdx >= 0 && colIdx < staticByIdx.length && fetchedStaticIdx[colIdx])
@@ -1015,7 +1014,7 @@ public final class TrieLocalReadExecutor
                     ByteBuffer raw = BasicCursor.content(cursor, pos);
                     if (raw != null && raw.hasRemaining())
                     {
-                        int tag = raw.get(raw.position());
+                        int tag = TrieCellCodec.type(raw);
                         if (copyRows && path.keyPos > 0 && (tag == TrieCellCodec.TYPE_LIVENESS || tag == TrieCellCodec.TYPE_EMPTY_LIVENESS))
                         {
                             if ((++rowsScanned & 0xFF) == 0)
@@ -1174,18 +1173,14 @@ public final class TrieLocalReadExecutor
         /// The number of bytes before the value in the payload of a cell.
         private static int rawCellHeaderLength(ByteBuffer raw)
         {
-            int length = 2;
-            int vints = 1;
-            if (raw.remaining() >= length && (raw.get(raw.position() + 1) & TrieCellCodec.CELL_IS_EXPIRING) != 0)
-                vints = 3;
-            for (int i = 0; i < vints; i++)
+            try
             {
-                int size = VIntCoding.computeUnsignedVIntSize(raw, raw.position() + length, raw.limit());
-                if (size < 0 || length + size > raw.remaining())
-                    throw new UncheckedIOException(new IOException("Cell payload of " + raw.remaining() + " bytes is too short for its header"));
-                length += size;
+                return TrieCellCodec.cellHeaderLength(raw);
             }
-            return length;
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
         }
 
         private long rawCellLogicalBytes(ByteBuffer raw, ColumnMetadata col, byte[] keyBytes, int colEnd, int keyPos)

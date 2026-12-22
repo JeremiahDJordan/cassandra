@@ -346,7 +346,7 @@ public final class TrieTopKResolver
                     ByteBuffer raw = BasicCursor.content(cursor, pos);
                     if (raw != null && raw.hasRemaining())
                     {
-                        int tag = raw.get(raw.position());
+                        int tag = TrieCellCodec.type(raw);
                         if (tag == TrieCellCodec.TYPE_PARTITION_MARKER || tag == TrieCellCodec.TYPE_PARTITION_DATA)
                         {
                             partitionDepth = depth;

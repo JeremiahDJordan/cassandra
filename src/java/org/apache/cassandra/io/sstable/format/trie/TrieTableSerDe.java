@@ -42,19 +42,16 @@ import org.apache.cassandra.utils.FBUtilities;
 
 /// On-disk payload serializers and deserializers for [TrieTableFormat] SSTables.
 ///
-/// Tags 4..9 match [TrieCellCodec] byte-for-byte.
+/// The live content is encoded by [TrieCellCodec].
 /// Tag 10 (`TYPE_PARTITION_DATA`) encodes [TrieTablePartitionData] at every partition root. It starts with the
 /// [EncodingStats] the live content of the partition is encoded against, so that a partition can be copied to another
 /// sstable, or to a read response, as it is. The partition key follows.
 /// The deletion branch [MarkerSerDe] additionally supports on-disk-only [TrieTombstoneMarker.Kind#CELL] markers.
 public final class TrieTableSerDe
 {
-    public static final int TYPE_LIVENESS = TrieCellCodec.TYPE_LIVENESS;
     public static final int TYPE_COMPLEX_MARKER = TrieCellCodec.TYPE_COMPLEX_MARKER;
     public static final int TYPE_PARTITION_MARKER = TrieCellCodec.TYPE_PARTITION_MARKER;
     public static final int TYPE_TRIE_TOMBSTONE_MARKER = TrieCellCodec.TYPE_TRIE_TOMBSTONE_MARKER;
-    public static final int TYPE_EMPTY_LIVENESS = TrieCellCodec.TYPE_EMPTY_LIVENESS;
-    public static final int TYPE_CELL = TrieCellCodec.TYPE_CELL;
     public static final int TYPE_PARTITION_DATA = TrieCellCodec.TYPE_PARTITION_DATA;
 
     // Flags of the partition data besides the ones of TrieMemtable.PartitionData, which take the lowest four bits.
@@ -62,9 +59,6 @@ public final class TrieTableSerDe
     private static final int PARTITION_HAS_LIVE_STATIC_ROW = 1 << 5;
     private static final int PARTITION_HAS_LIVE_EXPIRING = 1 << 6;
     private static final int PARTITION_DELETION_FLAGS = (1 << 4) - 1;
-
-    public static final int CELL_IS_DELETED = TrieCellCodec.CELL_IS_DELETED;
-    public static final int CELL_IS_EXPIRING = TrieCellCodec.CELL_IS_EXPIRING;
 
     private TrieTableSerDe()
     {
@@ -162,13 +156,12 @@ public final class TrieTableSerDe
         {
             if (content instanceof CellData)
             {
-                out.writeByte(TYPE_CELL);
-                serializeCell((CellData<?, ?>) content, out);
+                TrieCellCodec.serializeCell((CellData<?, ?>) content, header, out);
                 return;
             }
             if (content instanceof LivenessInfo)
             {
-                serializeLiveness((LivenessInfo) content, out);
+                TrieCellCodec.serializeLiveness((LivenessInfo) content, header, out);
                 return;
             }
             if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
@@ -207,12 +200,16 @@ public final class TrieTableSerDe
 
         private Object deserializeContent(DataInputPlus in, long end) throws IOException
         {
-            int type = in.readByte();
+            int first = in.readUnsignedByte();
+            int type = TrieCellCodec.type(first);
             switch (type)
             {
-                case TYPE_CELL:             return deserializeCell(in, end);
-                case TYPE_LIVENESS:         return deserializeLiveness(in);
-                case TYPE_EMPTY_LIVENESS:   return LivenessInfo.EMPTY;
+                case TrieCellCodec.TYPE_CELL:
+                    return TrieCellCodec.deserializeCell(first, in, end, header.stats(), desHelper, isCounterTable, zeroCopyValueSlices);
+                case TrieCellCodec.TYPE_LIVENESS:
+                    return TrieCellCodec.deserializeLiveness(first, in, header.stats(), desHelper);
+                case TrieCellCodec.TYPE_EMPTY_LIVENESS:
+                    return LivenessInfo.EMPTY;
                 case TYPE_COMPLEX_MARKER:   return TrieBackedRow.COMPLEX_COLUMN_MARKER;
                 case TYPE_PARTITION_MARKER:
                     OnDiskCursor.replaceDeserializer(in, outer);
@@ -302,26 +299,6 @@ public final class TrieTableSerDe
         {
             long localDeletionTime = in.readUnsignedVInt32() + stats.minLocalDeletionTime;
             return localDeletionTime < 0 ? CellData.deletionTimeUnsignedIntegerToLong((int) localDeletionTime) : localDeletionTime;
-        }
-
-        private <V> void serializeCell(CellData<V, ?> cell, DataOutputPlus out) throws IOException
-        {
-            TrieCellCodec.serializeCell(cell, header, out);
-        }
-
-        private CellData<?, ?> deserializeCell(DataInputPlus in, long end) throws IOException
-        {
-            return TrieCellCodec.deserializeCell(in, end, header, desHelper, isCounterTable, zeroCopyValueSlices, true);
-        }
-
-        private void serializeLiveness(LivenessInfo info, DataOutputPlus out) throws IOException
-        {
-            TrieCellCodec.serializeLiveness(info, header, out);
-        }
-
-        private LivenessInfo deserializeLiveness(DataInputPlus in) throws IOException
-        {
-            return TrieCellCodec.deserializeLiveness(in, header, desHelper, true);
         }
     }
 
