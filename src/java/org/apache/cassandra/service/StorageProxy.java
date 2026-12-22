@@ -2511,6 +2511,8 @@ public class StorageProxy implements StorageProxyMBean
     public static void truncateBlocking(String keyspace, String cfname) throws UnavailableException, TimeoutException
     {
         logger.debug("Starting a blocking truncate operation on keyspace {}, CF {}", keyspace, cfname);
+        // read before the token owners, so that a node that finishes joining meanwhile is among those
+        Collection<InetAddressAndPort> joiningEndpoints = StorageService.instance.getTokenMetadata().getBootstrapTokens().valueSet();
         Set<InetAddressAndPort> liveEndpoints = new HashSet<>();
         Set<InetAddressAndPort> downEndpoints = new HashSet<>();
         Set<InetAddressAndPort> unreachableEndpoints = Gossiper.instance.getUnreachableTokenOwners();
@@ -2531,6 +2533,11 @@ public class StorageProxy implements StorageProxyMBean
             // to perform the operation.
             throw UnavailableException.create(ConsistencyLevel.ALL, liveEndpoints.size() + downEndpoints.size(), liveEndpoints.size());
         }
+
+        // a joining node doesn't own its tokens yet, but may have streamed data of the table
+        for (InetAddressAndPort endpoint : joiningEndpoints)
+            if (FailureDetector.instance.isAlive(endpoint))
+                liveEndpoints.add(endpoint);
 
         int blockFor = liveEndpoints.size();
         final TruncateResponseHandler responseHandler = new TruncateResponseHandler(blockFor);
