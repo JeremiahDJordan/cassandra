@@ -136,6 +136,7 @@ public class StreamSession implements IEndpointStateChangeSubscriber
     public volatile static MessageStateSink sink = MessageStateSink.NONE;
 
     private final StreamOperation streamOperation;
+    private final long createdAtNanos = System.nanoTime();
 
     /**
      * Streaming endpoint.
@@ -286,6 +287,14 @@ public class StreamSession implements IEndpointStateChangeSubscriber
     public int sessionIndex()
     {
         return index;
+    }
+
+    /**
+     * The {@code nanoTime} at which this session was created, before any data was requested or picked for it by this node.
+     */
+    public long createdAtNanos()
+    {
+        return createdAtNanos;
     }
 
     public StreamOperation streamOperation()
