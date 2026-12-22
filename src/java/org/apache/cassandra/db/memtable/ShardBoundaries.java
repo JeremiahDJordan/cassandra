@@ -154,4 +154,67 @@ public class ShardBoundaries
     {
         return Arrays.hashCode(boundaries);
     }
+
+    /**
+     * Maps tokens to shards by their hash, for tables whose new keys are always next to each other. These shards have no
+     * bounds.
+     */
+    public static ShardBoundaries hashed(int shardCount)
+    {
+        return new Hashed(shardCount);
+    }
+
+    private static final class Hashed extends ShardBoundaries
+    {
+        private final int shardCount;
+
+        private Hashed(int shardCount)
+        {
+            super(EMPTY_TOKEN_ARRAY, -1);
+            this.shardCount = shardCount;
+        }
+
+        @Override
+        public int getShardForToken(Token tk)
+        {
+            long hash = (tk.hashCode() * 0x9E3779B9) & 0xFFFFFFFFL;
+            return (int) ((hash * shardCount) >>> 32);
+        }
+
+        @Override
+        public int getShardForKey(PartitionPosition key)
+        {
+            return getShardForToken(key.getToken());
+        }
+
+        @Override
+        public AbstractBounds<PartitionPosition> getBounds(int shard)
+        {
+            throw new UnsupportedOperationException("Hashed shards have no bounds");
+        }
+
+        @Override
+        public int shardCount()
+        {
+            return shardCount;
+        }
+
+        @Override
+        public String toString()
+        {
+            return shardCount + " hashed shards";
+        }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            return o instanceof Hashed && shardCount == ((Hashed) o).shardCount;
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return shardCount;
+        }
+    }
 }
