@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.config;
 
-import org.junit.Ignore;
 import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
@@ -30,7 +29,6 @@ import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -46,8 +44,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Offline tools reading a cassandra.yaml that says {@code storage_compatibility_mode: DSE_5_1} run with the storage
- * mode {@code NONE} and inherit the checks of its on-disk settings: the big format, {@code flush_compression} and
+ * Offline tools reading a cassandra.yaml that says {@code storage_compatibility_mode: DSE_5_1} run in that
+ * mode with the checks of its on-disk settings: the big format, {@code flush_compression} and
  * numeric generations at initialization; the compression selector and the checksum type where they write. In a class
  * of its own: {@code toolInitialization} happens once per JVM.
  */
@@ -55,7 +53,6 @@ public class Dse51ModeToolTest
 {
     private static final String SETTINGS = "cassandra.settings.";
 
-    @Ignore("the tools of this release default to paxos_variant v2, which the DSE modes refuse")
     @Test
     public void toolsInheritTheOnDiskChecksOfDse51()
     {
@@ -88,7 +85,6 @@ public class Dse51ModeToolTest
             // the mode is announced by a node only
             assertThat(appender.list).noneMatch(e -> e.getFormattedMessage().startsWith("Running in"));
 
-            assertThat(DseCompat.isDse51()).isFalse();
             // the transaction logs and histograms of DSE_5_1
             assertThat(DseCompat.writesForDse()).isTrue();
             assertThat(DseCompat.writesForDse51()).isTrue();
@@ -96,8 +92,8 @@ public class Dse51ModeToolTest
             assertThat(DatabaseDescriptor.getSelectedSSTableFormat().name()).isEqualTo(BigFormat.NAME);
             assertThat(DatabaseDescriptor.isUUIDSSTableIdentifiersEnabled()).isFalse();
             assertThat(DatabaseDescriptor.getPaxosVariant()).isEqualTo(Config.PaxosVariant.v2);
-            // the version a tool writes, with the storage mode NONE, and its deletion times, capped in 2038
-            assertThat(DatabaseDescriptor.getStorageCompatibilityMode()).isEqualTo(StorageCompatibilityMode.NONE);
+            // the version a tool writes and its deletion times, capped in 2038
+            assertThat(DatabaseDescriptor.getStorageCompatibilityMode()).isEqualTo(DSE_5_1);
             assertThat(DatabaseDescriptor.getSelectedSSTableFormat().getLatestVersion().version)
             .isEqualTo(DseCompatibilityConfig.DSE_51_BIG_VERSION);
             assertThat(CellData.getVersionedMaxDeletiontionTime())

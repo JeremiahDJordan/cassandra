@@ -35,6 +35,7 @@ import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.net.DseCompatRefusals;
 import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
+import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -47,6 +48,7 @@ import static org.apache.cassandra.config.DatabaseDescriptor.isClientInitialized
 import static org.apache.cassandra.config.DatabaseDescriptor.isClientOrToolInitialized;
 import static org.apache.cassandra.config.DatabaseDescriptor.isToolInitialized;
 import static org.apache.cassandra.net.DseCompatRefusals.Reason.ROLLBACK_UNREADABLE;
+import static org.apache.cassandra.net.DseCompatRefusals.Reason.UPGRADE_IN_PROGRESS;
 
 /**
  * The configuration of the DSE compatibility modes ({@code storage_compatibility_mode} {@code DSE_6_8},
@@ -143,6 +145,11 @@ public final class DseCompatibilityConfig
                                                  false);
             if (conf != null && conf.auto_repair != null && conf.auto_repair.isAutoRepairSchedulingEnabled())
                 AutoRepairConfig.checkSchedulingAllowed();
+            if (conf != null && conf.accord.default_transactional_mode != TransactionalMode.off)
+                throw new ConfigurationException(DseCompatRefusals.refuse("accord.default_transactional_mode",
+                                                                          UPGRADE_IN_PROGRESS,
+                                                                          conf.accord.default_transactional_mode),
+                                                 false);
             // a big me sstable cannot mark an sstable transient
             if (storageMode.isDse51() && conf != null && conf.transient_replication_enabled)
                 throw new ConfigurationException(DseCompatRefusals.refuse("transient_replication_enabled",
@@ -232,12 +239,12 @@ public final class DseCompatibilityConfig
     }
 
     /**
-     * Refuses a runtime change of the Paxos variant ({@code Paxos.setPaxosVariant}) to anything but v1 while in a
-     * DSE mode, with the text of the startup refusal.
+     * Refuses a runtime change of the Paxos variant ({@code Paxos.setPaxosVariant}) to anything but v1 while the node
+     * is in a DSE mode, with the text of the startup refusal; a tool, which runs no Paxos, accepts any.
      */
     public static void checkPaxosVariantAllowed(Config.PaxosVariant variant)
     {
-        if (getStorageCompatibilityMode().isDse() && !isDsePaxosVariant(variant))
+        if (!isClientOrToolInitialized() && getStorageCompatibilityMode().isDse() && !isDsePaxosVariant(variant))
             throw new IllegalArgumentException(dsePaxosVariantRefusal(getStorageCompatibilityMode(), variant));
     }
 

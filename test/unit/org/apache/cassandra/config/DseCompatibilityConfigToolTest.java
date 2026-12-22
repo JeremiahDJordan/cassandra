@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.config;
 
-import org.junit.Ignore;
 import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
@@ -60,14 +59,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Offline tools (sstablescrub, sstableupgrade, sstablesplit, ...) reading a cassandra.yaml that says
- * {@code storage_compatibility_mode: DSE_6_8} do not speak the internode protocol, so for them the DSE 6 mode is
- * {@code NONE}, but they inherit its on-disk half: what they write stays readable by DSE 6 (the compression selector
- * and the trie version are checked when they write a data file). In a class of its own:
+ * {@code storage_compatibility_mode: DSE_6_8} run in that mode, but only its on-disk half applies to them: what they
+ * write stays readable by DSE 6 (the compression selector and the trie version are checked when they write a data
+ * file), and they accept any {@code paxos_variant}. In a class of its own:
  * {@code toolInitialization} and the trie version of {@code BtiFormat} happen once per JVM.
  */
 public class DseCompatibilityConfigToolTest
 {
-    @Ignore("the tools of this release default to paxos_variant v2, which the DSE modes refuse")
     @Test
     public void toolsInheritTheOnDiskHalfOfDse6()
     {
@@ -103,7 +101,6 @@ public class DseCompatibilityConfigToolTest
             assertThat(appender.list).anyMatch(e -> e.getLevel() == Level.INFO &&
                                                     e.getFormattedMessage().equals(trieVersionSet));
 
-            assertThat(DseCompat.enabled()).isFalse();
             // the gate of the on-disk half, which names and writes the transaction logs as DSE 6 completes them
             // (DseTransactionLogsTest covers what follows from it)
             assertThat(DseCompat.writesForDse6()).isTrue();
@@ -119,19 +116,18 @@ public class DseCompatibilityConfigToolTest
             .isEqualTo(DSE_6_TRIE_INDEX_FORMAT_VERSION);
             assertThat(DatabaseDescriptor.isUUIDSSTableIdentifiersEnabled()).isFalse();
             assertThat(DatabaseDescriptor.getPaxosVariant()).isEqualTo(Config.PaxosVariant.v2);
-            // a tool runs with the storage mode NONE, but writes the SAI version of its configured mode
-            assertThat(DatabaseDescriptor.getStorageCompatibilityMode()).isEqualTo(StorageCompatibilityMode.NONE);
+            // a tool runs in its configured mode, and writes the SAI version of that mode
+            assertThat(DatabaseDescriptor.getStorageCompatibilityMode()).isEqualTo(StorageCompatibilityMode.DSE_6_8);
             assertThat(Version.current("ks")).isEqualTo(Version.AA);
-            Config toolConfig = DatabaseDescriptor.getRawConfig();
             try
             {
-                toolConfig.storage_compatibility_mode = StorageCompatibilityMode.DSE_6_9;
+                DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
                 assertThat(Version.current("ks")).isEqualTo(Version.CA);
                 for (StorageCompatibilityMode other : StorageCompatibilityMode.values())
                 {
                     if (other.name().startsWith("DSE_"))
                         continue;
-                    toolConfig.storage_compatibility_mode = other;
+                    DatabaseDescriptor.setStorageCompatibilityMode(other);
                     // a tool with another storage mode does not write for DSE 6
                     assertThat(DseCompat.writesForDse6()).isFalse();
                     assertThat(compactionHistoryKeyType()).as(other.name()).isEqualTo(TimeUUIDType.instance);
@@ -141,7 +137,7 @@ public class DseCompatibilityConfigToolTest
             }
             finally
             {
-                toolConfig.storage_compatibility_mode = StorageCompatibilityMode.DSE_6_8;
+                DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
             }
 
             // the compressor checks are part of the on-disk half: a tool refuses what the daemon refuses

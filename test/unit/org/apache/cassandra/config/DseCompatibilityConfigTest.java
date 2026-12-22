@@ -32,6 +32,7 @@ import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.schema.DefaultCompressionSelector;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -364,6 +365,32 @@ public class DseCompatibilityConfigTest
             none.auto_repair = new AutoRepairConfig(true);
             DseCompatibilityConfig.apply(none);
         }
+    }
+
+    /** The DSE modes refuse a default transactional mode for new tables: DSE has no Accord. */
+    @Test
+    public void dseRefusesADefaultTransactionalMode()
+    {
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8,
+                                                                             StorageCompatibilityMode.DSE_6_9,
+                                                                             StorageCompatibilityMode.DSE_5_1 })
+        {
+            if (!mode.isSupported())
+                continue;
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            Config config = dse6Config();
+            config.storage_compatibility_mode = mode;
+            config.accord.default_transactional_mode = TransactionalMode.full;
+            assertThatThrownBy(() -> DseCompatibilityConfig.apply(config))
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessage("storage_compatibility_mode " + mode + " refuses accord.default_transactional_mode: it is not " +
+                        "available while the upgrade from DSE is in progress; found: full");
+        }
+
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
+        Config upgrading = new Config();
+        upgrading.accord.default_transactional_mode = TransactionalMode.full;
+        DseCompatibilityConfig.apply(upgrading);
     }
 
     @Test

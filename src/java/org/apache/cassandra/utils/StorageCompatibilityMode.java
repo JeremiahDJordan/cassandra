@@ -162,8 +162,8 @@ public enum StorageCompatibilityMode
     /**
      * Whether this is the mode of a node upgraded in place from DSE 6: {@link #DSE_6_8} or {@link #DSE_6_9}. The node
      * keeps what it writes readable by DSE 6 (trie sstables at version {@code bb} with numeric generations), requires
-     * {@code paxos_variant: v1} and speaks the pre-4.0 dialect with DSE 6 peers; tools and clients run with the mode
-     * {@code NONE} and inherit the on-disk half only.
+     * {@code paxos_variant: v1} and speaks the pre-4.0 dialect with DSE 6 peers; tools run in the mode too but accept
+     * any {@code paxos_variant}, and clients run with the mode {@code NONE} and inherit the on-disk half only.
      */
     public boolean isDse6()
     {

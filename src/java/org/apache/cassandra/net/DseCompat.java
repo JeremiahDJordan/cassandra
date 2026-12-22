@@ -162,8 +162,8 @@ public final class DseCompat
 
     /**
      * True while the node runs in a DSE mode, {@code DSE_6_8}, {@code DSE_6_9} or {@code DSE_5_1}, and so accepts DSE
-     * peers: the guard of every DSE-specific code path; what only DSE 6 needs is guarded by {@link #isDse6()}. Never
-     * for tools and clients, which run with the storage mode {@code NONE}; for what they write see
+     * peers: the guard of every DSE-specific code path; what only DSE 6 needs is guarded by {@link #isDse6()}. A tool
+     * runs in the mode of its {@code cassandra.yaml}, a client never does; for what they write see
      * {@link #writesForDse()}.
      */
     public static boolean enabled()
@@ -177,7 +177,7 @@ public final class DseCompat
         return DatabaseDescriptor.getStorageCompatibilityMode().isDse6();
     }
 
-    /** True while the node runs in {@code storage_compatibility_mode} {@code DSE_5_1}; never for tools and clients. */
+    /** True while the node runs in {@code storage_compatibility_mode} {@code DSE_5_1}; never for clients. */
     public static boolean isDse51()
     {
         return DatabaseDescriptor.getStorageCompatibilityMode().isDse51();
@@ -185,7 +185,7 @@ public final class DseCompat
 
     /**
      * True when the files written must stay readable by DSE 6 after a rollback: {@code storage_compatibility_mode}
-     * {@code DSE_6_8} or {@code DSE_6_9}, for the node and for tools and clients, which run with the storage mode
+     * {@code DSE_6_8} or {@code DSE_6_9}, for the node, for tools and for clients, which run with the storage mode
      * {@code NONE} but write what the node writes ({@link StorageCompatibilityMode#onDisk()}).
      */
     public static boolean writesForDse6()
