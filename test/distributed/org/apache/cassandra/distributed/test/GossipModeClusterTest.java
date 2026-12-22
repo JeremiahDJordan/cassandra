@@ -34,6 +34,7 @@ import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.distributed.Cluster;
@@ -44,13 +45,16 @@ import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.SimpleLocationProvider;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
@@ -417,6 +421,43 @@ public class GossipModeClusterTest extends TestBaseImpl
             awaitPeersUp(cluster.get(1), cluster.get(2));
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT k, v FROM %s.tbl WHERE k = 1"), ConsistencyLevel.ALL), row(1, 1));
         }
+    }
+
+    /**
+     * Before the metadata service is initialized, a node whose configuration names another data center and rack keeps
+     * the ones it has in the ring, or, if no seed answers, the ones it saved.
+     */
+    @Test
+    public void testConfiguredLocationOfARegisteredNode() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.IGNORE_DC, true)
+                                                             .set(CassandraRelevantProperties.IGNORE_RACK, true)
+                                                             .set(CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS, 1);
+             Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2"))
+                                           .start()))
+        {
+            IInvokableInstance node = cluster.get(2);
+            node.config().set("initial_location_provider", SimpleLocationProvider.class.getName());
+            node.shutdown().get();
+            node.startup();
+            assertLocation(node, "datacenter0", "rack0");
+
+            // the only seed is down; the second start reads what the first one saved
+            cluster.get(1).shutdown().get();
+            for (int i = 0; i < 2; i++)
+            {
+                node.shutdown().get();
+                node.startup();
+                assertLocation(node, "datacenter0", "rack0");
+            }
+        }
+    }
+
+    private static void assertLocation(IInvokableInstance node, String datacenter, String rack)
+    {
+        assertEquals(new Location(datacenter, rack).toString(), node.callOnInstance(() -> ClusterMetadata.current().locator.local().toString()));
+        assertRows(node.executeInternal("SELECT data_center, rack FROM system.local"), row(datacenter, rack));
     }
 
     // a rolling restart of the nodes in NONE, as a cluster created on this release takes before its initialization

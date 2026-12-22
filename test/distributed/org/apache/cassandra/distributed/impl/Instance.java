@@ -853,6 +853,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 registerOutboundFilter(cluster);
         });
         CassandraDaemon.disableAutoCompaction(Schema.instance.distributedKeyspaces().names());
+        // see CassandraDaemon.setup: a registered node takes its location from the cluster metadata, also to save it below
+        NodeState localState = ClusterMetadata.current().myNodeState();
+        if (localState != null && localState != NodeState.LEFT)
+            RegistrationStatus.instance.onRegistration();
         QueryProcessor.registerStatementInvalidatingListener();
         TestChangeListener.register();
 
