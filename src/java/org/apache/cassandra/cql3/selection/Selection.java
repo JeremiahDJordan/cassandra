@@ -35,6 +35,7 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.trie.TrieProjection;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.JsonUtils;
 
@@ -68,6 +69,9 @@ public abstract class Selection
 
     // Columns used to order the result set for JSON queries with post ordering.
     protected final List<ColumnMetadata> orderingColumns;
+
+    // Null until first needed.
+    private volatile Optional<TrieProjection> trieProjection;
 
     protected Selection(TableMetadata table,
                         List<ColumnMetadata> selectedColumns,
@@ -330,6 +334,16 @@ public abstract class Selection
     public List<ColumnMetadata> tryExtractPlainProjectedColumns()
     {
         return null;
+    }
+
+    /// The layout of this selection's results in the trie format, or `null` if they cannot be returned in it.
+    @Nullable
+    public TrieProjection trieProjection()
+    {
+        Optional<TrieProjection> projection = trieProjection;
+        if (projection == null)
+            trieProjection = projection = Optional.ofNullable(TrieProjection.of(table, this));
+        return projection.orElse(null);
     }
 
     @Override

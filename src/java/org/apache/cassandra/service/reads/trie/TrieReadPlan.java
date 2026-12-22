@@ -62,7 +62,6 @@ import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.transport.ProtocolVersion;
-import org.apache.cassandra.transport.messages.TrieLayoutDescriptor;
 
 /// Upfront eligibility planner for coordinator and native-protocol trie reads.
 ///
@@ -161,8 +160,7 @@ public final class TrieReadPlan
         public final QueryState state;
         public final QueryOptions options;
         public final ConsistencyLevel consistencyLevel;
-        public final TrieLayoutDescriptor layout;
-        public final List<ColumnMetadata> projectedColumns;
+        final TrieProjection projection;
         public final boolean isSingle;
         public final boolean isPaging;
         @Nullable
@@ -194,8 +192,7 @@ public final class TrieReadPlan
                    QueryState state,
                    QueryOptions options,
                    ConsistencyLevel consistencyLevel,
-                   TrieLayoutDescriptor layout,
-                   List<ColumnMetadata> projectedColumns,
+                   TrieProjection projection,
                    boolean isSingle,
                    boolean isPaging,
                    @Nullable PageSize pageSize,
@@ -219,8 +216,7 @@ public final class TrieReadPlan
             this.state = state;
             this.options = options;
             this.consistencyLevel = consistencyLevel;
-            this.layout = layout;
-            this.projectedColumns = projectedColumns;
+            this.projection = projection;
             this.isSingle = isSingle;
             this.isPaging = isPaging;
             this.pageSize = pageSize;
@@ -340,8 +336,8 @@ public final class TrieReadPlan
             return null;
         if (selectors.getColumnFilter().subSelections() != null)
             return null;
-        List<ColumnMetadata> projectedColumns = selection.tryExtractPlainProjectedColumns();
-        if (projectedColumns == null)
+        TrieProjection projection = selection.trieProjection();
+        if (projection == null)
             return null;
         if (!TrieReadEligibility.isTableEligible(table) || !TrieReadEligibility.hasExactOss50KeyTypes(table))
             return null;
@@ -399,10 +395,6 @@ public final class TrieReadPlan
             }
         }
 
-        TrieLayoutDescriptor layout = TrieLayoutDescriptor.from(table, projectedColumns);
-        if (layout == null)
-            return null;
-
         DataLimits baseLimits = query.limits();
         if (baseLimits.bytes() != DataLimits.NO_LIMIT)
             return null;
@@ -410,7 +402,7 @@ public final class TrieReadPlan
         int remainingGlobal = incomingPaging != null ? Math.min(userLimit, incomingPaging.remaining) : userLimit;
         if (remainingGlobal <= 0)
         {
-            return new NativePlan(NativeMode.EMPTY, table, selection, restrictions, query, state, options, cl, layout, projectedColumns,
+            return new NativePlan(NativeMode.EMPTY, table, selection, restrictions, query, state, options, cl, projection,
                                   isSingle, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
                                   baseLimits, baseLimits, null, null, null, null, null);
         }
@@ -439,19 +431,19 @@ public final class TrieReadPlan
                 if (isSingle)
                 {
                     SinglePartitionReadCommand trimmed = trimUnprojectedScoredSortColumn(
-                        ((SinglePartitionReadCommand.Group) query).queries.get(0), projectedColumns);
+                        ((SinglePartitionReadCommand.Group) query).queries.get(0), projection.columns);
                     SinglePartitionPlan sp = planSinglePartition(trimmed, cl);
                     if (sp == null)
                         return null;
-                    return new NativePlan(NativeMode.TOP_K_SINGLE, table, selection, restrictions, query, state, options, cl, layout, projectedColumns,
+                    return new NativePlan(NativeMode.TOP_K_SINGLE, table, selection, restrictions, query, state, options, cl, projection,
                                           true, false, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
                                           baseLimits, effectiveLimits, sp, null, null, null, null);
                 }
-                PartitionRangeReadCommand trimmed = trimUnprojectedScoredSortColumn((PartitionRangeReadCommand) query, projectedColumns);
+                PartitionRangeReadCommand trimmed = trimUnprojectedScoredSortColumn((PartitionRangeReadCommand) query, projection.columns);
                 TopKRangePlan tp = planTopKRange(trimmed, cl);
                 if (tp == null)
                     return null;
-                return new NativePlan(NativeMode.TOP_K_RANGE, table, selection, restrictions, query, state, options, cl, layout, projectedColumns,
+                return new NativePlan(NativeMode.TOP_K_RANGE, table, selection, restrictions, query, state, options, cl, projection,
                                       false, false, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
                                       baseLimits, effectiveLimits, null, tp, null, null, null);
             }
@@ -463,7 +455,7 @@ public final class TrieReadPlan
                     pageSize, remainingGlobal, userPerPartitionLimit, incomingPaging, cl);
                 if (singlePlans == null)
                     return null;
-                return new NativePlan(NativeMode.SINGLE_PARTITION_GROUP, table, selection, restrictions, query, state, options, cl, layout, projectedColumns,
+                return new NativePlan(NativeMode.SINGLE_PARTITION_GROUP, table, selection, restrictions, query, state, options, cl, projection,
                                       true, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
                                       baseLimits, effectiveLimits, null, null, singlePlans, null, null);
             }
@@ -471,7 +463,7 @@ public final class TrieReadPlan
             PartitionRangeReadCommand effectiveRange = buildEffectiveRangeCommand((PartitionRangeReadCommand) query, table, effectiveLimits, incomingPaging);
             if (effectiveRange == null)
             {
-                return new NativePlan(NativeMode.EMPTY, table, selection, restrictions, query, state, options, cl, layout, projectedColumns,
+                return new NativePlan(NativeMode.EMPTY, table, selection, restrictions, query, state, options, cl, projection,
                                       false, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
                                       baseLimits, effectiveLimits, null, null, null, null, null);
             }
@@ -487,7 +479,7 @@ public final class TrieReadPlan
                     return null;
                 rangePlans.add(rp);
             }
-            return new NativePlan(NativeMode.RANGE, table, selection, restrictions, query, state, options, cl, layout, projectedColumns,
+            return new NativePlan(NativeMode.RANGE, table, selection, restrictions, query, state, options, cl, projection,
                                   false, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
                                   baseLimits, effectiveLimits, null, null, null, effectiveRange, rangePlans);
         }

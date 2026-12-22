@@ -95,7 +95,7 @@ public final class TrieNativeReadExecutor
     public static ResultMessage.TrieRows execute(TrieReadPlan.NativePlan plan, Dispatcher.RequestTime requestTime)
     {
         if (plan.mode == TrieReadPlan.NativeMode.EMPTY)
-            return new ResultMessage.TrieRows(trieResultMetadata(plan), plan.layout, Collections.emptyList());
+            return new ResultMessage.TrieRows(trieResultMetadata(plan), plan.projection.layout, Collections.emptyList());
 
         TableMetadata table = plan.table;
         ConsistencyLevel cl = plan.consistencyLevel;
@@ -178,7 +178,7 @@ public final class TrieNativeReadExecutor
             }
 
             // Convert raw TrieDataResponse segments into wire TRIE_ROWS segments without deserializing or copying trie bytes.
-            int duplicateProjectionFactor = computeDuplicateProjectionFactor(plan.projectedColumns);
+            int duplicateProjectionFactor = computeDuplicateProjectionFactor(plan.projection.columns);
 
             wireSegments = new ArrayList<>(rawSegments.size());
             int totalRows = 0;
@@ -194,7 +194,7 @@ public final class TrieNativeReadExecutor
                 totalRows += rsp.rowCount;
                 totalProjectedBytes += estimateProjectedSegmentBytes(rsp, duplicateProjectionFactor);
                 lastWithRows = rsp;
-                wireSegments.add(buildWireSegment(plan.projectedColumns, rsp, rowOrder));
+                wireSegments.add(buildWireSegment(plan.projection.columns, rsp, rowOrder));
             }
 
             enforceCoordinatorReadSize(table, plan.options, plan.restrictions, totalRows, totalProjectedBytes);
@@ -222,7 +222,7 @@ public final class TrieNativeReadExecutor
 
             recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
             ClientRequestSizeMetrics.recordReadResponseMetrics(totalRows, plan.restrictions, plan.selection);
-            ResultMessage.TrieRows result = new ResultMessage.TrieRows(resultMetadata, plan.layout, wireSegments);
+            ResultMessage.TrieRows result = new ResultMessage.TrieRows(resultMetadata, plan.projection.layout, wireSegments);
             returnedTrieRows = true;
             return result;
         }
@@ -607,8 +607,7 @@ public final class TrieNativeReadExecutor
 
     private static ResultSet.ResultMetadata trieResultMetadata(TrieReadPlan.NativePlan plan)
     {
-        ResultSet.ResultMetadata base = plan.selection.getResultMetadata();
-        return base.copyWithResultMetadataId(plan.layout.computeResultMetadataId(base.getResultMetadataId()));
+        return plan.selection.getResultMetadata().copyWithResultMetadataId(plan.projection.resultMetadataId);
     }
 
     private static void cancelSingleBatch(TrieCoordinatorExecutor.AsyncSinglePartitionRead[] batch, int fromIdx)

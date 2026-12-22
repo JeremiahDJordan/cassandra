@@ -517,6 +517,9 @@ public final class TrieLocalReadExecutor
         {
             limitTracker.currentPartitionKey = dk;
             Slices slices = clusteringFilter.getSlices(currentMeta);
+            // Without clustering columns any slice is all of the partition.
+            if (currentMeta.comparator.size() == 0 && !slices.isEmpty())
+                slices = Slices.ALL;
 
             // Fast raw-payload pass-through for clean single-SSTable forward scans with matching EncodingStats.
             if (canUseRawPassThrough(sources, clusteringFilter, slices))
