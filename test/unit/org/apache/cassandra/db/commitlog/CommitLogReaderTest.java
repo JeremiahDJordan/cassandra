@@ -45,6 +45,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.CassandraDaemon;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
 import org.assertj.core.api.Assertions;
@@ -302,7 +303,7 @@ public class CommitLogReaderTest extends CQLTester
             for (Row r : pu.rows())
             {
                 String expected = Integer.toString(i + offset);
-                String seen = new String(r.getCell(cd).buffer().array());
+                String seen = new String(ByteBufferUtil.getArray(r.getCell(cd).buffer()));
                 if (!expected.equals(seen))
                     Assert.fail("Mismatch at index: " + i + ". Offset: " + offset + " Expected: " + expected + " Seen: " + seen);
             }

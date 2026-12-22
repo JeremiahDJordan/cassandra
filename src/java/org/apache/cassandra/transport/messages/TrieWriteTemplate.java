@@ -25,6 +25,8 @@ import java.util.Objects;
 import java.util.UUID;
 import javax.annotation.Nullable;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.netty.buffer.ByteBuf;
 import org.agrona.collections.Object2IntHashMap;
 import org.apache.cassandra.cql3.AbstractMarker;
@@ -74,6 +76,10 @@ public final class TrieWriteTemplate
     public static final byte KIND_DELETE = 2;
 
     public static final CBCodec<TrieWriteTemplate> codec = new Codec();
+
+    private static final Cache<TableMetadata, Long> SCHEMA_FINGERPRINT_CACHE = Caffeine.newBuilder()
+                                                                                       .weakKeys()
+                                                                                       .build();
 
     public static final class ColumnBinding
     {
@@ -193,6 +199,16 @@ public final class TrieWriteTemplate
     /// primary key layout, and static/regular column numbering & types. Any schema or TTL change invalidates the
     /// template so `TRIE_MUTATION` returns `UNPREPARED`.
     public static long computeSchemaFingerprint(TableMetadata meta)
+    {
+        Long cached = SCHEMA_FINGERPRINT_CACHE.getIfPresent(meta);
+        if (cached != null)
+            return cached;
+        long h = computeSchemaFingerprintUncached(meta);
+        SCHEMA_FINGERPRINT_CACHE.put(meta, h);
+        return h;
+    }
+
+    private static long computeSchemaFingerprintUncached(TableMetadata meta)
     {
         long h = 0xcbf29ce484222325L;
         h = mixLong(h, meta.id.asUUID().getMostSignificantBits());

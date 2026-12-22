@@ -28,6 +28,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import javax.annotation.Nullable;
 
 import io.netty.buffer.ByteBuf;
 import org.apache.cassandra.auth.Permission;
@@ -84,6 +85,19 @@ public class TrieMutationMessage extends Message.Request
     public static final int FLAG_HAS_NOW_IN_SEC = 1 << 1;
     public static final int FLAG_HAS_SERIAL_CONSISTENCY = 1 << 2;
     public static final int FLAG_LOGGED_BATCH = 1 << 3;
+
+    @SuppressWarnings("unchecked")
+    private static final EnumSet<ConsistencyLevel>[] SINGLE_CL_SETS = buildSingleClSets();
+
+    @SuppressWarnings("unchecked")
+    private static EnumSet<ConsistencyLevel>[] buildSingleClSets()
+    {
+        ConsistencyLevel[] values = ConsistencyLevel.values();
+        EnumSet<ConsistencyLevel>[] sets = new EnumSet[values.length];
+        for (int i = 0; i < values.length; i++)
+            sets[i] = EnumSet.of(values[i]);
+        return sets;
+    }
 
     private static final int KNOWN_FLAGS_MASK = FLAG_HAS_CLIENT_TIMESTAMP
                                                 | FLAG_HAS_NOW_IN_SEC
@@ -297,22 +311,25 @@ public class TrieMutationMessage extends Message.Request
             throw new InvalidRequestException("TRIE_MUTATION does not support conditional/LWT writes");
 
         boolean isBatch = entries.size() > 1 || isLoggedBatch();
+        boolean hasListeners = QueryEvents.instance.hasListeners();
         QueryHandler queryHandler = ClientState.getCQLQueryHandler();
-        long queryTime = Clock.Global.currentTimeMillis();
+        long queryTime = hasListeners ? Clock.Global.currentTimeMillis() : 0L;
         long serverTs = hasClientTimestamp() ? defaultTimestamp : ClientState.getTimestamp();
         long serverNowInSec = hasClientNowInSec() ? nowInSec : FBUtilities.nowInSeconds();
 
-        List<QueryHandler.Prepared> resolvedPrepared = new ArrayList<>(entries.size());
-        List<CQLStatement> resolvedStatements = new ArrayList<>(entries.size());
-        List<String> resolvedQueries = QueryEvents.instance.hasListeners() ? new ArrayList<>(entries.size()) : null;
-        QueryOptions auditOptions = QueryOptions.create(consistency,
-                                                        Collections.emptyList(),
-                                                        false,
-                                                        PageSize.NONE,
-                                                        null,
-                                                        null,
-                                                        ProtocolVersion.V5,
-                                                        null);
+        List<QueryHandler.Prepared> resolvedPrepared = hasListeners ? new ArrayList<>(entries.size()) : null;
+        List<CQLStatement> resolvedStatements = hasListeners ? new ArrayList<>(entries.size()) : null;
+        List<String> resolvedQueries = hasListeners ? new ArrayList<>(entries.size()) : null;
+        QueryOptions auditOptions = hasListeners
+            ? QueryOptions.create(consistency,
+                                  Collections.emptyList(),
+                                  false,
+                                  PageSize.NONE,
+                                  null,
+                                  null,
+                                  ProtocolVersion.V5,
+                                  null)
+            : null;
 
         try
         {
@@ -320,76 +337,27 @@ public class TrieMutationMessage extends Message.Request
                 Guardrails.loggedBatchEnabled.ensureEnabled(clientState);
             if (hasClientTimestamp())
                 Guardrails.userTimestampsEnabled.ensureEnabled(clientState);
-            // Validate every entry, check permissions, guardrails, and template fingerprints, reject duplicate
-            // (tableId, pk), and group by (keyspace, partitionKey) for multi-table batching.
-            Set<TablePkKey> seenTablePks = new HashSet<>(entries.size());
-            Set<String> validatedKeyspaces = new HashSet<>(2);
-            Map<KeyspacePkKey, List<TriePartitionUpdateValidator.ValidatedEntry>> grouped = new LinkedHashMap<>();
-
-            for (int i = 0; i < entries.size(); i++)
-            {
-                Entry entry = entries.get(i);
-                QueryHandler.Prepared prepared = queryHandler.getPrepared(entry.statementId);
-                if (prepared == null)
-                    throw new PreparedQueryNotFoundException(entry.statementId);
-                resolvedPrepared.add(prepared);
-                resolvedStatements.add(prepared.statement);
-                if (resolvedQueries != null)
-                    resolvedQueries.add(prepared.statement.getRawCQLStatement());
-
-                TableMetadata metadata = Schema.instance.getTableMetadata(TableId.fromUUID(entry.tableId));
-                if (metadata == null)
-                    throw new PreparedQueryNotFoundException(entry.statementId);
-
-                if (validatedKeyspaces.add(metadata.keyspace))
-                {
-                    consistency.validateForWrite(metadata.keyspace, clientState);
-                    if (SchemaConstants.isUserKeyspace(metadata.keyspace))
-                        Guardrails.writeConsistencyLevels.guard(EnumSet.of(consistency), clientState);
-                }
-
-                long currentFingerprint = TrieWriteTemplate.computeSchemaFingerprint(metadata);
-                if (currentFingerprint != entry.templateSchemaFingerprint)
-                    throw new PreparedQueryNotFoundException(entry.statementId);
-
-                TrieWriteTemplate template = prepared.getOrBuildTrieWriteTemplate();
-                if (template == null || !template.tableId.equals(entry.tableId))
-                    throw new PreparedQueryNotFoundException(entry.statementId);
-
-                if (template.timestampBindIndex >= 0)
-                    Guardrails.userTimestampsEnabled.ensureEnabled(clientState);
-
-                clientState.ensureTablePermission(metadata, Permission.MODIFY);
-
-                TriePartitionUpdateValidator.ValidatedEntry validated =
-                    TriePartitionUpdateValidator.validateAndRelocate(entry.rawFramedBytes,
-                                                                     entry.payloadOffset,
-                                                                     entry.payloadLength,
-                                                                     entry.claimMutationPrefix(),
-                                                                     metadata,
-                                                                     template,
-                                                                     clientState,
-                                                                     serverTs,
-                                                                     serverNowInSec,
-                                                                     hasClientTimestamp(),
-                                                                     hasClientNowInSec());
-
-                if (!seenTablePks.add(new TablePkKey(metadata.id, validated.key.getKey())))
-                    throw new InvalidRequestException("Duplicate (table, partitionKey) entry in single TRIE_MUTATION batch");
-
-                KeyspacePkKey groupKey = new KeyspacePkKey(metadata.keyspace, validated.key);
-                grouped.computeIfAbsent(groupKey, k -> new ArrayList<>(2)).add(validated);
-            }
 
             int commitLogVersion = StorageCompatibilityMode.current().commitLogMessagingVersion();
             boolean checkDiskUsage = Guardrails.replicaDiskUsage.enabled(clientState)
                                      && DiskUsageBroadcaster.instance.hasStuffedOrFullNode();
-            List<Mutation> mutations = new ArrayList<>(grouped.size());
-            for (Map.Entry<KeyspacePkKey, List<TriePartitionUpdateValidator.ValidatedEntry>> groupEntry : grouped.entrySet())
+            List<Mutation> mutations;
+
+            if (entries.size() == 1)
             {
-                Mutation m = TriePartitionUpdateValidator.buildPreSerializedMutation(groupEntry.getKey().keyspace,
-                                                                                     groupEntry.getKey().key,
-                                                                                     groupEntry.getValue());
+                TriePartitionUpdateValidator.ValidatedEntry validated =
+                    validateEntry(entries.get(0),
+                                  queryHandler,
+                                  clientState,
+                                  null,
+                                  serverTs,
+                                  serverNowInSec,
+                                  hasListeners,
+                                  resolvedPrepared,
+                                  resolvedStatements,
+                                  resolvedQueries);
+
+                Mutation m = TriePartitionUpdateValidator.buildPreSerializedMutation(validated.metadata.keyspace, validated.key, validated);
                 m.validateIndexedColumns(clientState);
                 m.validateSize(commitLogVersion, CommitLogSegment.ENTRY_OVERHEAD_SIZE);
                 if (checkDiskUsage)
@@ -398,7 +366,53 @@ public class TrieMutationMessage extends Message.Request
                     for (Replica replica : ReplicaLayout.forTokenWriteLiveAndDown(keyspace, m.key().getToken()).all())
                         Guardrails.replicaDiskUsage.guard(replica.endpoint(), clientState);
                 }
-                mutations.add(m);
+                mutations = Collections.singletonList(m);
+            }
+            else
+            {
+                // Validate every entry, check permissions, guardrails, and template fingerprints, reject duplicate
+                // (tableId, pk), and group by (keyspace, partitionKey) for multi-table batching.
+                Set<TablePkKey> seenTablePks = new HashSet<>(entries.size());
+                Set<String> validatedKeyspaces = new HashSet<>(2);
+                Map<KeyspacePkKey, List<TriePartitionUpdateValidator.ValidatedEntry>> grouped = new LinkedHashMap<>();
+
+                for (int i = 0; i < entries.size(); i++)
+                {
+                    TriePartitionUpdateValidator.ValidatedEntry validated =
+                        validateEntry(entries.get(i),
+                                      queryHandler,
+                                      clientState,
+                                      validatedKeyspaces,
+                                      serverTs,
+                                      serverNowInSec,
+                                      hasListeners,
+                                      resolvedPrepared,
+                                      resolvedStatements,
+                                      resolvedQueries);
+
+                    if (!seenTablePks.add(new TablePkKey(validated.metadata.id, validated.key.getKey())))
+                        throw new InvalidRequestException("Duplicate (table, partitionKey) entry in single TRIE_MUTATION batch");
+
+                    KeyspacePkKey groupKey = new KeyspacePkKey(validated.metadata.keyspace, validated.key);
+                    grouped.computeIfAbsent(groupKey, k -> new ArrayList<>(2)).add(validated);
+                }
+
+                mutations = new ArrayList<>(grouped.size());
+                for (Map.Entry<KeyspacePkKey, List<TriePartitionUpdateValidator.ValidatedEntry>> groupEntry : grouped.entrySet())
+                {
+                    Mutation m = TriePartitionUpdateValidator.buildPreSerializedMutation(groupEntry.getKey().keyspace,
+                                                                                         groupEntry.getKey().key,
+                                                                                         groupEntry.getValue());
+                    m.validateIndexedColumns(clientState);
+                    m.validateSize(commitLogVersion, CommitLogSegment.ENTRY_OVERHEAD_SIZE);
+                    if (checkDiskUsage)
+                    {
+                        Keyspace keyspace = Keyspace.open(m.getKeyspaceName());
+                        for (Replica replica : ReplicaLayout.forTokenWriteLiveAndDown(keyspace, m.key().getToken()).all())
+                            Guardrails.replicaDiskUsage.guard(replica.endpoint(), clientState);
+                    }
+                    mutations.add(m);
+                }
             }
 
             if (isBatch)
@@ -421,7 +435,7 @@ public class TrieMutationMessage extends Message.Request
 
             ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
             ResultMessage.Void response = new ResultMessage.Void();
-            if (QueryEvents.instance.hasListeners())
+            if (hasListeners)
             {
                 if (isBatch)
                 {
@@ -438,7 +452,7 @@ public class TrieMutationMessage extends Message.Request
         }
         catch (Exception e)
         {
-            if (QueryEvents.instance.hasListeners())
+            if (hasListeners)
             {
                 if (isBatch)
                 {
@@ -457,6 +471,64 @@ public class TrieMutationMessage extends Message.Request
             }
             throw e;
         }
+    }
+
+    private TriePartitionUpdateValidator.ValidatedEntry validateEntry(Entry entry,
+                                                                      QueryHandler queryHandler,
+                                                                      ClientState clientState,
+                                                                      @Nullable Set<String> validatedKeyspaces,
+                                                                      long serverTs,
+                                                                      long serverNowInSec,
+                                                                      boolean hasListeners,
+                                                                      @Nullable List<QueryHandler.Prepared> resolvedPrepared,
+                                                                      @Nullable List<CQLStatement> resolvedStatements,
+                                                                      @Nullable List<String> resolvedQueries)
+    {
+        QueryHandler.Prepared prepared = queryHandler.getPrepared(entry.statementId);
+        if (prepared == null)
+            throw new PreparedQueryNotFoundException(entry.statementId);
+        if (hasListeners)
+        {
+            resolvedPrepared.add(prepared);
+            resolvedStatements.add(prepared.statement);
+            resolvedQueries.add(prepared.statement.getRawCQLStatement());
+        }
+
+        TableMetadata metadata = Schema.instance.getTableMetadata(TableId.fromUUID(entry.tableId));
+        if (metadata == null)
+            throw new PreparedQueryNotFoundException(entry.statementId);
+
+        if (validatedKeyspaces == null || validatedKeyspaces.add(metadata.keyspace))
+        {
+            consistency.validateForWrite(metadata.keyspace, clientState);
+            if (SchemaConstants.isUserKeyspace(metadata.keyspace))
+                Guardrails.writeConsistencyLevels.guard(SINGLE_CL_SETS[consistency.ordinal()], clientState);
+        }
+
+        long currentFingerprint = TrieWriteTemplate.computeSchemaFingerprint(metadata);
+        if (currentFingerprint != entry.templateSchemaFingerprint)
+            throw new PreparedQueryNotFoundException(entry.statementId);
+
+        TrieWriteTemplate template = prepared.getOrBuildTrieWriteTemplate();
+        if (template == null || !template.tableId.equals(entry.tableId))
+            throw new PreparedQueryNotFoundException(entry.statementId);
+
+        if (template.timestampBindIndex >= 0)
+            Guardrails.userTimestampsEnabled.ensureEnabled(clientState);
+
+        clientState.ensureTablePermission(metadata, Permission.MODIFY);
+
+        return TriePartitionUpdateValidator.validateAndRelocate(entry.rawFramedBytes,
+                                                                entry.payloadOffset,
+                                                                entry.payloadLength,
+                                                                entry.claimMutationPrefix(),
+                                                                metadata,
+                                                                template,
+                                                                clientState,
+                                                                serverTs,
+                                                                serverNowInSec,
+                                                                hasClientTimestamp(),
+                                                                hasClientNowInSec());
     }
 
     private static void verifyBatchGuardrails(List<Mutation> mutations, boolean logged, ClientState clientState)

@@ -20,12 +20,15 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import javax.annotation.Nullable;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.collect.ImmutableMap;
 import org.agrona.collections.Object2IntHashMap;
 import org.apache.cassandra.cql3.Attributes;
@@ -35,6 +38,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.ExpirationDateOverflowHandling;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.Mutation;
@@ -60,7 +64,6 @@ import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIteratorSerializer;
 import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
-import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieValidator;
@@ -104,6 +107,139 @@ public final class TriePartitionUpdateValidator
     /// Upper bound of the serialized flags, row and tombstone counts, data size and `EncodingStats` of a header.
     private static final int MAX_PATCHED_HEADER_LENGTH = 1 + 3 * 5 + 9 + 2 * 9;
 
+    private static final Cache<TableMetadata, CachedMetadataColumns> METADATA_COLUMNS_CACHE = Caffeine.newBuilder()
+                                                                                                      .weakKeys()
+                                                                                                      .build();
+
+    private static final Cache<TrieWriteTemplate, CachedTemplateMasks> TEMPLATE_MASKS_CACHE = Caffeine.newBuilder()
+                                                                                                      .weakKeys()
+                                                                                                      .build();
+
+    private static final class CachedMetadataColumns
+    {
+        final String tableName;
+        final Object2IntHashMap<ColumnIdentifier> staticIds;
+        final Object2IntHashMap<ColumnIdentifier> regularIds;
+        final ColumnMetadata[] staticsByIdx;
+        final ColumnMetadata[] regularsByIdx;
+
+        CachedMetadataColumns(TableMetadata metadata)
+        {
+            this.tableName = metadata.toString();
+            this.staticIds = TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().statics);
+            this.regularIds = TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().regulars);
+            this.staticsByIdx = toColumnArray(metadata.regularAndStaticColumns().statics);
+            this.regularsByIdx = toColumnArray(metadata.regularAndStaticColumns().regulars);
+        }
+    }
+
+    private static final class CachedTemplateMasks
+    {
+        final BitSet allowedStaticCols;
+        final BitSet allowedRegularCols;
+        final BitSet allowedStaticDelCols;
+        final BitSet allowedRegularDelCols;
+        final BitSet overwriteStaticComplexCols;
+        final BitSet overwriteRegularComplexCols;
+        final int maxStaticColId;
+        final int maxRegularColId;
+        final boolean hasNegativeStaticColId;
+        final boolean hasNegativeRegularColId;
+        final boolean hasStaticComplex;
+        final boolean hasRegularComplex;
+
+        CachedTemplateMasks(TrieWriteTemplate template)
+        {
+            BitSet aStatic = new BitSet();
+            BitSet aRegular = new BitSet();
+            BitSet aStaticDel = new BitSet();
+            BitSet aRegularDel = new BitSet();
+            BitSet oStaticComplex = new BitSet();
+            BitSet oRegularComplex = new BitSet();
+            int maxStatic = -1;
+            int maxRegular = -1;
+            boolean negStatic = false;
+            boolean negRegular = false;
+            boolean staticComplex = false;
+            boolean regularComplex = false;
+
+            for (int i = 0; i < template.columnBindings.size(); i++)
+            {
+                TrieWriteTemplate.ColumnBinding cb = template.columnBindings.get(i);
+                if (cb.isStatic)
+                {
+                    if (cb.trieColId < 0)
+                    {
+                        negStatic = true;
+                        continue;
+                    }
+                    if (cb.trieColId > maxStatic)
+                        maxStatic = cb.trieColId;
+                    aStatic.set(cb.trieColId);
+                    if (cb.isDeletion || cb.isComplex())
+                        aStaticDel.set(cb.trieColId);
+                    if (cb.isComplex())
+                    {
+                        staticComplex = true;
+                        if (!cb.isDeletion)
+                            oStaticComplex.set(cb.trieColId);
+                    }
+                }
+                else
+                {
+                    if (cb.trieColId < 0)
+                    {
+                        negRegular = true;
+                        continue;
+                    }
+                    if (cb.trieColId > maxRegular)
+                        maxRegular = cb.trieColId;
+                    aRegular.set(cb.trieColId);
+                    if (cb.isDeletion || cb.isComplex())
+                        aRegularDel.set(cb.trieColId);
+                    if (cb.isComplex())
+                    {
+                        regularComplex = true;
+                        if (!cb.isDeletion)
+                            oRegularComplex.set(cb.trieColId);
+                    }
+                }
+            }
+            this.allowedStaticCols = aStatic;
+            this.allowedRegularCols = aRegular;
+            this.allowedStaticDelCols = aStaticDel;
+            this.allowedRegularDelCols = aRegularDel;
+            this.overwriteStaticComplexCols = oStaticComplex;
+            this.overwriteRegularComplexCols = oRegularComplex;
+            this.maxStaticColId = maxStatic;
+            this.maxRegularColId = maxRegular;
+            this.hasNegativeStaticColId = negStatic;
+            this.hasNegativeRegularColId = negRegular;
+            this.hasStaticComplex = staticComplex;
+            this.hasRegularComplex = regularComplex;
+        }
+    }
+
+    private static CachedMetadataColumns cachedMetadataColumns(TableMetadata metadata)
+    {
+        CachedMetadataColumns cached = METADATA_COLUMNS_CACHE.getIfPresent(metadata);
+        if (cached != null)
+            return cached;
+        CachedMetadataColumns built = new CachedMetadataColumns(metadata);
+        METADATA_COLUMNS_CACHE.put(metadata, built);
+        return built;
+    }
+
+    private static CachedTemplateMasks cachedTemplateMasks(TrieWriteTemplate template)
+    {
+        CachedTemplateMasks cached = TEMPLATE_MASKS_CACHE.getIfPresent(template);
+        if (cached != null)
+            return cached;
+        CachedTemplateMasks built = new CachedTemplateMasks(template);
+        TEMPLATE_MASKS_CACHE.put(template, built);
+        return built;
+    }
+
     private TriePartitionUpdateValidator()
     {
     }
@@ -118,6 +254,9 @@ public final class TriePartitionUpdateValidator
         public final int rowCountIncludingStatic;
         public final int tombstoneCount;
         public final int dataSize;
+        public final DeletionTime partitionLevelDeletion;
+        public final boolean hasStaticRow;
+        public final int affectedColumnCount;
         public final byte[] rawSourceBytes;
         public final int payloadOffset;
         public final boolean hasMutationPrefix;
@@ -138,6 +277,9 @@ public final class TriePartitionUpdateValidator
                        int rowCountIncludingStatic,
                        int tombstoneCount,
                        int dataSize,
+                       DeletionTime partitionLevelDeletion,
+                       boolean hasStaticRow,
+                       int affectedColumnCount,
                        byte[] rawSourceBytes,
                        int payloadOffset,
                        boolean hasMutationPrefix,
@@ -154,6 +296,9 @@ public final class TriePartitionUpdateValidator
             this.rowCountIncludingStatic = rowCountIncludingStatic;
             this.tombstoneCount = tombstoneCount;
             this.dataSize = dataSize;
+            this.partitionLevelDeletion = partitionLevelDeletion;
+            this.hasStaticRow = hasStaticRow;
+            this.affectedColumnCount = affectedColumnCount;
             this.rawSourceBytes = rawSourceBytes;
             this.payloadOffset = payloadOffset;
             this.hasMutationPrefix = hasMutationPrefix;
@@ -260,540 +405,44 @@ public final class TriePartitionUpdateValidator
         validatePartitionKey(metadata, pkBytes);
         DecoratedKey dk = metadata.partitioner.decorateKey(pkBytes);
 
-        Object2IntHashMap<ColumnIdentifier> localStaticIds = TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().statics);
-        Object2IntHashMap<ColumnIdentifier> localRegularIds = TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().regulars);
-        ColumnMetadata[] localStaticsByIdx = toColumnArray(metadata.regularAndStaticColumns().statics);
-        ColumnMetadata[] localRegularsByIdx = toColumnArray(metadata.regularAndStaticColumns().regulars);
+        CachedMetadataColumns metaCols = cachedMetadataColumns(metadata);
+        ColumnMetadata[] localStaticsByIdx = metaCols.staticsByIdx;
+        ColumnMetadata[] localRegularsByIdx = metaCols.regularsByIdx;
 
-        verifyColumnIndexes(rawHeader.columns().statics, staticIndexes, localStaticIds, "static");
-        verifyColumnIndexes(rawHeader.columns().regulars, regularIndexes, localRegularIds, "regular");
+        verifyColumnIndexes(rawHeader.columns().statics, staticIndexes, metaCols.staticIds, "static");
+        verifyColumnIndexes(rawHeader.columns().regulars, regularIndexes, metaCols.regularIds, "regular");
 
-        // Build template-allowed column lookup tables.
-        BitSet allowedStaticCols = new BitSet(localStaticsByIdx.length);
-        BitSet allowedRegularCols = new BitSet(localRegularsByIdx.length);
-        BitSet allowedStaticDelCols = new BitSet(localStaticsByIdx.length);
-        BitSet allowedRegularDelCols = new BitSet(localRegularsByIdx.length);
-        BitSet overwriteStaticComplexCols = new BitSet(localStaticsByIdx.length);
-        BitSet overwriteRegularComplexCols = new BitSet(localRegularsByIdx.length);
-        for (int i = 0; i < template.columnBindings.size(); i++)
-        {
-            TrieWriteTemplate.ColumnBinding cb = template.columnBindings.get(i);
-            if (cb.isStatic)
-            {
-                if (cb.trieColId < 0 || cb.trieColId >= localStaticsByIdx.length)
-                    throw new InvalidRequestException("Template static column index out of bounds: " + cb.trieColId);
-                allowedStaticCols.set(cb.trieColId);
-                if (cb.isDeletion || cb.isComplex())
-                    allowedStaticDelCols.set(cb.trieColId);
-                if (!cb.isDeletion && cb.isComplex())
-                    overwriteStaticComplexCols.set(cb.trieColId);
-            }
-            else
-            {
-                if (cb.trieColId < 0 || cb.trieColId >= localRegularsByIdx.length)
-                    throw new InvalidRequestException("Template regular column index out of bounds: " + cb.trieColId);
-                allowedRegularCols.set(cb.trieColId);
-                if (cb.isDeletion || cb.isComplex())
-                    allowedRegularDelCols.set(cb.trieColId);
-                if (!cb.isDeletion && cb.isComplex())
-                    overwriteRegularComplexCols.set(cb.trieColId);
-            }
-        }
+        // Validate cached template-allowed column lookup tables against this table metadata.
+        CachedTemplateMasks masks = cachedTemplateMasks(template);
+        if (masks.hasNegativeStaticColId || masks.maxStaticColId >= localStaticsByIdx.length)
+            throw new InvalidRequestException("Template static column index out of bounds: " + masks.maxStaticColId);
+        if (masks.hasNegativeRegularColId || masks.maxRegularColId >= localRegularsByIdx.length)
+            throw new InvalidRequestException("Template regular column index out of bounds: " + masks.maxRegularColId);
 
-        // 2. Strict O(N) iterative on-disk trie structure check (disjoint post-order tree, ascending transitions, root-only deletion branch).
+        // 2+3. Single-pass iterative structural check + live/deletion validation directly over rawSourceBytes slice.
         ByteBuffer trieSlice = ByteBuffer.wrap(rawSourceBytes, trieOffset, trieLength).slice();
-        try
-        {
-            OnDiskTrieValidator.validateDeletionAwareStructure(trieSlice.duplicate(),
-                                                               TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                               MAX_TRIE_DEPTH);
-        }
-        catch (Exception e)
-        {
-            throw new InvalidRequestException("Invalid on-disk trie structure: " + e.getMessage());
-        }
-
-        // 3. Open trie directly over rawSourceBytes slice with raw stats and validate every node, key, value, and timestamp.
         EncodingStats rawStats = rawHeader.stats();
         DeserializationHelper desHelper = new DeserializationHelper(metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
-        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> rawTrie =
-            OnDiskDeletionAwareTrie.open(trieSlice.duplicate(),
-                                         new TriePartitionUpdateSerializer.ContentSerDe(rawHeader, desHelper, false, false),
-                                         new TriePartitionUpdateSerializer.MarkerSerDe(rawHeader),
-                                         TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                         -1);
+        TriePartitionUpdateSerializer.ContentSerDe contentSerDe =
+            new TriePartitionUpdateSerializer.ContentSerDe(rawHeader, desHelper, false, true);
 
-        boolean hasOtherTs = false;
-        long minOtherTs = Long.MAX_VALUE;
-        long maxOtherTs = Long.MIN_VALUE;
-        boolean hasComplexDelTs = false;
-        long minComplexDelTs = Long.MAX_VALUE;
-        long maxComplexDelTs = Long.MIN_VALUE;
-        long minDelLdt = Long.MAX_VALUE;
-        long maxDelLdt = Long.MIN_VALUE;
-        long minExpLdt = Long.MAX_VALUE;
-        long maxExpLdt = Long.MIN_VALUE;
-        int minSeenTtl = Integer.MAX_VALUE;
-        int maxSeenTtl = 0;
-        boolean sawPartitionDel = false;
-        boolean sawRowDel = false;
-        boolean sawComplexDel = false;
-        boolean sawAnyDeletion = false;
-        boolean sawAnyExpiring = false;
-        boolean sawNonExpiringLive = false;
-        int recomputedRows = 0;
-        int recomputedTombstones = 0;
-        long recomputedDataSize = 0L;
-        boolean hasAnyContent = false;
-
-        byte[] singleRegularRowKey = null;
-        BitSet deletedStaticComplexCols = new BitSet(localStaticsByIdx.length);
-        BitSet deletedRegularComplexCols = new BitSet(localRegularsByIdx.length);
-
-        // 3a. Validate deletion branch (if present at partition root).
-        RangeTrie<TrieTombstoneMarker> delBranch = rawTrie.deletionBranchAtRoot();
-        if (delBranch != null)
+        ValidationWalker walker = new ValidationWalker(metadata,
+                                                       template,
+                                                       clientState,
+                                                       rawHeader,
+                                                       trieSlice,
+                                                       contentSerDe,
+                                                       localStaticsByIdx,
+                                                       localRegularsByIdx,
+                                                       masks);
+        try
         {
-            TrieTombstoneMarker.Covering activeOpen = null;
-            byte[] activeOpenPath = null;
-            byte[] activeRowMarkerPath = null;
-            boolean activeRowMarkerSawComplexDel = false;
-
-            try (RangeCursor<TrieTombstoneMarker> cursor = delBranch.cursor(Direction.FORWARD))
-            {
-                TriePathReconstructor path = new TriePathReconstructor();
-                long pos = cursor.getPositionAndAssertFresh();
-                while (true)
-                {
-                    TrieTombstoneMarker marker = BasicCursor.content(cursor, pos);
-                    if (marker != null)
-                    {
-                        boolean isReturn = Cursor.isOnReturnPath(pos);
-                        byte[] keyBytes = Arrays.copyOf(path.keyBytes, path.keyPos);
-
-                        if (marker.pointDeletion() != null)
-                        {
-                            if (isReturn)
-                                throw new InvalidRequestException("Point deletion marker is not permitted on return path");
-                            if (activeOpen != null || activeRowMarkerPath != null || marker.leftDeletion() != null || marker.rightDeletion() != null)
-                                throw new InvalidRequestException("Nested or overlapping point deletion is not permitted");
-                            TrieTombstoneMarker.Covering pt = marker.pointDeletion();
-                            if (pt.deletionKind() != TrieTombstoneMarker.Kind.ROW)
-                                throw new InvalidRequestException("Unsupported point deletion kind in client trie mutation: " + pt.deletionKind());
-                            if (!template.isPointRowDelete() || sawRowDel)
-                                throw new InvalidRequestException("Row deletion is not permitted by prepared template");
-                            validateCanonicalClustering(metadata, keyBytes);
-                            singleRegularRowKey = checkOrRecordRegularRowKey(singleRegularRowKey, keyBytes);
-                            validateTimestampAndDeletionTime(pt.markedForDeleteAt(), pt.localDeletionTime());
-                            hasOtherTs = true;
-                            minOtherTs = Math.min(minOtherTs, pt.markedForDeleteAt());
-                            maxOtherTs = Math.max(maxOtherTs, pt.markedForDeleteAt());
-                            minDelLdt = Math.min(minDelLdt, pt.localDeletionTime());
-                            maxDelLdt = Math.max(maxDelLdt, pt.localDeletionTime());
-                            sawRowDel = true;
-                            sawAnyDeletion = true;
-                            hasAnyContent = true;
-                            recomputedTombstones++;
-                            recomputedDataSize += pt.dataSize();
-                        }
-                        else
-                        {
-                            TrieTombstoneMarker.Covering left = marker.leftDeletion();
-                            TrieTombstoneMarker.Covering right = marker.rightDeletion();
-
-                            if (left == null && right == null && marker.levelMarker() == TrieTombstoneMarker.LevelMarker.ROW)
-                            {
-                                if (activeOpen != null || template.isPartitionLevelDelete() || template.isPointRowDelete())
-                                    throw new InvalidRequestException("ROW level marker is not permitted in this deletion context");
-                                if (!isReturn)
-                                {
-                                    if (activeRowMarkerPath != null)
-                                        throw new InvalidRequestException("Nested ROW level marker in trie deletion branch");
-                                    if (!TrieBackedPartition.isExactStaticClusteringPath(keyBytes, 0, keyBytes.length))
-                                    {
-                                        validateCanonicalClustering(metadata, keyBytes);
-                                        if (template.ckBindIndexes.length != metadata.clusteringColumns().size())
-                                            throw new InvalidRequestException("Regular row deletion marker not permitted by prepared template");
-                                        singleRegularRowKey = checkOrRecordRegularRowKey(singleRegularRowKey, keyBytes);
-                                    }
-                                    activeRowMarkerPath = keyBytes;
-                                    activeRowMarkerSawComplexDel = false;
-                                }
-                                else
-                                {
-                                    if (activeRowMarkerPath == null || !Arrays.equals(keyBytes, activeRowMarkerPath))
-                                        throw new InvalidRequestException("Mismatched ROW level marker closing boundary");
-                                    if (!activeRowMarkerSawComplexDel)
-                                        throw new InvalidRequestException("Empty ROW level marker without complex column deletion");
-                                    activeRowMarkerPath = null;
-                                    activeRowMarkerSawComplexDel = false;
-                                }
-                            }
-                            else if (!isReturn)
-                            {
-                                if (activeOpen != null || left != null || right == null)
-                                    throw new InvalidRequestException("Invalid or nested deletion opening boundary");
-
-                                validateTimestampAndDeletionTime(right.markedForDeleteAt(), right.localDeletionTime());
-                                TrieTombstoneMarker.Kind rk = right.deletionKind();
-                                if (rk == TrieTombstoneMarker.Kind.PARTITION)
-                                {
-                                    if (activeRowMarkerPath != null || keyBytes.length != 0 || !template.isPartitionLevelDelete() || sawPartitionDel)
-                                        throw new InvalidRequestException("Partition deletion is not permitted by prepared template");
-                                    sawPartitionDel = true;
-                                    recomputedTombstones++;
-                                    recomputedDataSize += right.dataSize();
-                                    hasOtherTs = true;
-                                    minOtherTs = Math.min(minOtherTs, right.markedForDeleteAt());
-                                    maxOtherTs = Math.max(maxOtherTs, right.markedForDeleteAt());
-                                }
-                                else if (rk == TrieTombstoneMarker.Kind.ROW)
-                                {
-                                    if (activeRowMarkerPath != null || !template.isPointRowDelete() || sawRowDel)
-                                        throw new InvalidRequestException("Row deletion is not permitted by prepared template");
-                                    validateCanonicalClustering(metadata, keyBytes);
-                                    singleRegularRowKey = checkOrRecordRegularRowKey(singleRegularRowKey, keyBytes);
-                                    sawRowDel = true;
-                                    recomputedTombstones++;
-                                    recomputedDataSize += right.dataSize();
-                                    hasOtherTs = true;
-                                    minOtherTs = Math.min(minOtherTs, right.markedForDeleteAt());
-                                    maxOtherTs = Math.max(maxOtherTs, right.markedForDeleteAt());
-                                }
-                                else if (rk == TrieTombstoneMarker.Kind.COLUMN)
-                                {
-                                    if (template.isPartitionLevelDelete() || template.isPointRowDelete())
-                                        throw new InvalidRequestException("Column deletion is not permitted by partition/row DELETE template");
-                                    int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(keyBytes, keyBytes.length, metadata);
-                                    if (rowEnd <= 0 || rowEnd >= keyBytes.length)
-                                        throw new InvalidRequestException("Invalid complex column deletion path");
-                                    if (activeRowMarkerPath == null
-                                        || rowEnd != activeRowMarkerPath.length
-                                        || !arraysPrefixEqual(keyBytes, activeRowMarkerPath))
-                                    {
-                                        throw new InvalidRequestException("Complex column deletion requires matching enclosing ROW level marker");
-                                    }
-                                    activeRowMarkerSawComplexDel = true;
-                                    boolean isStatic = TrieBackedPartition.isExactStaticClusteringPath(keyBytes, 0, rowEnd);
-                                    if (!isStatic)
-                                    {
-                                        byte[] rowPrefix = Arrays.copyOf(keyBytes, rowEnd);
-                                        validateCanonicalClustering(metadata, rowPrefix);
-                                        singleRegularRowKey = checkOrRecordRegularRowKey(singleRegularRowKey, rowPrefix);
-                                    }
-                                    int[] colEnd = new int[1];
-                                    int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(keyBytes, rowEnd, keyBytes.length, colEnd);
-                                    if (colEnd[0] != keyBytes.length)
-                                        throw new InvalidRequestException("Trailing bytes on complex column deletion path");
-                                    BitSet allowedDel = isStatic ? allowedStaticDelCols : allowedRegularDelCols;
-                                    ColumnMetadata[] colsByIdx = isStatic ? localStaticsByIdx : localRegularsByIdx;
-                                    if (colIdx < 0 || colIdx >= colsByIdx.length || !allowedDel.get(colIdx) || !colsByIdx[colIdx].isComplex())
-                                        throw new InvalidRequestException("Complex column deletion not permitted by template for colIdx=" + colIdx);
-                                    ColumnMetadata col = colsByIdx[colIdx];
-                                    if (!rawHeader.columns().contains(col))
-                                        throw new InvalidRequestException("Complex deletion column missing from SerializationHeader: " + col.name);
-                                    BitSet deletedComplex = isStatic ? deletedStaticComplexCols : deletedRegularComplexCols;
-                                    deletedComplex.set(colIdx);
-                                    sawComplexDel = true;
-                                    // Match TriePartitionUpdate: column deletions do not increment row-level tombstoneCount.
-                                    recomputedDataSize += right.dataSize();
-                                    if (template.statementKind == TrieWriteTemplate.KIND_DELETE)
-                                    {
-                                        hasOtherTs = true;
-                                        minOtherTs = Math.min(minOtherTs, right.markedForDeleteAt());
-                                        maxOtherTs = Math.max(maxOtherTs, right.markedForDeleteAt());
-                                    }
-                                    else
-                                    {
-                                        hasComplexDelTs = true;
-                                        minComplexDelTs = Math.min(minComplexDelTs, right.markedForDeleteAt());
-                                        maxComplexDelTs = Math.max(maxComplexDelTs, right.markedForDeleteAt());
-                                    }
-                                }
-                                else
-                                {
-                                    throw new InvalidRequestException("Range deletions are not supported in TRIE_MUTATION");
-                                }
-
-                                minDelLdt = Math.min(minDelLdt, right.localDeletionTime());
-                                maxDelLdt = Math.max(maxDelLdt, right.localDeletionTime());
-                                sawAnyDeletion = true;
-                                hasAnyContent = true;
-                                activeOpen = right;
-                                activeOpenPath = keyBytes;
-                            }
-                            else
-                            {
-                                if (activeOpen == null || left == null || activeOpen.deletionKind() != left.deletionKind()
-                                    || !Objects.equals(activeOpen, left) || right != null
-                                    || activeOpenPath == null || !Arrays.equals(keyBytes, activeOpenPath))
-                                {
-                                    throw new InvalidRequestException("Mismatched deletion closing boundary");
-                                }
-                                activeOpen = null;
-                                activeOpenPath = null;
-                            }
-                        }
-                    }
-
-                    long next = cursor.advanceMultiple(path);
-                    if (Cursor.isExhausted(next))
-                        break;
-                    advancePath(path, pos, next);
-                    pos = next;
-                }
-            }
-            catch (InvalidRequestException e)
-            {
-                throw e;
-            }
-            catch (Exception e)
-            {
-                throw new InvalidRequestException("Malformed trie deletion branch: " + e.getMessage());
-            }
-
-            if (activeOpen != null || activeRowMarkerPath != null)
-                throw new InvalidRequestException("Unclosed deletion boundary in trie deletion branch");
-        }
-
-        // 3b. Validate live branch (content tags, depth placement, canonical OSS50 keys, types, template binding, guardrails, non-shadowing).
-        boolean sawRootMarker = false;
-        boolean seenStaticRow = false;
-        boolean seenRegularRow = false;
-        boolean sawRegularRowWithLiveness = false;
-        boolean currentRowIsStatic = false;
-        byte[] currentRowPrefix = null;
-        boolean currentRowHasLive = false;
-        byte[] currentComplexColPrefix = null;
-        ColumnMetadata currentComplexCol = null;
-        int currentComplexItems = 0;
-        long currentComplexBytes = 0L;
-
-        try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = rawTrie.cursor(Direction.FORWARD))
-        {
-            TriePathReconstructor path = new TriePathReconstructor();
-            long pos = cursor.getPositionAndAssertFresh();
-            while (true)
-            {
-                Object content = BasicCursor.content(cursor, pos);
-                if (content != null)
-                {
-                    byte[] keyBytes = Arrays.copyOf(path.keyBytes, path.keyPos);
-                    if (keyBytes.length == 0)
-                    {
-                        if (content != TrieBackedPartition.PARTITION_MARKER)
-                            throw new InvalidRequestException("Root node of trie partition update must hold PARTITION_MARKER");
-                        sawRootMarker = true;
-                    }
-                    else if (content instanceof LivenessInfo)
-                    {
-                        guardFinishedComplexColumn(currentComplexCol, currentComplexItems, currentComplexBytes, clientState);
-                        currentComplexColPrefix = null;
-                        currentComplexCol = null;
-                        currentComplexItems = 0;
-                        currentComplexBytes = 0L;
-
-                        if (template.isPartitionLevelDelete() || template.isPointRowDelete())
-                            throw new InvalidRequestException("Row data is not permitted by partition/row DELETE template");
-
-                        if (currentRowPrefix != null && currentRowHasLive)
-                            recomputedRows++;
-                        currentRowPrefix = keyBytes;
-                        currentRowIsStatic = TrieBackedPartition.isExactStaticClusteringPath(keyBytes, 0, keyBytes.length);
-                        currentRowHasLive = false;
-
-                        if (currentRowIsStatic)
-                        {
-                            if (seenStaticRow)
-                                throw new InvalidRequestException("Duplicate static row in trie partition update");
-                            seenStaticRow = true;
-                        }
-                        else
-                        {
-                            if (seenRegularRow)
-                                throw new InvalidRequestException("Multiple regular rows in single TRIE_MUTATION entry");
-                            seenRegularRow = true;
-                            validateCanonicalClustering(metadata, keyBytes);
-                            if (template.ckBindIndexes.length != metadata.clusteringColumns().size())
-                                throw new InvalidRequestException("Regular row not permitted by prepared template");
-                            singleRegularRowKey = checkOrRecordRegularRowKey(singleRegularRowKey, keyBytes);
-                        }
-
-                        LivenessInfo li = (LivenessInfo) content;
-                        if (li != LivenessInfo.EMPTY)
-                        {
-                            if (currentRowIsStatic)
-                                throw new InvalidRequestException("Static row cannot carry non-empty primary key liveness");
-                            if (template.statementKind != TrieWriteTemplate.KIND_INSERT)
-                                throw new InvalidRequestException("Non-empty primary key liveness is only valid on INSERT templates");
-                            validateTimestamp(li.timestamp());
-                            checkNotShadowed(delBranch, keyBytes, li.timestamp());
-                            hasOtherTs = true;
-                            minOtherTs = Math.min(minOtherTs, li.timestamp());
-                            maxOtherTs = Math.max(maxOtherTs, li.timestamp());
-                            if (li.isExpiring())
-                            {
-                                validateTtl(li.ttl(), metadata, template.ttlBindIndex < 0);
-                                validateDeletionTime(li.localExpirationTime());
-                                minSeenTtl = Math.min(minSeenTtl, li.ttl());
-                                maxSeenTtl = Math.max(maxSeenTtl, li.ttl());
-                                minExpLdt = Math.min(minExpLdt, li.localExpirationTime());
-                                maxExpLdt = Math.max(maxExpLdt, li.localExpirationTime());
-                                sawAnyExpiring = true;
-                            }
-                            else
-                            {
-                                sawNonExpiringLive = true;
-                            }
-                            sawRegularRowWithLiveness = true;
-                            currentRowHasLive = true;
-                            hasAnyContent = true;
-                            recomputedDataSize += li.dataSize();
-                        }
-                    }
-                    else if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
-                    {
-                        guardFinishedComplexColumn(currentComplexCol, currentComplexItems, currentComplexBytes, clientState);
-                        currentComplexItems = 0;
-                        currentComplexBytes = 0L;
-
-                        int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(keyBytes, keyBytes.length, metadata);
-                        if (rowEnd <= 0 || rowEnd >= keyBytes.length || currentRowPrefix == null
-                            || rowEnd != currentRowPrefix.length || !arraysPrefixEqual(keyBytes, currentRowPrefix))
-                        {
-                            throw new InvalidRequestException("COMPLEX_COLUMN_MARKER outside row scope");
-                        }
-                        int[] colEnd = new int[1];
-                        int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(keyBytes, rowEnd, keyBytes.length, colEnd);
-                        if (colEnd[0] != keyBytes.length)
-                            throw new InvalidRequestException("Trailing bytes on COMPLEX_COLUMN_MARKER path");
-                        ColumnMetadata[] colsByIdx = currentRowIsStatic ? localStaticsByIdx : localRegularsByIdx;
-                        BitSet allowed = currentRowIsStatic ? allowedStaticCols : allowedRegularCols;
-                        if (colIdx < 0 || colIdx >= colsByIdx.length || !allowed.get(colIdx) || !colsByIdx[colIdx].isComplex())
-                            throw new InvalidRequestException("Complex column not permitted by template: colIdx=" + colIdx);
-                        ColumnMetadata col = colsByIdx[colIdx];
-                        if (!rawHeader.columns().contains(col))
-                            throw new InvalidRequestException("Complex column missing from SerializationHeader: " + col.name);
-                        BitSet overwriteComplex = currentRowIsStatic ? overwriteStaticComplexCols : overwriteRegularComplexCols;
-                        BitSet deletedComplex = currentRowIsStatic ? deletedStaticComplexCols : deletedRegularComplexCols;
-                        if (overwriteComplex.get(colIdx) && !deletedComplex.get(colIdx))
-                            throw new InvalidRequestException("Complex column overwrite missing required column deletion: " + col.name);
-                        currentComplexColPrefix = keyBytes;
-                        currentComplexCol = col;
-                    }
-                    else if (content instanceof CellData)
-                    {
-                        CellData<?, ?> cell = (CellData<?, ?>) content;
-                        int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(keyBytes, keyBytes.length, metadata);
-                        if (rowEnd <= 0 || rowEnd >= keyBytes.length || currentRowPrefix == null
-                            || rowEnd != currentRowPrefix.length || !arraysPrefixEqual(keyBytes, currentRowPrefix))
-                        {
-                            throw new InvalidRequestException("Cell outside row scope");
-                        }
-                        int[] colEnd = new int[1];
-                        int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(keyBytes, rowEnd, keyBytes.length, colEnd);
-                        ColumnMetadata[] colsByIdx = currentRowIsStatic ? localStaticsByIdx : localRegularsByIdx;
-                        BitSet allowed = currentRowIsStatic ? allowedStaticCols : allowedRegularCols;
-                        if (colIdx < 0 || colIdx >= colsByIdx.length || !allowed.get(colIdx))
-                            throw new InvalidRequestException("Column not permitted by prepared template: colIdx=" + colIdx);
-
-                        ColumnMetadata col = colsByIdx[colIdx];
-                        if (!rawHeader.columns().contains(col))
-                            throw new InvalidRequestException("Cell column missing from SerializationHeader: " + col.name);
-
-                        ByteBuffer valBuf = cell.buffer();
-                        if (col.isSimple())
-                        {
-                            guardFinishedComplexColumn(currentComplexCol, currentComplexItems, currentComplexBytes, clientState);
-                            currentComplexColPrefix = null;
-                            currentComplexCol = null;
-                            currentComplexItems = 0;
-                            currentComplexBytes = 0L;
-
-                            if (colEnd[0] != keyBytes.length)
-                                throw new InvalidRequestException("Simple column cell cannot carry a cell path: " + col.name);
-                            if (cell.isTombstone())
-                            {
-                                if (valBuf.hasRemaining())
-                                    throw new InvalidRequestException("Tombstone cell must have empty value");
-                            }
-                            else
-                            {
-                                if (template.statementKind == TrieWriteTemplate.KIND_DELETE)
-                                    throw new InvalidRequestException("Live cell not permitted by DELETE template");
-                                validateCellValue(col.type, valBuf);
-                                Guardrails.columnValueSize.guard(valBuf.remaining(), col.name.toString(), false, clientState);
-                                if (col.type.isCollection())
-                                {
-                                    int itemCount = valBuf.remaining() >= 4 ? valBuf.getInt(valBuf.position()) : 0;
-                                    Guardrails.itemsPerCollection.guard(itemCount, col.name.toString(), false, clientState);
-                                    Guardrails.collectionSize.guard(cell.dataSize(), col.name.toString(), false, clientState);
-                                }
-                            }
-                        }
-                        else
-                        {
-                            if (colEnd[0] >= keyBytes.length)
-                                throw new InvalidRequestException("Complex column cell missing cell path: " + col.name);
-                            if (template.statementKind == TrieWriteTemplate.KIND_DELETE)
-                                throw new InvalidRequestException("Complex element cell not permitted by DELETE template");
-                            if (currentComplexColPrefix == null || currentComplexCol != col
-                                || colEnd[0] != currentComplexColPrefix.length
-                                || !arraysPrefixEqual(keyBytes, currentComplexColPrefix))
-                            {
-                                throw new InvalidRequestException("Complex cell missing preceding COMPLEX_COLUMN_MARKER: " + col.name);
-                            }
-                            byte[] cellPathBytes = Arrays.copyOfRange(keyBytes, colEnd[0], keyBytes.length);
-                            CellPath validatedPath = validateComplexCell(col, cellPathBytes, cell, valBuf);
-                            Guardrails.columnValueSize.guard(validatedPath.dataSize(), col.name.toString(), false, clientState);
-                            if (!cell.isTombstone())
-                                Guardrails.columnValueSize.guard(valBuf.remaining(), col.name.toString(), false, clientState);
-                            currentComplexItems++;
-                            currentComplexBytes += cell.dataSize() + validatedPath.dataSize();
-                        }
-
-                        validateTimestamp(cell.timestamp());
-                        checkNotShadowed(delBranch, keyBytes, cell.timestamp());
-                        hasOtherTs = true;
-                        minOtherTs = Math.min(minOtherTs, cell.timestamp());
-                        maxOtherTs = Math.max(maxOtherTs, cell.timestamp());
-                        if (cell.isTombstone())
-                        {
-                            validateDeletionTime(cell.localDeletionTime());
-                            minDelLdt = Math.min(minDelLdt, cell.localDeletionTime());
-                            maxDelLdt = Math.max(maxDelLdt, cell.localDeletionTime());
-                            sawAnyDeletion = true;
-                        }
-                        else if (cell.isExpiring())
-                        {
-                            validateTtl(cell.ttl(), metadata, template.ttlBindIndex < 0);
-                            validateDeletionTime(cell.localDeletionTime());
-                            minSeenTtl = Math.min(minSeenTtl, cell.ttl());
-                            maxSeenTtl = Math.max(maxSeenTtl, cell.ttl());
-                            minExpLdt = Math.min(minExpLdt, cell.localDeletionTime());
-                            maxExpLdt = Math.max(maxExpLdt, cell.localDeletionTime());
-                            sawAnyExpiring = true;
-                        }
-                        else
-                        {
-                            sawNonExpiringLive = true;
-                        }
-                        currentRowHasLive = true;
-                        hasAnyContent = true;
-                        recomputedDataSize += cell.dataSize();
-                    }
-                    else
-                    {
-                        throw new InvalidRequestException("Unexpected content type in trie partition update: " + content.getClass().getSimpleName());
-                    }
-                }
-
-                long next = cursor.advanceMultiple(path);
-                if (Cursor.isExhausted(next))
-                    break;
-                advancePath(path, pos, next);
-                pos = next;
-            }
+            OnDiskTrieValidator.validateDeletionAwareAndWalkLive(trieSlice.duplicate(),
+                                                                 TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                                 MAX_TRIE_DEPTH,
+                                                                 contentSerDe,
+                                                                 walker::validateDeletionBranch,
+                                                                 walker);
         }
         catch (InvalidRequestException e)
         {
@@ -801,22 +450,35 @@ public final class TriePartitionUpdateValidator
         }
         catch (Exception e)
         {
-            throw new InvalidRequestException("Malformed trie live branch: " + e.getMessage());
+            throw new InvalidRequestException("Invalid on-disk trie structure: " + e.getMessage());
         }
 
-        guardFinishedComplexColumn(currentComplexCol, currentComplexItems, currentComplexBytes, clientState);
-        if (currentRowPrefix != null && currentRowHasLive)
-            recomputedRows++;
-        if (!sawRootMarker)
-            throw new InvalidRequestException("Trie partition update missing root PARTITION_MARKER");
+        walker.finish();
 
-        // Statement-specific structural completeness checks.
-        if (template.statementKind == TrieWriteTemplate.KIND_INSERT && !sawRegularRowWithLiveness)
-            throw new InvalidRequestException("INSERT trie mutation requires a regular row with primary key liveness");
-        if (template.isPartitionLevelDelete() && !sawPartitionDel)
-            throw new InvalidRequestException("Partition DELETE template requires a partition deletion");
-        if (template.isPointRowDelete() && !sawRowDel)
-            throw new InvalidRequestException("Row DELETE template requires a row deletion");
+        boolean hasOtherTs = walker.hasOtherTs;
+        long minOtherTs = walker.minOtherTs;
+        long maxOtherTs = walker.maxOtherTs;
+        boolean hasComplexDelTs = walker.hasComplexDelTs;
+        long minComplexDelTs = walker.minComplexDelTs;
+        long maxComplexDelTs = walker.maxComplexDelTs;
+        long minDelLdt = walker.minDelLdt;
+        long maxDelLdt = walker.maxDelLdt;
+        long minExpLdt = walker.minExpLdt;
+        long maxExpLdt = walker.maxExpLdt;
+        int minSeenTtl = walker.minSeenTtl;
+        int maxSeenTtl = walker.maxSeenTtl;
+        boolean sawPartitionDel = walker.sawPartitionDel;
+        boolean sawComplexDel = walker.sawComplexDel;
+        boolean sawAnyComplex = walker.sawAnyComplex;
+        boolean sawAnyDeletion = walker.sawAnyDeletion;
+        boolean sawAnyExpiring = walker.sawAnyExpiring;
+        boolean sawNonExpiringLive = walker.sawNonExpiringLive;
+        boolean seenStaticRow = walker.seenStaticRow || walker.seenStaticDeletion;
+        int recomputedRows = walker.recomputedRows;
+        int recomputedTombstones = walker.recomputedTombstones;
+        int recomputedSimpleCells = walker.recomputedSimpleCells;
+        long recomputedDataSize = walker.recomputedDataSize;
+        boolean hasAnyContent = walker.hasAnyContent;
 
         // 4. Validate exact EncodingStats minimality and relocate minTimestamp/minLocalDeletionTime without touching trieBytes.
         boolean hasAnyTs = hasOtherTs || hasComplexDelTs;
@@ -860,8 +522,10 @@ public final class TriePartitionUpdateValidator
                 maxSeenTs += shift;
             }
 
-            Guardrails.minimumAllowableTimestamp.guard(minSeenTs, metadata.toString(), false, clientState);
-            Guardrails.maximumAllowableTimestamp.guard(maxSeenTs, metadata.toString(), false, clientState);
+            if (Guardrails.minimumAllowableTimestamp.enabled(clientState))
+                Guardrails.minimumAllowableTimestamp.guard(minSeenTs, metaCols.tableName, false, clientState);
+            if (Guardrails.maximumAllowableTimestamp.enabled(clientState))
+                Guardrails.maximumAllowableTimestamp.guard(maxSeenTs, metaCols.tableName, false, clientState);
         }
         else if (rawStats.minTimestamp != EncodingStats.TIMESTAMP_EPOCH)
         {
@@ -963,6 +627,10 @@ public final class TriePartitionUpdateValidator
         }
 
         int finalDataSize = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, recomputedDataSize));
+        DeletionTime partitionLevelDeletion = sawPartitionDel
+                                              ? DeletionTime.build(minSeenTs, relocatedMinLdt)
+                                              : DeletionTime.LIVE;
+        int cachedAffectedCols = (!sawAnyComplex && !sawComplexDel) ? recomputedSimpleCells : -1;
         return new ValidatedEntry(metadata,
                                   dk,
                                   rawHeader.columns(),
@@ -971,6 +639,9 @@ public final class TriePartitionUpdateValidator
                                   recomputedRows,
                                   recomputedTombstones,
                                   finalDataSize,
+                                  partitionLevelDeletion,
+                                  seenStaticRow,
+                                  cachedAffectedCols,
                                   rawSourceBytes,
                                   payloadOffset,
                                   hasMutationPrefix,
@@ -1000,6 +671,18 @@ public final class TriePartitionUpdateValidator
     /// stats written over the client's in its source array, which then serves as the mutation's serialization,
     /// provided the rewritten fields take the client's bytes exactly and the rest of the client's header is
     /// serialized as this node would serialize it.
+    public static Mutation buildPreSerializedMutation(String keyspace, DecoratedKey key, ValidatedEntry entry)
+    {
+        if (entry.hasMutationPrefix && entry.claimInPlacePatch() && patchHeaderInPlace(entry))
+        {
+            Mutation mutation = new Mutation(keyspace, key, ImmutableMap.of(entry.metadata.id, openValidatedUpdate(entry, entry.rawSourceBytes, entry.trieOffset)),
+                                             MonotonicClock.Global.approxTime.now());
+            mutation.withPreSerializedTrieBytes(entry.rawSourceBytes);
+            return mutation;
+        }
+        return buildPreSerializedMutation(keyspace, key, Collections.singletonList(entry));
+    }
+
     public static Mutation buildPreSerializedMutation(String keyspace, DecoratedKey key, List<ValidatedEntry> entries)
     {
         if (entries.isEmpty())
@@ -1079,6 +762,9 @@ public final class TriePartitionUpdateValidator
                                                      e.rowCountIncludingStatic,
                                                      e.tombstoneCount,
                                                      e.dataSize,
+                                                     e.partitionLevelDeletion,
+                                                     e.hasStaticRow,
+                                                     e.affectedColumnCount,
                                                      inPlaceTrie);
     }
 
@@ -1235,6 +921,578 @@ public final class TriePartitionUpdateValidator
         }
     }
 
+    private static final class ValidationWalker implements OnDiskTrieValidator.LiveEntryVisitor
+    {
+        private final TableMetadata metadata;
+        private final TrieWriteTemplate template;
+        private final ClientState clientState;
+        private final SerializationHeader rawHeader;
+        private final ByteBuffer trieSlice;
+        private final TriePartitionUpdateSerializer.ContentSerDe contentSerDe;
+        private final ColumnMetadata[] localStaticsByIdx;
+        private final ColumnMetadata[] localRegularsByIdx;
+        private final BitSet allowedStaticCols;
+        private final BitSet allowedRegularCols;
+        private final BitSet allowedStaticDelCols;
+        private final BitSet allowedRegularDelCols;
+        private final BitSet overwriteStaticComplexCols;
+        private final BitSet overwriteRegularComplexCols;
+        private final BitSet deletedStaticComplexCols;
+        private final BitSet deletedRegularComplexCols;
+        private final boolean checkColValueSize;
+        private final boolean checkItemsPerCollection;
+        private final boolean checkCollectionSize;
+        private final int[] colEndScratch = new int[1];
+
+        private RangeTrie<TrieTombstoneMarker> delBranch;
+        boolean hasOtherTs;
+        long minOtherTs = Long.MAX_VALUE;
+        long maxOtherTs = Long.MIN_VALUE;
+        boolean hasComplexDelTs;
+        long minComplexDelTs = Long.MAX_VALUE;
+        long maxComplexDelTs = Long.MIN_VALUE;
+        long minDelLdt = Long.MAX_VALUE;
+        long maxDelLdt = Long.MIN_VALUE;
+        long minExpLdt = Long.MAX_VALUE;
+        long maxExpLdt = Long.MIN_VALUE;
+        int minSeenTtl = Integer.MAX_VALUE;
+        int maxSeenTtl;
+        boolean sawPartitionDel;
+        boolean sawRowDel;
+        boolean sawComplexDel;
+        boolean sawAnyComplex;
+        boolean sawAnyDeletion;
+        boolean sawAnyExpiring;
+        boolean sawNonExpiringLive;
+        boolean sawRootMarker;
+        boolean seenStaticRow;
+        boolean seenStaticDeletion;
+        boolean seenRegularRow;
+        boolean sawRegularRowWithLiveness;
+        int recomputedRows;
+        int recomputedTombstones;
+        int recomputedSimpleCells;
+        long recomputedDataSize;
+        boolean hasAnyContent;
+
+        private byte[] singleRegularRowKey;
+        private boolean currentRowIsStatic;
+        private byte[] currentRowPrefix;
+        private boolean currentRowHasLive;
+        private byte[] currentComplexColPrefix;
+        private ColumnMetadata currentComplexCol;
+        private int currentComplexItems;
+        private long currentComplexBytes;
+
+        ValidationWalker(TableMetadata metadata,
+                         TrieWriteTemplate template,
+                         ClientState clientState,
+                         SerializationHeader rawHeader,
+                         ByteBuffer trieSlice,
+                         TriePartitionUpdateSerializer.ContentSerDe contentSerDe,
+                         ColumnMetadata[] localStaticsByIdx,
+                         ColumnMetadata[] localRegularsByIdx,
+                         CachedTemplateMasks masks)
+        {
+            this.metadata = metadata;
+            this.template = template;
+            this.clientState = clientState;
+            this.rawHeader = rawHeader;
+            this.trieSlice = trieSlice;
+            this.contentSerDe = contentSerDe;
+            this.localStaticsByIdx = localStaticsByIdx;
+            this.localRegularsByIdx = localRegularsByIdx;
+            this.allowedStaticCols = masks.allowedStaticCols;
+            this.allowedRegularCols = masks.allowedRegularCols;
+            this.allowedStaticDelCols = masks.allowedStaticDelCols;
+            this.allowedRegularDelCols = masks.allowedRegularDelCols;
+            this.overwriteStaticComplexCols = masks.overwriteStaticComplexCols;
+            this.overwriteRegularComplexCols = masks.overwriteRegularComplexCols;
+            this.deletedStaticComplexCols = masks.hasStaticComplex ? new BitSet(localStaticsByIdx.length) : null;
+            this.deletedRegularComplexCols = masks.hasRegularComplex ? new BitSet(localRegularsByIdx.length) : null;
+            this.checkColValueSize = Guardrails.columnValueSize.enabled(clientState);
+            this.checkItemsPerCollection = Guardrails.itemsPerCollection.enabled(clientState);
+            this.checkCollectionSize = Guardrails.collectionSize.enabled(clientState);
+        }
+
+        void validateDeletionBranch()
+        {
+            OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> rawTrie =
+                OnDiskDeletionAwareTrie.open(trieSlice.duplicate(),
+                                             contentSerDe,
+                                             new TriePartitionUpdateSerializer.MarkerSerDe(rawHeader),
+                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                             -1);
+            delBranch = rawTrie.deletionBranchAtRoot();
+            if (delBranch == null)
+                return;
+
+            TrieTombstoneMarker.Covering activeOpen = null;
+            byte[] activeOpenPath = null;
+            byte[] activeRowMarkerPath = null;
+            boolean activeRowMarkerSawComplexDel = false;
+
+            try (RangeCursor<TrieTombstoneMarker> cursor = delBranch.cursor(Direction.FORWARD))
+            {
+                TriePathReconstructor path = new TriePathReconstructor();
+                long pos = cursor.getPositionAndAssertFresh();
+                while (true)
+                {
+                    TrieTombstoneMarker marker = BasicCursor.content(cursor, pos);
+                    if (marker != null)
+                    {
+                        boolean isReturn = Cursor.isOnReturnPath(pos);
+                        byte[] keyBytes = Arrays.copyOf(path.keyBytes, path.keyPos);
+
+                        if (marker.pointDeletion() != null)
+                        {
+                            if (isReturn)
+                                throw new InvalidRequestException("Point deletion marker is not permitted on return path");
+                            if (activeOpen != null || activeRowMarkerPath != null || marker.leftDeletion() != null || marker.rightDeletion() != null)
+                                throw new InvalidRequestException("Nested or overlapping point deletion is not permitted");
+                            TrieTombstoneMarker.Covering pt = marker.pointDeletion();
+                            if (pt.deletionKind() != TrieTombstoneMarker.Kind.ROW)
+                                throw new InvalidRequestException("Unsupported point deletion kind in client trie mutation: " + pt.deletionKind());
+                            if (!template.isPointRowDelete() || sawRowDel)
+                                throw new InvalidRequestException("Row deletion is not permitted by prepared template");
+                            validateCanonicalClustering(metadata, keyBytes, keyBytes.length);
+                            singleRegularRowKey = checkOrRecordRegularRowKey(singleRegularRowKey, keyBytes);
+                            validateTimestampAndDeletionTime(pt.markedForDeleteAt(), pt.localDeletionTime());
+                            hasOtherTs = true;
+                            minOtherTs = Math.min(minOtherTs, pt.markedForDeleteAt());
+                            maxOtherTs = Math.max(maxOtherTs, pt.markedForDeleteAt());
+                            minDelLdt = Math.min(minDelLdt, pt.localDeletionTime());
+                            maxDelLdt = Math.max(maxDelLdt, pt.localDeletionTime());
+                            sawRowDel = true;
+                            sawAnyDeletion = true;
+                            hasAnyContent = true;
+                            recomputedTombstones++;
+                            recomputedDataSize += pt.dataSize();
+                        }
+                        else
+                        {
+                            TrieTombstoneMarker.Covering left = marker.leftDeletion();
+                            TrieTombstoneMarker.Covering right = marker.rightDeletion();
+
+                            if (left == null && right == null && marker.levelMarker() == TrieTombstoneMarker.LevelMarker.ROW)
+                            {
+                                if (activeOpen != null || template.isPartitionLevelDelete() || template.isPointRowDelete())
+                                    throw new InvalidRequestException("ROW level marker is not permitted in this deletion context");
+                                if (!isReturn)
+                                {
+                                    if (activeRowMarkerPath != null)
+                                        throw new InvalidRequestException("Nested ROW level marker in trie deletion branch");
+                                    if (TrieBackedPartition.isExactStaticClusteringPath(keyBytes, 0, keyBytes.length))
+                                    {
+                                        seenStaticDeletion = true;
+                                    }
+                                    else
+                                    {
+                                        validateCanonicalClustering(metadata, keyBytes, keyBytes.length);
+                                        if (template.ckBindIndexes.length != metadata.clusteringColumns().size())
+                                            throw new InvalidRequestException("Regular row deletion marker not permitted by prepared template");
+                                        singleRegularRowKey = checkOrRecordRegularRowKey(singleRegularRowKey, keyBytes);
+                                    }
+                                    activeRowMarkerPath = keyBytes;
+                                    activeRowMarkerSawComplexDel = false;
+                                }
+                                else
+                                {
+                                    if (activeRowMarkerPath == null || !Arrays.equals(keyBytes, activeRowMarkerPath))
+                                        throw new InvalidRequestException("Mismatched ROW level marker closing boundary");
+                                    if (!activeRowMarkerSawComplexDel)
+                                        throw new InvalidRequestException("Empty ROW level marker without complex column deletion");
+                                    activeRowMarkerPath = null;
+                                    activeRowMarkerSawComplexDel = false;
+                                }
+                            }
+                            else if (!isReturn)
+                            {
+                                if (activeOpen != null || left != null || right == null)
+                                    throw new InvalidRequestException("Invalid or nested deletion opening boundary");
+
+                                validateTimestampAndDeletionTime(right.markedForDeleteAt(), right.localDeletionTime());
+                                TrieTombstoneMarker.Kind rk = right.deletionKind();
+                                if (rk == TrieTombstoneMarker.Kind.PARTITION)
+                                {
+                                    if (activeRowMarkerPath != null || keyBytes.length != 0 || !template.isPartitionLevelDelete() || sawPartitionDel)
+                                        throw new InvalidRequestException("Partition deletion is not permitted by prepared template");
+                                    sawPartitionDel = true;
+                                    recomputedTombstones++;
+                                    recomputedDataSize += right.dataSize();
+                                    hasOtherTs = true;
+                                    minOtherTs = Math.min(minOtherTs, right.markedForDeleteAt());
+                                    maxOtherTs = Math.max(maxOtherTs, right.markedForDeleteAt());
+                                }
+                                else if (rk == TrieTombstoneMarker.Kind.ROW)
+                                {
+                                    if (activeRowMarkerPath != null || !template.isPointRowDelete() || sawRowDel)
+                                        throw new InvalidRequestException("Row deletion is not permitted by prepared template");
+                                    validateCanonicalClustering(metadata, keyBytes, keyBytes.length);
+                                    singleRegularRowKey = checkOrRecordRegularRowKey(singleRegularRowKey, keyBytes);
+                                    sawRowDel = true;
+                                    recomputedTombstones++;
+                                    recomputedDataSize += right.dataSize();
+                                    hasOtherTs = true;
+                                    minOtherTs = Math.min(minOtherTs, right.markedForDeleteAt());
+                                    maxOtherTs = Math.max(maxOtherTs, right.markedForDeleteAt());
+                                }
+                                else if (rk == TrieTombstoneMarker.Kind.COLUMN)
+                                {
+                                    if (template.isPartitionLevelDelete() || template.isPointRowDelete())
+                                        throw new InvalidRequestException("Column deletion is not permitted by partition/row DELETE template");
+                                    int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(keyBytes, keyBytes.length, metadata);
+                                    if (rowEnd <= 0 || rowEnd >= keyBytes.length)
+                                        throw new InvalidRequestException("Invalid complex column deletion path");
+                                    if (activeRowMarkerPath == null
+                                        || rowEnd != activeRowMarkerPath.length
+                                        || !arraysPrefixEqual(keyBytes, keyBytes.length, activeRowMarkerPath))
+                                    {
+                                        throw new InvalidRequestException("Complex column deletion requires matching enclosing ROW level marker");
+                                    }
+                                    activeRowMarkerSawComplexDel = true;
+                                    boolean isStatic = TrieBackedPartition.isExactStaticClusteringPath(keyBytes, 0, rowEnd);
+                                    if (isStatic)
+                                    {
+                                        seenStaticDeletion = true;
+                                    }
+                                    else
+                                    {
+                                        byte[] rowPrefix = Arrays.copyOf(keyBytes, rowEnd);
+                                        validateCanonicalClustering(metadata, rowPrefix, rowPrefix.length);
+                                        singleRegularRowKey = checkOrRecordRegularRowKey(singleRegularRowKey, rowPrefix);
+                                    }
+                                    int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(keyBytes, rowEnd, keyBytes.length, colEndScratch);
+                                    if (colEndScratch[0] != keyBytes.length)
+                                        throw new InvalidRequestException("Trailing bytes on complex column deletion path");
+                                    BitSet allowedDel = isStatic ? allowedStaticDelCols : allowedRegularDelCols;
+                                    ColumnMetadata[] colsByIdx = isStatic ? localStaticsByIdx : localRegularsByIdx;
+                                    if (colIdx < 0 || colIdx >= colsByIdx.length || !allowedDel.get(colIdx) || !colsByIdx[colIdx].isComplex())
+                                        throw new InvalidRequestException("Complex column deletion not permitted by template for colIdx=" + colIdx);
+                                    ColumnMetadata col = colsByIdx[colIdx];
+                                    if (!rawHeader.columns().contains(col))
+                                        throw new InvalidRequestException("Complex deletion column missing from SerializationHeader: " + col.name);
+                                    BitSet deletedComplex = isStatic ? deletedStaticComplexCols : deletedRegularComplexCols;
+                                    deletedComplex.set(colIdx);
+                                    sawComplexDel = true;
+                                    // Match TriePartitionUpdate: column deletions do not increment row-level tombstoneCount.
+                                    recomputedDataSize += right.dataSize();
+                                    if (template.statementKind == TrieWriteTemplate.KIND_DELETE)
+                                    {
+                                        hasOtherTs = true;
+                                        minOtherTs = Math.min(minOtherTs, right.markedForDeleteAt());
+                                        maxOtherTs = Math.max(maxOtherTs, right.markedForDeleteAt());
+                                    }
+                                    else
+                                    {
+                                        hasComplexDelTs = true;
+                                        minComplexDelTs = Math.min(minComplexDelTs, right.markedForDeleteAt());
+                                        maxComplexDelTs = Math.max(maxComplexDelTs, right.markedForDeleteAt());
+                                    }
+                                }
+                                else
+                                {
+                                    throw new InvalidRequestException("Range deletions are not supported in TRIE_MUTATION");
+                                }
+
+                                minDelLdt = Math.min(minDelLdt, right.localDeletionTime());
+                                maxDelLdt = Math.max(maxDelLdt, right.localDeletionTime());
+                                sawAnyDeletion = true;
+                                hasAnyContent = true;
+                                activeOpen = right;
+                                activeOpenPath = keyBytes;
+                            }
+                            else
+                            {
+                                if (activeOpen == null || left == null || activeOpen.deletionKind() != left.deletionKind()
+                                    || !Objects.equals(activeOpen, left) || right != null
+                                    || activeOpenPath == null || !Arrays.equals(keyBytes, activeOpenPath))
+                                {
+                                    throw new InvalidRequestException("Mismatched deletion closing boundary");
+                                }
+                                activeOpen = null;
+                                activeOpenPath = null;
+                            }
+                        }
+                    }
+
+                    long next = cursor.advanceMultiple(path);
+                    if (Cursor.isExhausted(next))
+                        break;
+                    advancePath(path, pos, next);
+                    pos = next;
+                }
+            }
+            catch (InvalidRequestException e)
+            {
+                throw e;
+            }
+            catch (Exception e)
+            {
+                throw new InvalidRequestException("Malformed trie deletion branch: " + e.getMessage());
+            }
+
+            if (activeOpen != null || activeRowMarkerPath != null)
+                throw new InvalidRequestException("Unclosed deletion boundary in trie deletion branch");
+        }
+
+        @Override
+        public void visit(byte[] keyBytes, int keyLen, Object content)
+        {
+            if (keyLen == 0)
+            {
+                if (content != TrieBackedPartition.PARTITION_MARKER)
+                    throw new InvalidRequestException("Root node of trie partition update must hold PARTITION_MARKER");
+                sawRootMarker = true;
+                return;
+            }
+
+            if (content instanceof LivenessInfo)
+            {
+                guardFinishedComplex();
+                currentComplexColPrefix = null;
+                currentComplexCol = null;
+                currentComplexItems = 0;
+                currentComplexBytes = 0L;
+
+                if (template.isPartitionLevelDelete() || template.isPointRowDelete())
+                    throw new InvalidRequestException("Row data is not permitted by partition/row DELETE template");
+
+                if (currentRowPrefix != null && currentRowHasLive)
+                    recomputedRows++;
+                byte[] rowKey = Arrays.copyOf(keyBytes, keyLen);
+                currentRowPrefix = rowKey;
+                currentRowIsStatic = TrieBackedPartition.isExactStaticClusteringPath(rowKey, 0, keyLen);
+                currentRowHasLive = false;
+
+                if (currentRowIsStatic)
+                {
+                    if (seenStaticRow)
+                        throw new InvalidRequestException("Duplicate static row in trie partition update");
+                    seenStaticRow = true;
+                }
+                else
+                {
+                    if (seenRegularRow)
+                        throw new InvalidRequestException("Multiple regular rows in single TRIE_MUTATION entry");
+                    seenRegularRow = true;
+                    validateCanonicalClustering(metadata, rowKey, keyLen);
+                    if (template.ckBindIndexes.length != metadata.clusteringColumns().size())
+                        throw new InvalidRequestException("Regular row not permitted by prepared template");
+                    singleRegularRowKey = checkOrRecordRegularRowKey(singleRegularRowKey, rowKey);
+                }
+
+                LivenessInfo li = (LivenessInfo) content;
+                if (li != LivenessInfo.EMPTY)
+                {
+                    if (currentRowIsStatic)
+                        throw new InvalidRequestException("Static row cannot carry non-empty primary key liveness");
+                    if (template.statementKind != TrieWriteTemplate.KIND_INSERT)
+                        throw new InvalidRequestException("Non-empty primary key liveness is only valid on INSERT templates");
+                    validateTimestamp(li.timestamp());
+                    if (delBranch != null)
+                        checkNotShadowed(delBranch, rowKey, keyLen, li.timestamp());
+                    hasOtherTs = true;
+                    minOtherTs = Math.min(minOtherTs, li.timestamp());
+                    maxOtherTs = Math.max(maxOtherTs, li.timestamp());
+                    if (li.isExpiring())
+                    {
+                        validateTtl(li.ttl(), metadata, template.ttlBindIndex < 0);
+                        validateDeletionTime(li.localExpirationTime());
+                        minSeenTtl = Math.min(minSeenTtl, li.ttl());
+                        maxSeenTtl = Math.max(maxSeenTtl, li.ttl());
+                        minExpLdt = Math.min(minExpLdt, li.localExpirationTime());
+                        maxExpLdt = Math.max(maxExpLdt, li.localExpirationTime());
+                        sawAnyExpiring = true;
+                    }
+                    else
+                    {
+                        sawNonExpiringLive = true;
+                    }
+                    sawRegularRowWithLiveness = true;
+                    currentRowHasLive = true;
+                    hasAnyContent = true;
+                    recomputedDataSize += li.dataSize();
+                }
+                return;
+            }
+
+            if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
+            {
+                guardFinishedComplex();
+                currentComplexItems = 0;
+                currentComplexBytes = 0L;
+
+                if (currentRowPrefix == null || keyLen <= currentRowPrefix.length
+                    || !arraysPrefixEqual(keyBytes, keyLen, currentRowPrefix))
+                {
+                    throw new InvalidRequestException("COMPLEX_COLUMN_MARKER outside row scope");
+                }
+                int rowEnd = currentRowPrefix.length;
+                int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(keyBytes, rowEnd, keyLen, colEndScratch);
+                if (colEndScratch[0] != keyLen)
+                    throw new InvalidRequestException("Trailing bytes on COMPLEX_COLUMN_MARKER path");
+                ColumnMetadata[] colsByIdx = currentRowIsStatic ? localStaticsByIdx : localRegularsByIdx;
+                BitSet allowed = currentRowIsStatic ? allowedStaticCols : allowedRegularCols;
+                if (colIdx < 0 || colIdx >= colsByIdx.length || !allowed.get(colIdx) || !colsByIdx[colIdx].isComplex())
+                    throw new InvalidRequestException("Complex column not permitted by template: colIdx=" + colIdx);
+                ColumnMetadata col = colsByIdx[colIdx];
+                if (!rawHeader.columns().contains(col))
+                    throw new InvalidRequestException("Complex column missing from SerializationHeader: " + col.name);
+                BitSet overwriteComplex = currentRowIsStatic ? overwriteStaticComplexCols : overwriteRegularComplexCols;
+                BitSet deletedComplex = currentRowIsStatic ? deletedStaticComplexCols : deletedRegularComplexCols;
+                if (overwriteComplex.get(colIdx) && (deletedComplex == null || !deletedComplex.get(colIdx)))
+                    throw new InvalidRequestException("Complex column overwrite missing required column deletion: " + col.name);
+                sawAnyComplex = true;
+                currentComplexColPrefix = Arrays.copyOf(keyBytes, keyLen);
+                currentComplexCol = col;
+                return;
+            }
+
+            if (content instanceof CellData)
+            {
+                CellData<?, ?> cell = (CellData<?, ?>) content;
+                if (currentRowPrefix == null || keyLen <= currentRowPrefix.length
+                    || !arraysPrefixEqual(keyBytes, keyLen, currentRowPrefix))
+                {
+                    throw new InvalidRequestException("Cell outside row scope");
+                }
+                int rowEnd = currentRowPrefix.length;
+                int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(keyBytes, rowEnd, keyLen, colEndScratch);
+                ColumnMetadata[] colsByIdx = currentRowIsStatic ? localStaticsByIdx : localRegularsByIdx;
+                BitSet allowed = currentRowIsStatic ? allowedStaticCols : allowedRegularCols;
+                if (colIdx < 0 || colIdx >= colsByIdx.length || !allowed.get(colIdx))
+                    throw new InvalidRequestException("Column not permitted by prepared template: colIdx=" + colIdx);
+
+                ColumnMetadata col = colsByIdx[colIdx];
+                if (!rawHeader.columns().contains(col))
+                    throw new InvalidRequestException("Cell column missing from SerializationHeader: " + col.name);
+
+                ByteBuffer valBuf = cell.buffer();
+                if (col.isSimple())
+                {
+                    recomputedSimpleCells++;
+                    guardFinishedComplex();
+                    currentComplexColPrefix = null;
+                    currentComplexCol = null;
+                    currentComplexItems = 0;
+                    currentComplexBytes = 0L;
+
+                    if (colEndScratch[0] != keyLen)
+                        throw new InvalidRequestException("Simple column cell cannot carry a cell path: " + col.name);
+                    if (cell.isTombstone())
+                    {
+                        if (valBuf.hasRemaining())
+                            throw new InvalidRequestException("Tombstone cell must have empty value");
+                    }
+                    else
+                    {
+                        if (template.statementKind == TrieWriteTemplate.KIND_DELETE)
+                            throw new InvalidRequestException("Live cell not permitted by DELETE template");
+                        validateCellValue(col.type, valBuf);
+                        if (checkColValueSize)
+                            Guardrails.columnValueSize.guard(valBuf.remaining(), col.name.toString(), false, clientState);
+                        if (col.type.isCollection())
+                        {
+                            if (checkItemsPerCollection)
+                            {
+                                int itemCount = valBuf.remaining() >= 4 ? valBuf.getInt(valBuf.position()) : 0;
+                                Guardrails.itemsPerCollection.guard(itemCount, col.name.toString(), false, clientState);
+                            }
+                            if (checkCollectionSize)
+                                Guardrails.collectionSize.guard(cell.dataSize(), col.name.toString(), false, clientState);
+                        }
+                    }
+                }
+                else
+                {
+                    if (colEndScratch[0] >= keyLen)
+                        throw new InvalidRequestException("Complex column cell missing cell path: " + col.name);
+                    if (template.statementKind == TrieWriteTemplate.KIND_DELETE)
+                        throw new InvalidRequestException("Complex element cell not permitted by DELETE template");
+                    if (currentComplexColPrefix == null || currentComplexCol != col
+                        || colEndScratch[0] != currentComplexColPrefix.length
+                        || !arraysPrefixEqual(keyBytes, keyLen, currentComplexColPrefix))
+                    {
+                        throw new InvalidRequestException("Complex cell missing preceding COMPLEX_COLUMN_MARKER: " + col.name);
+                    }
+                    byte[] cellPathBytes = Arrays.copyOfRange(keyBytes, colEndScratch[0], keyLen);
+                    CellPath validatedPath = validateComplexCell(col, cellPathBytes, cell, valBuf);
+                    if (checkColValueSize)
+                    {
+                        Guardrails.columnValueSize.guard(validatedPath.dataSize(), col.name.toString(), false, clientState);
+                        if (!cell.isTombstone())
+                            Guardrails.columnValueSize.guard(valBuf.remaining(), col.name.toString(), false, clientState);
+                    }
+                    currentComplexItems++;
+                    currentComplexBytes += cell.dataSize() + validatedPath.dataSize();
+                }
+
+                validateTimestamp(cell.timestamp());
+                if (delBranch != null)
+                    checkNotShadowed(delBranch, keyBytes, keyLen, cell.timestamp());
+                hasOtherTs = true;
+                minOtherTs = Math.min(minOtherTs, cell.timestamp());
+                maxOtherTs = Math.max(maxOtherTs, cell.timestamp());
+                if (cell.isTombstone())
+                {
+                    validateDeletionTime(cell.localDeletionTime());
+                    minDelLdt = Math.min(minDelLdt, cell.localDeletionTime());
+                    maxDelLdt = Math.max(maxDelLdt, cell.localDeletionTime());
+                    sawAnyDeletion = true;
+                }
+                else if (cell.isExpiring())
+                {
+                    validateTtl(cell.ttl(), metadata, template.ttlBindIndex < 0);
+                    validateDeletionTime(cell.localDeletionTime());
+                    minSeenTtl = Math.min(minSeenTtl, cell.ttl());
+                    maxSeenTtl = Math.max(maxSeenTtl, cell.ttl());
+                    minExpLdt = Math.min(minExpLdt, cell.localDeletionTime());
+                    maxExpLdt = Math.max(maxExpLdt, cell.localDeletionTime());
+                    sawAnyExpiring = true;
+                }
+                else
+                {
+                    sawNonExpiringLive = true;
+                }
+                currentRowHasLive = true;
+                hasAnyContent = true;
+                recomputedDataSize += cell.dataSize();
+                return;
+            }
+
+            throw new InvalidRequestException("Unexpected content type in trie partition update: " + content.getClass().getSimpleName());
+        }
+
+        void finish()
+        {
+            guardFinishedComplex();
+            if (currentRowPrefix != null && currentRowHasLive)
+                recomputedRows++;
+            if (!sawRootMarker)
+                throw new InvalidRequestException("Trie partition update missing root PARTITION_MARKER");
+
+            // Statement-specific structural completeness checks.
+            if (template.statementKind == TrieWriteTemplate.KIND_INSERT && !sawRegularRowWithLiveness)
+                throw new InvalidRequestException("INSERT trie mutation requires a regular row with primary key liveness");
+            if (template.isPartitionLevelDelete() && !sawPartitionDel)
+                throw new InvalidRequestException("Partition DELETE template requires a partition deletion");
+            if (template.isPointRowDelete() && !sawRowDel)
+                throw new InvalidRequestException("Row DELETE template requires a row deletion");
+        }
+
+        private void guardFinishedComplex()
+        {
+            if (currentComplexCol != null && currentComplexItems > 0 && currentComplexCol.type.isCollection())
+            {
+                if (checkItemsPerCollection)
+                    Guardrails.itemsPerCollection.guard(currentComplexItems, currentComplexCol.name.toString(), false, clientState);
+                if (checkCollectionSize)
+                    Guardrails.collectionSize.guard(currentComplexBytes, currentComplexCol.name.toString(), false, clientState);
+            }
+        }
+    }
+
     private static byte[] checkOrRecordRegularRowKey(@Nullable byte[] existing, byte[] candidate)
     {
         if (existing == null)
@@ -1242,18 +1500,6 @@ public final class TriePartitionUpdateValidator
         if (!Arrays.equals(existing, candidate))
             throw new InvalidRequestException("TRIE_MUTATION entry targets multiple clustering keys");
         return existing;
-    }
-
-    private static void guardFinishedComplexColumn(@Nullable ColumnMetadata col,
-                                                   int items,
-                                                   long bytes,
-                                                   ClientState clientState)
-    {
-        if (col != null && items > 0 && col.type.isCollection())
-        {
-            Guardrails.itemsPerCollection.guard(items, col.name.toString(), false, clientState);
-            Guardrails.collectionSize.guard(bytes, col.name.toString(), false, clientState);
-        }
     }
 
     private static void validateTimestamp(long ts)
@@ -1297,14 +1543,14 @@ public final class TriePartitionUpdateValidator
         return arr;
     }
 
-    private static void validateCanonicalClustering(TableMetadata metadata, byte[] ckBytes)
+    private static void validateCanonicalClustering(TableMetadata metadata, byte[] ckBytes, int ckLen)
     {
-        if (ckBytes.length > MAX_CLUSTERING_BYTES)
-            throw new InvalidRequestException("Clustering key exceeds 64 KiB limit: " + ckBytes.length);
+        if (ckLen > MAX_CLUSTERING_BYTES)
+            throw new InvalidRequestException("Clustering key exceeds 64 KiB limit: " + ckLen);
         if (metadata.comparator.size() == 0)
         {
             int emptyByte = ClusteringPrefix.Kind.CLUSTERING.asByteComparableValue(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-            if (ckBytes.length == 1 && (ckBytes[0] & 0xFF) == emptyByte)
+            if (ckLen == 1 && (ckBytes[0] & 0xFF) == emptyByte)
                 return;
             throw new InvalidRequestException("Non-empty clustering path on table without clustering columns");
         }
@@ -1313,7 +1559,7 @@ public final class TriePartitionUpdateValidator
         {
             ck = metadata.comparator.clusteringFromByteComparable(
                 ByteBufferAccessor.instance,
-                v -> ByteSource.preencoded(ckBytes, 0, ckBytes.length),
+                v -> ByteSource.preencoded(ckBytes, 0, ckLen),
                 TrieBackedPartition.BYTE_COMPARABLE_VERSION);
             metadata.comparator.validate(ck);
         }
@@ -1333,9 +1579,22 @@ public final class TriePartitionUpdateValidator
             if (comp.remaining() == 0 && metadata.comparator.subtype(i).isEmptyValueMeaningless())
                 throw new InvalidRequestException("Empty value not allowed for clustering component " + i);
         }
-        byte[] reencoded = toOss50Bytes(metadata.comparator.asByteComparable(ck));
-        if (!Arrays.equals(ckBytes, reencoded))
+        if (!matchesOss50(metadata.comparator.asByteComparable(ck), ckBytes, ckLen))
             throw new InvalidRequestException("Non-canonical OSS50 clustering key encoding");
+    }
+
+    private static boolean matchesOss50(ByteComparable bc, byte[] expected, int expectedLen)
+    {
+        ByteSource bs = bc.asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+        int idx = 0;
+        int b;
+        while ((b = bs.next()) != ByteSource.END_OF_STREAM)
+        {
+            if (idx >= expectedLen || (expected[idx] & 0xFF) != b)
+                return false;
+            idx++;
+        }
+        return idx == expectedLen;
     }
 
     private static CellPath validateComplexCell(ColumnMetadata col, byte[] cellPathBytes, CellData<?, ?> cell, ByteBuffer valBuf)
@@ -1368,8 +1627,7 @@ public final class TriePartitionUpdateValidator
         }
 
         // Canonical OSS50 round-trip check on cellPath.
-        byte[] reencoded = toOss50Bytes(v -> TrieBackedRow.cellPathKey(col, cellPath, v));
-        if (!Arrays.equals(cellPathBytes, reencoded))
+        if (!matchesOss50(v -> TrieBackedRow.cellPathKey(col, cellPath, v), cellPathBytes, cellPathBytes.length))
             throw new InvalidRequestException("Non-canonical OSS50 complex cell path for " + col.name);
 
         AbstractType<?> t = col.type;
@@ -1431,19 +1689,19 @@ public final class TriePartitionUpdateValidator
             ExpirationDateOverflowHandling.maybeApplyExpirationDateOverflowPolicy(metadata, ttl, isDefaultTtl);
     }
 
-    private static void checkNotShadowed(@Nullable RangeTrie<TrieTombstoneMarker> delBranch, byte[] keyBytes, long liveTs)
+    private static void checkNotShadowed(@Nullable RangeTrie<TrieTombstoneMarker> delBranch, byte[] keyBytes, int keyLen, long liveTs)
     {
         if (delBranch == null)
             return;
-        TrieTombstoneMarker state = delBranch.applicableRange(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, keyBytes));
+        TrieTombstoneMarker state = delBranch.applicableRange(v -> ByteSource.preencoded(keyBytes, 0, keyLen));
         TrieTombstoneMarker.Covering cov = state != null ? state.applicableToPointForward() : null;
         if (cov != null && cov.markedForDeleteAt() >= liveTs)
             throw new InvalidRequestException("Live entry at timestamp " + liveTs + " is shadowed by update's own deletion at " + cov.markedForDeleteAt());
     }
 
-    private static boolean arraysPrefixEqual(byte[] full, byte[] prefix)
+    private static boolean arraysPrefixEqual(byte[] full, int fullLen, byte[] prefix)
     {
-        if (full.length < prefix.length)
+        if (fullLen < prefix.length)
             return false;
         for (int i = 0; i < prefix.length; i++)
         {
@@ -1473,20 +1731,5 @@ public final class TriePartitionUpdateValidator
             path.keyPos = nextDepth - 1;
             path.addPathByte(Cursor.incomingTransition(nextPos));
         }
-    }
-
-    private static byte[] toOss50Bytes(ByteComparable bc)
-    {
-        ByteSource bs = bc.asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-        byte[] buf = new byte[32];
-        int len = 0;
-        int b;
-        while ((b = bs.next()) != ByteSource.END_OF_STREAM)
-        {
-            if (len == buf.length)
-                buf = Arrays.copyOf(buf, buf.length * 2);
-            buf[len++] = (byte) b;
-        }
-        return Arrays.copyOf(buf, len);
     }
 }

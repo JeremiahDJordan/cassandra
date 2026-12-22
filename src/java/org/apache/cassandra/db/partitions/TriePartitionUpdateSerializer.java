@@ -384,7 +384,7 @@ public class TriePartitionUpdateSerializer
     {
         ReceivedTrieChecker checker = new ReceivedTrieChecker(metadata, statics, staticIndexes, regulars, regularIndexes);
         OnDiskDeletionAwareTrie.open(trieBytes,
-                                     new ContentSerDe(header, desHelper, metadata.isCounter(), true),
+                                     new ContentSerDe(header, desHelper, metadata.isCounter(), false, true),
                                      new MarkerSerDe(header),
                                      TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                      -1)
@@ -730,6 +730,8 @@ public class TriePartitionUpdateSerializer
         private final boolean isCounterTable;
         /// Only set for reading: whether the cells read are only checked, so that their values need not be kept.
         private final boolean onlyChecking;
+        /// Whether non-counter cell values may be returned as read-only slices of the underlying buffer.
+        private final boolean zeroCopyValueSlices;
 
         /// For writing.
         ContentSerDe(SerializationHeader header)
@@ -738,15 +740,22 @@ public class TriePartitionUpdateSerializer
             this.desHelper = null;
             this.isCounterTable = false;
             this.onlyChecking = false;
+            this.zeroCopyValueSlices = false;
         }
 
         /// For reading.
-        ContentSerDe(SerializationHeader header, DeserializationHelper desHelper, boolean isCounterTable, boolean onlyChecking)
+        ContentSerDe(SerializationHeader header, DeserializationHelper desHelper, boolean isCounterTable, boolean zeroCopyValueSlices)
+        {
+            this(header, desHelper, isCounterTable, zeroCopyValueSlices, false);
+        }
+
+        ContentSerDe(SerializationHeader header, DeserializationHelper desHelper, boolean isCounterTable, boolean zeroCopyValueSlices, boolean onlyChecking)
         {
             this.header = header;
             this.desHelper = desHelper;
             this.isCounterTable = isCounterTable;
             this.onlyChecking = onlyChecking;
+            this.zeroCopyValueSlices = zeroCopyValueSlices;
         }
 
         @Override
@@ -837,7 +846,9 @@ public class TriePartitionUpdateSerializer
                 in.skipBytesFully((int) valueLength);
                 return CHECKED_CELL;
             }
-            ByteBuffer value = ByteBufferUtil.read(in, (int) valueLength);
+            ByteBuffer value = zeroCopyValueSlices && !isCounter
+                               ? OnDiskCursor.readSliceOrCopy(in, (int) valueLength)
+                               : ByteBufferUtil.read(in, (int) valueLength);
             // An empty value has no shards to clear, and Cell.Serializer does not clear one either.
             if (isCounter && valueLength > 0)
             {
