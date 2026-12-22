@@ -63,10 +63,22 @@ A `trie` SSTable keeps its partitions in `Data.db` and their index in
 `Partitions.db`, which is not encrypted. Tables whose compression includes
 encryption automatically fall back to `bti` (or another writable format) when
 `trie` is selected.
-Storage-attached indexes (SAI/SASI) are not supported with the `trie` SSTable
-format. As with previous messaging-version increments, repair and schema pushes
-wait until all nodes in a rolling upgrade reach the new messaging version
-(`VERSION_DS_23`).
+Storage-attached indexes on `trie` SSTables need index version `ba` or later:
+creating an index at version `aa` is refused, and so is selecting `trie` while
+`cassandra.sai.latest.version` is `aa`. Nodes in a storage compatibility mode
+other than `NONE` refuse whole `trie` SSTables in streams, so select `trie`
+only once every node runs with `storage_compatibility_mode: NONE`. A node that
+writes `trie` SSTables writes the partitions it receives from peers that do not
+send whole `trie` SSTables in the `trie` format as well. Scrub finds the
+partitions of a `trie` SSTable from `Data.db` alone and skips those whose
+checksum fails or whose key is not after the previous partition's. The offline
+scrubber (`sstablescrub`) also scrubs a `trie` SSTable whose `Partitions.db` is
+missing or cannot be read, on which the other offline tools fail. If the footer
+of `Partitions.db` cannot be read, the scrub takes the columns of the SSTable to
+be numbered as in the current table, which is only right if no column was added
+or dropped since the SSTable was written. As with previous messaging-version
+increments, repair and schema pushes wait until all nodes in a rolling upgrade
+reach the new messaging version (`VERSION_DS_23`).
 
 TRIE READ PATH NOTICE
 ---------------------

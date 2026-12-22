@@ -18,8 +18,10 @@ package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.Collections;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -46,6 +48,7 @@ import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.IFilter;
@@ -93,6 +96,9 @@ public class TrieTableVerifier implements IVerifier
 
         try
         {
+            if (sstable.unreadableIndexCause() != null)
+                throw sstable.unreadableIndexCause();
+
             // Validate Stats.db metadata components
             StatsComponent.load(sstable.descriptor, MetadataType.values());
 
@@ -106,7 +112,7 @@ public class TrieTableVerifier implements IVerifier
                 }
             }
 
-            // Validate footer magic + CRC32C on Data.db
+            // Validate footer magic + CRC32C on Partitions.db
             TrieTableFooter.read(sstable.partitionsFileHandle());
 
             verifyStorageAttachedIndexes();
@@ -129,7 +135,7 @@ public class TrieTableVerifier implements IVerifier
             Collection<Range<Token>> ownedRanges = null;
             if (options.checkOwnsTokens && !isOffline && !(sstable.getPartitioner() instanceof LocalPartitioner))
             {
-                Collection<Range<Token>> ranges = Range.normalize(options.tokenLookup.apply(cfs.keyspace.getName()));
+                Collection<Range<Token>> ranges = Range.normalize(options.tokenLookup.apply(sstable.descriptor.ksname));
                 if (!ranges.isEmpty())
                     ownedRanges = ranges;
             }
@@ -199,7 +205,7 @@ public class TrieTableVerifier implements IVerifier
 
     private void verifyExtended(Collection<Range<Token>> ownedRanges) throws IOException
     {
-        verifyFrames();
+        verifyIndexAndFrames();
         DecoratedKey prevKey = null;
         try (ISSTableScanner scanner = sstable.getScanner())
         {
@@ -236,31 +242,68 @@ public class TrieTableVerifier implements IVerifier
         }
     }
 
-    /// Checks that the partitions of the index are framed in `Data.db` in order, each with its key and checksum, and
-    /// that the frames take up the whole file.
-    private void verifyFrames() throws IOException
+    /// Walks the whole index, whatever the first and last keys of the sstable say, and checks that its partitions are
+    /// framed in `Data.db` in order, each with its key and checksum, that the frames take up the whole file, and that
+    /// the number of partitions, the first and last keys and the Bloom filter agree with the index.
+    private void verifyIndexAndFrames() throws IOException
     {
-        long[] end = { 0L };
-        TrieTablePartitionIndex.walk(sstable.indexTrie(), Direction.FORWARD, (path, length, root) -> {
-            DecoratedKey key = BufferDecoratedKey.fromByteComparable(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path, 0, length),
-                                                                     TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                                     sstable.getPartitioner());
-            long start = sstable.verifyFrame(root, key.getKey());
-            if (start != end[0])
-                throw new CorruptSSTableException(new IOException("TrieTable partition frame of " + key + " starts at " + start + ", expected " + end[0]),
-                                                  sstable.getFilename());
-            end[0] = root + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
-            return true;
-        });
-        if (end[0] != sstable.uncompressedLength())
-            throw new CorruptSSTableException(new IOException("TrieTable partition frames end at " + end[0] + ", Data.db at " + sstable.uncompressedLength()),
-                                              sstable.getFilename());
+        TrieTableFooter footer = TrieTableFooter.read(sstable.partitionsFileHandle());
+        StatsMetadata stats = sstable.getSSTableMetadata();
+        IFilter filter = sstable.descriptor.fileFor(TrieTableFormat.Components.FILTER).exists() ? FilterComponent.load(sstable.descriptor) : null;
+        try
+        {
+            long[] end = { 0L };
+            long[] count = { 0L };
+            DecoratedKey[] firstAndLast = new DecoratedKey[2];
+            TrieTablePartitionIndex.walk(sstable.indexTrie(), Direction.FORWARD, (path, length, root) -> {
+                DecoratedKey key = BufferDecoratedKey.fromByteComparable(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path, 0, length),
+                                                                         TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                                         sstable.getPartitioner());
+                long start = sstable.verifyFrame(root, key.getKey());
+                if (start != end[0])
+                    throw corrupt("TrieTable partition frame of " + key + " starts at " + start + ", expected " + end[0]);
+                if (filter != null && !filter.isPresent(key))
+                    throw corrupt("TrieTable partition " + key + " is not in the Bloom filter");
+                end[0] = root + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
+                if (count[0]++ == 0)
+                    firstAndLast[0] = key;
+                firstAndLast[1] = key;
+                return true;
+            });
+            if (end[0] != sstable.uncompressedLength())
+                throw corrupt("TrieTable partition frames end at " + end[0] + ", Data.db at " + sstable.uncompressedLength());
+            if (count[0] != footer.partitionCount)
+                throw corrupt("TrieTable index holds " + count[0] + " partitions, its footer " + footer.partitionCount);
+            checkKey("first", firstAndLast[0], footer.firstKey, "footer");
+            checkKey("last", firstAndLast[1], footer.lastKey, "footer");
+            checkKey("first", firstAndLast[0], stats.firstKey, "Statistics.db");
+            checkKey("last", firstAndLast[1], stats.lastKey, "Statistics.db");
+        }
+        finally
+        {
+            if (filter != null)
+                filter.close();
+        }
+    }
+
+    private void checkKey(String which, @Nullable DecoratedKey indexed, @Nullable ByteBuffer recorded, String where)
+    {
+        if (recorded == null)
+            return;
+        if (indexed == null || !indexed.getKey().equals(recorded))
+            throw corrupt("The " + which + " key of the TrieTable index is " + indexed + ", " + where + " records " + sstable.getPartitioner().decorateKey(recorded));
+    }
+
+    private CorruptSSTableException corrupt(String message)
+    {
+        return new CorruptSSTableException(new IOException(message), sstable.getFilename());
     }
 
     private void validateRow(Row row)
     {
         if (row == null || row.isEmpty())
             return;
+        row.primaryKeyLivenessInfo().validate();
         if (!row.deletion().time().validate())
             throw new CorruptSSTableException(new IllegalStateException("Invalid row deletion: " + row.deletion()), sstable.getFilename());
         for (ColumnData cd : row)
@@ -333,7 +376,7 @@ public class TrieTableVerifier implements IVerifier
         @Override
         public Progress getProgress()
         {
-            return new OperationProgress(cfs.metadata(),
+            return new OperationProgress(sstable.metadata(),
                                          OperationType.VERIFY,
                                          progressBytes,
                                          sstable.uncompressedLength(),

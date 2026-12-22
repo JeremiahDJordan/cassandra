@@ -43,7 +43,6 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
-import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.FBUtilities;
@@ -159,7 +158,7 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     }
 
     /// The writer of the trie compaction partition `key`, moving to the next sstable if the key belongs in it.
-    public TrieTableWriter trieWriterFor(DecoratedKey key)
+    public SSTableWriter trieWriterFor(DecoratedKey key)
     {
         maybeSwitchWriter(key);
         return sstableWriter.trieWriterFor(key);

@@ -71,6 +71,7 @@ import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
@@ -80,6 +81,8 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.FilterFactory;
+import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
@@ -509,6 +512,57 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
+    public void testOfflineVerifierWithoutTable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH memtable = 'trie'");
+        disableCompaction();
+        for (int pk = 0; pk < 20; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, "value-" + pk);
+        flush();
+
+        SSTableReader reader = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        try (IVerifier verifier = reader.getVerifier(null, new OutputHandler.LogOutput(), true,
+                                                     IVerifier.options().extendedVerification(true).validateAllRows(true).build()))
+        {
+            verifier.verify();
+            assertEquals(reader.metadata(), verifier.getVerifyInfo().getProgress().metadata());
+        }
+    }
+
+    @Test
+    public void testVerifierDetectsFilterOfOtherKeys() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH memtable = 'trie'");
+        disableCompaction();
+        for (int pk = 0; pk < 20; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, "value-" + pk);
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader reader = cfs.getLiveSSTables().iterator().next();
+        cfs.clearUnsafe();
+        File filterFile = reader.descriptor.fileFor(TrieTableFormat.Components.FILTER);
+        assertTrue(filterFile.tryDelete());
+        try (IFilter filter = FilterFactory.getFilter(20, 0.0001))
+        {
+            for (int pk = 100; pk < 120; pk++)
+                filter.add(cfs.decorateKey(Int32Type.instance.decompose(pk)));
+            FilterComponent.save(filter, reader.descriptor, false);
+        }
+        SSTableReader reopened = SSTableReader.open(cfs, reader.descriptor, reader.descriptor.discoverComponents(), cfs.metadata);
+        try (IVerifier verifier = reopened.getVerifier(cfs, new OutputHandler.LogOutput(), true,
+                                                       IVerifier.options().extendedVerification(true).build()))
+        {
+            RuntimeException e = assertThrows(RuntimeException.class, verifier::verify);
+            assertTrue(Throwables.getStackTraceAsString(e), Throwables.getStackTraceAsString(e).contains("is not in the Bloom filter"));
+        }
+        finally
+        {
+            reopened.selfRef().release();
+        }
+    }
+
+    @Test
     public void testOpenEarly() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck))");
@@ -881,6 +935,26 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
+    public void testExtendedVerifyOfLongestPartitionKey() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk blob PRIMARY KEY, v int) WITH memtable = 'trie'");
+        disableCompaction();
+        byte[] key = new byte[FBUtilities.MAX_UNSIGNED_SHORT];
+        Arrays.fill(key, (byte) 'k');
+        execute("INSERT INTO %s (pk, v) VALUES (?, 1)", ByteBuffer.wrap(key));
+        execute("INSERT INTO %s (pk, v) VALUES (?, 2)", ByteBuffer.wrap(new byte[]{ 'a' }));
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader reader = cfs.getLiveSSTables().iterator().next();
+        try (IVerifier verifier = reader.getVerifier(cfs, new OutputHandler.LogOutput(), false,
+                                                     IVerifier.options().extendedVerification(true).build()))
+        {
+            verifier.verify();
+        }
+    }
+
+    @Test
     public void testSampleKeysStayWithinTheirBytes()
     {
         long maxKeyBytes = 1 << 20;
@@ -1032,20 +1106,6 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
-    public void testKeyBoundsOfEmptyRange() throws Throwable
-    {
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie'");
-        disableCompaction();
-        for (int pk = 0; pk < 10; pk++)
-            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, pk);
-        flush();
-        TrieTableReader reader = (TrieTableReader) getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
-        PartitionPosition afterLast = reader.getLast().getToken().maxKeyBound();
-        assertNull(reader.firstKeyBeyond(afterLast));
-        assertEquals(reader.getFirst(), reader.firstKeyBeyond(reader.getPartitioner().getMinimumToken().minKeyBound()));
-    }
-
-    @Test
     public void testReadAfterColumnsRenumberedAndDropped() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, s int static, b int, c text, d int, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
@@ -1125,6 +1185,20 @@ public class TrieTableLayoutTest extends CQLTester
         {
             DatabaseDescriptor.setMaxValueSize(maxValueSize);
         }
+    }
+
+    @Test
+    public void testKeyBoundsOfEmptyRange() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie'");
+        disableCompaction();
+        for (int pk = 0; pk < 10; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, pk);
+        flush();
+        TrieTableReader reader = (TrieTableReader) getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        PartitionPosition afterLast = reader.getLast().getToken().maxKeyBound();
+        assertNull(reader.firstKeyBeyond(afterLast));
+        assertEquals(reader.getFirst(), reader.firstKeyBeyond(reader.getPartitioner().getMinimumToken().minKeyBound()));
     }
 
     @Test

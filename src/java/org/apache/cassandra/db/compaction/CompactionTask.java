@@ -59,7 +59,6 @@ import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.ScannerList;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
@@ -316,14 +315,14 @@ public class CompactionTask extends AbstractCompactionTask
         boolean allTrieInputs = !actuallyCompact.isEmpty();
         for (SSTableReader rdr : actuallyCompact)
         {
-            if (rdr instanceof TrieTableReader)
+            if (rdr.supportsTrieAccess())
                 anyTrieInput = true;
             else
                 allTrieInputs = false;
         }
 
         if (allTrieInputs
-            && SSTableFormat.selectedFor(realm.metadata()) instanceof TrieTableFormat
+            && SSTableFormat.selectedFor(realm.metadata()).supportsTrieAccess()
             && !controller.shouldProvideTombstoneSources()
             && !realm.getIndexManager().hasIndexes()
             && !realm.metadata().enforceStrictLiveness()

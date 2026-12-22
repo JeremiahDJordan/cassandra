@@ -1739,8 +1739,24 @@ public class DatabaseDescriptor
             throw new ConfigurationException(String.format("Selected sstable format '%s' is not available.", selectedFormatName));
 
         getOnDiskStorageCompatibilityMode().validateSstableFormat(selectedFormat);
+        validateStorageAttachedIndexVersion(selectedFormat);
 
         return selectedFormat;
+    }
+
+    /**
+     * Refuses a format whose sstables hold tries when new storage-attached indexes are written at version {@code aa},
+     * which cannot index them.
+     */
+    @VisibleForTesting
+    static void validateStorageAttachedIndexVersion(SSTableFormat<?, ?> selectedFormat)
+    {
+        if (selectedFormat.supportsTrieAccess()
+            && CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS.getString().isEmpty()
+            && "aa".equals(CassandraRelevantProperties.SAI_CURRENT_VERSION.getString()))
+            throw new ConfigurationException(String.format("Selected sstable format '%s' does not support storage-attached index version 'aa' (%s)",
+                                                           selectedFormat.name(),
+                                                           CassandraRelevantProperties.SAI_CURRENT_VERSION.getKey()));
     }
 
     private static void applyCompatibilityMode()

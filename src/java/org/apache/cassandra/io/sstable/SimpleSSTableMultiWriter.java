@@ -31,7 +31,6 @@ import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
-import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
@@ -58,7 +57,7 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
     @Override
     public boolean supportsTrieWrite()
     {
-        return writer instanceof TrieTableWriter && ((TrieTableWriter) writer).supportsTrieWrite();
+        return writer.supportsTrieWrite();
     }
 
     @Override
@@ -68,7 +67,7 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
     {
         if (isAborting.getAsBoolean())
             return false;
-        ((TrieTableWriter) writer).writeTrie(sourceTrie, sourceMetadata, isAborting);
+        writer.writeTrie(sourceTrie, sourceMetadata, isAborting);
         return !isAborting.getAsBoolean();
     }
 

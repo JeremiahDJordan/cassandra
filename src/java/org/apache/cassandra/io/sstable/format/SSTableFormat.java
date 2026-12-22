@@ -94,6 +94,15 @@ public interface SSTableFormat<R extends SSTableReader, W extends SSTableWriter>
     KeyCacheValueSerializer<R, ?> getKeyCacheValueSerializer();
 
     /**
+     * Whether the sstables of this format hold their partitions as tries, which their readers give access to and
+     * their writers can be given directly.
+     */
+    default boolean supportsTrieAccess()
+    {
+        return false;
+    }
+
+    /**
      * Whether sstables of this format can be written for the table {@code metadata}.
      */
     default boolean canWrite(TableMetadata metadata)

@@ -38,7 +38,6 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
-import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Throwables;
@@ -165,10 +164,10 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
     }
 
     /// The writer of the trie compaction partition `key`, after opening the sstable early if it is time to.
-    public TrieTableWriter trieWriterFor(DecoratedKey key)
+    public SSTableWriter trieWriterFor(DecoratedKey key)
     {
         maybeReopenEarly(key);
-        return (TrieTableWriter) writer;
+        return writer;
     }
 
     // attempts to append the row, if fails resets the writer position

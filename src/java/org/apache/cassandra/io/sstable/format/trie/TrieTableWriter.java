@@ -305,6 +305,7 @@ public class TrieTableWriter extends SSTableWriter
     }
 
     /// Whether [#writeTrie] can be used, which gives the observers only the primary keys of the rows written.
+    @Override
     public boolean supportsTrieWrite()
     {
         for (SSTableFlushObserver observer : observers)
@@ -329,6 +330,7 @@ public class TrieTableWriter extends SSTableWriter
     }
 
     /// Variant of [#writeTrie] that stops between partitions when `isAborting` returns true.
+    @Override
     public long writeTrie(DeletionAwareTrie<Object, TrieTombstoneMarker> sourceTrie, TableMetadata sourceMetadata, BooleanSupplier isAborting)
     {
         checkState(partitionCount == 0, "writeTrie must be called on an empty TrieTableWriter");

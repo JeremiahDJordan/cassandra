@@ -45,7 +45,6 @@ import org.apache.cassandra.io.sstable.SSTableZeroCopyWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
-import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
@@ -281,7 +280,7 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
 
     private void refuseIncompatibleTrieTable() throws IOException
     {
-        if (header.version.format instanceof TrieTableFormat
+        if (header.version.format.supportsTrieAccess()
             && StorageCompatibilityMode.onDisk() != StorageCompatibilityMode.NONE)
         {
             throw new IOException("Cannot receive entire-sstable stream of trie format (" + header.version.toFormatAndVersionString()

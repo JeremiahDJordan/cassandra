@@ -1379,6 +1379,14 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     }
 
     /**
+     * Whether this sstable holds its partitions as tries, see {@link SSTableFormat#supportsTrieAccess()}.
+     */
+    public boolean supportsTrieAccess()
+    {
+        return descriptor.getFormat().supportsTrieAccess();
+    }
+
+    /**
      * Returns an instance of {@link IKeyFetcher} that can be used to fetch keys from this SSTable.
      *
      * @param isForSASI whether the key fetcher is for SASI index - SASI indexes may use a different source of keys

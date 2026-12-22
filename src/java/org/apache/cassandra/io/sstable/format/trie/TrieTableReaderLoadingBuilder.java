@@ -18,6 +18,7 @@ package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
 import java.util.Optional;
+import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,6 +26,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.KeyReader;
@@ -109,14 +111,31 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
                 builder.setDataFile(dataFile);
             }
 
-            builder.setPartitionsFile(partitionsFileBuilder().complete());
-            TrieTableFooter footer = TrieTableFooter.read(builder.getPartitionsFile());
-            if (footer.dataLength != builder.getDataFile().dataLength())
-                throw new CorruptSSTableException(new IOException(String.format("TrieTable Data.db has length %d, its index expects %d",
-                                                                                builder.getDataFile().dataLength(), footer.dataLength)),
-                                                  descriptor.fileFor(Components.DATA));
+            TrieTableFooter footer = null;
+            try
+            {
+                builder.setPartitionsFile(partitionsFileBuilder().complete());
+                footer = TrieTableFooter.read(builder.getPartitionsFile());
+                if (footer.dataLength != builder.getDataFile().dataLength())
+                    throw new CorruptSSTableException(new IOException(String.format("TrieTable Data.db has length %d, its index expects %d",
+                                                                                    builder.getDataFile().dataLength(), footer.dataLength)),
+                                                      descriptor.fileFor(Components.DATA));
+                builder.setSamples(footer.readSamples(builder.getPartitionsFile()));
+            }
+            catch (IOException | RuntimeException | FSReadError ex)
+            {
+                // An offline tool opening the sstable without validation, as the scrub does, can still read the
+                // frames of Data.db.
+                if (validate || online || header == null)
+                    throw ex;
+                logger.warn("Opening {} without its partition index, which cannot be read: {}", descriptor, ex.getMessage());
+                footer = unreadableIndexFooter(footer, header, localMeta, statsMetadata, builder.getDataFile().dataLength());
+                builder.setSamples(TrieTablePartitionIndex.Samples.EMPTY);
+                builder.setUnreadableIndex(ex);
+                if (builder.getPartitionsFile() == null)
+                    builder.setPartitionsFile(builder.getDataFile().sharedCopy());
+            }
             builder.setFooter(footer);
-            builder.setSamples(footer.readSamples(builder.getPartitionsFile()));
 
             IPartitioner partitioner = localMeta.partitioner;
             if (statsMetadata != null && statsMetadata.firstKey != null && statsMetadata.lastKey != null)
@@ -158,6 +177,32 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
             Throwables.closeNonNullAndAddSuppressed(ex, builder.getDataFile(), builder.getPartitionsFile(), builder.getFilter());
             throw ex;
         }
+    }
+
+    /// The footer of an sstable whose index cannot be read: its partitions are numbered and their columns encoded as
+    /// `footer` gives if it could be read, and otherwise as the table is now. The root it gives is in the index, which
+    /// is not read.
+    private static TrieTableFooter unreadableIndexFooter(@Nullable TrieTableFooter footer,
+                                                         SerializationHeader header,
+                                                         TableMetadata metadata,
+                                                         StatsMetadata statsMetadata,
+                                                         long dataLength)
+    {
+        TrieTableFooter.Builder builder = TrieTableFooter.builder()
+                                                         .rootPosition(TrieTablePartitionIndex.PARTITIONS_BASE)
+                                                         .dataLength(dataLength)
+                                                         .keys(statsMetadata.firstKey, statsMetadata.lastKey);
+        if (footer != null)
+            return builder.formatFlags(footer.formatFlags)
+                          .columnIndexes(footer.staticIndexes, footer.regularIndexes)
+                          .maxDeletionOrExpiringTimestamp(footer.hasMaxDeletionOrExpiringTimestamp, footer.maxDeletionOrExpiringTimestamp)
+                          .partitionCount(footer.partitionCount)
+                          .build();
+        return builder.maxDeletionOrExpiringTimestamp(true, Long.MAX_VALUE)
+                      .columnIndexes(TrieSchemaNormalizer.staticColumnIndexesFor(metadata, header.columns().statics),
+                                     TrieSchemaNormalizer.regularColumnIndexesFor(metadata, header.columns().regulars))
+                      .partitionCount(Math.max(1, statsMetadata.estimatedPartitionSize.count()))
+                      .build();
     }
 
     private FileHandle.Builder partitionsFileBuilder()

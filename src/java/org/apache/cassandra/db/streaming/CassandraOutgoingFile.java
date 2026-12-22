@@ -208,7 +208,11 @@ public class CassandraOutgoingFile implements OutgoingStream
     {
         SSTableReader sstable = ref.get();
 
-        if (sstable instanceof TrieTableReader && (!shouldStreamEntireSSTable || !MessagingService.supportsTrieReads(version)))
+        // The way the sstable is sent was decided, and announced to the peer, when the stream was planned.
+        if (sstable.supportsTrieAccess() && shouldStreamEntireSSTable && !MessagingService.supportsTrieReads(version))
+            throw new IOException(String.format("Cannot stream entire trie sstable %s to %s, whose messaging version %d does not read trie sstables",
+                                                filename, session.peer, version));
+        if (sstable.supportsTrieAccess() && !shouldStreamEntireSSTable)
         {
             TrieTableLegacyStreamWriter writer = new TrieTableLegacyStreamWriter((TrieTableReader) sstable,
                                                                                  normalizedRanges,
@@ -272,7 +276,7 @@ public class CassandraOutgoingFile implements OutgoingStream
             ref.get().getSSTableMetadata().hasLegacyCounterShards ||
             ref.get().descriptor.version.hasOldBfFormat() ||
             DseCompat.writesForDse51() ||
-            (ref.get() instanceof TrieTableReader && !peerSupportsTrieTables))
+            (ref.get().supportsTrieAccess() && !peerSupportsTrieTables))
             return false;
 
         // an sstable of a version newer than the one written is streamed by partitions, so the receiver writes the

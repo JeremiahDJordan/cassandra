@@ -18,14 +18,12 @@ package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOError;
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import javax.annotation.Nullable;
 
-import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.compaction.AbstractTableOperation;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -33,16 +31,16 @@ import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.ColumnData;
+import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.transform.Transformation;
-import org.apache.cassandra.db.tries.BasicCursor;
-import org.apache.cassandra.db.tries.Cursor;
-import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
-import org.apache.cassandra.db.tries.Direction;
-import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
@@ -55,6 +53,7 @@ import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.SortedTableScrubber;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.OutputHandler;
@@ -62,8 +61,9 @@ import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.concurrent.Ref;
 
-/// Scrubber for [TrieTableFormat] SSTables: scans all readable partitions via [TrieTableScanner] and rewrites them
-/// into a fresh SSTable via [SSTableRewriter].
+/// Scrubber for [TrieTableFormat] SSTables: finds the partitions from the frames of `Data.db` (see
+/// [TrieTableFrameScanner]) and rewrites the ones that read correctly into a fresh SSTable via [SSTableRewriter].
+/// Partitions in damaged frames are skipped; a failure to write the new SSTable aborts the scrub and keeps the original.
 public class TrieTableScrubber implements IScrubber
 {
     private final ColumnFamilyStore cfs;
@@ -124,12 +124,15 @@ public class TrieTableScrubber implements IScrubber
         int emptyPartitions = 0;
         SortedTableScrubber.NegativeLocalDeletionInfoMetrics negativeMetrics = new SortedTableScrubber.NegativeLocalDeletionInfoMetrics();
         SortedTableScrubber.OverwrittenTTLInfoMetrics ttlMetrics = new SortedTableScrubber.OverwrittenTTLInfoMetrics();
+        boolean failOnCorruption = (isCommutative || cfs.isIndex()) && !options.skipCorrupted;
 
         // Check file-level corruption on counter tables or index tables before scanning when not skipping corrupted data.
-        if ((isCommutative || cfs.isIndex()) && !options.skipCorrupted)
+        if (failOnCorruption)
         {
             try
             {
+                if (sstable.unreadableIndexCause() != null)
+                    throw sstable.unreadableIndexCause();
                 TrieTableFooter.read(sstable.partitionsFileHandle());
                 DataIntegrityMetadata.FileDigestValidator validator = sstable.maybeGetDigestValidator();
                 if (validator != null)
@@ -143,12 +146,21 @@ public class TrieTableScrubber implements IScrubber
         }
 
         Ref<SSTableReader> sstableRef = sstable.ref();
-        try (SSTableRewriter writer = SSTableRewriter.construct(cfs, transaction, false, sstable.maxDataAge))
+        // Without early opening, which looks up the original sstable's index to move its start.
+        try (SSTableRewriter writer = SSTableRewriter.constructWithoutEarlyOpening(transaction, false, sstable.maxDataAge))
         {
             if (cfs.getDirectories().getWriteableLocationAsFile(sstable.onDiskLength()) == null)
                 throw new IOException("No writable directory available to scrub " + sstable.descriptor);
 
+            // The partitions are written with the current columns of the table, which drop the ones dropped since.
+            TableMetadata metadata = cfs.metadata();
+            SerializationHeader header = new SerializationHeader(true,
+                                                                 metadata,
+                                                                 metadata.regularAndStaticColumns(),
+                                                                 SerializationHeader.make(metadata, Collections.singleton(sstable)).stats());
             SSTableFormat<?, ?> format = sstable.descriptor.getFormat();
+            if (!format.canWrite(metadata))
+                format = SSTableFormat.selectedFor(metadata);
             Descriptor outDesc = cfs.newSSTableDescriptor(sstable.descriptor.directory, format);
             SSTableWriter sstableWriter = format.getWriterFactory()
                                                 .builder(outDesc)
@@ -160,138 +172,80 @@ public class TrieTableScrubber implements IScrubber
                                                 .setMetadataCollector(new MetadataCollector(sstable.metadata().comparator)
                                                                       .commitLogIntervals(sstable.getSSTableMetadata().commitLogIntervals)
                                                                       .sstableLevel(sstable.getSSTableLevel()))
-                                                .setSerializationHeader(sstable.header)
+                                                .setSerializationHeader(header)
                                                 .addDefaultComponents(cfs.indexManager.listIndexGroups())
                                                 .setSecondaryIndexGroups(cfs.indexManager.listIndexGroups())
                                                 .build(transaction, cfs);
 
             writer.switchWriter(sstableWriter);
 
-            DeletionAwareTrie<Object, TrieTombstoneMarker> rawTrie = sstable.rawTrie();
-            ByteComparable resumeFrom = sstable.filterFirst() && sstable.getFirst() != null
-                                        ? sstable.getFirst().asComparableBound(true)
-                                        : null;
-            byte[] lastSkippedPrefix = null;
-            long estBytesPerPartition = Math.max(1L, sstable.uncompressedLength() / Math.max(1L, sstable.estimatedKeys()));
-
-            while (rawTrie != null)
+            // The partitions are found from the frames of Data.db, so that a damaged index loses nothing.
+            try (TrieTableFrameScanner frames = new TrieTableFrameScanner(sstable.dataFileHandle()))
             {
-                DeletionAwareTrie<Object, TrieTombstoneMarker> sub =
-                    resumeFrom == null ? rawTrie : rawTrie.subtrie(resumeFrom, null);
-                TriePathReconstructor path = new TriePathReconstructor();
-                boolean completedNormally = false;
-                try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = sub.cursor(Direction.FORWARD))
+                DecoratedKey lastKey = null;
+                for (TrieTableFrameScanner.Frame frame = frames.next(); frame != null; frame = frames.next())
                 {
-                    try
+                    progressBytes = frames.position();
+                    TrieBackedPartition partition = null;
+                    Throwable failure = null;
+                    if (!frame.isValid())
                     {
-                        long pos = cursor.getPositionAndAssertFresh();
-                        while (true)
+                        failure = new IOException("Damaged TrieTable partition " + frame);
+                    }
+                    else
+                    {
+                        try
                         {
-                            Object content = BasicCursor.content(cursor, pos);
-                            if (content != null && !Cursor.isOnReturnPath(pos) && TrieBackedPartition.IS_PARTITION_BOUNDARY.test(content))
-                            {
-                                byte[] pkBytes = Arrays.copyOf(path.keyBytes, path.keyPos);
-                                DecoratedKey key = BufferDecoratedKey.fromByteComparable(
-                                    ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkBytes, 0, pkBytes.length),
-                                    TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                    sstable.metadata().partitioner);
-                                DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie = cursor.snapshotTailTrie();
-                                sstableWriter.mark();
-                                boolean partitionAppended = false;
-                                try
-                                {
-                                    TrieBackedPartition partition = sstable.wrapPartitionTrie(key, content, tailTrie, cfs.metadata());
-                                    try (UnfilteredRowIterator iter = partition.unfilteredIterator(ColumnFilter.all(cfs.metadata()), Slices.ALL, false))
-                                    {
-                                        if (iter.isEmpty())
-                                        {
-                                            ++emptyPartitions;
-                                        }
-                                        else
-                                        {
-                                            UnfilteredRowIterator toWrite = wrapForScrub(iter, negativeMetrics, ttlMetrics);
-                                            if (writer.append(toWrite) != null)
-                                                ++goodPartitions;
-                                            else
-                                                ++emptyPartitions;
-                                        }
-                                        partitionAppended = true;
-                                    }
-                                }
-                                catch (Throwable t)
-                                {
-                                    throwIfFatal(t);
-                                    // The indexes of the output can no longer be completed; abort it.
-                                    if (sstableWriter instanceof TrieTableWriter && ((TrieTableWriter) sstableWriter).observerFailed())
-                                        throw new IOError(t);
-                                    if (!partitionAppended)
-                                        sstableWriter.resetAndTruncate();
-                                    ++badPartitions;
-                                    outputHandler.warn("Error scrubbing partition in " + sstable.descriptor, t);
-                                    if ((isCommutative || cfs.isIndex()) && !options.skipCorrupted)
-                                        throw new IOError(sstable.corrupt(t));
-                                }
-                                progressBytes = Math.min(sstable.uncompressedLength(),
-                                                         (long) (goodPartitions + badPartitions + emptyPartitions) * estBytesPerPartition);
-
-                                long next = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
-                                if (Cursor.isExhausted(next))
-                                {
-                                    completedNormally = true;
-                                    break;
-                                }
-                                updatePath(path, next);
-                                pos = next;
+                            DecoratedKey key = sstable.decorateKey(frame.key);
+                            if (lastKey != null && key.compareTo(lastKey) <= 0)
+                                throw new IOException("TrieTable partition " + key + " of " + frame + " is not after " + lastKey);
+                            if (sstable.filterFirst() && key.compareTo(sstable.getFirst()) < 0)
                                 continue;
-                            }
-
-                            long next = cursor.advance();
-                            if (Cursor.isExhausted(next))
-                            {
-                                completedNormally = true;
-                                break;
-                            }
-                            updatePath(path, next);
-                            pos = next;
+                            DeletionAwareTrie<Object, TrieTombstoneMarker> trie = sstable.partitionTrieAt(frame.root);
+                            partition = sstable.wrapPartitionTrie(key, trie.get(ByteComparable.EMPTY), trie, metadata);
+                            readFully(partition, metadata);
+                            lastKey = key;
                         }
+                        catch (FSReadError e)
+                        {
+                            throw e;
+                        }
+                        catch (Throwable t)
+                        {
+                            throwIfFatal(t);
+                            failure = t;
+                        }
+                    }
+
+                    if (failure != null)
+                    {
+                        ++badPartitions;
+                        outputHandler.warn("Error scrubbing partition in " + sstable.descriptor, failure);
+                        if (failOnCorruption)
+                            throw new IOError(sstable.corrupt(failure));
+                        continue;
+                    }
+
+                    // A failure to write aborts the scrub, which keeps the original sstable.
+                    try (UnfilteredRowIterator iter = partition.unfilteredIterator(ColumnFilter.all(metadata), Slices.ALL, false))
+                    {
+                        if (iter.isEmpty())
+                            ++emptyPartitions;
+                        else if (writer.append(wrapForScrub(iter, negativeMetrics, ttlMetrics)) != null)
+                            ++goodPartitions;
+                        else
+                            ++emptyPartitions;
+                    }
+                    catch (IOError e)
+                    {
+                        throw e;
                     }
                     catch (Throwable t)
                     {
-                        if (!(t instanceof IOError))
-                        {
-                            long failPos = cursor.encodedPosition();
-                            if (!Cursor.isExhausted(failPos))
-                            {
-                                int depth = Cursor.depth(failPos);
-                                if (depth > 0 && depth <= path.keyPos + 1)
-                                {
-                                    path.resetPathLength(depth - 1);
-                                    path.addPathByte(Cursor.incomingTransition(failPos));
-                                }
-                            }
-                        }
-                        throw t;
+                        JVMStabilityInspector.inspectThrowable(t);
+                        throw new IOError(t);
                     }
                 }
-                catch (IOError err)
-                {
-                    throw err;
-                }
-                catch (Throwable t)
-                {
-                    throwIfFatal(t);
-                    ++badPartitions;
-                    outputHandler.warn("Error scrubbing partition in " + sstable.descriptor, t);
-                    if ((isCommutative || cfs.isIndex()) && !options.skipCorrupted)
-                        throw new IOError(sstable.corrupt(t));
-                    byte[] nextPrefix = path.keyPos > 0 ? incrementPrefix(path.keyBytes, path.keyPos) : null;
-                    if (nextPrefix == null || (lastSkippedPrefix != null && Arrays.compareUnsigned(nextPrefix, lastSkippedPrefix) <= 0))
-                        break;
-                    lastSkippedPrefix = nextPrefix;
-                    resumeFrom = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, nextPrefix, 0, nextPrefix.length);
-                }
-                if (completedNormally)
-                    break;
             }
 
             if (badPartitions == 0 && sstable.isRepaired())
@@ -318,6 +272,42 @@ public class TrieTableScrubber implements IScrubber
         }
     }
 
+    /// Reads all of `partition`, so that a partition that cannot be read is found before any of it is written.
+    private void readFully(TrieBackedPartition partition, TableMetadata metadata)
+    {
+        try (UnfilteredRowIterator iter = partition.unfilteredIterator(ColumnFilter.all(metadata), Slices.ALL, false))
+        {
+            UnfilteredRowIterator checked = options.checkData
+                                            ? UnfilteredRowIterators.withValidation(iter, sstable.descriptor.fileFor(TrieTableFormat.Components.DATA))
+                                            : iter;
+            if (!checked.partitionLevelDeletion().validate())
+                throw new IllegalStateException("Invalid partition deletion " + checked.partitionLevelDeletion());
+            readRow(checked.staticRow());
+            while (checked.hasNext())
+            {
+                Unfiltered unfiltered = checked.next();
+                if (unfiltered.isRow())
+                    readRow((Row) unfiltered);
+            }
+        }
+    }
+
+    private static void readRow(Row row)
+    {
+        for (ColumnData data : row)
+        {
+            if (data instanceof ComplexColumnData)
+            {
+                for (Cell<?> cell : (ComplexColumnData) data)
+                    cell.buffer();
+            }
+            else
+            {
+                ((Cell<?>) data).buffer();
+            }
+        }
+    }
+
     private UnfilteredRowIterator wrapForScrub(UnfilteredRowIterator partition,
                                                SortedTableScrubber.NegativeLocalDeletionInfoMetrics negativeMetrics,
                                                SortedTableScrubber.OverwrittenTTLInfoMetrics ttlMetrics)
@@ -334,39 +324,7 @@ public class TrieTableScrubber implements IScrubber
         {
             iter = new SortedTableScrubber.FixNegativeLocalDeletionTimeIterator(iter, outputHandler, negativeMetrics);
         }
-        if (options.checkData)
-            iter = UnfilteredRowIterators.withValidation(iter, sstable.descriptor.fileFor(TrieTableFormat.Components.DATA));
         return iter;
-    }
-
-    private static void updatePath(TriePathReconstructor path, long nextPos)
-    {
-        int depth = Cursor.depth(nextPos);
-        if (depth > 0)
-        {
-            path.resetPathLength(depth - 1);
-            path.addPathByte(Cursor.incomingTransition(nextPos));
-        }
-        else
-        {
-            path.resetPathLength(0);
-        }
-    }
-
-    @Nullable
-    private static byte[] incrementPrefix(byte[] bytes, int len)
-    {
-        for (int i = len - 1; i >= 0; i--)
-        {
-            int b = bytes[i] & 0xFF;
-            if (b < 0xFF)
-            {
-                byte[] next = Arrays.copyOf(bytes, i + 1);
-                next[i] = (byte) (b + 1);
-                return next;
-            }
-        }
-        return null;
     }
 
     private static void throwIfFatal(Throwable th)

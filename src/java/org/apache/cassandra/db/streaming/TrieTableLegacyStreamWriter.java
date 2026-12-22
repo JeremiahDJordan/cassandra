@@ -43,6 +43,7 @@ import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.util.BufferedDataOutputStreamPlus;
 import org.apache.cassandra.io.util.CountingDataOutputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.streaming.ProgressInfo;
 import org.apache.cassandra.streaming.StreamManager;
 import org.apache.cassandra.streaming.StreamOperation;
@@ -86,14 +87,16 @@ public final class TrieTableLegacyStreamWriter
     public void write(StreamingDataOutputPlus out, int protocolVersion) throws IOException
     {
         Version wireVersion = BigFormat.getInstance().getLatestVersion();
+        // Both passes present the partitions with the same metadata, so that the second writes what the first counted.
+        TableMetadata metadata = sstable.metadata();
         SerializationHeader header = new SerializationHeader(true,
-                                                             sstable.metadata(),
-                                                             sstable.metadata().regularAndStaticColumns(),
+                                                             metadata,
+                                                             metadata.regularAndStaticColumns(),
                                                              sstable.header.stats());
 
         // Pass 1: measure exact Big-format stream length in constant memory.
         CountingDataOutputPlus counter = new CountingDataOutputPlus();
-        serializeAllPartitions(header, wireVersion, counter);
+        serializeAllPartitions(metadata, header, wireVersion, counter);
         long totalBytes = counter.position();
 
         List<SSTableReader.PartitionPositionBounds> syntheticSections =
@@ -111,7 +114,7 @@ public final class TrieTableLegacyStreamWriter
                                                                   .isEntireSSTable(false)
                                                                   .withComponentManifest(null)
                                                                   .withFirstKey(sstable.getFirst())
-                                                                  .withTableId(sstable.metadata().id)
+                                                                  .withTableId(metadata.id)
                                                                   .build();
         CassandraStreamHeader.serializer.serialize(streamHeader, out, protocolVersion);
         out.flush();
@@ -125,7 +128,9 @@ public final class TrieTableLegacyStreamWriter
         try
         {
             ChunkedStreamOutput chunkOut = new ChunkedStreamOutput(chunkBuf, out, filename, totalBytes, protocolVersion);
-            serializeAllPartitions(header, wireVersion, chunkOut);
+            serializeAllPartitions(metadata, header, wireVersion, chunkOut);
+            if (chunkOut.position() != totalBytes)
+                throw new IOException(String.format("Streamed %d bytes of %s, but announced %d", chunkOut.position(), filename, totalBytes));
             chunkOut.flush();
             out.flush();
         }
@@ -135,11 +140,11 @@ public final class TrieTableLegacyStreamWriter
         }
     }
 
-    private void serializeAllPartitions(SerializationHeader header, Version wireVersion, DataOutputPlus out) throws IOException
+    private void serializeAllPartitions(TableMetadata metadata, SerializationHeader header, Version wireVersion, DataOutputPlus out) throws IOException
     {
         int messagingVersion = wireVersion.correspondingMessagingVersion();
         SerializationHelper helper = new SerializationHelper(header);
-        try (ISSTableScanner scanner = sstable.getScanner(normalizedRanges))
+        try (ISSTableScanner scanner = sstable.getScanner(normalizedRanges, metadata))
         {
             while (scanner.hasNext())
             {

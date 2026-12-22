@@ -35,6 +35,7 @@ import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -619,6 +620,79 @@ public final class TrieTablePartitionIndex
         public long remainingBytes(long position)
         {
             return Math.max(0, fileLength() - position);
+        }
+    }
+
+    /// The index of an sstable opened without validation, as for a scrub, when it cannot be read: every read of it
+    /// fails with the cause.
+    static final class UnreadableRebuffererFactory implements RebuffererFactory
+    {
+        private final RebuffererFactory file;
+        private final Throwable cause;
+
+        UnreadableRebuffererFactory(RebuffererFactory file, Throwable cause)
+        {
+            this.file = file;
+            this.cause = cause;
+        }
+
+        @Override
+        public Rebufferer instantiateRebufferer(boolean isScan)
+        {
+            throw new CorruptSSTableException(cause, file.channel().filePath());
+        }
+
+        @Override
+        public int chunkSize()
+        {
+            return file.chunkSize();
+        }
+
+        @Override
+        public void invalidateIfCached(long position)
+        {
+        }
+
+        @Override
+        public void close()
+        {
+            // The file belongs to the reader.
+        }
+
+        @Override
+        public ChannelProxy channel()
+        {
+            return file.channel();
+        }
+
+        @Override
+        public long fileLength()
+        {
+            return 0;
+        }
+
+        @Override
+        public double getCrcCheckChance()
+        {
+            return file.getCrcCheckChance();
+        }
+
+        @Override
+        public long adjustPosition(long position)
+        {
+            return position;
+        }
+
+        @Override
+        public long positionForSkip(long currentPosition, int bytesToSkip)
+        {
+            return currentPosition + bytesToSkip;
+        }
+
+        @Override
+        public long remainingBytes(long position)
+        {
+            return 0;
         }
     }
 

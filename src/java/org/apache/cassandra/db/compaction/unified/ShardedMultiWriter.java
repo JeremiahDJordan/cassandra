@@ -50,7 +50,6 @@ import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.StorageHandler;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
-import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
@@ -166,7 +165,7 @@ public class ShardedMultiWriter implements SSTableMultiWriter
     @Override
     public boolean supportsTrieWrite()
     {
-        return writers[0] instanceof TrieTableWriter && ((TrieTableWriter) writers[0]).supportsTrieWrite();
+        return writers[0].supportsTrieWrite();
     }
 
     @Override
@@ -178,11 +177,11 @@ public class ShardedMultiWriter implements SSTableMultiWriter
         {
             if (isAborting.getAsBoolean())
                 return false;
-            ((TrieTableWriter) writers[0]).writeTrie(sourceTrie, sourceMetadata, isAborting);
+            writers[0].writeTrie(sourceTrie, sourceMetadata, isAborting);
             return !isAborting.getAsBoolean();
         }
 
-        // Walk each shard boundary in ascending order, slicing sourceTrie directly into per-shard TrieTableWriters.
+        // Walk each shard boundary in ascending order, slicing sourceTrie directly into per-shard writers.
         // The first shard is unbounded below and the last shard is unbounded above so keys outside local ownership
         // boundaries are never silently omitted, matching append().
         int totalShards = boundaries.count();
@@ -208,7 +207,7 @@ public class ShardedMultiWriter implements SSTableMultiWriter
             {
                 if (wroteAny)
                     writers[++currentWriter] = createWriter();
-                TrieTableWriter writer = (TrieTableWriter) writers[currentWriter];
+                SSTableWriter writer = writers[currentWriter];
                 // An index created since the first writer was opened may need the rows of this shard.
                 if (writer.supportsTrieWrite())
                 {

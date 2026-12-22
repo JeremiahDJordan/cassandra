@@ -35,8 +35,8 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.IPartitioner;
-import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.compress.ICompressor;
+import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.GaugeProvider;
@@ -193,6 +193,13 @@ public class TrieTableFormat extends AbstractSSTableFormat<TrieTableReader, Trie
         throw new AssertionError("TrieTable sstables do not use key cache");
     }
 
+    @Override
+    public boolean supportsTrieAccess()
+    {
+        return true;
+    }
+
+    /// The partition index holds the partition keys and is not encrypted, so encrypted tables cannot be written.
     @Override
     public boolean canWrite(TableMetadata metadata)
     {

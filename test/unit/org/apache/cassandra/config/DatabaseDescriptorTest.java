@@ -43,6 +43,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.IEndpointSnitch;
@@ -59,6 +60,7 @@ import org.mockito.Mockito;
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_UNLIMITED_CONCURRENT_VALIDATIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONFIG_LOADER;
 import static org.apache.cassandra.config.CassandraRelevantProperties.PARTITIONER;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_CURRENT_VERSION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH;
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.KIBIBYTES;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -1167,6 +1169,22 @@ public class DatabaseDescriptorTest
         finally
         {
             DatabaseDescriptor.setCompressedReadAheadBufferSizeInKb(original);
+        }
+    }
+
+    @Test
+    public void testTrieFormatRefusesStorageAttachedIndexVersionAA()
+    {
+        try (WithProperties properties = new WithProperties().set(SAI_CURRENT_VERSION, "aa"))
+        {
+            assertThatThrownBy(() -> DatabaseDescriptor.validateStorageAttachedIndexVersion(TrieTableFormat.getInstance()))
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessageContaining("does not support storage-attached index version 'aa'");
+            DatabaseDescriptor.validateStorageAttachedIndexVersion(BtiFormat.getInstance());
+        }
+        try (WithProperties properties = new WithProperties().set(SAI_CURRENT_VERSION, "ba"))
+        {
+            DatabaseDescriptor.validateStorageAttachedIndexVersion(TrieTableFormat.getInstance());
         }
     }
 }

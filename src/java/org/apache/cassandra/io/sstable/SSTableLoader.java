@@ -45,7 +45,6 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.TableMetadataRef;
@@ -176,7 +175,7 @@ public class SSTableLoader implements StreamEventHandler
 
                                                   long estimatedKeys = sstable.estimatedKeysForRanges(tokenRanges);
                                                   Ref<SSTableReader> ref = sstable.ref();
-                                                  boolean peerSupportsTrieTables = !(sstable instanceof TrieTableReader);
+                                                  boolean peerSupportsTrieTables = !sstable.supportsTrieAccess();
                                                   // sstableloader doesn't know the messaging versions of its targets, a node loading sstables does
                                                   CassandraOutgoingFile.BtiDaReceiver receiver = DatabaseDescriptor.isClientInitialized()
                                                                                                ? CassandraOutgoingFile.BtiDaReceiver.PARTITIONS

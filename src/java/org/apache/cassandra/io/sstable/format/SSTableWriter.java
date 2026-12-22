@@ -26,6 +26,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -41,7 +42,9 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.writers.SSTableDataSink;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
@@ -61,6 +64,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
@@ -201,6 +205,23 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
      * @throws FSWriteError if writing to the dataFile fails
      */
     public abstract AbstractRowIndexEntry append(UnfilteredRowIterator iterator);
+
+    /**
+     * Whether {@link #writeTrie} can be used.
+     */
+    public boolean supportsTrieWrite()
+    {
+        return false;
+    }
+
+    /**
+     * Writes the partitions of a multi-partition deletion-aware trie without converting them to rows, stopping between
+     * partitions when {@code isAborting} returns true. Returns the number of partitions written.
+     */
+    public long writeTrie(DeletionAwareTrie<Object, TrieTombstoneMarker> sourceTrie, TableMetadata sourceMetadata, BooleanSupplier isAborting)
+    {
+        throw new UnsupportedOperationException(getClass().getSimpleName() + " cannot write tries");
+    }
 
     /**
      * Returns a position in the uncompressed data - for uncompressed files it is the same as {@link #getOnDiskFilePointer()}

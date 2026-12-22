@@ -116,6 +116,9 @@ public class TrieTableReader extends SSTableReaderWithFilter
     private final ByteBuffer partitionsTail;
     private final long partitionsCutoff;
     private final TrieTablePartitionIndex.Samples samples;
+    /// Why the index cannot be read, if the sstable was opened without it; see [Builder#setUnreadableIndex].
+    @Nullable
+    private final Throwable unreadableIndexCause;
     @Nullable
     private final OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> rawTrie;
     @Nullable
@@ -132,7 +135,10 @@ public class TrieTableReader extends SSTableReaderWithFilter
         this.partitionsTail = builder.partitionsTail;
         this.partitionsCutoff = builder.partitionsCutoff;
         this.samples = builder.samples != null ? builder.samples : TrieTablePartitionIndex.Samples.EMPTY;
-        RebuffererFactory partitions = partitionsFactory(partitionsFile, partitionsTail, partitionsCutoff);
+        this.unreadableIndexCause = builder.unreadableIndexCause;
+        RebuffererFactory partitions = unreadableIndexCause != null
+                                       ? new TrieTablePartitionIndex.UnreadableRebuffererFactory(partitionsFile.rebuffererFactory(), unreadableIndexCause)
+                                       : partitionsFactory(partitionsFile, partitionsTail, partitionsCutoff);
         RebuffererFactory combined = new TrieTablePartitionIndex.CombinedRebuffererFactory(dfile.rebuffererFactory(), partitions);
         this.rawTrie = openRawTrie(combined, footer, header, metadata(), descriptor.version.correspondingMessagingVersion(), false);
         this.streamingRawTrie = openRawTrie(combined, footer, header, metadata(), descriptor.version.correspondingMessagingVersion(), true);
@@ -175,6 +181,16 @@ public class TrieTableReader extends SSTableReaderWithFilter
     {
         if (footer.rootPosition <= 0)
             return null;
+        return openTrie(rebuffererFactory, footer.rootPosition, header, metadata, messagingVersion, zeroCopyValueSlices);
+    }
+
+    private static OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> openTrie(RebuffererFactory rebuffererFactory,
+                                                                                 long root,
+                                                                                 SerializationHeader header,
+                                                                                 TableMetadata metadata,
+                                                                                 int messagingVersion,
+                                                                                 boolean zeroCopyValueSlices)
+    {
         DeserializationHelper desHelper = new DeserializationHelper(metadata, messagingVersion, DeserializationHelper.Flag.LOCAL);
         TrieTableSerDe.ContentSerDe contentSerDe = new TrieTableSerDe.ContentSerDe(header, desHelper, metadata.isCounter(), zeroCopyValueSlices);
         TrieTableSerDe.MarkerSerDe markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
@@ -182,7 +198,13 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                             contentSerDe,
                                             markerSerDe,
                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                            footer.rootPosition);
+                                            root);
+    }
+
+    /// The trie of the partition whose root is at `root` in `Data.db`, read from `Data.db` alone.
+    DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrieAt(long root)
+    {
+        return openTrie(dfile.rebuffererFactory(), root, header, metadata(), descriptor.version.correspondingMessagingVersion(), false);
     }
 
     /// A reference that keeps the files open while a read consumes what it was given lazily, or null if this instance
@@ -207,6 +229,13 @@ public class TrieTableReader extends SSTableReaderWithFilter
     FileHandle partitionsFileHandle()
     {
         return partitionsFile;
+    }
+
+    /// Why the index cannot be read, or null if it can.
+    @Nullable
+    Throwable unreadableIndexCause()
+    {
+        return unreadableIndexCause;
     }
 
     public TrieTablePartitionIndex.Samples samples()
@@ -249,17 +278,18 @@ public class TrieTableReader extends SSTableReaderWithFilter
             CRC32C crc = new CRC32C();
             byte[] buffer = new byte[(int) Math.min(root - start, 1 << 16)];
             long remaining = root - start;
+            byte[] header = new byte[(int) Math.min(remaining, TrieTablePartitionIndex.frameHeaderSize(expectedKey.remaining()))];
             int headerRead = 0;
-            byte[] header = new byte[0];
             while (remaining > 0)
             {
                 int chunk = (int) Math.min(remaining, buffer.length);
                 in.readFully(buffer, 0, chunk);
                 crc.update(buffer, 0, chunk);
-                if (headerRead == 0)
+                if (headerRead < header.length)
                 {
-                    header = Arrays.copyOf(buffer, Math.min(chunk, TrieTablePartitionIndex.frameHeaderSize(expectedKey.remaining())));
-                    headerRead = header.length;
+                    int length = Math.min(chunk, header.length - headerRead);
+                    System.arraycopy(buffer, 0, header, headerRead, length);
+                    headerRead += length;
                 }
                 remaining -= chunk;
             }
@@ -552,6 +582,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
             b.setSamples(samples);
         if (builder.partitionsTail == null)
             b.setPartitionsTail(partitionsTail, partitionsCutoff);
+        if (builder.unreadableIndexCause == null)
+            b.setUnreadableIndex(unreadableIndexCause);
         return b;
     }
 
@@ -1342,6 +1374,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         private TrieTablePartitionIndex.Samples samples;
         private ByteBuffer partitionsTail;
         private long partitionsCutoff;
+        private Throwable unreadableIndexCause;
 
         public Builder(Descriptor descriptor)
         {
@@ -1382,6 +1415,14 @@ public class TrieTableReader extends SSTableReaderWithFilter
         {
             this.partitionsTail = tail;
             this.partitionsCutoff = cutoff;
+            return this;
+        }
+
+        /// Opens the sstable without its index, which cannot be read for `cause`: every read through the index fails,
+        /// and only the frames of `Data.db` can be read, as a scrub does.
+        public Builder setUnreadableIndex(@Nullable Throwable cause)
+        {
+            this.unreadableIndexCause = cause;
             return this;
         }
 
