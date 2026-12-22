@@ -228,4 +228,26 @@ final class PartitionDeletions
     {
         return size > 0 && paths[0].length == 0 && !onReturnPath[0] ? markers[0].applicableToPointForward() : null;
     }
+
+    /// Gives the deletions that apply to a series of ascending paths.
+    final class Walk
+    {
+        private int next;
+
+        /// The marker at the given path, or if there is none, the deletion that covers it, or null.
+        @Nullable
+        TrieTombstoneMarker stateAt(byte[] path, int length)
+        {
+            while (next < size)
+            {
+                int comparison = comparePositions(paths[next], 0, paths[next].length, onReturnPath[next], path, 0, length, false);
+                if (comparison == 0)
+                    return markers[next];
+                if (comparison > 0)
+                    return markers[next].precedingState(Direction.FORWARD);
+                next++;
+            }
+            return null;
+        }
+    }
 }

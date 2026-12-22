@@ -584,13 +584,16 @@ public final class TrieLocalReadExecutor
             Direction dir = clusteringFilter.isReversed() ? Direction.REVERSE : Direction.FORWARD;
             TrieReadMergeResolver resolver = TrieReadMergeResolver.of(dir);
 
-            // Step B: Range-level maxTimestamp skip for older sources shadowed by newer deletion branches.
+            boolean mergeByPath = deletions != null && dir == Direction.FORWARD && liveCandidates.size() > 1;
+            // Step B: Range-level maxTimestamp skip for older sources shadowed by newer deletion branches. A single row is
+            // not worth it.
+            boolean mayHaveManyRows = currentMeta.comparator.size() > 0;
             List<DeletionAwareTrie<Object, TrieTombstoneMarker>> liveTries = new ArrayList<>(liveCandidates.size());
             for (int i = 0; i < liveCandidates.size(); i++)
             {
                 TrieSourceCollector.PartitionSource ps = liveCandidates.get(i);
                 DeletionAwareTrie<Object, TrieTombstoneMarker> trie = ps.trie;
-                if (ps.maxTimestamp != Long.MAX_VALUE && sources.size() > 1)
+                if (ps.maxTimestamp != Long.MAX_VALUE && sources.size() > 1 && (mayHaveManyRows || !mergeByPath))
                 {
                     RangeTrie<TrieTombstoneMarker> newerDels = collectNewerDeletionBranches(sources, ps, ps.maxTimestamp);
                     if (newerDels != null)
@@ -685,7 +688,9 @@ public final class TrieLocalReadExecutor
                 {
                     ForwardPartitionState fwd = new ForwardPartitionState(emittedPartitionMarker, hasLiveStaticRow, staticRowLogicalBytes,
                                                                           rowsInPartition, hasRowInPartition, truncatedByLimit);
-                    Cursor<Object> cursor = openForward(mergeTries(liveTries, resolver), liveCandidates.get(0), sliceSet);
+                    Cursor<Object> cursor = mergeByPath
+                                            ? mergeByPath(liveTries, liveCandidates, sliceSet, deletions)
+                                            : openForward(mergeTries(liveTries, resolver), liveCandidates.get(0), sliceSet);
                     scanForwardPartition(dk, pkPrefix, cursor, hasMemtableSource, readStaticInline, perPartitionAllowed, fwd);
                     emittedPartitionMarker = fwd.emittedPartitionMarker;
                     hasLiveStaticRow = fwd.hasLiveStaticRow;
@@ -835,6 +840,26 @@ public final class TrieLocalReadExecutor
                 return trie.intersect(slices).cursor(Direction.FORWARD);
             Cursor<Object> claimed = trie == source.trie ? source.claimForwardCursor() : null;
             return claimed != null ? claimed : trie.cursor(Direction.FORWARD);
+        }
+
+        private static Cursor<Object> mergeByPath(List<DeletionAwareTrie<Object, TrieTombstoneMarker>> tries,
+                                                  List<TrieSourceCollector.PartitionSource> sources,
+                                                  @Nullable TrieSet slices,
+                                                  PartitionDeletions deletions)
+        {
+            List<Cursor<Object>> cursors = new ArrayList<>(tries.size());
+            try
+            {
+                for (int i = 0; i < tries.size(); i++)
+                    cursors.add(openForward(tries.get(i), sources.get(i), slices));
+                return new PartitionMergeCursor(cursors, deletions);
+            }
+            catch (Throwable t)
+            {
+                for (int i = 0; i < cursors.size(); i++)
+                    cursors.get(i).close();
+                throw t;
+            }
         }
 
         /// Whether the column or cell at a path in a partition is fetched.
