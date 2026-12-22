@@ -808,8 +808,8 @@ Upgrading
       its configuration names.
     - TRUNCATE is refused while a node that owns data is down ("Cannot achieve consistency level ALL"), as on DataStax
       5.0, also on a node that started after the other one went down. The error counts the nodes that own data. It is
-      also refused if no node has joined the ring. Until the cluster metadata service is initialized, `nodetool status`
-      shows a peer that is down as DN.
+      also refused if no node has joined the ring. `nodetool status` shows a peer that is down as DN, and the node stops
+      storing hints for it after max_hint_window.
     - If `nodetool cms initialize` fails with "The initialization of the metadata service stopped between its two
       metadata log entries; restart this node and follow the steps it logs", the outcome can't be told from that node
       alone, and the nodes that took part keep waiting for it. Restart the node the command ran on. If its local
