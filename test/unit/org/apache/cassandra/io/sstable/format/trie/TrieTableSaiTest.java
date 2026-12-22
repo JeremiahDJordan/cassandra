@@ -58,6 +58,7 @@ import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -400,5 +401,39 @@ public class TrieTableSaiTest extends SAITester
         {
             verifier.verify();
         }
+    }
+
+    @Test
+    public void testTopKOfFilteredRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, cat int, score int, body text, other text, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(score) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        for (int i = 0; i < 200; i++)
+            execute("INSERT INTO %s (pk, ck, cat, score, body, other) VALUES (?, ?, ?, ?, ?, 'x')",
+                    i % 40, i, i % 10, i * 37 % 200, "apple".repeat(i % 3 == 0 ? 1 : 0) + " pear plum" + " fig".repeat(i % 17));
+        execute("DELETE FROM %s WHERE pk = 3 AND ck = 3");
+        execute("DELETE body, score FROM %s WHERE pk = 13 AND ck = 33");
+        String bm25 = "SELECT pk, ck FROM %s WHERE cat = 3 ORDER BY body BM25 OF 'apple' LIMIT 5";
+        String numeric = "SELECT pk, ck, score FROM %s WHERE cat = 3 ORDER BY score DESC LIMIT 15";
+        Object[][] expectedBm25 = getRows(execute(bm25));
+        Object[][] expectedNumeric = getRows(execute(numeric));
+        assertEquals(5, expectedBm25.length);
+        assertEquals(15, expectedNumeric.length);
+
+        flush();
+        assertRows(execute(bm25), expectedBm25);
+        assertRows(execute(numeric), expectedNumeric);
+        execute("DELETE body, score FROM %s WHERE pk = 23 AND ck = 63");
+        expectedNumeric = getRows(execute(numeric));
+        flush();
+        compact();
+        assertEquals(1, getCurrentColumnFamilyStore().getLiveSSTables().size());
+        assertRows(execute(numeric), expectedNumeric);
+        for (Object[] row : getRows(execute(bm25)))
+            assertNotEquals(63, row[1]);
     }
 }

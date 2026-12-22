@@ -49,6 +49,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -76,12 +77,14 @@ import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.sstable.format.CellReader;
 import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -133,6 +136,80 @@ public class TrieTableLayoutTest extends CQLTester
     {
         if (previousFormat != null)
             DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
+    }
+
+    @Test
+    public void testCellReaderMatchesRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck1 int, ck2 text, s text static, a text, b int, m map<text, int>, PRIMARY KEY (pk, ck1, ck2))");
+        disableCompaction();
+        long timestamp = 0;
+        for (int pk = 0; pk < 20; pk++)
+        {
+            execute("INSERT INTO %s (pk, s) VALUES (?, 's') USING TIMESTAMP ?", pk, ++timestamp);
+            for (int ck1 = 0; ck1 < 4; ck1++)
+                for (int ck2 = 0; ck2 < 3; ck2++)
+                    execute("INSERT INTO %s (pk, ck1, ck2, a, b, m) VALUES (?, ?, ?, ?, ?, {'k': 1}) USING TIMESTAMP ? AND TTL ?",
+                            pk, ck1, "c" + ck2, "a" + timestamp, pk, ++timestamp, pk % 5 == 0 ? 100000 : 0);
+        }
+        flush();
+        for (int pk = 0; pk < 20; pk += 2)
+        {
+            execute("DELETE a FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck1 = 0 AND ck2 = 'c0'", ++timestamp, pk);
+            execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck1 = 1 AND ck2 = 'c1'", ++timestamp, pk);
+            execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck1 = 2", ++timestamp, pk);
+            execute("INSERT INTO %s (pk, ck1, ck2, b) VALUES (?, 2, 'c1', 7) USING TIMESTAMP ?", pk, ++timestamp);
+        }
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = 3", ++timestamp);
+        flush();
+        assertCellReadersMatchRows();
+        compact();
+        assertEquals(1, getCurrentColumnFamilyStore().getLiveSSTables().size());
+        assertCellReadersMatchRows();
+        // The cells of a dropped column with the same name must not be found.
+        alterTable("ALTER TABLE %s DROP a USING TIMESTAMP " + ++timestamp);
+        alterTable("ALTER TABLE %s ADD a text");
+        assertCellReadersMatchRows();
+    }
+
+    private void assertCellReadersMatchRows()
+    {
+        TableMetadata metadata = getCurrentColumnFamilyStore().metadata();
+        int found = 0;
+        for (SSTableReader sstable : getCurrentColumnFamilyStore().getLiveSSTables())
+        {
+            for (String name : new String[]{ "a", "b" })
+            {
+                ColumnMetadata column = metadata.getColumn(ByteBufferUtil.bytes(name));
+                try (CellReader cells = sstable.cellReader(column))
+                {
+                    // Some of the partitions, clusterings and rows do not exist.
+                    for (int pk = 21; pk >= 0; pk--)
+                        for (int ck1 = 0; ck1 < 5; ck1++)
+                            for (int ck2 = 0; ck2 < 4; ck2++)
+                            {
+                                DecoratedKey key = metadata.partitioner.decorateKey(Int32Type.instance.decompose(pk));
+                                Clustering<?> clustering = Clustering.make(Int32Type.instance.decompose(ck1), ByteBufferUtil.bytes("c" + ck2));
+                                Cell<?> expected = null;
+                                try (UnfilteredRowIterator rows = sstable.rowIterator(key, Slices.with(metadata.comparator, Slice.make(clustering)),
+                                                                                      ColumnFilter.all(metadata), false, SSTableReadsListener.NOOP_LISTENER))
+                                {
+                                    while (rows.hasNext())
+                                    {
+                                        Unfiltered unfiltered = rows.next();
+                                        if (unfiltered.isRow())
+                                            expected = ((Row) unfiltered).getCell(column);
+                                    }
+                                }
+                                Cell<?> actual = cells.read(key, clustering);
+                                assertEquals(expected, actual);
+                                if (actual != null)
+                                    found++;
+                            }
+                }
+            }
+        }
+        assertTrue(found > 0);
     }
 
     @Test

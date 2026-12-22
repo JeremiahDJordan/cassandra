@@ -45,6 +45,7 @@ import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.Row;
@@ -80,6 +81,7 @@ import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.SSTableReadsListener.SelectionReason;
 import org.apache.cassandra.io.sstable.SSTableReadsListener.SkippingReason;
+import org.apache.cassandra.io.sstable.format.CellReader;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
@@ -88,12 +90,14 @@ import org.apache.cassandra.io.util.ChunkWindow;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.RebuffererFactory;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.concurrent.Ref;
 
 import static com.google.common.base.Preconditions.checkNotNull;
@@ -1008,6 +1012,67 @@ public class TrieTableReader extends SSTableReaderWithFilter
             if (t instanceof UncheckedIOException || t instanceof IllegalArgumentException || t instanceof IndexOutOfBoundsException || t instanceof AssertionError || t instanceof CorruptSSTableException)
                 throw corrupt(t);
             throw t;
+        }
+    }
+
+    @Override
+    public CellReader cellReader(ColumnMetadata column)
+    {
+        TableMetadata metadata = metadata();
+        if (!metadata.regularColumns().contains(column) || column.isComplex() || needsSchemaNormalization(metadata))
+            return super.cellReader(column);
+        return new TrieCellReader(column, metadata);
+    }
+
+    /// Goes to each cell by its path.
+    private final class TrieCellReader implements CellReader
+    {
+        private final ColumnMetadata column;
+        private final TableMetadata metadata;
+        private final OnDiskDeletionAwareTrie.RootReader<Object, TrieTombstoneMarker> partitions = rootReader(dfile.rebuffererFactory(), contentSerDe, markerSerDe);
+
+        private TrieCellReader(ColumnMetadata column, TableMetadata metadata)
+        {
+            this.column = column;
+            this.metadata = metadata;
+        }
+
+        @Override
+        public Cell<?> read(DecoratedKey key, Clustering<?> clustering)
+        {
+            if (!mayContain(key))
+                return null;
+            try
+            {
+                long root = TrieTablePartitionIndex.find(indexTrie, key);
+                if (root < 0)
+                    return null;
+                partitions.moveTo(root);
+                TrieTablePartitionData partition = TrieTablePartitions.partitionData(partitions.rootContent(), root);
+                if (!partition.key.equals(key.getKey()))
+                    return null;
+
+                ByteComparable path = v -> ByteSource.concat(metadata.comparator.asByteComparable(clustering).asComparableBytes(v),
+                                                             TrieBackedRow.columnKey(metadata.regularColumns(), column));
+                Object cell = partitions.get(path);
+                if (cell == null && partition.hasDeletionBranch())
+                {
+                    // Compacted sstables have the tombstones of cells there.
+                    partitions.moveTo(root);
+                    cell = TrieBackedRow.cellTombstoneFromMarker(partitions.trie().deletionBranchAtRoot().get(path));
+                }
+                return cell != null ? ((CellData<?, ?>) cell).toCell(column, null) : null;
+            }
+            catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError | CorruptSSTableException e)
+            {
+                throw corrupt(e);
+            }
+        }
+
+        @Override
+        public void close()
+        {
+            partitions.close();
         }
     }
 

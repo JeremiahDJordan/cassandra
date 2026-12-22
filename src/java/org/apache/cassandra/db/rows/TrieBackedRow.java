@@ -841,7 +841,8 @@ public class TrieBackedRow extends AbstractRow
         return data.mergedTrie(TrieBackedRow::cellOrCellTombstone);
     }
 
-    static CellData<?, ?> cellTombstoneFromMarker(TrieTombstoneMarker marker)
+    /// The tombstone of the cell that the marker deletes, or null if it deletes none or is null.
+    public static CellData<?, ?> cellTombstoneFromMarker(TrieTombstoneMarker marker)
     {
         if (marker == null)
             return null;

@@ -33,12 +33,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.Slice;
-import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Cell;
-import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
@@ -65,8 +61,8 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
-import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.SSTableId;
+import org.apache.cassandra.io.sstable.format.CellReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
@@ -212,24 +208,9 @@ public class InvertedIndexSearcher extends IndexSearcher
         return reader.intersect(automaton, commonPrefix, listener, context, rows);
     }
 
-    private Cell<?> readColumn(SSTableReader sstable, PrimaryKey primaryKey)
+    private static Cell<?> readColumn(CellReader cells, PrimaryKey key)
     {
-        var dk = primaryKey.partitionKey();
-        var slices = Slices.with(indexContext.comparator(), Slice.make(primaryKey.clustering()));
-        try (var rowIterator = sstable.rowIterator(dk, slices, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
-        {
-            while (rowIterator.hasNext())
-            {
-                Unfiltered unfiltered = rowIterator.next();
-                // A range tombstone marker can precede the requested row, so skip non-row unfiltereds.
-                if (unfiltered.isRow())
-                {
-                    Row row = (Row) unfiltered;
-                    return row.getCell(indexContext.getDefinition());
-                }
-            }
-            return null;
-        }
+        return cells.read(key.partitionKey(), key.clustering());
     }
 
     @Override
@@ -346,30 +327,34 @@ public class InvertedIndexSearcher extends IndexSearcher
         var queryTerms = orderer.getQueryTerms();
         var analyzer = indexContext.getAnalyzerFactory().create();
         Iterator<PrimaryKey> keysIterator = keys.iterator();
-        Iterator<BM25Utils.DocTF> documents = new AbstractIterator<>()
+        try (CellReader cells = sstable.cellReader(indexContext.getDefinition()))
         {
-            @Override
-            protected BM25Utils.DocTF computeNext()
+            Iterator<BM25Utils.DocTF> documents = new AbstractIterator<>()
             {
-                while (keysIterator.hasNext())
+                @Override
+                protected BM25Utils.DocTF computeNext()
                 {
-                    PrimaryKey key = keysIterator.next();
-                    queryContext.checkpoint();
-                    Cell<?> cell = readColumn(sstable, key);
-                    BM25Utils.DocTF document = EagerDocTF.createFromDocument(key, cell, analyzer, queryTerms);
-                    if (document != null)
-                        return document;
+                    while (keysIterator.hasNext())
+                    {
+                        PrimaryKey key = keysIterator.next();
+                        queryContext.checkpoint();
+                        Cell<?> cell = readColumn(cells, key);
+                        BM25Utils.DocTF document = EagerDocTF.createFromDocument(key, cell, analyzer, queryTerms);
+                        if (document != null)
+                            return document;
+                    }
+                    return endOfData();
                 }
-                return endOfData();
-            }
-        };
-        return BM25Utils.computeScores(queryContext,
-                                       documents,
-                                       queryTerms,
-                                       orderer.bm25stats,
-                                       indexContext,
-                                       sstable.descriptor.id,
-                                       metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT || orderer.bm25stats.hasOldFormatIndex());
+            };
+            // This reads all the documents.
+            return BM25Utils.computeScores(queryContext,
+                                           documents,
+                                           queryTerms,
+                                           orderer.bm25stats,
+                                           indexContext,
+                                           sstable.descriptor.id,
+                                           metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT || orderer.bm25stats.hasOldFormatIndex());
+        }
     }
 
     @Override

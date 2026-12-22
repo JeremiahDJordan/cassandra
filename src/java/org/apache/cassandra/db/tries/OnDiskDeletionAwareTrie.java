@@ -403,6 +403,14 @@ implements DeletionAwareTrie<T, D>
             return cursor.content();
         }
 
+        /// The live content at `path` in the current trie, or null. This moves away from the root, so only
+        /// [#moveTo] can be called next.
+        @Nullable
+        public T get(ByteComparable path)
+        {
+            return cursor.descendAlong(path.asComparableBytes(byteComparableVersion)) ? cursor.content() : null;
+        }
+
         /// The current trie, which can be read after this reader has moved on or is closed.
         public DeletionAwareTrie<T, D> trie()
         {
