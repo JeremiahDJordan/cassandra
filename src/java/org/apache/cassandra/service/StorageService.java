@@ -171,6 +171,7 @@ import org.apache.cassandra.metrics.SamplingManager;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.DseDialectVersions;
+import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.Dse6TruncationRecords;
 import org.apache.cassandra.nodes.Nodes;
@@ -4468,6 +4469,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             if (daemon != null)
                 shutdownClientServers();
 
+            if (DseCompat.isDse6() && Gossiper.instance.isEnabled())
+                DsePeers.sendDseVersionBeforeShutdown();
             Gossiper.instance.stop();
             ActiveRepairService.instance().stop();
 

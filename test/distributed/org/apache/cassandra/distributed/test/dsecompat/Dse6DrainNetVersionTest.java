@@ -20,7 +20,6 @@ import java.net.InetSocketAddress;
 
 import org.junit.After;
 import org.junit.Before;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -52,7 +51,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  * between the two nodes and the shutdown announcement to node 2 are dropped, so node 2 can only have the version from
  * the message sent to it. Node 2, a node of this software, ignores that version.
  */
-@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse6DrainNetVersionTest extends TestBaseImpl
 {
@@ -103,17 +101,17 @@ public class Dse6DrainNetVersionTest extends TestBaseImpl
 
     private static void drainWithNode2AsADsePeer(Cluster cluster)
     {
+        // no gossip that gives node 1 the states of node 2 again
+        cluster.filters().verbs(Verb.GOSSIP_DIGEST_SYN.id).from(1).to(2).drop();
+        cluster.filters().verbs(Verb.GOSSIP_DIGEST_SYN.id, Verb.GOSSIP_DIGEST_ACK.id, Verb.GOSSIP_DIGEST_ACK2.id).from(2).to(1).drop();
         InetSocketAddress node2 = cluster.get(2).broadcastAddress();
         String dseRelease = DseVersion.DSE_6_9_26.releaseVersion;
         cluster.get(1).runOnInstance(() -> Gossiper.runInGossipStageBlocking(() -> {
             EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(InetAddressAndPort.getByAddress(node2));
-            // below the versions node 2 gossips: node 1 does not ask node 2 for them again
             state.addApplicationState(ApplicationState.RELEASE_VERSION,
                                       VersionedValue.unsafeMakeVersionedValue(dseRelease, 1));
             state.addApplicationState(ApplicationState.NET_VERSION, VersionedValue.unsafeMakeVersionedValue("1536", 1));
         }));
-        cluster.filters().verbs(Verb.GOSSIP_DIGEST_SYN.id).from(1).to(2).drop();
-        cluster.filters().verbs(Verb.GOSSIP_DIGEST_SYN.id).from(2).to(1).drop();
         cluster.filters().verbs(Verb.GOSSIP_SHUTDOWN.id).from(1).to(2).drop();
         cluster.get(1).nodetoolResult("drain").asserts().success();
     }

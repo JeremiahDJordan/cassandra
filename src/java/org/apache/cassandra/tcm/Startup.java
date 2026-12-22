@@ -67,6 +67,7 @@ import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.CassandraDaemon;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.discovery.Discovery;
@@ -633,6 +634,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                                                                       ClusterMetadataService::state,
                                                                       logSpec));
 
+        CassandraDaemon.verifyDseSchemaAtStartup();
         ClusterMetadataService.instance().log().ready();
         initMessaging.run();
 

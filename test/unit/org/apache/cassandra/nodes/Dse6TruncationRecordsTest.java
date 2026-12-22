@@ -42,7 +42,6 @@ import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.junit.After;
 import org.junit.Before;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -269,7 +268,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     }
 
     /** The end of the drain copies a record the save did not copy, then shuts the executors and reports DRAINED. */
-    @Ignore("the drain of this release has no StorageService.operationMode, which the test reads")
     @Test
     public void theDrainCopiesTheRecordsBeforeDrained() throws Exception
     {
@@ -280,7 +278,7 @@ public class Dse6TruncationRecordsTest extends CQLTester
         Nodes.local().update(info -> info.addTruncationRecord(table, record), true);
         assertThat(Dse6TruncationRecords.read(local)).doesNotContainKey(table);
         ExecutorService executor = Executors.newSingleThreadExecutor();
-        Object modeBefore = operationMode();
+        StorageService.instance.unsafeSetInitialized();
         try
         {
             StorageService.instance.finishDrain(executor);
@@ -290,13 +288,12 @@ public class Dse6TruncationRecordsTest extends CQLTester
         }
         finally
         {
-            setOperationMode(modeBefore);
+            StorageService.instance.clearTransientMode();
             executor.shutdownNow();
         }
     }
 
     /** A failed copy at the drain leaves the node short of DRAINED, its executors running. */
-    @Ignore("the drain of this release has no StorageService.operationMode, which the test reads")
     @Test
     public void aFailedCopyLeavesTheDrainShortOfDrained() throws Exception
     {
@@ -304,7 +301,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
         Path local = importedNodesDirectory().resolve("local");
         Files.write(local, CC4NodesFileReader.createCC4ObjectMapper().writeValueAsBytes(Map.of(TRUNCATED_AT_KEY, 7)));
         ExecutorService executor = Executors.newSingleThreadExecutor();
-        Object modeBefore = operationMode();
         try
         {
             assertThatThrownBy(() -> StorageService.instance.finishDrain(executor))
@@ -315,23 +311,9 @@ public class Dse6TruncationRecordsTest extends CQLTester
         }
         finally
         {
-            setOperationMode(modeBefore);
+            StorageService.instance.clearTransientMode();
             executor.shutdownNow();
         }
-    }
-
-    private static Object operationMode() throws Exception
-    {
-        Field field = StorageService.class.getDeclaredField("operationMode");
-        field.setAccessible(true);
-        return field.get(StorageService.instance);
-    }
-
-    private static void setOperationMode(Object mode) throws Exception
-    {
-        Field field = StorageService.class.getDeclaredField("operationMode");
-        field.setAccessible(true);
-        field.set(StorageService.instance, mode);
     }
 
     /** Makes the rename over {@code local} fail: a non-empty directory takes its place, the file kept aside. */

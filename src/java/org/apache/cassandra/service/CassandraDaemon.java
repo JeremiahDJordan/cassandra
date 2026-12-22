@@ -324,15 +324,6 @@ public class CassandraDaemon
             exitOrFail(e.returnCode, e.getMessage(), e.getCause());
         }
 
-        try
-        {
-            verifyDseSchemaAtStartup();
-        }
-        catch (StartupException e)
-        {
-            exitOrFail(e.returnCode, e.getMessage(), e.getCause());
-        }
-
         // SnapshotManager is started after Startup.initialize so that ClusterMetadata is available,
         // allowing SnapshotLoader to resolve tableId for pre-2.1 tables via ColumnFamilyStore.
         // This means ephemeral/expired snapshot cleanup now runs later in startup than before
@@ -719,7 +710,7 @@ public class CassandraDaemon
      * The checks of the loaded schema of the DSE compatibility modes, after the schema is loaded and before the
      * keyspaces are opened.
      */
-    public void verifyDseSchemaAtStartup() throws StartupException
+    public static void verifyDseSchemaAtStartup() throws StartupException
     {
         DseNonCoreTraces.verifyAtStartup();
         Dse51Compressors.verifyAtStartup();

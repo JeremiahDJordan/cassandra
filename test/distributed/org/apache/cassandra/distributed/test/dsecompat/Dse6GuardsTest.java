@@ -498,7 +498,6 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
-    @Ignore("the in-JVM start of a node doesn't run the check of the traces of DSE features")
     @Test
     public void aKeyspaceOfAnUnsupportedDseFeatureRefusesTheStart() throws Throwable
     {
@@ -517,16 +516,18 @@ public class Dse6GuardsTest extends TestBaseImpl
             assertThat(check).isNotNull();
             assertThat(messages(check)).contains(refusal);
 
-            // the node does not start again in DSE_6 mode while the keyspace exists
+            // the node does not start again in DSE_6 mode while the keyspace exists: refused before the shadow round and
+            // the commit log replay
+            long mark = node.logs().mark();
             node.shutdown().get();
             Throwable failure = catchThrowable(node::startup);
             assertThat(failure).isNotNull();
             assertThat(messages(failure)).contains(refusal);
+            assertThat(node.logs().grep(mark, "Admission decided|Sending shadow round|Replaying ").getResult()).isEmpty();
             shutdownIfRunning(node);
         }
     }
 
-    @Ignore("the in-JVM start of a node doesn't run the check of the traces of DSE features")
     @Test
     public void aSearchIndexAndASolrDataDirectoryRefuseTheStart() throws Throwable
     {
@@ -538,6 +539,8 @@ public class Dse6GuardsTest extends TestBaseImpl
             {
                 cluster.schemaChange(withKeyspace("CREATE TABLE %s.searched (k int PRIMARY KEY, v text)"));
             }
+            node.executeInternal(withKeyspace("INSERT INTO %s.searched (k, v) VALUES (0, 'a')"));
+            node.flush(KEYSPACE);
             // the row of system_schema.indexes DSE writes for CREATE SEARCH INDEX ON the table (its class and
             // target), and
             // the empty solr.data directory of a Search node, in the first data directory
@@ -553,12 +556,15 @@ public class Dse6GuardsTest extends TestBaseImpl
                 return directory.toString();
             });
 
-            // one refusal from the startup check, before the index is instantiated
+            // one refusal from the startup check, before the index is instantiated and the table's sstable opened
+            long mark = node.logs().mark();
             node.shutdown().get();
             Throwable failure = catchThrowable(node::startup);
             assertThat(failure).isNotNull();
             assertThat(messages(failure)).contains(NON_CORE_REFUSED + "[search index " + KEYSPACE + ".searched." +
                                                    "searched_solr_query_index, directory " + solrData + ']');
+            assertThat(node.logs().grep(mark, "Opening .*/system/local-").getResult()).isNotEmpty();
+            assertThat(node.logs().grep(mark, "Opening .*/" + KEYSPACE + "/searched-").getResult()).isEmpty();
             shutdownIfRunning(node);
         }
     }
