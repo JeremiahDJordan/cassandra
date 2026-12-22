@@ -36,7 +36,10 @@ import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.reads.DataResolver;
 import org.apache.cassandra.service.reads.ReadCallback;
+import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
+import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
+import org.apache.cassandra.service.reads.trie.TrieReadResult;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -75,10 +78,27 @@ public class NonGroupingRangeCommandIterator extends RangeCommandIterator
                 ReplicaPlan.ForRangeRead replicaPlan = plans.next();
                 readTracker.onReplicaPlan(replicaPlan);
 
-                @SuppressWarnings("resource") // response will be closed by concatAndBlockOnRepair, or in the catch block below
-                SingleRangeResponse response = query(replicaPlan, i == 0);
-                concurrentQueries.add(response);
-                readRepairs.add(response.getReadRepair());
+                TrieReadResult trieResult = null;
+                if (DatabaseDescriptor.isTrieReadPathEnabled())
+                {
+                    PartitionRangeReadCommand rangeCommand = command.forSubRange(replicaPlan.range(), i == 0);
+                    boolean trackRepairData = DatabaseDescriptor.getRepairedDataTrackingForRangeReadsEnabled()
+                                              && replicaPlan.contacts().filter(Replica::isFull).size() > 1;
+                    trieResult = TrieCoordinatorExecutor.tryExecuteRangeSubQuery(rangeCommand, replicaPlan, trackRepairData, requestTime);
+                }
+
+                if (trieResult != null)
+                {
+                    concurrentQueries.add(trieResult.toPartitionIterator());
+                    readRepairs.add(NoopReadRepair.instance);
+                }
+                else
+                {
+                    @SuppressWarnings("resource") // response will be closed by concatAndBlockOnRepair, or in the catch block below
+                    SingleRangeResponse response = query(replicaPlan, i == 0);
+                    concurrentQueries.add(response);
+                    readRepairs.add(response.getReadRepair());
+                }
                 // due to RangeMerger, coordinator may fetch more ranges than required by concurrency factor.
                 rangesQueried += replicaPlan.vnodeCount();
                 i += replicaPlan.vnodeCount();

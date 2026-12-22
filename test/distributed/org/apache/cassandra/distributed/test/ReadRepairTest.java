@@ -75,6 +75,7 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.net.Verb.READ_REPAIR_REQ;
 import static org.apache.cassandra.net.Verb.READ_REPAIR_RSP;
 import static org.apache.cassandra.net.Verb.READ_REQ;
+import static org.apache.cassandra.net.Verb.TRIE_READ_REQ;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeCondition;
 import static org.junit.Assert.fail;
@@ -187,8 +188,23 @@ public class ReadRepairTest extends TestBaseImpl
     @Test
     public void movingTokenReadRepairTest() throws Throwable
     {
+        movingTokenReadRepairTest(false);
+    }
+
+    @Test
+    public void movingTokenTrieReadRepairTest() throws Throwable
+    {
+        movingTokenReadRepairTest(true);
+    }
+
+    private void movingTokenReadRepairTest(boolean usesTriePath) throws Throwable
+    {
         // TODO: fails with vnode enabled
-        try (Cluster cluster = init(Cluster.build(4).withoutVNodes().withConfig(c -> c.set("reject_out_of_token_range_requests", false)).start(), 3))
+        try (Cluster cluster = init(Cluster.build(4)
+                                           .withoutVNodes()
+                                           .withConfig(c -> c.set("reject_out_of_token_range_requests", false)
+                                                             .set("trie_read_path_enabled", usesTriePath))
+                                           .start(), 3))
         {
             List<Token> tokens = cluster.tokens();
 
@@ -217,7 +233,7 @@ public class ReadRepairTest extends TestBaseImpl
             // since #1 is taking over the range, this means any read-repair must make it to #1 as well
             // (as a speculative repair in this case, as we prefer to send repair mutations to the initial
             // set of read replicas, which are 2 and 3 here).
-            cluster.filters().verbs(READ_REQ.id).from(4).to(3).drop();
+            cluster.filters().verbs(READ_REQ.id, TRIE_READ_REQ.id).from(4).to(3).drop();
             cluster.filters().verbs(READ_REPAIR_REQ.id).from(4).to(3).drop();
             assertRows(cluster.coordinator(4).execute("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = ?",
                                                       ConsistencyLevel.QUORUM, i),
@@ -392,7 +408,7 @@ public class ReadRepairTest extends TestBaseImpl
             // pause the read until we have bootstrapped a new node below
             Condition continueRead = newOneTimeCondition();
             Condition readStarted = newOneTimeCondition();
-            cluster.filters().outbound().from(3).to(1,2).verbs(READ_REQ.id).messagesMatching((i, i1, iMessage) -> {
+            cluster.filters().outbound().from(3).to(1,2).verbs(READ_REQ.id, TRIE_READ_REQ.id).messagesMatching((i, i1, iMessage) -> {
                 try
                 {
                     readStarted.signalAll();
