@@ -29,6 +29,9 @@ import java.util.Objects;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.regex.Pattern;
 import javax.management.*;
 import javax.management.openmbean.*;
@@ -150,6 +153,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
     public static final String SNAPSHOT_TRUNCATE_PREFIX = "truncated";
     public static final String SNAPSHOT_DROP_PREFIX = "dropped";
 
+    private static final long NEVER_TRUNCATED = Long.MIN_VALUE;
+
     static
     {
         try
@@ -179,6 +184,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
      * so anyone else who wants to make sure flush doesn't interfere should as well.
      */
     private final Tracker data;
+
+    // held for writing when a truncation starts and ends, and for reading while streamed data is checked and added
+    private final ReadWriteLock truncationLock = new ReentrantReadWriteLock();
+    private final Condition noRunningTruncations = truncationLock.writeLock().newCondition();
+    private int runningTruncations;
+    // the end of the last truncation that succeeded
+    private long lastTruncationNanos = NEVER_TRUNCATED;
 
     /* The read order, used to track accesses to off-heap memtable storage */
     public final OpOrder readOrdering = new OpOrder();
@@ -1484,6 +1496,106 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
     }
 
     /**
+     * Adds streamed sstables unless this table is being truncated or was truncated since the given time.
+     *
+     * @param sinceNanos the {@code nanoTime} at which the stream started
+     * @param beforeAdd run right before the sstables are added, not run if they aren't
+     * @return whether the sstables were added
+     */
+    public boolean addStreamedSSTables(Collection<SSTableReader> sstables, long sinceNanos, Runnable beforeAdd)
+    {
+        boolean added = data.addSSTables(sstables, add -> runUnlessTruncated(sinceNanos, () -> {
+            beforeAdd.run();
+            add.run();
+        }));
+        if (added)
+            CompactionManager.instance.submitBackground(this);
+        return added;
+    }
+
+    /**
+     * Runs a step that adds streamed data to this table, unless a truncation of the table is running or has ended since
+     * the given time. A truncation that starts while the step runs waits for it, and then removes what it added.
+     *
+     * @return whether the step was run
+     */
+    public boolean runUnlessTruncated(long sinceNanos, Runnable addData)
+    {
+        truncationLock.readLock().lock();
+        try
+        {
+            if (runningTruncations > 0 || isTruncatedSince(sinceNanos))
+                return false;
+
+            addData.run();
+            return true;
+        }
+        finally
+        {
+            truncationLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Waits until no truncation of this table is running, but no longer than a client waits for a TRUNCATE.
+     *
+     * @return whether a truncation has succeeded since the given time, and none is running
+     */
+    public boolean awaitTruncation(long sinceNanos)
+    {
+        long deadlineNanos = System.nanoTime() + DatabaseDescriptor.getTruncateRpcTimeout(TimeUnit.NANOSECONDS);
+        truncationLock.writeLock().lock();
+        try
+        {
+            while (runningTruncations > 0)
+            {
+                if (!Uninterruptibles.awaitUninterruptibly(noRunningTruncations, deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS))
+                    return false;
+            }
+            return isTruncatedSince(sinceNanos);
+        }
+        finally
+        {
+            truncationLock.writeLock().unlock();
+        }
+    }
+
+    private boolean isTruncatedSince(long sinceNanos)
+    {
+        return lastTruncationNanos != NEVER_TRUNCATED && lastTruncationNanos - sinceNanos >= 0;
+    }
+
+    private void truncationStarted()
+    {
+        truncationLock.writeLock().lock();
+        try
+        {
+            runningTruncations++;
+        }
+        finally
+        {
+            truncationLock.writeLock().unlock();
+        }
+    }
+
+    private void truncationEnded(boolean succeeded)
+    {
+        truncationLock.writeLock().lock();
+        try
+        {
+            runningTruncations--;
+            if (succeeded)
+                lastTruncationNanos = System.nanoTime();
+            if (runningTruncations == 0)
+                noRunningTruncations.signalAll();
+        }
+        finally
+        {
+            truncationLock.writeLock().unlock();
+        }
+    }
+
+    /**
      * Calculate expected file size of SSTable after compaction.
      *
      * If operation type is {@code CLEANUP} and we're not dealing with an index sstable,
@@ -2324,6 +2436,28 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
      * @param noSnapshot if {@code true} no snapshot will be taken
      */
     private void truncateBlocking(boolean noSnapshot)
+    {
+        List<ColumnFamilyStore> truncated = Lists.newArrayList(viewManager.allViewsCfs());
+        truncated.add(this);
+
+        // first of all, so that streamed data is either added before and truncated below, or not added
+        for (ColumnFamilyStore cfs : truncated)
+            cfs.truncationStarted();
+
+        boolean succeeded = false;
+        try
+        {
+            truncate(noSnapshot);
+            succeeded = true;
+        }
+        finally
+        {
+            for (ColumnFamilyStore cfs : truncated)
+                cfs.truncationEnded(succeeded);
+        }
+    }
+
+    private void truncate(boolean noSnapshot)
     {
         // We have two goals here:
         // - truncate should delete everything written before truncate was invoked
