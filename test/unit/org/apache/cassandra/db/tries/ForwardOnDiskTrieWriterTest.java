@@ -295,6 +295,145 @@ public class ForwardOnDiskTrieWriterTest
         }
     }
 
+    @Test
+    public void testPrewrittenEntries() throws Exception
+    {
+        for (int seed = 0; seed < 20; ++seed)
+        {
+            Random rand = new Random(seed);
+            TreeMap<byte[], TreeMap<byte[], byte[]>> subtries = randomSubtries(rand, 1 + rand.nextInt(seed % 4 == 0 ? 300 : 40));
+            TreeMap<byte[], byte[]> expected = new TreeMap<>(Arrays::compareUnsigned);
+            try (PooledDirectDataOutputBuffer out = new PooledDirectDataOutputBuffer(256);
+                 ForwardOnDiskTrieWriter<byte[]> index = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
+            {
+                for (Map.Entry<byte[], TreeMap<byte[], byte[]>> subtrie : subtries.entrySet())
+                {
+                    long root = writeSubtrie(out, subtrie.getValue());
+                    index.addPrewritten(subtrie.getKey(), subtrie.getKey().length, root);
+                    addPrefixed(expected, subtrie.getKey(), subtrie.getValue());
+                }
+                long root = index.finish();
+                assertEquals(out.getLength(), root);
+                checkEntries(out.copyToByteArray(), root, expected);
+            }
+        }
+    }
+
+    @Test
+    public void testPartialRootAndPathMark() throws Exception
+    {
+        Random rand = new Random(3);
+        TreeMap<byte[], TreeMap<byte[], byte[]>> subtries = randomSubtries(rand, 200);
+        List<Map.Entry<byte[], TreeMap<byte[], byte[]>>> list = new ArrayList<>(subtries.entrySet());
+        TreeMap<byte[], byte[]> expected = new TreeMap<>(Arrays::compareUnsigned);
+        try (PooledDirectDataOutputBuffer out = new PooledDirectDataOutputBuffer(256);
+             ForwardOnDiskTrieWriter<byte[]> index = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
+        {
+            for (int i = 0; i < list.size(); ++i)
+            {
+                // Entries added after a mark and dropped with the output they wrote are not in the trie.
+                int length = out.getLength();
+                ForwardOnDiskTrieWriter.PathMark mark = index.markPath();
+                byte[] dropped = Arrays.copyOf(list.get(i).getKey(), list.get(i).getKey().length);
+                index.addPrewritten(dropped, dropped.length, writeSubtrie(out, list.get(i).getValue()));
+                out.truncateTo(length);
+                index.restorePath(mark);
+
+                index.addPrewritten(list.get(i).getKey(), list.get(i).getKey().length, writeSubtrie(out, list.get(i).getValue()));
+                addPrefixed(expected, list.get(i).getKey(), list.get(i).getValue());
+
+                if (i % 37 == 0)
+                {
+                    // The written nodes and the partial root form the trie of the entries so far.
+                    long written = out.getLength();
+                    try (OffsetOutput tail = new OffsetOutput(written))
+                    {
+                        long root = index.finishPartial(tail);
+                        byte[] bytes = Arrays.copyOf(out.copyToByteArray(), (int) written + tail.getLength());
+                        System.arraycopy(tail.toByteArray(), 0, bytes, (int) written, tail.getLength());
+                        assertEquals(bytes.length, root);
+                        checkEntries(bytes, root, expected);
+                    }
+                }
+            }
+            long root = index.finish();
+            checkEntries(out.copyToByteArray(), root, expected);
+        }
+    }
+
+    /// Subtries, each with content at its root, under prefix-free keys.
+    private static TreeMap<byte[], TreeMap<byte[], byte[]>> randomSubtries(Random rand, int count)
+    {
+        TreeMap<byte[], TreeMap<byte[], byte[]>> subtries = new TreeMap<>(Arrays::compareUnsigned);
+        for (int i = 0; i < count; ++i)
+        {
+            byte[] key = new byte[1 + rand.nextInt(6)];
+            for (int j = 0; j < key.length - 1; ++j)
+                key[j] = (byte) (1 + rand.nextInt(4));
+            key[key.length - 1] = 0;
+            TreeMap<byte[], byte[]> entries = new TreeMap<>(Arrays::compareUnsigned);
+            entries.put(new byte[0], value(rand.nextInt(), 1 + rand.nextInt(10)));
+            for (int j = rand.nextInt(5); j > 0; --j)
+                entries.put(bytes(rand.nextInt(256), rand.nextInt(256)), value(rand.nextInt(), 1 + rand.nextInt(100)));
+            subtries.put(key, entries);
+        }
+        return subtries;
+    }
+
+    private static long writeSubtrie(DataOutputBuffer out, TreeMap<byte[], byte[]> entries) throws Exception
+    {
+        try (ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
+        {
+            for (Map.Entry<byte[], byte[]> e : entries.entrySet())
+                writer.add(e.getKey(), e.getKey().length, e.getValue());
+            return writer.finish();
+        }
+    }
+
+    private static void addPrefixed(TreeMap<byte[], byte[]> target, byte[] prefix, TreeMap<byte[], byte[]> entries)
+    {
+        for (Map.Entry<byte[], byte[]> e : entries.entrySet())
+        {
+            byte[] key = Arrays.copyOf(prefix, prefix.length + e.getKey().length);
+            System.arraycopy(e.getKey(), 0, key, prefix.length, e.getKey().length);
+            target.put(key, e.getValue());
+        }
+    }
+
+    private static void checkEntries(byte[] trieBytes, long root, TreeMap<byte[], byte[]> entries)
+    {
+        OnDiskTrie<byte[]> trie = OnDiskTrie.open(ByteBuffer.wrap(trieBytes), DESERIALIZER, VERSION, false, root);
+        InMemoryTrie<byte[]> expected = InMemoryTrie.shortLived(VERSION);
+        try
+        {
+            for (Map.Entry<byte[], byte[]> e : entries.entrySet())
+                expected.putSingleton(ByteComparable.preencoded(VERSION, e.getKey()), e.getValue(), (x, y) -> y);
+        }
+        catch (TrieSpaceExhaustedException e)
+        {
+            throw new AssertionError(e);
+        }
+        assertEntries(expected.entrySet(Direction.FORWARD), trie.entrySet(Direction.FORWARD), entries.size());
+        assertEntries(expected.entrySet(Direction.REVERSE), trie.entrySet(Direction.REVERSE), entries.size());
+    }
+
+    /// A buffer whose positions start at `offset`.
+    private static final class OffsetOutput extends DataOutputBuffer
+    {
+        private final long offset;
+
+        OffsetOutput(long offset)
+        {
+            this.offset = offset;
+        }
+
+        @Override
+        public long position()
+        {
+            return offset + super.position();
+        }
+    }
+
     private static void checkForwardLeafRoundTrip(TreeMap<byte[], byte[]> entries, boolean useRaw) throws Exception
     {
         List<Map.Entry<byte[], byte[]>> list = new ArrayList<>(entries.entrySet());

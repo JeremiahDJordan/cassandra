@@ -36,6 +36,10 @@ import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
 /// In [Direction#REVERSE] the entries are given in strictly descending order, the children of a node come before it,
 /// and every node is complete, and written, as soon as its own entry is added. The layout is then the one
 /// [OnDiskTrieWriter] gives the same trie.
+///
+/// An entry can also stand for a node that is already written, anywhere before the output's position, with
+/// [#addPrewritten]: the trie then leads to that node, and to everything below it, at the entry's key. This is how an
+/// index trie is put on top of subtries written earlier, in the same output or in one that the readers place before it.
 public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
 {
     private static final class PathNode
@@ -46,6 +50,8 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         int contentLength;
         /// Whether the node was written when its entry was added; only the chain that leads to it remains to write.
         boolean written;
+        /// The position of the already-written node the entry stands for (see [#addPrewritten]), or 0.
+        long prewritten;
         long[] childPositions = new long[4];
         byte[] childTransitions = new byte[4];
         int childCount;
@@ -56,7 +62,20 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             contentStart = -1;
             contentLength = 0;
             written = false;
+            prewritten = 0;
             childCount = 0;
+        }
+
+        void copyFrom(PathNode other)
+        {
+            depth = other.depth;
+            contentStart = other.contentStart;
+            contentLength = other.contentLength;
+            written = other.written;
+            prewritten = other.prewritten;
+            childPositions = Arrays.copyOf(other.childPositions, other.childPositions.length);
+            childTransitions = Arrays.copyOf(other.childTransitions, other.childTransitions.length);
+            childCount = other.childCount;
         }
 
         void addChild(int transition, long position)
@@ -133,6 +152,21 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         if (node.childCount > 0)
             throw new IllegalStateException("Cannot write leaf payload on a node that already has children");
         OnDiskWriteNodeType.writePayload(out, serializer, value, null, 0, false);
+        node.written = true;
+    }
+
+    /// Add the entry `key[0, keyLength)` as the root of a subtrie already written at `position`, which must be the
+    /// position of a node that is not a relay. Nothing can be added below the entry.
+    public void addPrewritten(byte[] key, int keyLength, long position) throws IOException
+    {
+        if (reverseOrder)
+            throw new IllegalStateException("Prewritten entries can only be added in forward order");
+        if (position <= 0 || position > out.position())
+            throw new IllegalArgumentException("Invalid prewritten position " + position + " at " + out.position());
+        PathNode node = startEntry(key, keyLength);
+        if (node.childCount > 0)
+            throw new IllegalStateException("Cannot add a prewritten entry on a node that already has children");
+        node.prewritten = position;
         node.written = true;
     }
 
@@ -250,8 +284,18 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             int stopDepth = parent != null ? Math.max(parent.depth, depth) : depth;
             int nodeDepth = node.depth;
             writeNode(node);
-            OnDiskWriteNodeType.writeChain(out, key, stopDepth + 1, nodeDepth);
-            position = out.position();
+            if (node.prewritten > 0 && stopDepth + 1 == nodeDepth)
+            {
+                position = node.prewritten;
+            }
+            else
+            {
+                // A chain must have the node it leads to immediately before it.
+                if (node.prewritten > 0)
+                    OnDiskWriteNodeType.writeRelay(out, node.prewritten);
+                OnDiskWriteNodeType.writeChain(out, key, stopDepth + 1, nodeDepth);
+                position = out.position();
+            }
             if (stopDepth < 0)
                 break;
 
@@ -310,8 +354,11 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             scratchPositions[i] = node.childPositions[count - 1 - i];
             scratchTransitions[i] = node.childTransitions[count - 1 - i];
         }
-        // The first child is written first, so of the others the furthest is the second.
-        long furthest = count > 1 ? scratchPositions[count - 2] : base;
+        // The first child is placed through a relay; the furthest of the others is usually the second, but an entry
+        // that stands for a prewritten node can be anywhere before.
+        long furthest = base;
+        for (int i = 0; i < count - 1; ++i)
+            furthest = Math.min(furthest, scratchPositions[i]);
         long first = scratchPositions[count - 1];
         OnDiskWriteNodeType type = OnDiskWriteNodeType.selectChildrenType(base - furthest, base - first, count, false);
         type.writeChildren(out, scratchPositions, scratchTransitions, count, base);
@@ -327,6 +374,96 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         assert nodeCount == 0 && (contentBuffer == null || contentBuffer.getLength() == 0);
         keyLength = -1;
         return root;
+    }
+
+    /// Write the nodes still on the path, giving the root, which is the node of the empty key, the content `rootContent`
+    /// and the alternate branch at `alternateBranch` (0 for none), like the root of a deletion-aware trie. No entry
+    /// can have been added for the empty key. Returns the position of the root, which is where the output is left.
+    public long finish(T rootContent, long alternateBranch) throws IOException
+    {
+        if (reverseOrder)
+            throw new IllegalStateException("A root with content is only written in forward order");
+        if (keyLength >= 0)
+            completeTo(0);
+        PathNode root = nodeCount > 0 ? nodes[--nodeCount] : null;
+        assert nodeCount == 0 && (root == null || root.depth == 0);
+        if (root != null && (root.written || root.contentStart >= 0))
+            throw new IllegalStateException("The root of a trie with root content cannot be given an entry of its own");
+        boolean hasChildren = root != null && root.childCount > 0;
+        if (hasChildren)
+            writeChildren(root);
+        OnDiskWriteNodeType.writePayload(out, serializer, rootContent, null, alternateBranch, hasChildren);
+        assert contentBuffer == null || contentBuffer.getLength() == 0;
+        keyLength = -1;
+        return out.position();
+    }
+
+    /// Write the nodes still on the path to `tailOut`, whose position must continue from where the output is, as
+    /// [#finish] would, without changing this writer, which can carry on adding entries. The nodes written so far and
+    /// the ones written to `tailOut` together form the trie of the entries added so far. Only for writers that hold
+    /// no staged content, i.e. whose entries are all leaves or prewritten. Returns the position of the root, or 0 if
+    /// no entry was added.
+    public long finishPartial(DataOutputPlus tailOut) throws IOException
+    {
+        if (reverseOrder)
+            throw new IllegalStateException("A partial trie is only written in forward order");
+        if (keyLength < 0)
+            return 0;
+        if (contentBuffer != null && contentBuffer.getLength() > 0)
+            throw new IllegalStateException("Cannot write a partial trie while content is staged");
+        try (ForwardOnDiskTrieWriter<T> copy = new ForwardOnDiskTrieWriter<>(tailOut, serializer))
+        {
+            copy.restorePath(markPath());
+            return copy.finish();
+        }
+    }
+
+    /// The state of the path of a writer, to go back to with [#restorePath].
+    public static final class PathMark
+    {
+        private final byte[] key;
+        private final int keyLength;
+        private final PathNode[] nodes;
+
+        private PathMark(byte[] key, int keyLength, PathNode[] nodes)
+        {
+            this.key = key;
+            this.keyLength = keyLength;
+            this.nodes = nodes;
+        }
+    }
+
+    /// Records the path of this writer, so that the entries added after it can be dropped with [#restorePath] once
+    /// the output is truncated back to where it is now. Only for writers that hold no staged content.
+    public PathMark markPath()
+    {
+        if (contentBuffer != null && contentBuffer.getLength() > 0)
+            throw new IllegalStateException("Cannot mark the path of a writer while content is staged");
+        PathNode[] copies = new PathNode[nodeCount];
+        for (int i = 0; i < nodeCount; ++i)
+        {
+            copies[i] = new PathNode();
+            copies[i].copyFrom(nodes[i]);
+        }
+        return new PathMark(Arrays.copyOf(key, key.length), keyLength, copies);
+    }
+
+    /// Goes back to the path recorded by [#markPath]. The caller must truncate the output to where it was then.
+    public void restorePath(PathMark mark)
+    {
+        if (contentBuffer != null)
+            contentBuffer.truncateTo(0);
+        key = Arrays.copyOf(mark.key, mark.key.length);
+        keyLength = mark.keyLength;
+        if (nodes.length < Math.max(mark.nodes.length, 1))
+            nodes = Arrays.copyOf(nodes, Math.max(mark.nodes.length, 1));
+        for (int i = 0; i < mark.nodes.length; ++i)
+        {
+            if (nodes[i] == null)
+                nodes[i] = new PathNode();
+            nodes[i].copyFrom(mark.nodes[i]);
+        }
+        nodeCount = mark.nodes.length;
     }
 
     @Override
