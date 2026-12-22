@@ -133,7 +133,7 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
 
         validateKeyspaceName(keyspaceName, AlterSchemaStatement::ire);
 
-        SchemaTransformation transformation = DseUpgradeGuards.schemaChangesFrozen() || DseCompat.isDse51()
+        SchemaTransformation transformation = DseCompat.enabled()
                                               ? new DseSchemaStatement(this) : this;
         SchemaTransformationResult result = Schema.instance.transform(transformation, locally);
 
@@ -157,9 +157,9 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
     }
 
     /**
-     * A schema statement under the schema freeze of a DSE mode, or in the DSE 5.1 mode, client or internal: applied
-     * like the statement, by the same handler under the same lock, it refuses a frozen result that differs from the
-     * schema, so a statement that changes nothing runs, and a compressor or column type DSE 5.1 does not read. The
+     * A schema statement in a DSE mode, client or internal: applied like the statement, by the same handler under the
+     * same lock, it refuses a frozen result that differs from the schema, so a statement that changes nothing runs, and
+     * a compressor DSE does not read or, in the DSE 5.1 mode, a column type DSE 5.1 does not read. The
      * statement is applied in full first, so one that fails to apply fails with its own error. It holds no state: a
      * handler may apply it more than once, and each application counts its refusal.
      */
@@ -179,7 +179,7 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
             // a frozen schema refuses every change: compressors and column types are checked only under allow_ddl
             if (!DseUpgradeGuards.schemaChangesFrozen())
             {
-                Dse51Compressors.checkSchemaChange(after);
+                DseCompressors.checkSchemaChange(after);
                 Dse51ColumnTypes.checkSchemaChange(after);
             }
             else if (!Keyspaces.diff(schema, after).isEmpty())

@@ -65,6 +65,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.DseCompressors;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
@@ -708,6 +709,7 @@ public class CQLSSTableWriter implements Closeable
                     Types types = createTypes(keyspaceName);
                     Schema.instance.transform(SchemaTransformations.addTypes(types, true));
                     tableMetadata = createTable(types);
+                    DseCompressors.checkTable(tableMetadata);
 
                     if (buildIndexes && !indexStatements.isEmpty())
                     {
