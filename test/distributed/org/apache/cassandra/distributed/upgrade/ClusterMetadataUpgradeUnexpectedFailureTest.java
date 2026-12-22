@@ -19,6 +19,7 @@
 package org.apache.cassandra.distributed.upgrade;
 
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -36,6 +37,8 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -44,11 +47,13 @@ import org.apache.cassandra.tcm.migration.CMSInitializationException;
 import org.apache.cassandra.utils.Shared;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DISCARD_INCOMPLETE_CMS_INITIALIZATION;
 import static org.apache.cassandra.schema.SchemaConstants.METADATA_KEYSPACE_NAME;
 import static org.apache.cassandra.schema.SchemaConstants.SCHEMA_KEYSPACE_NAME;
 import static org.apache.cassandra.schema.SchemaKeyspaceTables.COLUMNS;
 import static org.apache.cassandra.schema.SchemaKeyspaceTables.KEYSPACES;
 import static org.apache.cassandra.schema.SchemaKeyspaceTables.TABLES;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -100,6 +105,9 @@ public class ClusterMetadataUpgradeUnexpectedFailureTest extends UpgradeTestBase
                 cluster.get(1).nodetoolResult("cms", "initialize").asserts().failure().errorContains(expectedError);
                 assertEquals(oldHostId, getHostId(cluster.get(1)));
 
+                if (failAfterPreInit)
+                    discardInitialization(cluster);
+
                 // handling the failure should have included cleaning up any state so that another attempt can be
                 // made, which this time should succeed.
                 for(IUpgradeableInstance inst : cluster)
@@ -128,6 +136,27 @@ public class ClusterMetadataUpgradeUnexpectedFailureTest extends UpgradeTestBase
                 assertNotEquals(oldHostId, getHostId(cluster.get(1)));
                 assertSchemaTablesContent(cluster, false);
             }).run();
+    }
+
+    /**
+     * Restarts node 1, whose log holds only the PRE_INITIALIZE_CMS entry, and aborts the attempt on the other nodes, by
+     * the steps its refused start logs.
+     */
+    private static void discardInitialization(UpgradeableCluster cluster) throws Exception
+    {
+        IUpgradeableInstance initiator = cluster.get(1);
+        initiator.config().set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false);
+        initiator.shutdown().get();
+        assertStartupRefused(initiator, "only its first entry, PRE_INITIALIZE_CMS, started by /127.0.0.1:7012");
+        try (WithProperties discard = new WithProperties().set(DISCARD_INCOMPLETE_CMS_INITIALIZATION, true))
+        {
+            initiator.startup();
+        }
+        ClusterUtils.recordOwnMessagingVersions(cluster);
+        DataStaxUpgradeTestBase.awaitPeersUp(cluster);
+        cluster.get(2).nodetoolResult("cms", "abortinitialization", "--initiator", "127.0.0.1").asserts().success();
+        for (IUpgradeableInstance node : cluster)
+            await().atMost(1, TimeUnit.MINUTES).until(() -> !MetadataServiceInitializationTestBase.isMigrating(node));
     }
 
     private static void assertSchemaTablesContent(UpgradeableCluster cluster, boolean expectEmpty)

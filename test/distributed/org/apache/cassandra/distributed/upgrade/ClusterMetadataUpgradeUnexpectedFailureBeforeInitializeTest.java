@@ -25,6 +25,6 @@ public class ClusterMetadataUpgradeUnexpectedFailureBeforeInitializeTest extends
     @Test
     public void upgradeFailsUnexpectedlyBeforeInitialize() throws Throwable
     {
-        testCMSInitializationError(false, true, "CMS initialization failed, see logs for details");
+        testCMSInitializationError(false, true, "stopped between its two metadata log entries; restart this node and follow the steps it logs");
     }
 }
