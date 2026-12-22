@@ -206,6 +206,7 @@ public class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> extends O
                                                    "path; content " + content + " is presented on the return path at " +
                                                    Cursor.toString(position));
 
+            nodeWriter.serializer.startBranch(content);
             descentContent(content);
         }
 

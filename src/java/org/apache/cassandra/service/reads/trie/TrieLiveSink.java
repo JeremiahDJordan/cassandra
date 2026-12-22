@@ -116,6 +116,11 @@ abstract class TrieLiveSink implements AutoCloseable
         return false;
     }
 
+    /// Tells the sink the liveness of a row whose cells are put before it.
+    void startRow(LivenessInfo liveness)
+    {
+    }
+
     /// True if this sink streams entries in descending key order (single-partition reversed reads).
     boolean isReverseStreaming()
     {
@@ -277,6 +282,12 @@ abstract class TrieLiveSink implements AutoCloseable
         }
 
         @Override
+        void startRow(LivenessInfo liveness)
+        {
+            serDe.startBranch(liveness);
+        }
+
+        @Override
         void put(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value, boolean isLeaf)
         {
             if (suppressed)
@@ -417,6 +428,7 @@ abstract class TrieLiveSink implements AutoCloseable
                 long root = cw.finish();
                 if (root > 0)
                 {
+                    // Cells that were put before their row come first here, and find its times in the serializer.
                     OnDiskTrie<Object> written = OnDiskTrie.open(co.buffer(), serDe, TrieBackedPartition.BYTE_COMPARABLE_VERSION, false, root);
                     for (Map.Entry<ByteComparable.Preencoded, Object> entry : written.entrySet())
                     {

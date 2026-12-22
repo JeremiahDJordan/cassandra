@@ -44,6 +44,15 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
         /// Note: Implementations cannot assume that `out` is the file the trie is written to. In particular, its
         /// position will likely be different from the position where the content ends up in the file.
         void serialize(DataOutputPlus out, T value) throws IOException;
+
+        /// Tells the serializer that the writer was given `value` and will next be given what is below it, in whose
+        /// serialization `value` can then be used. A writer in ascending order serializes `value` before that, unless
+        /// this returns true, which it can if `value` stays as it is until then. The others serialize it after that in
+        /// any case.
+        default boolean startBranch(T value)
+        {
+            return false;
+        }
     }
 
     /// Create a writer of tries of the given content style that writes each node as soon as it is complete.

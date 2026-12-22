@@ -1751,6 +1751,53 @@ public class TrieLocalReadExecutorTest extends CQLTester
         }
     }
 
+    /// Rows whose cells have the times of the row, of each other, or their own.
+    @Test
+    public void testReadsOfRowsWithTimesInCommon() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s1 text static, s2 int static, a text, b int, c text, m map<int, text>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        execute("INSERT INTO %s (pk, ck, a, b, c, m) VALUES (1, 1, 'a', 1, 'c', {1: 'x', 2: 'y'}) USING TIMESTAMP 1000");
+        execute("INSERT INTO %s (pk, ck, a, b, c, m) VALUES (1, 2, 'a', 2, 'c', {1: 'x', 2: 'y'}) USING TIMESTAMP 200000 AND TTL 100000");
+        execute("INSERT INTO %s (pk, ck, a, b, c) VALUES (1, 3, 'a', null, 'c') USING TIMESTAMP 300000");
+        execute("INSERT INTO %s (pk, ck, a, b, c) VALUES (1, 4, 'a', null, 'c') USING TIMESTAMP 400000 AND TTL 200000");
+        execute("UPDATE %s USING TIMESTAMP 500000 SET a = 'a', b = 5, m[3] = 'z' WHERE pk = 1 AND ck = 5");
+        execute("UPDATE %s USING TIMESTAMP 600000 AND TTL 100000 SET a = 'a', b = 6, m[3] = 'z' WHERE pk = 1 AND ck = 6");
+        execute("UPDATE %s USING TIMESTAMP 700000 SET a = null, b = 7, c = 'c' WHERE pk = 1 AND ck = 7");
+        execute("UPDATE %s USING TIMESTAMP 800000 AND TTL 300000 SET a = 'a', c = 'c' WHERE pk = 1 AND ck = 1");
+        execute("UPDATE %s USING TIMESTAMP 900000 SET b = 8 WHERE pk = 1 AND ck = 8");
+        execute("UPDATE %s USING TIMESTAMP 1000 SET a = 'a' WHERE pk = 1 AND ck = 8");
+        execute("UPDATE %s USING TIMESTAMP 950000 SET s1 = 's', s2 = 9 WHERE pk = 1");
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String[] queries = { "SELECT * FROM %s WHERE pk = 1",
+                             "SELECT * FROM %s WHERE pk = 1 AND ck > 1 AND ck < 7",
+                             "SELECT * FROM %s WHERE pk = 1 AND ck IN (4, 5, 7)",
+                             "SELECT b, m FROM %s WHERE pk = 1",
+                             "SELECT s2, c FROM %s WHERE pk = 1 AND ck = 7",
+                             "SELECT * FROM %s WHERE pk = 1 ORDER BY ck DESC",
+                             "SELECT s1, b FROM %s WHERE pk = 1 ORDER BY ck DESC LIMIT 3",
+                             "SELECT * FROM %s" };
+        ReadCommand[] commands = new ReadCommand[queries.length];
+        ByteBuffer[] digests = new ByteBuffer[queries.length];
+        List<List<String>> rows = new ArrayList<>();
+        for (int i = 0; i < queries.length; i++)
+        {
+            commands[i] = parseReadCommand(queries[i]);
+            digests[i] = checkedDigest(commands[i], cfs);
+            rows.add(readRows(commands[i], cfs));
+        }
+        flush();
+        for (boolean isCompacted : new boolean[]{ false, true })
+        {
+            if (isCompacted)
+                compact();
+            assertDigests(commands, cfs, digests);
+            for (int i = 0; i < queries.length; i++)
+                assertEquals(queries[i], rows.get(i), readRows(commands[i], cfs));
+        }
+    }
+
     private static void assertDigests(ReadCommand[] commands, ColumnFamilyStore cfs, ByteBuffer[] expected)
     {
         for (int i = 0; i < commands.length; i++)
@@ -2229,6 +2276,31 @@ public class TrieLocalReadExecutorTest extends CQLTester
         try (ReadExecutionController controller = cmd.executionController(false))
         {
             return (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.execute(cmd, cfs, controller);
+        }
+    }
+
+    @Test
+    public void testReversedReadSpillsWithinRow() throws Throwable
+    {
+        for (String write : new String[]{ "INSERT INTO %s (pk, ck, a, b, c) VALUES (1, 2, 'a', 'b', 'c') USING TIMESTAMP 2000",
+                                          "UPDATE %s USING TIMESTAMP 2000 SET a = 'a', b = 'b', c = 'c' WHERE pk = 1 AND ck = 2" })
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, a text, b text, c text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+            disableCompaction();
+            execute("INSERT INTO %s (pk, ck, a) VALUES (1, 1, 'sstable') USING TIMESTAMP 1000 AND TTL 360000");
+            flush();
+            // The lower TTL is not known when the read starts. In descending order it comes after the other cells of its row.
+            execute(write);
+            execute("UPDATE %s USING TIMESTAMP 3000 AND TTL 60000 SET a = 'memtable' WHERE pk = 1 AND ck = 2");
+            execute("UPDATE %s USING TIMESTAMP 4000 SET b = 'b', c = 'c' WHERE pk = 1 AND ck = 3");
+
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            List<String> forward = readRows(parseReadCommand("SELECT * FROM %s WHERE pk = 1"), cfs);
+            List<String> reversed = readRows(parseReadCommand("SELECT * FROM %s WHERE pk = 1 ORDER BY ck DESC"), cfs);
+            // The static row comes first in both.
+            assertEquals(4, forward.size());
+            Collections.reverse(reversed.subList(1, reversed.size()));
+            assertEquals(write, forward, reversed);
         }
     }
 

@@ -105,6 +105,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.DataPosition;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileDataInput;
@@ -292,7 +293,20 @@ public class TrieTableWriter extends SSTableWriter
             this.partitionIndex = pi;
             this.dataOut = new TrieTableOutput(dw, TrieTablePartitionIndex.PageLayout.PLAIN, 0, true);
             this.contentSerDe = new TrieTableSerDe.ContentSerDe(header);
-            OnDiskTrieWriter.DataSerializer<Object> contentSerializer = (out, content) -> partitionSerDe.serialize(out, content);
+            OnDiskTrieWriter.DataSerializer<Object> contentSerializer = new OnDiskTrieWriter.DataSerializer<>()
+            {
+                @Override
+                public boolean startBranch(Object content)
+                {
+                    return partitionSerDe.startBranch(content);
+                }
+
+                @Override
+                public void serialize(DataOutputPlus out, Object content) throws IOException
+                {
+                    partitionSerDe.serialize(out, content);
+                }
+            };
             this.markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
             OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> markerSerializer = (out, marker) -> partitionMarkerSerDe.serialize(out, marker);
             this.trieWriter = OnDiskDeletionAwareTrieWriter.create(contentSerializer, markerSerializer, dataOut, OnDiskNodeWriter.Type.IMMEDIATE,

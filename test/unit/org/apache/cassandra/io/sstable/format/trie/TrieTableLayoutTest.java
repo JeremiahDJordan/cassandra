@@ -330,6 +330,51 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
+    public void testCellsTakeTheTimesOfTheirRow() throws Throwable
+    {
+        String insert = "INSERT INTO %s (pk, ck, a, b, c, d) VALUES (1, ?, 1, 2, 3, 4) USING TIMESTAMP ? AND TTL ?";
+        String insertNulls = "INSERT INTO %s (pk, ck, a, b, c, d) VALUES (1, ?, null, null, null, null) USING TIMESTAMP ? AND TTL ?";
+        String update = "UPDATE %s USING TIMESTAMP ? AND TTL ? SET a = 1, b = 2, c = 3, d = 4 WHERE pk = 1 AND ck = ?";
+        // At most 4 bytes for a timestamp, and 3 each for a TTL and an expiration time.
+        checkCellsTakeTheTimesOfTheirRow(insert, 0, 4);
+        checkCellsTakeTheTimesOfTheirRow(insert, 100000, 10);
+        checkCellsTakeTheTimesOfTheirRow(update, 0, 4);
+        checkCellsTakeTheTimesOfTheirRow(update, 100000, 10);
+        // Each cell tombstone has its own local deletion time.
+        checkCellsTakeTheTimesOfTheirRow(insertNulls, 0, 4 + 4);
+    }
+
+    /// Rows that are written at different times are longer than rows written at the same time by at most `bytesPerRow`.
+    private void checkCellsTakeTheTimesOfTheirRow(String write, int ttl, int bytesPerRow) throws Throwable
+    {
+        int rows = 100;
+        long[] lengths = new long[2];
+        for (int differ = 0; differ < 2; differ++)
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, a int, b int, c int, d int, PRIMARY KEY (pk, ck)) " +
+                        "WITH memtable = 'trie' AND compression = {'enabled': false}");
+            disableCompaction();
+            for (int ck = 0; ck < rows; ck++)
+            {
+                long timestamp = 1000 + (long) differ * ck * 1000000;
+                int rowTTL = ttl == 0 ? 0 : ttl + differ * ck * 1000;
+                if (write.startsWith("INSERT"))
+                    execute(write, ck, timestamp, rowTTL);
+                else
+                    execute(write, timestamp, rowTTL, ck);
+            }
+            flush();
+            lengths[differ] = Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables()).uncompressedLength();
+            // Compaction moves cell tombstones to the deletions of the partition.
+            if (write.contains("null"))
+                continue;
+            compact();
+            assertEquals(write, lengths[differ], Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables()).uncompressedLength());
+        }
+        assertTrue(write + ": " + lengths[1] + " and " + lengths[0], lengths[1] - lengths[0] <= rows * bytesPerRow + 50);
+    }
+
+    @Test
     public void testCompactionCopiesPartitionsOfSeveralSstables() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, s text static, v text, m map<text, int>, PRIMARY KEY (pk, ck)) " +

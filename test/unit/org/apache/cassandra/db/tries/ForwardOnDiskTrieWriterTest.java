@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.db.tries;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,6 +30,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
 import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -223,6 +225,52 @@ public class ForwardOnDiskTrieWriterTest
                 entries.put(key, value(rand.nextInt(), 1 + rand.nextInt(150)));
             }
             checkRoundTrip(entries, seed % 2 == 1);
+        }
+    }
+
+    /// The serializer gives a prefix the number of entries written below it as its content.
+    @Test
+    public void testContentSerializedAfterItsBranch() throws Exception
+    {
+        OnDiskTrieWriter.DataSerializer<byte[]> counting = new OnDiskTrieWriter.DataSerializer<>()
+        {
+            private int count;
+
+            @Override
+            public boolean startBranch(byte[] value)
+            {
+                count = 0;
+                return value.length == 0;
+            }
+
+            @Override
+            public void serialize(DataOutputPlus out, byte[] value) throws IOException
+            {
+                if (value.length == 0)
+                    out.writeByte(count);
+                else
+                    out.write(value);
+                ++count;
+            }
+        };
+        TreeMap<byte[], byte[]> expected = new TreeMap<>(Arrays::compareUnsigned);
+        try (DataOutputBuffer out = new DataOutputBuffer();
+             ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, counting))
+        {
+            for (int i = 0; i < 20; ++i)
+            {
+                byte[] prefix = bytes(0x10, i);
+                writer.add(prefix, prefix.length, new byte[0]);
+                expected.put(prefix, new byte[]{ (byte) (i % 4) });
+                for (int j = 0; j < i % 4; ++j)
+                {
+                    byte[] key = bytes(0x10, i, 0x20, j);
+                    writer.addLeaf(key, key.length, value(i + j, 3));
+                    expected.put(key, value(i + j, 3));
+                }
+            }
+            long root = writer.finish();
+            checkEntries(out.toByteArray(), root, expected);
         }
     }
 

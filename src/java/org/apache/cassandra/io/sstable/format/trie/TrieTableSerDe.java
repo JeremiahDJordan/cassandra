@@ -113,6 +113,12 @@ public final class TrieTableSerDe
         /// The key of the partition to write, whose root has it.
         @Nullable
         private final ByteBuffer partitionKey;
+        /// The one of the partition if this one reads the cells of a row, or else this.
+        private final ContentSerDe partition;
+        /// The times that the cells of the row being read or written can have in common, or null if there are none. While a
+        /// row without a liveness is written, they are empty until a cell is written.
+        @Nullable
+        private LivenessInfo rowTimes;
 
         public ContentSerDe(SerializationHeader header)
         {
@@ -132,6 +138,7 @@ public final class TrieTableSerDe
             this.zeroCopyValueSlices = zeroCopyValueSlices && !isCounterTable;
             this.outer = this;
             this.partitionKey = null;
+            this.partition = this;
         }
 
         private ContentSerDe(ContentSerDe outer, EncodingStats stats, @Nullable ByteBuffer partitionKey)
@@ -142,6 +149,19 @@ public final class TrieTableSerDe
             this.zeroCopyValueSlices = outer.zeroCopyValueSlices;
             this.outer = outer;
             this.partitionKey = partitionKey;
+            this.partition = this;
+        }
+
+        private ContentSerDe(ContentSerDe partition, LivenessInfo rowTimes)
+        {
+            this.header = partition.header;
+            this.desHelper = partition.desHelper;
+            this.isCounterTable = partition.isCounterTable;
+            this.zeroCopyValueSlices = partition.zeroCopyValueSlices;
+            this.outer = partition.outer;
+            this.partitionKey = null;
+            this.partition = partition;
+            this.rowTimes = rowTimes;
         }
 
         /// The one to write the live content of the partition `key` with, encoded against `stats`.
@@ -150,17 +170,31 @@ public final class TrieTableSerDe
             return new ContentSerDe(outer, stats, key);
         }
 
+        /// A row is written after its cells, which decide what times it has if its liveness is empty.
+        @Override
+        public boolean startBranch(Object content)
+        {
+            if (!(content instanceof LivenessInfo))
+                return false;
+            rowTimes = (LivenessInfo) content;
+            return true;
+        }
+
         @Override
         public void serialize(DataOutputPlus out, Object content) throws IOException
         {
             if (content instanceof CellData)
             {
-                TrieCellCodec.serializeCell((CellData<?, ?>) content, header, out);
+                CellData<?, ?> cell = (CellData<?, ?>) content;
+                if (rowTimes != null && rowTimes.isEmpty() && TrieCellCodec.hasTimes(cell, header))
+                    rowTimes = TrieCellCodec.times(cell);
+                TrieCellCodec.serializeCell(cell, rowTimes, header, out);
                 return;
             }
             if (content instanceof LivenessInfo)
             {
-                TrieCellCodec.serializeLiveness((LivenessInfo) content, header, out);
+                TrieCellCodec.serializeLiveness((LivenessInfo) content, rowTimes, header, out);
+                rowTimes = null;
                 return;
             }
             if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
@@ -204,11 +238,15 @@ public final class TrieTableSerDe
             switch (type)
             {
                 case TrieCellCodec.TYPE_CELL:
-                    return TrieCellCodec.deserializeCell(first, in, end, header.stats(), desHelper, isCounterTable, zeroCopyValueSlices);
+                    return TrieCellCodec.deserializeCell(first, in, end, header.stats(), rowTimes, desHelper, isCounterTable, zeroCopyValueSlices);
                 case TrieCellCodec.TYPE_LIVENESS:
-                    return TrieCellCodec.deserializeLiveness(first, in, header.stats(), desHelper);
                 case TrieCellCodec.TYPE_EMPTY_LIVENESS:
-                    return LivenessInfo.EMPTY;
+                    LivenessInfo times = TrieCellCodec.deserializeRowTimes(first, in, header.stats(), desHelper);
+                    if (times != null)
+                        OnDiskCursor.replaceDeserializer(in, new ContentSerDe(partition, times));
+                    else if (partition != this)
+                        OnDiskCursor.replaceDeserializer(in, partition);
+                    return type == TrieCellCodec.TYPE_LIVENESS ? times : LivenessInfo.EMPTY;
                 case TYPE_COMPLEX_MARKER:   return TrieBackedRow.COMPLEX_COLUMN_MARKER;
                 case TYPE_PARTITION_MARKER:
                     OnDiskCursor.replaceDeserializer(in, outer);

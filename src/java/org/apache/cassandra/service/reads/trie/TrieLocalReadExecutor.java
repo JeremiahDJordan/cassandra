@@ -77,6 +77,7 @@ import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -91,7 +92,6 @@ public final class TrieLocalReadExecutor
 {
     private static final byte[] EMPTY_BYTES = new byte[0];
     private static final byte[] STATIC_CLUSTERING_BYTES = new byte[]{ (byte) TrieBackedPartition.STATIC_CLUSTERING_BYTE };
-    private static final ByteBuffer RAW_EMPTY_LIVENESS = ByteBuffer.wrap(new byte[]{ (byte) TrieCellCodec.TYPE_EMPTY_LIVENESS });
     private static final ByteBuffer RAW_COMPLEX_MARKER = ByteBuffer.wrap(new byte[]{ (byte) TrieCellCodec.TYPE_COMPLEX_MARKER });
 
     private TrieLocalReadExecutor()
@@ -824,6 +824,7 @@ public final class TrieLocalReadExecutor
                             if (deferStaticForReverse)
                             {
                                 // Descending order: cells high-to-low, then row liveness (prefix of cells).
+                                sink.startRow(emittedLiveness);
                                 emitPendingCells(rowFullPrefix, rowCells, true);
                                 sink.put(null, rowFullPrefix, rowFullPrefix.length, emittedLiveness, false);
                                 emittedPartitionMarker = true;
@@ -863,6 +864,7 @@ public final class TrieLocalReadExecutor
             {
                 if (deferredReverseStaticCells != null)
                 {
+                    sink.startRow(LivenessInfo.EMPTY);
                     emitPendingCells(STATIC_CLUSTERING_BYTES, deferredReverseStaticCells, true);
                     sink.put(null, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length, LivenessInfo.EMPTY, false);
                     emittedPartitionMarker = true;
@@ -1084,6 +1086,7 @@ public final class TrieLocalReadExecutor
                 int curRowDepth = -1;
                 int curRowCkLen = 0;
                 boolean curRowStreaming = false;
+                ByteBuffer curRowPayload = null;
                 long curRowCellBytes = 0L;
                 int lastComplexColIdx = -1;
                 int rowsScanned = 0;
@@ -1125,10 +1128,15 @@ public final class TrieLocalReadExecutor
                         }
                         boolean emitStaticLive = !limitTracker.isGlobalLimitReached();
                         boolean emittedStaticHeader = false;
+                        ByteBuffer staticRowPayload = null;
                         int staticLastComplexColIdx = -1;
                         while (!Cursor.isExhausted(pos) && path.keyPos >= 1 && (path.keyBytes[0] & 0xFF) == TrieBackedPartition.STATIC_CLUSTERING_BYTE)
                         {
-                            if (path.keyPos > 1)
+                            if (path.keyPos == 1)
+                            {
+                                staticRowPayload = ByteBufferUtil.clone(BasicCursor.content(cursor, pos));
+                            }
+                            else
                             {
                                 ByteBuffer raw = BasicCursor.content(cursor, pos);
                                 if (raw != null && raw.hasRemaining() && TrieCellCodec.type(raw) == TrieCellCodec.TYPE_CELL)
@@ -1150,7 +1158,7 @@ public final class TrieLocalReadExecutor
                                                     sink.putRaw(null, pkPrefix, pkPrefix.length, TrieTableSerDe.rawPartitionRoot(sole.sstableEncodingStats), false);
                                                     emittedPartitionMarker = true;
                                                 }
-                                                sink.putRaw(prefix, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length, RAW_EMPTY_LIVENESS, false);
+                                                sink.putRaw(prefix, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length, staticRowPayload, false);
                                                 emittedStaticHeader = true;
                                             }
                                             if (col.isComplex() && colIdx != staticLastComplexColIdx)
@@ -1244,6 +1252,7 @@ public final class TrieLocalReadExecutor
                             else
                             {
                                 curRowStreaming = false;
+                                curRowPayload = ByteBufferUtil.clone(raw);
                             }
                         }
                         else if (curRowDepth >= 0 && depth > curRowDepth && tag == TrieCellCodec.TYPE_CELL)
@@ -1263,7 +1272,7 @@ public final class TrieLocalReadExecutor
                                         sink.putRaw(null, pkPrefix, pkPrefix.length, TrieTableSerDe.rawPartitionRoot(sole.sstableEncodingStats), false);
                                         emittedPartitionMarker = true;
                                     }
-                                    sink.putRaw(prefix, curRowCkBuf, curRowCkLen, RAW_EMPTY_LIVENESS, false);
+                                    sink.putRaw(prefix, curRowCkBuf, curRowCkLen, curRowPayload, false);
                                     curRowStreaming = true;
                                 }
                                 ColumnMetadata col = regularByIdx[colIdx];

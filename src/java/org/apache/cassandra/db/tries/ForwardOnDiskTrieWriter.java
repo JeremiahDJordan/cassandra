@@ -47,6 +47,9 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         /// Start of the node's content in [#contentBuffer], or -1 if it has none or the node was written directly.
         int contentStart = -1;
         int contentLength;
+        /// The content of the node if it is serialized with the node, or null.
+        @Nullable
+        Object content;
         /// Whether the node was written when its entry was added; only the chain that leads to it remains to write.
         boolean written;
         long[] childPositions = new long[4];
@@ -58,6 +61,7 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             this.depth = depth;
             contentStart = -1;
             contentLength = 0;
+            content = null;
             written = false;
             childCount = 0;
         }
@@ -67,6 +71,7 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             depth = other.depth;
             contentStart = other.contentStart;
             contentLength = other.contentLength;
+            content = other.content;
             written = other.written;
             childPositions = Arrays.copyOf(other.childPositions, other.childPositions.length);
             childTransitions = Arrays.copyOf(other.childTransitions, other.childTransitions.length);
@@ -124,13 +129,19 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
     }
 
     /// Add the entry `key[0, keyLength)` with the given content, serialized directly into the off-heap staging buffer,
-    /// or written with its node at once in [Direction#REVERSE].
+    /// or with its node if the serializer asks for that (see [OnDiskTrieWriter.DataSerializer#startBranch]). In
+    /// [Direction#REVERSE] it is written with its node at once.
     public void add(byte[] key, int keyLength, T value) throws IOException
     {
         PathNode node = startEntry(key, keyLength);
         if (reverseOrder)
         {
             writeNow(node, serializer, value);
+            return;
+        }
+        if (serializer.startBranch(value))
+        {
+            node.content = value;
             return;
         }
         int start = contentBuffer().getLength();
@@ -323,10 +334,18 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         }
         boolean hasChildren = node.childCount > 0;
         boolean hasContent = node.contentStart >= 0;
-        assert hasChildren || hasContent;
+        assert hasChildren || hasContent || node.content != null;
 
         if (hasChildren)
             writeChildren(node);
+
+        if (node.content != null)
+        {
+            @SuppressWarnings("unchecked")
+            T content = (T) node.content;
+            OnDiskWriteNodeType.writePayload(out, serializer, content, null, 0, hasChildren);
+            return;
+        }
 
         if (hasContent)
         {
@@ -411,7 +430,7 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
     {
         if (reverseOrder)
             throw new IllegalStateException("A partial trie is only written in forward order");
-        if (contentBuffer != null && contentBuffer.getLength() > 0)
+        if (hasStagedContent())
             throw new IllegalStateException("Cannot write a partial trie while content is staged");
         try (ForwardOnDiskTrieWriter<T> copy = new ForwardOnDiskTrieWriter<>(tailOut, serializer))
         {
@@ -420,6 +439,16 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
                 lastEntries.addTo(copy);
             return copy.finish();
         }
+    }
+
+    private boolean hasStagedContent()
+    {
+        for (int i = 0; i < nodeCount; ++i)
+        {
+            if (nodes[i].contentStart >= 0 || nodes[i].content != null)
+                return true;
+        }
+        return false;
     }
 
     /// Adds entries to a writer.
@@ -447,7 +476,7 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
     /// the output is truncated back to where it is now. Only for writers that hold no staged content.
     public PathMark markPath()
     {
-        if (contentBuffer != null && contentBuffer.getLength() > 0)
+        if (hasStagedContent())
             throw new IllegalStateException("Cannot mark the path of a writer while content is staged");
         PathNode[] copies = new PathNode[nodeCount];
         for (int i = 0; i < nodeCount; ++i)
