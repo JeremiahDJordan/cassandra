@@ -27,7 +27,6 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
-import org.apache.cassandra.transport.messages.TrieWriteTemplate;
 import org.apache.cassandra.utils.MD5Digest;
 
 public interface QueryHandler
@@ -76,9 +75,6 @@ public interface QueryHandler
         public final String keyspace;
         public final boolean fullyQualified;
 
-        private volatile boolean trieWriteTemplateComputed;
-        private volatile TrieWriteTemplate trieWriteTemplate;
-
         public Prepared(CQLStatement statement, boolean fullyQualified, String keyspace)
         {
             this.statement = statement;
@@ -86,16 +82,6 @@ public interface QueryHandler
             this.fullyQualified = fullyQualified;
             this.keyspace = keyspace;
             this.timestamp = ClientState.getTimestamp();
-        }
-
-        public TrieWriteTemplate getOrBuildTrieWriteTemplate()
-        {
-            if (!trieWriteTemplateComputed)
-            {
-                trieWriteTemplate = TrieWriteTemplate.tryBuild(statement);
-                trieWriteTemplateComputed = true;
-            }
-            return trieWriteTemplate;
         }
     }
 }

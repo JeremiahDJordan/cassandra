@@ -175,20 +175,6 @@ public class Mutation implements IMutation, Supplier<Mutation>
         return this;
     }
 
-    /// Populates the cached trie-wire serialization for `VERSION_DS_21` and `VERSION_DS_23` from an already-validated
-    /// owned `Mutation` byte array when within [#CACHEABLE_MUTATION_SIZE_LIMIT] so coordinator forwarding and
-    /// commit-log appends copy the bytes directly without re-serializing the trie.
-    public Mutation withPreSerializedTrieBytes(byte[] serialized)
-    {
-        if (serialized.length <= CACHEABLE_MUTATION_SIZE_LIMIT)
-        {
-            CachedSerialization cached = new CachedSerialization(serialized);
-            this.cachedSerializations[MutationSerializer.cachedSerializationOrdinal(MessagingService.VERSION_DS_21)] = cached;
-            this.cachedSerializations[MutationSerializer.cachedSerializationOrdinal(MessagingService.VERSION_DS_23)] = cached;
-        }
-        return this;
-    }
-
     /** Never null; {@link WriteOrigin#LOCAL} for a mutation that did not arrive over the wire. */
     public WriteOrigin origin()
     {

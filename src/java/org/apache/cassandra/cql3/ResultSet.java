@@ -28,7 +28,6 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.UnaryOperator;
-import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -40,7 +39,6 @@ import org.apache.cassandra.transport.CBCodec;
 import org.apache.cassandra.transport.CBUtil;
 import org.apache.cassandra.transport.DataType;
 import org.apache.cassandra.transport.ProtocolVersion;
-import org.apache.cassandra.transport.messages.TrieWriteTemplate;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.MD5Digest;
 
@@ -545,37 +543,24 @@ public class ResultSet
         private final EnumSet<Flag> flags;
         public final List<ColumnSpecification> names;
         private final short[] partitionKeyBindIndexes;
-        @Nullable
-        public final TrieWriteTemplate trieWriteTemplate;
 
         public PreparedMetadata(List<ColumnSpecification> names, short[] partitionKeyBindIndexes)
         {
-            this(EnumSet.noneOf(Flag.class), names, partitionKeyBindIndexes, null);
+            this(EnumSet.noneOf(Flag.class), names, partitionKeyBindIndexes);
             if (!names.isEmpty() && ColumnSpecification.allInSameTable(names))
                 flags.add(Flag.GLOBAL_TABLES_SPEC);
         }
 
-        private PreparedMetadata(EnumSet<Flag> flags, List<ColumnSpecification> names, short[] partitionKeyBindIndexes, @Nullable TrieWriteTemplate trieWriteTemplate)
+        private PreparedMetadata(EnumSet<Flag> flags, List<ColumnSpecification> names, short[] partitionKeyBindIndexes)
         {
             this.flags = flags;
             this.names = names;
             this.partitionKeyBindIndexes = partitionKeyBindIndexes;
-            this.trieWriteTemplate = trieWriteTemplate;
         }
 
         public PreparedMetadata copy()
         {
-            return new PreparedMetadata(EnumSet.copyOf(flags), names, partitionKeyBindIndexes, trieWriteTemplate);
-        }
-
-        public PreparedMetadata withTrieWriteTemplate(TrieWriteTemplate template)
-        {
-            EnumSet<Flag> newFlags = EnumSet.copyOf(flags);
-            if (template != null)
-                newFlags.add(Flag.HAS_TRIE_WRITE_TEMPLATE);
-            else
-                newFlags.remove(Flag.HAS_TRIE_WRITE_TEMPLATE);
-            return new PreparedMetadata(newFlags, names, partitionKeyBindIndexes, template);
+            return new PreparedMetadata(EnumSet.copyOf(flags), names, partitionKeyBindIndexes);
         }
 
         @Override
@@ -590,14 +575,13 @@ public class ResultSet
             PreparedMetadata that = (PreparedMetadata) other;
             return this.names.equals(that.names) &&
                    this.flags.equals(that.flags) &&
-                   Arrays.equals(this.partitionKeyBindIndexes, that.partitionKeyBindIndexes) &&
-                   Objects.equals(this.trieWriteTemplate, that.trieWriteTemplate);
+                   Arrays.equals(this.partitionKeyBindIndexes, that.partitionKeyBindIndexes);
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(names, flags, trieWriteTemplate) + Arrays.hashCode(partitionKeyBindIndexes);
+            return Objects.hash(names, flags) + Arrays.hashCode(partitionKeyBindIndexes);
         }
 
         @Override
@@ -644,7 +628,7 @@ public class ResultSet
                 if (newColumnSpecification != cs)
                     changed = true;
             }
-            return changed ? new PreparedMetadata(EnumSet.copyOf(flags), newNames, partitionKeyBindIndexes == null ? null : Arrays.copyOf(partitionKeyBindIndexes, partitionKeyBindIndexes.length), trieWriteTemplate) : this;
+            return changed ? new PreparedMetadata(EnumSet.copyOf(flags), newNames, partitionKeyBindIndexes == null ? null : Arrays.copyOf(partitionKeyBindIndexes, partitionKeyBindIndexes.length)) : this;
         }
 
         private static class Codec implements CBCodec<PreparedMetadata>
@@ -689,22 +673,13 @@ public class ResultSet
                     AbstractType type = DataType.toType(DataType.codec.decodeOne(body, version));
                     names.add(new ColumnSpecification(ksName, cfName, colName, type));
                 }
-                TrieWriteTemplate trieWriteTemplate = null;
-                if (version.isGreaterOrEqualTo(ProtocolVersion.V5) && flags.contains(Flag.HAS_TRIE_WRITE_TEMPLATE))
-                    trieWriteTemplate = TrieWriteTemplate.codec.decode(body, version);
-                return new PreparedMetadata(flags, names, partitionKeyBindIndexes, trieWriteTemplate);
+                return new PreparedMetadata(flags, names, partitionKeyBindIndexes);
             }
 
             public void encode(PreparedMetadata m, ByteBuf dest, ProtocolVersion version)
             {
                 boolean globalTablesSpec = m.flags.contains(Flag.GLOBAL_TABLES_SPEC);
-                boolean writeTemplate = version.isGreaterOrEqualTo(ProtocolVersion.V5)
-                                        && m.trieWriteTemplate != null
-                                        && m.flags.contains(Flag.HAS_TRIE_WRITE_TEMPLATE);
-                int flagBits = Flag.serialize(m.flags);
-                if (!writeTemplate)
-                    flagBits &= ~(1 << Flag.HAS_TRIE_WRITE_TEMPLATE.ordinal());
-                dest.writeInt(flagBits);
+                dest.writeInt(Flag.serialize(m.flags));
                 dest.writeInt(m.names.size());
 
                 if (version.isGreaterOrEqualTo(ProtocolVersion.V4))
@@ -738,16 +713,11 @@ public class ResultSet
                     CBUtil.writeString(name.name.toString(), dest);
                     DataType.codec.writeOne(DataType.fromType(name.type, version), dest, version);
                 }
-                if (writeTemplate)
-                    TrieWriteTemplate.codec.encode(m.trieWriteTemplate, dest, version);
             }
 
             public int encodedSize(PreparedMetadata m, ProtocolVersion version)
             {
                 boolean globalTablesSpec = m.flags.contains(Flag.GLOBAL_TABLES_SPEC);
-                boolean writeTemplate = version.isGreaterOrEqualTo(ProtocolVersion.V5)
-                                        && m.trieWriteTemplate != null
-                                        && m.flags.contains(Flag.HAS_TRIE_WRITE_TEMPLATE);
                 int size = 8;
                 if (globalTablesSpec)
                 {
@@ -768,8 +738,6 @@ public class ResultSet
                     size += CBUtil.sizeOfString(name.name.toString());
                     size += DataType.codec.oneSerializedSize(DataType.fromType(name.type, version), version);
                 }
-                if (writeTemplate)
-                    size += TrieWriteTemplate.codec.encodedSize(m.trieWriteTemplate, version);
                 return size;
             }
         }
@@ -781,8 +749,7 @@ public class ResultSet
         GLOBAL_TABLES_SPEC,
         HAS_MORE_PAGES,
         NO_METADATA,
-        METADATA_CHANGED,
-        HAS_TRIE_WRITE_TEMPLATE;
+        METADATA_CHANGED;
 
         public static EnumSet<Flag> deserialize(int flags)
         {

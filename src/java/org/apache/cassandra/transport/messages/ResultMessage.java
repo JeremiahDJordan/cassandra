@@ -341,17 +341,6 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
             return new Prepared(statementId, resultMetadata.getResultMetadataId(), metadata, resultMetadata);
         }
 
-        public Prepared withTrieWriteTemplate(TrieWriteTemplate template)
-        {
-            if (template == null)
-                return this;
-            Prepared r = new Prepared(statementId, resultMetadataId, metadata.withTrieWriteTemplate(template), resultMetadata);
-            r.setWarnings(getWarnings());
-            r.setCustomPayload(getCustomPayload());
-            r.setSource(getSource());
-            return r;
-        }
-
         @Override
         public Prepared withOverriddenKeyspace(UnaryOperator<String> keyspaceMapper)
         {

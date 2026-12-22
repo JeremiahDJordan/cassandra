@@ -90,7 +90,6 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         EnumSet.of(TrieTombstoneMarker.Kind.ROW, TrieTombstoneMarker.Kind.RANGE, TrieTombstoneMarker.Kind.PARTITION);
 
     final int dataSize;
-    private final int cachedAffectedColumnCount;
 
     /**
      * Package-private constructor used by {@link TriePartitionUpdateSerializer} and {@link TrieBuilder}
@@ -107,56 +106,6 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     {
         super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, metadata);
         this.dataSize = dataSize;
-        this.cachedAffectedColumnCount = -1;
-    }
-
-    private TriePartitionUpdate(TableMetadata metadata,
-                                DecoratedKey key,
-                                RegularAndStaticColumns columns,
-                                EncodingStats stats,
-                                int rowCountIncludingStatic,
-                                int tombstoneCount,
-                                int dataSize,
-                                DeletionTime partitionLevelDeletion,
-                                boolean hasStaticRow,
-                                int cachedAffectedColumnCount,
-                                DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
-    {
-        super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, partitionLevelDeletion, hasStaticRow, trie, metadata);
-        this.dataSize = dataSize;
-        this.cachedAffectedColumnCount = cachedAffectedColumnCount;
-    }
-
-    /// Creates an immutable [TriePartitionUpdate] backed in place by an already-validated [OnDiskDeletionAwareTrie]
-    /// opened over an owned byte buffer slice (zero row reconstruction).
-    public static TriePartitionUpdate fromValidatedTrie(TableMetadata metadata,
-                                                        DecoratedKey key,
-                                                        RegularAndStaticColumns columns,
-                                                        EncodingStats stats,
-                                                        int rowCountIncludingStatic,
-                                                        int tombstoneCount,
-                                                        int dataSize,
-                                                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
-    {
-        return new TriePartitionUpdate(metadata, key, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, trie);
-    }
-
-    /// Variant of [#fromValidatedTrie] that supplies precomputed partition deletion, static-row presence, and
-    /// affected column count from validation to avoid redundant cursor scans.
-    public static TriePartitionUpdate fromValidatedTrie(TableMetadata metadata,
-                                                        DecoratedKey key,
-                                                        RegularAndStaticColumns columns,
-                                                        EncodingStats stats,
-                                                        int rowCountIncludingStatic,
-                                                        int tombstoneCount,
-                                                        int dataSize,
-                                                        DeletionTime partitionLevelDeletion,
-                                                        boolean hasStaticRow,
-                                                        int affectedColumnCount,
-                                                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
-    {
-        return new TriePartitionUpdate(metadata, key, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize,
-                                       partitionLevelDeletion, hasStaticRow, affectedColumnCount, trie);
     }
 
     /// This is extremely inefficient and is to be used by tests only.
@@ -417,9 +366,6 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         // If there is a partition-level deletion, we intend to delete at least the columns of one row.
         if (!partitionLevelDeletion().isLive())
             return metadata().regularAndStaticColumns().size();
-
-        if (cachedAffectedColumnCount >= 0)
-            return cachedAffectedColumnCount + tombstoneCount * metadata().regularColumns().size();
 
         return TrieBackedRow.countColumns(trie) +
                // Each range delete should correspond to at least one intended row deletion, and with it, its regular columns.

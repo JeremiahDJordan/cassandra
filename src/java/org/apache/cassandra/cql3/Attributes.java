@@ -78,16 +78,6 @@ public class Attributes
         return timeToLive != null;
     }
 
-    public Term timestampTerm()
-    {
-        return timestamp;
-    }
-
-    public Term timeToLiveTerm()
-    {
-        return timeToLive;
-    }
-
     public long getTimestamp(long now, QueryOptions options) throws InvalidRequestException
     {
         if (timestamp == null)

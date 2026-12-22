@@ -465,46 +465,4 @@ public final class TrieLayoutDescriptor
             return size;
         }
     }
-
-    // Cassandra VIntCoding helpers over Netty ByteBuf (identical wire representation to VIntCoding).
-
-    public static void writeUnsignedVInt(long value, ByteBuf dest)
-    {
-        TrieWireUtil.writeUnsignedVInt(value, dest);
-    }
-
-    public static void writeUnsignedVInt32(int value, ByteBuf dest)
-    {
-        TrieWireUtil.writeUnsignedVInt32(value, dest);
-    }
-
-    public static void writeSignedVInt(long value, ByteBuf dest)
-    {
-        TrieWireUtil.writeSignedVInt(value, dest);
-    }
-
-    public static long readUnsignedVInt(ByteBuf body)
-    {
-        return TrieWireUtil.readUnsignedVInt(body);
-    }
-
-    public static int readUnsignedVInt32(ByteBuf body)
-    {
-        return TrieWireUtil.readUnsignedVInt32(body);
-    }
-
-    public static long readSignedVInt(ByteBuf body)
-    {
-        return TrieWireUtil.readSignedVInt(body);
-    }
-
-    public static int sizeOfUnsignedVInt(long value)
-    {
-        return TrieWireUtil.sizeOfUnsignedVInt(value);
-    }
-
-    public static int sizeOfSignedVInt(long value)
-    {
-        return TrieWireUtil.sizeOfSignedVInt(value);
-    }
 }

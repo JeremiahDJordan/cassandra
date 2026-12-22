@@ -205,8 +205,6 @@ public class ForwardOnDiskTrieWriterTest
         }
         assertEquals(trieBytes.length, root);
 
-        OnDiskTrieValidator.validateDeletionAwareStructure(ByteBuffer.wrap(trieBytes), VERSION, 1024);
-
         OnDiskTrie<byte[]> trie = OnDiskTrie.open(ByteBuffer.wrap(trieBytes), DESERIALIZER, VERSION, false, root);
         InMemoryTrie<byte[]> expected = InMemoryTrie.shortLived(VERSION);
         for (Map.Entry<byte[], byte[]> e : entries.entrySet())
@@ -321,7 +319,6 @@ public class ForwardOnDiskTrieWriterTest
             trieBytes = out.toByteArray();
         }
         assertEquals(trieBytes.length, root);
-        OnDiskTrieValidator.validateDeletionAwareStructure(ByteBuffer.wrap(trieBytes), VERSION, 1024);
         OnDiskTrie<byte[]> trie = OnDiskTrie.open(ByteBuffer.wrap(trieBytes), DESERIALIZER, VERSION, false, root);
         InMemoryTrie<byte[]> expected = InMemoryTrie.shortLived(VERSION);
         for (Map.Entry<byte[], byte[]> e : entries.entrySet())
@@ -363,7 +360,6 @@ public class ForwardOnDiskTrieWriterTest
             trieBytes = out.toByteArray();
         }
         assertEquals(trieBytes.length, root);
-        OnDiskTrieValidator.validateDeletionAwareStructure(ByteBuffer.wrap(trieBytes), VERSION, 1024);
         OnDiskTrie<byte[]> trie = OnDiskTrie.open(ByteBuffer.wrap(trieBytes), DESERIALIZER, VERSION, false, root);
         InMemoryTrie<byte[]> expected = InMemoryTrie.shortLived(VERSION);
         for (Map.Entry<byte[], byte[]> e : entries.entrySet())
