@@ -46,6 +46,16 @@ public interface Rebufferer extends ReaderFileProxy
      */
     void closeReader();
 
+    /**
+     * Returns true when each {@link #rebuffer(long)} returns a {@link BufferHolder} whose buffer remains valid after
+     * further {@link #rebuffer(long)} calls on this rebufferer, until that holder's {@link BufferHolder#release()} is
+     * called.
+     */
+    default boolean supportsConcurrentHolders()
+    {
+        return false;
+    }
+
     interface BufferHolder
     {
         /**

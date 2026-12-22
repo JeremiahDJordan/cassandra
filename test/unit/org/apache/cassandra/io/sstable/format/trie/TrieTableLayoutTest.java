@@ -38,6 +38,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.Clustering;
@@ -67,6 +68,7 @@ import org.apache.cassandra.io.compress.EncryptorTest;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.KeyReader;
@@ -86,6 +88,8 @@ import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
+import org.apache.cassandra.utils.concurrent.Ref;
+import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -1199,6 +1203,197 @@ public class TrieTableLayoutTest extends CQLTester
         PartitionPosition afterLast = reader.getLast().getToken().maxKeyBound();
         assertNull(reader.firstKeyBeyond(afterLast));
         assertEquals(reader.getFirst(), reader.firstKeyBeyond(reader.getPartitioner().getMinimumToken().minKeyBound()));
+    }
+
+    @Test
+    public void testWideCompressedReadRetainsChunksAndReleasesAll() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) "
+                    + "WITH memtable = 'trie' AND compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 4}");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String payload = "x".repeat(250);
+
+        if (ChunkCache.instance != null)
+        {
+            boolean wasEnabled = ChunkCache.instance.isEnabled();
+            try
+            {
+                ChunkCache.instance.enable(true);
+                for (int ck = 0; ck < 200; ck++)
+                    execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, payload + ck);
+                flush();
+
+                TrieTableReader cachedReader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+                // Span well over 4 chunks so MRU retention and chunk eviction are both exercised.
+                assertTrue("Expected > 4 compressed chunks, got " + cachedReader.uncompressedLength(),
+                           cachedReader.uncompressedLength() > 4 * 4096);
+                DecoratedKey key1 = cfs.decorateKey(Int32Type.instance.decompose(1));
+                File dataFile = cachedReader.descriptor.fileFor(TrieTableFormat.Components.DATA);
+
+                // Warm once, then walk the entire partition with one cursor to verify parent/child chunks stay pinned.
+                assertEquals(400, walkRawPartitionPayloads(cachedReader, key1, cfs.metadata()));
+                long reqsBefore = ChunkCache.instance.metrics.snapshot().requestCount();
+                assertEquals(400, walkRawPartitionPayloads(cachedReader, key1, cfs.metadata()));
+                long reqsDelta = ChunkCache.instance.metrics.snapshot().requestCount() - reqsBefore;
+                assertTrue("Expected retained chunks to avoid per-row ChunkCache lookups, saw " + reqsDelta, reqsDelta <= 30);
+                assertEquals(0, ChunkCache.instance.chunksInUse(dataFile));
+                assertEquals(200, rowCount(cachedReader, key1));
+
+                ChunkCache.instance.enable(false);
+                for (int ck = 0; ck < 200; ck++)
+                    execute("INSERT INTO %s (pk, ck, v) VALUES (2, ?, ?)", ck, payload + ck);
+                flush();
+
+                DecoratedKey key2 = cfs.decorateKey(Int32Type.instance.decompose(2));
+                TrieTableReader uncachedReader = null;
+                for (SSTableReader r : cfs.getLiveSSTables())
+                {
+                    if (!r.descriptor.equals(cachedReader.descriptor))
+                        uncachedReader = (TrieTableReader) r;
+                }
+                assertNotNull(uncachedReader);
+                assertTrue("Expected > 4 compressed chunks, got " + uncachedReader.uncompressedLength(),
+                           uncachedReader.uncompressedLength() > 4 * 4096);
+                long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+                assertEquals(400, walkRawPartitionPayloads(uncachedReader, key2, cfs.metadata()));
+                assertEquals(200, rowCount(uncachedReader, key2));
+                assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+            }
+            finally
+            {
+                ChunkCache.instance.enable(wasEnabled);
+            }
+        }
+        else
+        {
+            for (int ck = 0; ck < 200; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, payload + ck);
+            flush();
+            TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+            assertTrue("Expected > 4 compressed chunks, got " + reader.uncompressedLength(),
+                       reader.uncompressedLength() > 4 * 4096);
+            DecoratedKey key = cfs.decorateKey(Int32Type.instance.decompose(1));
+            long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+            assertEquals(400, walkRawPartitionPayloads(reader, key, cfs.metadata()));
+            assertEquals(200, rowCount(reader, key));
+            assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+        }
+    }
+
+    private static int walkRawPartitionPayloads(TrieTableReader reader, DecoratedKey key, TableMetadata metadata)
+    {
+        int count = 0;
+        try (TrieTableReader.OpenedPartition partition = reader.openPartitionForRead(key, metadata, true))
+        {
+            assertNotNull(partition);
+            try (Cursor<ByteBuffer> cursor = partition.claimRawForwardCursor())
+            {
+                assertNotNull(cursor);
+                while (cursor.advanceToContent(null) != null)
+                    count++;
+            }
+        }
+        return count;
+    }
+
+    @Test
+    public void testScanAndCompactionBypassChunkCache() throws Throwable
+    {
+        if (ChunkCache.instance == null)
+            return;
+        boolean wasEnabled = ChunkCache.instance.isEnabled();
+        try
+        {
+            ChunkCache.instance.enable(true);
+            createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) "
+                        + "WITH memtable = 'trie' AND compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 4}");
+            disableCompaction();
+            String payload = "v".repeat(250);
+            for (int ck = 0; ck < 150; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, payload + ck);
+            // Disjoint partition present only in the first SSTable to exercise verbatim copyPartition() during compaction.
+            for (int ck = 0; ck < 50; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (2, ?, ?)", ck, payload + ck);
+            flush();
+            for (int ck = 100; ck < 250; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, payload + ck);
+            flush();
+
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            List<TrieTableReader> readers = new ArrayList<>();
+            for (SSTableReader r : cfs.getLiveSSTables())
+                readers.add((TrieTableReader) r);
+            assertEquals(2, readers.size());
+
+            for (TrieTableReader reader : readers)
+            {
+                File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
+                File partitionsFile = reader.descriptor.fileFor(TrieTableFormat.Components.PARTITION_INDEX);
+                ChunkCache.instance.invalidateFileNow(dataFile);
+                ChunkCache.instance.invalidateFileNow(partitionsFile);
+                int rows = 0;
+                int partitions = 0;
+                try (ISSTableScanner scanner = reader.getScanner())
+                {
+                    while (scanner.hasNext())
+                    {
+                        partitions++;
+                        try (UnfilteredRowIterator it = scanner.next())
+                        {
+                            while (it.hasNext())
+                            {
+                                it.next();
+                                rows++;
+                            }
+                        }
+                    }
+                }
+                int expectedRows = partitions == 2 ? 200 : 150;
+                assertEquals(expectedRows, rows);
+                assertEquals("Scanner must bypass ChunkCache", 0, ChunkCache.instance.sizeOfFile(dataFile));
+                assertEquals("Scanner must bypass ChunkCache for Partitions.db", 0, ChunkCache.instance.sizeOfFile(partitionsFile));
+
+                // Point reads on flushed SSTables must cache Data.db (and Partitions.db when non-mmap) when ChunkCache is enabled.
+                assertEquals(ChunkCache.instance, new TrieTableWriter.Builder(reader.descriptor).getChunkCache());
+                assertEquals(150, rowCount(reader, cfs.decorateKey(Int32Type.instance.decompose(1))));
+                assertTrue("Point read must cache Data.db", ChunkCache.instance.sizeOfFile(dataFile) > 0);
+                if (DatabaseDescriptor.getIndexAccessMode() != Config.DiskAccessMode.mmap)
+                    assertTrue("Point read must cache Partitions.db", ChunkCache.instance.sizeOfFile(partitionsFile) > 0);
+                ChunkCache.instance.invalidateFileNow(dataFile);
+                ChunkCache.instance.invalidateFileNow(partitionsFile);
+            }
+
+            // Hold refs across compact() so input readers stay live and ChunkCache file IDs are not invalidated before checking.
+            List<Ref<SSTableReader>> heldRefs = new ArrayList<>();
+            List<File> oldDataFiles = new ArrayList<>();
+            try
+            {
+                for (TrieTableReader reader : readers)
+                {
+                    Ref<SSTableReader> ref = reader.tryRef();
+                    assertNotNull(ref);
+                    heldRefs.add(ref);
+                    File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
+                    ChunkCache.instance.invalidateFileNow(dataFile);
+                    oldDataFiles.add(dataFile);
+                }
+                compact();
+                for (File oldDataFile : oldDataFiles)
+                    assertEquals("Compaction must bypass ChunkCache", 0, ChunkCache.instance.sizeOfFile(oldDataFile));
+            }
+            finally
+            {
+                for (Ref<SSTableReader> ref : heldRefs)
+                    ref.release();
+            }
+            assertEquals(250, execute("SELECT ck FROM %s WHERE pk = 1").size());
+            assertEquals(50, execute("SELECT ck FROM %s WHERE pk = 2").size());
+        }
+        finally
+        {
+            ChunkCache.instance.enable(wasEnabled);
+        }
     }
 
     @Test

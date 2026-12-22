@@ -843,25 +843,24 @@ public class TrieTableWriter extends SSTableWriter
     {
         checkState(activeKey == null, "A partition is being written");
         checkKeyOrder(key);
-        long sourceStart;
-        try
-        {
-            sourceStart = source.frameStart(sourceRoot);
-        }
-        catch (CorruptSSTableException e)
-        {
-            throw source.corrupt(e);
-        }
+        if (sourceRoot <= 0)
+            throw source.corrupt(new CorruptSSTableException(new IOException("Invalid TrieTable partition root position " + sourceRoot),
+                                                             source.dataFileHandle().path()));
         long frameStart = dataWriter.position();
         liveStats.start();
         collectPartitionStats(sourcePartition, writeMetadata.comparator);
-        long checksummedLength = sourceRoot - sourceStart;
-        long frameLength = checksummedLength + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
-        byte[] header = new byte[(int) Math.min(checksummedLength, TrieTablePartitionIndex.frameHeaderSize(key.getKey().remaining()))];
+        long sourceStart;
+        long checksummedLength;
+        byte[] header;
         byte[] trailer = new byte[TrieTablePartitionIndex.FRAME_TRAILER_SIZE];
         CRC32C crc = new CRC32C();
-        try (FileDataInput in = source.dataFileHandle().createReader(sourceStart))
+        try (FileDataInput in = source.dataFileHandle().createUncachedReader(sourceRoot))
         {
+            sourceStart = TrieTableReader.readFrameStart(in, source.dataFileHandle(), sourceRoot);
+            checksummedLength = sourceRoot - sourceStart;
+            long frameLength = checksummedLength + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
+            header = new byte[(int) Math.min(checksummedLength, TrieTablePartitionIndex.frameHeaderSize(key.getKey().remaining()))];
+            in.seek(sourceStart);
             byte[] buffer = new byte[(int) Math.min(frameLength, 1 << 16)];
             long copied = 0;
             while (copied < frameLength)

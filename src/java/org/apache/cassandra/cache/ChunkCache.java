@@ -750,6 +750,24 @@ public class ChunkCache
         }
 
         @Override
+        public Rebufferer instantiateUncachedRebufferer()
+        {
+            return source.instantiateRebufferer(false);
+        }
+
+        @Override
+        public boolean supportsConcurrentHolders()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean supportsConcurrentHolders(boolean isScan)
+        {
+            return !isScan || source.supportsConcurrentHolders(isScan);
+        }
+
+        @Override
         public long positionForSkip(long currentPosition, int bytesToSkip)
         {
             return source.positionForSkip(currentPosition, bytesToSkip);

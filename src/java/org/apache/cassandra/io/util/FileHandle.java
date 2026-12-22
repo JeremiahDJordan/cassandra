@@ -199,6 +199,19 @@ public class FileHandle extends SharedCloseableImpl
     }
 
     /**
+     * Create a {@link RandomAccessReader} at {@code position} that bypasses the chunk cache without enabling
+     * sequential read-ahead or prefetch buffers.
+     */
+    public RandomAccessReader createUncachedReader(long position)
+    {
+        assert position >= 0 : "Position must be non-negative - file: " + channel.filePath() + ", position: " + position;
+        Rebufferer.BufferHolder bufferHolder = position > 0
+                                               ? Rebufferer.emptyBufferHolderAt(position)
+                                               : Rebufferer.EMPTY;
+        return new RandomAccessReader(rebuffererFactory.instantiateUncachedRebufferer(), order, bufferHolder);
+    }
+
+    /**
      * Create {@link RandomAccessReader} with configured method of reading content of the file.
      * Reading from file will be rate limited by given {@link RateLimiter}.
      *

@@ -76,6 +76,8 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
     private final boolean isSimpleScanner;
 
     private PartitionTailsIterator currentPartitionIterator;
+    @Nullable
+    private TrieTableReader.ScanTrieSession scanSession;
     private TrieBackedPartition nextPartition;
     private ScannerRowIterator activeRowIterator;
     private long partitionsScanned;
@@ -360,7 +362,17 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
 
     private PartitionTailsIterator openBoundsIterator(AbstractBounds<PartitionPosition> bounds)
     {
-        DeletionAwareTrie<Object, TrieTombstoneMarker> trie = sstable.rawTrie();
+        DeletionAwareTrie<Object, TrieTombstoneMarker> trie;
+        if (isSimpleScanner)
+        {
+            if (scanSession == null)
+                scanSession = sstable.openScanRawTrie();
+            trie = scanSession.trie();
+        }
+        else
+        {
+            trie = sstable.rawTrie();
+        }
         if (trie == null)
             return null;
 
@@ -471,14 +483,18 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
             closed = true;
             ScannerRowIterator rowIterator = activeRowIterator;
             PartitionTailsIterator partitionIterator = currentPartitionIterator;
+            TrieTableReader.ScanTrieSession session = scanSession;
             activeRowIterator = null;
             currentPartitionIterator = null;
+            scanSession = null;
             nextPartition = null;
             Throwable err = null;
             if (rowIterator != null)
                 err = Throwables.close(err, rowIterator);
             if (partitionIterator != null)
                 err = Throwables.close(err, partitionIterator);
+            if (session != null)
+                err = Throwables.perform(err, session::close);
             if (sstableRef != null)
                 err = Throwables.perform(err, sstableRef::release);
             Throwables.maybeFail(err);

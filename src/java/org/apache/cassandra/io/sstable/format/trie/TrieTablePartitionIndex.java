@@ -47,6 +47,7 @@ import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.TailOverridingRebufferer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Throwables;
 
 /// The partition index of a [TrieTableFormat] sstable, `Partitions.db`, and the layout of the partitions it indexes in
 /// `Data.db`.
@@ -466,22 +467,48 @@ public final class TrieTablePartitionIndex
         @Nullable
         private final RebuffererFactory data;
         private final RebuffererFactory partitions;
+        private final boolean bypassCache;
 
         CombinedRebuffererFactory(@Nullable RebuffererFactory data, RebuffererFactory partitions)
         {
+            this(data, partitions, false);
+        }
+
+        CombinedRebuffererFactory(@Nullable RebuffererFactory data, RebuffererFactory partitions, boolean bypassCache)
+        {
             this.data = data;
             this.partitions = partitions;
+            this.bypassCache = bypassCache;
         }
 
         @Override
         public Rebufferer instantiateRebufferer(boolean isScan)
         {
-            return new CombinedRebufferer(this, isScan);
+            return new CombinedRebufferer(this, isScan, bypassCache);
         }
 
-        Rebufferer instantiatePartitions(boolean isScan)
+        @Override
+        public Rebufferer instantiateUncachedRebufferer()
         {
-            return partitions.instantiateRebufferer(isScan);
+            return new CombinedRebufferer(this, false, true);
+        }
+
+        @Override
+        public boolean supportsConcurrentHolders(boolean isScan)
+        {
+            boolean uncached = bypassCache || isScan;
+            return (data == null || data.supportsConcurrentHolders(uncached))
+                   && partitions.supportsConcurrentHolders(uncached);
+        }
+
+        Rebufferer instantiateData(boolean isScan, boolean uncached)
+        {
+            return uncached ? data.instantiateUncachedRebufferer() : data.instantiateRebufferer(isScan);
+        }
+
+        Rebufferer instantiatePartitions(boolean isScan, boolean uncached)
+        {
+            return uncached ? partitions.instantiateUncachedRebufferer() : partitions.instantiateRebufferer(isScan);
         }
 
         long partitionsLength()
@@ -566,6 +593,12 @@ public final class TrieTablePartitionIndex
         public Rebufferer instantiateRebufferer(boolean isScan)
         {
             return new TailOverridingRebufferer(file.instantiateRebufferer(isScan), cutoff, tail);
+        }
+
+        @Override
+        public Rebufferer instantiateUncachedRebufferer()
+        {
+            return new TailOverridingRebufferer(file.instantiateUncachedRebufferer(), cutoff, tail);
         }
 
         @Override
@@ -699,19 +732,19 @@ public final class TrieTablePartitionIndex
     private static final ByteBuffer ZEROS = ByteBuffer.allocateDirect(64);
 
     /// Reads from the rebufferer of the file a position is in, taking each only when first needed.
-    private static final class CombinedRebufferer implements Rebufferer, Rebufferer.BufferHolder
+    private static final class CombinedRebufferer implements Rebufferer
     {
         private final CombinedRebuffererFactory factory;
         private final boolean isScan;
+        private final boolean uncached;
         private Rebufferer data;
         private Rebufferer partitions;
-        private BufferHolder held;
-        private long heldOffset;
 
-        CombinedRebufferer(CombinedRebuffererFactory factory, boolean isScan)
+        CombinedRebufferer(CombinedRebuffererFactory factory, boolean isScan, boolean uncached)
         {
             this.factory = factory;
             this.isScan = isScan;
+            this.uncached = uncached;
         }
 
         @Override
@@ -720,59 +753,37 @@ public final class TrieTablePartitionIndex
             if (position >= PARTITIONS_BASE)
             {
                 if (partitions == null)
-                    partitions = factory.instantiatePartitions(isScan);
-                held = partitions.rebuffer(position - PARTITIONS_BASE);
-                heldOffset = held.offset() + PARTITIONS_BASE;
+                    partitions = factory.instantiatePartitions(isScan, uncached);
+                return new OffsetBufferHolder(partitions.rebuffer(position - PARTITIONS_BASE), PARTITIONS_BASE);
             }
-            else if (factory.data != null)
+            if (factory.data != null)
             {
                 if (data == null)
-                    data = factory.data.instantiateRebufferer(isScan);
-                held = data.rebuffer(position);
-                heldOffset = held.offset();
+                    data = factory.instantiateData(isScan, uncached);
+                return data.rebuffer(position);
             }
-            else
-            {
-                held = null;
-                heldOffset = Math.max(0, position - ZEROS.capacity() + 1);
-            }
-            return this;
+            return new ZeroBufferHolder(Math.max(0, position - ZEROS.capacity() + 1));
         }
 
         @Override
-        public ByteBuffer buffer()
+        public boolean supportsConcurrentHolders()
         {
-            if (held == null)
-                return ZEROS.duplicate();
-            return held.buffer();
-        }
-
-        @Override
-        public long offset()
-        {
-            return heldOffset;
-        }
-
-        @Override
-        public void release()
-        {
-            if (held != null)
-            {
-                held.release();
-                held = null;
-            }
+            return factory.supportsConcurrentHolders(uncached || isScan);
         }
 
         @Override
         public void closeReader()
         {
-            release();
-            if (data != null)
-                data.closeReader();
-            if (partitions != null)
-                partitions.closeReader();
+            Rebufferer d = data;
+            Rebufferer p = partitions;
             data = null;
             partitions = null;
+            Throwable err = null;
+            if (d != null)
+                err = Throwables.perform(err, d::closeReader);
+            if (p != null)
+                err = Throwables.perform(err, p::closeReader);
+            Throwables.maybeFail(err);
         }
 
         @Override
@@ -815,6 +826,441 @@ public final class TrieTablePartitionIndex
         public long remainingBytes(long position)
         {
             return factory.remainingBytes(position);
+        }
+    }
+
+    private static final class OffsetBufferHolder implements Rebufferer.BufferHolder
+    {
+        private final Rebufferer.BufferHolder delegate;
+        private final long baseOffset;
+
+        OffsetBufferHolder(Rebufferer.BufferHolder delegate, long baseOffset)
+        {
+            this.delegate = delegate;
+            this.baseOffset = baseOffset;
+        }
+
+        @Override
+        public ByteBuffer buffer()
+        {
+            return delegate.buffer();
+        }
+
+        @Override
+        public long offset()
+        {
+            return delegate.offset() + baseOffset;
+        }
+
+        @Override
+        public void release()
+        {
+            delegate.release();
+        }
+    }
+
+    private static final class ZeroBufferHolder implements Rebufferer.BufferHolder
+    {
+        private final long offset;
+
+        ZeroBufferHolder(long offset)
+        {
+            this.offset = offset;
+        }
+
+        @Override
+        public ByteBuffer buffer()
+        {
+            return ZEROS.duplicate();
+        }
+
+        @Override
+        public long offset()
+        {
+            return offset;
+        }
+
+        @Override
+        public void release()
+        {
+        }
+    }
+
+    /// Small ref-counted MRU chunk cache private to a single uncached scan so short-lived child cursors
+    /// (e.g. per-row readers on [TrieTableScanner]) reuse already-read chunks without polluting [ChunkCache].
+    static final class ScanChunkCache implements RebuffererFactory, AutoCloseable
+    {
+        private static final int CAPACITY = 8;
+
+        private final RebuffererFactory delegate;
+        private final Slot[] slots = new Slot[CAPACITY];
+        private int size;
+        private boolean closed;
+
+        private final Rebufferer view = new Rebufferer()
+        {
+            @Override
+            public BufferHolder rebuffer(long position)
+            {
+                return ScanChunkCache.this.rebuffer(position);
+            }
+
+            @Override
+            public boolean supportsConcurrentHolders()
+            {
+                return true;
+            }
+
+            @Override
+            public void closeReader()
+            {
+            }
+
+            @Override
+            public void close()
+            {
+            }
+
+            @Override
+            public ChannelProxy channel()
+            {
+                return delegate.channel();
+            }
+
+            @Override
+            public long fileLength()
+            {
+                return delegate.fileLength();
+            }
+
+            @Override
+            public double getCrcCheckChance()
+            {
+                return delegate.getCrcCheckChance();
+            }
+
+            @Override
+            public long adjustPosition(long position)
+            {
+                return delegate.adjustPosition(position);
+            }
+
+            @Override
+            public long positionForSkip(long currentPosition, int bytesToSkip)
+            {
+                return delegate.positionForSkip(currentPosition, bytesToSkip);
+            }
+
+            @Override
+            public long remainingBytes(long position)
+            {
+                return delegate.remainingBytes(position);
+            }
+        };
+
+        ScanChunkCache(RebuffererFactory delegate)
+        {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public Rebufferer instantiateRebufferer(boolean isScan)
+        {
+            return view;
+        }
+
+        @Override
+        public Rebufferer instantiateUncachedRebufferer()
+        {
+            return view;
+        }
+
+        @Override
+        public boolean supportsConcurrentHolders(boolean isScan)
+        {
+            return true;
+        }
+
+        @Override
+        public int chunkSize()
+        {
+            return delegate.chunkSize();
+        }
+
+        @Override
+        public void invalidateIfCached(long position)
+        {
+            delegate.invalidateIfCached(position);
+        }
+
+        @Override
+        public ChannelProxy channel()
+        {
+            return delegate.channel();
+        }
+
+        @Override
+        public long fileLength()
+        {
+            return delegate.fileLength();
+        }
+
+        @Override
+        public double getCrcCheckChance()
+        {
+            return delegate.getCrcCheckChance();
+        }
+
+        @Override
+        public long adjustPosition(long position)
+        {
+            return delegate.adjustPosition(position);
+        }
+
+        @Override
+        public long positionForSkip(long currentPosition, int bytesToSkip)
+        {
+            return delegate.positionForSkip(currentPosition, bytesToSkip);
+        }
+
+        @Override
+        public long remainingBytes(long position)
+        {
+            return delegate.remainingBytes(position);
+        }
+
+        Rebufferer.BufferHolder rebuffer(long position)
+        {
+            synchronized (this)
+            {
+                if (!closed)
+                {
+                    Slot hit = findAndPromote(position);
+                    if (hit != null)
+                    {
+                        hit.refs++;
+                        return new SlotHolder(hit);
+                    }
+                }
+            }
+
+            Rebufferer reb = delegate.instantiateUncachedRebufferer();
+            Rebufferer.BufferHolder bh = null;
+            int remaining;
+            long offset;
+            try
+            {
+                bh = reb.rebuffer(position);
+                remaining = bh.buffer().remaining();
+                offset = bh.offset();
+            }
+            catch (Throwable t)
+            {
+                if (bh != null)
+                    Throwables.perform(t, bh::release);
+                Throwables.perform(t, reb::closeReader);
+                throw t;
+            }
+
+            if (remaining == 0)
+                return new DirectHolder(reb, bh);
+
+            long limit = offset + remaining;
+            Slot toRelease = null;
+            Rebufferer.BufferHolder result;
+            synchronized (this)
+            {
+                if (closed)
+                    return new DirectHolder(reb, bh);
+
+                Slot existing = findAndPromote(position);
+                if (existing != null)
+                {
+                    existing.refs++;
+                    result = new SlotHolder(existing);
+                    toRelease = new Slot(reb, bh, offset, limit, 0);
+                }
+                else
+                {
+                    Slot added = new Slot(reb, bh, offset, limit, 2);
+                    if (size == CAPACITY)
+                    {
+                        Slot evicted = slots[CAPACITY - 1];
+                        if (--evicted.refs == 0)
+                            toRelease = evicted;
+                        System.arraycopy(slots, 0, slots, 1, CAPACITY - 1);
+                    }
+                    else
+                    {
+                        if (size > 0)
+                            System.arraycopy(slots, 0, slots, 1, size);
+                        size++;
+                    }
+                    slots[0] = added;
+                    result = new SlotHolder(added);
+                }
+            }
+            if (toRelease != null)
+            {
+                try
+                {
+                    releaseSlot(toRelease);
+                }
+                catch (Throwable t)
+                {
+                    Throwables.perform(t, result::release);
+                    throw t;
+                }
+            }
+            return result;
+        }
+
+        private Slot findAndPromote(long position)
+        {
+            for (int i = 0; i < size; i++)
+            {
+                Slot s = slots[i];
+                if (position >= s.offset && position < s.limit)
+                {
+                    if (i > 0)
+                    {
+                        System.arraycopy(slots, 0, slots, 1, i);
+                        slots[0] = s;
+                    }
+                    return s;
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public void close()
+        {
+            Slot[] toRelease;
+            int count = 0;
+            synchronized (this)
+            {
+                if (closed)
+                    return;
+                closed = true;
+                toRelease = new Slot[size];
+                for (int i = 0; i < size; i++)
+                {
+                    Slot s = slots[i];
+                    slots[i] = null;
+                    if (--s.refs == 0)
+                        toRelease[count++] = s;
+                }
+                size = 0;
+            }
+            Throwable err = null;
+            for (int i = 0; i < count; i++)
+            {
+                Slot s = toRelease[i];
+                err = Throwables.perform(err, s.holder::release);
+                err = Throwables.perform(err, s.rebufferer::closeReader);
+            }
+            Throwables.maybeFail(err);
+        }
+
+        private static void releaseSlot(Slot s)
+        {
+            Throwable err = null;
+            err = Throwables.perform(err, s.holder::release, s.rebufferer::closeReader);
+            Throwables.maybeFail(err);
+        }
+
+        private static final class Slot
+        {
+            final Rebufferer rebufferer;
+            final Rebufferer.BufferHolder holder;
+            final long offset;
+            final long limit;
+            int refs;
+
+            Slot(Rebufferer rebufferer, Rebufferer.BufferHolder holder, long offset, long limit, int refs)
+            {
+                this.rebufferer = rebufferer;
+                this.holder = holder;
+                this.offset = offset;
+                this.limit = limit;
+                this.refs = refs;
+            }
+        }
+
+        private final class SlotHolder implements Rebufferer.BufferHolder
+        {
+            private final Slot slot;
+            private boolean released;
+
+            SlotHolder(Slot slot)
+            {
+                this.slot = slot;
+            }
+
+            @Override
+            public ByteBuffer buffer()
+            {
+                return slot.holder.buffer().duplicate();
+            }
+
+            @Override
+            public long offset()
+            {
+                return slot.offset;
+            }
+
+            @Override
+            public void release()
+            {
+                boolean doRelease = false;
+                synchronized (ScanChunkCache.this)
+                {
+                    if (released)
+                        return;
+                    released = true;
+                    if (--slot.refs == 0)
+                        doRelease = true;
+                }
+                if (doRelease)
+                    releaseSlot(slot);
+            }
+        }
+
+        private static final class DirectHolder implements Rebufferer.BufferHolder
+        {
+            private final Rebufferer rebufferer;
+            private final Rebufferer.BufferHolder delegate;
+            private boolean released;
+
+            DirectHolder(Rebufferer rebufferer, Rebufferer.BufferHolder delegate)
+            {
+                this.rebufferer = rebufferer;
+                this.delegate = delegate;
+            }
+
+            @Override
+            public ByteBuffer buffer()
+            {
+                return delegate.buffer();
+            }
+
+            @Override
+            public long offset()
+            {
+                return delegate.offset();
+            }
+
+            @Override
+            public void release()
+            {
+                if (released)
+                    return;
+                released = true;
+                Throwable err = null;
+                err = Throwables.perform(err, delegate::release, rebufferer::closeReader);
+                Throwables.maybeFail(err);
+            }
         }
     }
 }

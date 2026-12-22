@@ -27,6 +27,7 @@ import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.io.util.RebufferingInputStream;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
@@ -249,13 +250,13 @@ public class OnDiskCursor<T> implements Cursor<T>
 
     /// The trie's buffer source, shared by all its cursors and needed to make further cursors over the same trie.
     final RebuffererFactory rebuffererFactory;
-    /// This cursor's own rebufferer, taken from [#rebuffererFactory] on construction and given back on [#close].
+    /// Active rebufferer backing [#currentBH].
     ///
     /// A cursor holds on to the data it was given until it has to move off it, and more than one cursor is live at a
     /// time in normal use: a deletion branch cursor is taken while its parent is still walking, and merges and slices
-    /// hold several. The rebufferer a [org.apache.cassandra.io.util.ChunkReader] instantiates owns a single buffer and
-    /// hands out duplicates of it, so cursors sharing one would overwrite each other's data as soon as the trie is
-    /// longer than a chunk; hence one per cursor.
+    /// hold several. For single-buffer rebufferers (e.g. a [org.apache.cassandra.io.util.ChunkReader] without a shared
+    /// cache), a cursor owns up to `RETAINED_CHUNKS + 1` rebufferers, swapping this field with [#cachedRebufferers] on
+    /// retained-chunk hits and evictions, and closes all of them in [#releaseBuffers].
     ///
     /// A factory that hands itself out -- [org.apache.cassandra.io.util.ByteBufferRebufferer] over a commit-log record
     /// or a message payload -- is shared between readers by design and owns no per-cursor buffer; its `closeReader` is
@@ -271,6 +272,15 @@ public class OnDiskCursor<T> implements Cursor<T>
     Rebufferer.BufferHolder currentBH;
     ByteBuffer currentBuffer;
     long currentBufferOffset;
+
+    /// Small MRU cache of recently visited chunks so post-order trie walks do not re-fetch or re-decompress the parent
+    /// chunk on every child step. Allocated lazily on the first chunk switch.
+    private static final int RETAINED_CHUNKS = 3;
+    private Rebufferer.BufferHolder[] cachedBHs;
+    private ByteBuffer[] cachedBuffers;
+    private long[] cachedOffsets;
+    private Rebufferer[] cachedRebufferers;
+    private int cachedCount;
 
     long[] stack = new long[3 * 16];
     int stackLength;
@@ -677,16 +687,195 @@ public class OnDiskCursor<T> implements Cursor<T>
         long fileLength = rebufferer.fileLength();
         if (filePos > fileLength)
             throw corrupt("read past the end of the data, at position " + filePos + ", length " + fileLength);
-        currentBH.release();
-        currentBH = Rebufferer.EMPTY;
-        currentBH = rebufferer.rebuffer(filePos - 1);
-        currentBuffer = currentBH.buffer();
-        currentBufferOffset = currentBH.offset();
-        long ofs = filePos - currentBufferOffset;
-        if (ofs <= 0 || ofs > currentBuffer.limit())
+
+        for (int i = 0; i < cachedCount; i++)
+        {
+            long ofs = filePos - cachedOffsets[i];
+            if (ofs > 0 && ofs <= cachedBuffers[i].limit())
+            {
+                Rebufferer.BufferHolder hitBH = cachedBHs[i];
+                ByteBuffer hitBuf = cachedBuffers[i];
+                long hitOff = cachedOffsets[i];
+                Rebufferer hitReb = cachedRebufferers != null ? cachedRebufferers[i] : rebufferer;
+                shiftSlotsRight(i);
+                storeCurrentInSlot0();
+                currentBH = hitBH;
+                currentBuffer = hitBuf;
+                currentBufferOffset = hitOff;
+                rebufferer = hitReb;
+                return;
+            }
+        }
+
+        if (currentBH == Rebufferer.EMPTY)
+        {
+            Rebufferer.BufferHolder nextBH = rebufferer.rebuffer(filePos - 1);
+            installDirect(nextBH, filePos, fileLength);
+            return;
+        }
+
+        if (rebufferer.supportsConcurrentHolders())
+        {
+            ensureCacheArrays(false);
+            Rebufferer.BufferHolder nextBH = rebufferer.rebuffer(filePos - 1);
+            ByteBuffer nextBuf;
+            long nextOff;
+            try
+            {
+                nextBuf = validateBuffer(nextBH, filePos, fileLength);
+                nextOff = nextBH.offset();
+            }
+            catch (Throwable t)
+            {
+                Throwables.perform(t, nextBH::release);
+                throw t;
+            }
+            retainCurrentAndInstall(nextBH, nextBuf, nextOff, rebufferer);
+        }
+        else
+        {
+            Rebufferer targetReb;
+            boolean reusingEvicted = cachedCount == RETAINED_CHUNKS;
+            if (reusingEvicted)
+            {
+                int last = RETAINED_CHUNKS - 1;
+                targetReb = cachedRebufferers[last];
+                Rebufferer.BufferHolder oldBH = cachedBHs[last];
+                cachedBHs[last] = Rebufferer.EMPTY;
+                cachedBuffers[last] = Rebufferer.EMPTY.buffer();
+                cachedOffsets[last] = 0;
+                oldBH.release();
+            }
+            else
+            {
+                targetReb = rebuffererFactory.instantiateRebufferer(false);
+                if (targetReb == rebufferer)
+                {
+                    Rebufferer.BufferHolder oldBH = currentBH;
+                    currentBH = Rebufferer.EMPTY;
+                    currentBuffer = currentBH.buffer();
+                    currentBufferOffset = 0;
+                    oldBH.release();
+                    Rebufferer.BufferHolder nextBH = rebufferer.rebuffer(filePos - 1);
+                    installDirect(nextBH, filePos, fileLength);
+                    return;
+                }
+            }
+            Rebufferer.BufferHolder nextBH = null;
+            try
+            {
+                if (!reusingEvicted)
+                    ensureCacheArrays(true);
+                nextBH = targetReb.rebuffer(filePos - 1);
+                ByteBuffer nextBuf = validateBuffer(nextBH, filePos, fileLength);
+                long nextOff = nextBH.offset();
+                if (reusingEvicted)
+                {
+                    shiftSlotsRight(RETAINED_CHUNKS - 1);
+                    storeCurrentInSlot0();
+                    currentBH = nextBH;
+                    currentBuffer = nextBuf;
+                    currentBufferOffset = nextOff;
+                    rebufferer = targetReb;
+                }
+                else
+                {
+                    retainCurrentAndInstall(nextBH, nextBuf, nextOff, targetReb);
+                }
+            }
+            catch (Throwable t)
+            {
+                if (nextBH != null)
+                    Throwables.perform(t, nextBH::release);
+                if (!reusingEvicted)
+                    Throwables.perform(t, targetReb::closeReader);
+                throw t;
+            }
+        }
+    }
+
+    private void ensureCacheArrays(boolean perSlotRebufferer)
+    {
+        if (cachedBHs == null)
+        {
+            cachedBHs = new Rebufferer.BufferHolder[RETAINED_CHUNKS];
+            cachedBuffers = new ByteBuffer[RETAINED_CHUNKS];
+            cachedOffsets = new long[RETAINED_CHUNKS];
+            if (perSlotRebufferer)
+                cachedRebufferers = new Rebufferer[RETAINED_CHUNKS];
+        }
+    }
+
+    private void shiftSlotsRight(int limit)
+    {
+        for (int j = limit; j > 0; j--)
+        {
+            cachedBHs[j] = cachedBHs[j - 1];
+            cachedBuffers[j] = cachedBuffers[j - 1];
+            cachedOffsets[j] = cachedOffsets[j - 1];
+            if (cachedRebufferers != null)
+                cachedRebufferers[j] = cachedRebufferers[j - 1];
+        }
+    }
+
+    private void storeCurrentInSlot0()
+    {
+        cachedBHs[0] = currentBH;
+        cachedBuffers[0] = currentBuffer;
+        cachedOffsets[0] = currentBufferOffset;
+        if (cachedRebufferers != null)
+            cachedRebufferers[0] = rebufferer;
+    }
+
+    private ByteBuffer validateBuffer(Rebufferer.BufferHolder bh, long filePos, long fileLength)
+    {
+        ByteBuffer buf = bh.buffer();
+        long off = bh.offset();
+        long ofs = filePos - off;
+        if (ofs <= 0 || ofs > buf.limit())
             throw corrupt("read past the end of the data, at position " + filePos);
-        if (currentBufferOffset + currentBuffer.limit() > fileLength)
-            currentBuffer.limit((int) (fileLength - currentBufferOffset));
+        if (off + buf.limit() > fileLength)
+            buf.limit((int) (fileLength - off));
+        return buf;
+    }
+
+    private void installDirect(Rebufferer.BufferHolder nextBH, long filePos, long fileLength)
+    {
+        try
+        {
+            ByteBuffer nextBuf = validateBuffer(nextBH, filePos, fileLength);
+            currentBH = nextBH;
+            currentBuffer = nextBuf;
+            currentBufferOffset = nextBH.offset();
+        }
+        catch (Throwable t)
+        {
+            Throwables.perform(t, nextBH::release);
+            throw t;
+        }
+    }
+
+    private void retainCurrentAndInstall(Rebufferer.BufferHolder nextBH, ByteBuffer nextBuf, long nextOff, Rebufferer nextReb)
+    {
+        Rebufferer.BufferHolder evicted = null;
+        int limit;
+        if (cachedCount == RETAINED_CHUNKS)
+        {
+            evicted = cachedBHs[RETAINED_CHUNKS - 1];
+            limit = RETAINED_CHUNKS - 1;
+        }
+        else
+        {
+            limit = cachedCount++;
+        }
+        shiftSlotsRight(limit);
+        storeCurrentInSlot0();
+        currentBH = nextBH;
+        currentBuffer = nextBuf;
+        currentBufferOffset = nextOff;
+        rebufferer = nextReb;
+        if (evicted != null)
+            evicted.release();
     }
 
     /// Give this cursor's buffer back to the factory it came from. A cursor over a file holds a buffer for as long as
@@ -709,13 +898,34 @@ public class OnDiskCursor<T> implements Cursor<T>
     {
         if (rebufferer == null)
             return;     // already closed
-        currentBH.release();
+        Rebufferer.BufferHolder activeBH = currentBH;
         currentBH = Rebufferer.EMPTY;
         currentBuffer = currentBH.buffer();
         rdr.releaseBuffer();
         Rebufferer toRelease = rebufferer;
         rebufferer = null;
-        toRelease.closeReader();
+        Rebufferer.BufferHolder[] bhs = cachedBHs;
+        Rebufferer[] rebs = cachedRebufferers;
+        int count = cachedCount;
+        cachedBHs = null;
+        cachedBuffers = null;
+        cachedOffsets = null;
+        cachedRebufferers = null;
+        cachedCount = 0;
+
+        Throwable err = Throwables.perform((Throwable) null, activeBH::release);
+        if (bhs != null)
+        {
+            for (int i = 0; i < count; i++)
+                err = Throwables.perform(err, bhs[i]::release);
+        }
+        err = Throwables.perform(err, toRelease::closeReader);
+        if (rebs != null)
+        {
+            for (int i = 0; i < count; i++)
+                err = Throwables.perform(err, rebs[i]::closeReader);
+        }
+        Throwables.maybeFail(err);
     }
 
     /// Used for debugging.

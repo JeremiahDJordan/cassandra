@@ -1108,7 +1108,7 @@ public final class TrieCompactionMerger implements AutoCloseable
             this.metadata = metadata;
             try
             {
-                DeletionAwareTrie<Object, TrieTombstoneMarker> raw = sstable.rawTrie();
+                DeletionAwareTrie<Object, TrieTombstoneMarker> raw = sstable.scanRawTrie();
                 if (raw != null)
                 {
                     DeletionAwareTrie<Object, TrieTombstoneMarker> sub = raw;

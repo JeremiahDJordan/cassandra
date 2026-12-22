@@ -47,6 +47,18 @@ class MmapRebufferer extends AbstractReaderFileProxy implements Rebufferer, Rebu
     }
 
     @Override
+    public boolean supportsConcurrentHolders()
+    {
+        return true;
+    }
+
+    @Override
+    public boolean supportsConcurrentHolders(boolean isScan)
+    {
+        return true;
+    }
+
+    @Override
     public int chunkSize()
     {
         // We're not producing chunks
