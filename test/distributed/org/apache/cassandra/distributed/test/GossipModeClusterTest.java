@@ -50,6 +50,7 @@ import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SimpleLocationProvider;
 import org.apache.cassandra.schema.Schema;
@@ -549,6 +550,32 @@ public class GossipModeClusterTest extends TestBaseImpl
             node.config().set("initial_location_provider", SimpleLocationProvider.class.getName());
             node.startup();
             assertEquals("datacenter0", node.callOnInstance(() -> ClusterMetadata.current().locator.local().datacenter));
+        }
+    }
+
+    /**
+     * A node that starts while a peer is shut down shows the peer as down and refuses TRUNCATE, until the peer is back.
+     */
+    @Test
+    public void testShutDownPeerOfAStartingNode() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2")).start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY)"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k) VALUES (1)"), ConsistencyLevel.ALL);
+            cluster.get(2).shutdown().get();
+            cluster.get(3).shutdown().get();
+            cluster.get(3).startup();
+            cluster.get(3).nodetoolResult("status").asserts().success().stdoutContains("DN  127.0.0.2");
+            assertTrue(cluster.get(3).callOnInstance(() -> Gossiper.instance.getEndpointDowntime(InetAddressAndPort.getByNameUnchecked("127.0.0.2")) > 0));
+            assertThatThrownBy(() -> cluster.coordinator(3).execute(withKeyspace("TRUNCATE %s.tbl"), ConsistencyLevel.ALL))
+            .hasMessageContaining("Cannot achieve consistency level ALL");
+
+            cluster.get(2).startup();
+            awaitPeersUp(cluster);
+            cluster.get(3).nodetoolResult("status").asserts().success().stdoutContains("UN  127.0.0.2");
+            cluster.coordinator(3).execute(withKeyspace("TRUNCATE %s.tbl"), ConsistencyLevel.ALL);
+            assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT k FROM %s.tbl"), ConsistencyLevel.ALL));
         }
     }
 

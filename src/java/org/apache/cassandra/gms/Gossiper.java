@@ -2892,12 +2892,14 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     /**
      * Adds the state of a peer learnt before gossip starts, as in the shadow round, with the updater of its node
-     * information, which writes the peers tables.
+     * information, which writes the peers tables. A peer that isn't alive is unreachable from then on.
      */
     public void addPeerStateBeforeStart(InetAddressAndPort endpoint, @Nonnull EndpointState state)
     {
         checkProperThreadForStateMutation();
         putEndpointState(endpoint, state);
+        if (!state.isAlive())
+            silentlyMarkDead(endpoint, state);
     }
 
     private EndpointState putEndpointState(InetAddressAndPort endpoint, @Nonnull EndpointState state)

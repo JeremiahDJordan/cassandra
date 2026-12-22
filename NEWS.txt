@@ -763,6 +763,9 @@ Upgrading
       keeps the data center and rack it has in the ring. It takes the configured ones only if other nodes answer and
       none of them knows it. Once the service is initialized, a node keeps its registered data center and rack whatever
       its configuration names.
+    - Until the cluster metadata service is initialized, TRUNCATE is refused while a peer is down ("Cannot achieve
+      consistency level ALL"), as on DataStax 5.0, also on a node that started after the peer shut down. `nodetool
+      status` shows such a peer as DN there.
     - If `nodetool cms initialize` fails with "The initialization of the metadata service stopped between its two
       metadata log entries; restart this node and follow the steps it logs", the outcome can't be told from that node
       alone, and the nodes that took part keep waiting for it. Restart the node the command ran on. If its local
