@@ -72,6 +72,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.ExecutorUtils;
@@ -2510,7 +2511,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     }
 
     /**
-     * Blockingly wait for all live nodes to agree on the current schema version.
+     * Blockingly wait for the other live token owners to have the schema version of this node.
      *
      * @param maxWait maximum time to wait for schema agreement
      * @param unit TimeUnit of maxWait
@@ -2563,17 +2564,15 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     private boolean nodesAgreeOnSchema(Collection<InetAddressAndPort> nodes)
     {
-        UUID expectedVersion = null;
-
+        // not the version of the schema, or the one this node gossips, which are updated after the build of a new view
+        // is submitted
+        UUID expectedVersion = Schema.instance.updateHandler.getVersion();
         for (InetAddressAndPort node : nodes)
         {
+            if (node.equals(getBroadcastAddressAndPort()))
+                continue;
             EndpointState state = getEndpointStateForEndpoint(node);
-            UUID remoteVersion = state.getSchemaVersion();
-
-            if (null == expectedVersion)
-                expectedVersion = remoteVersion;
-
-            if (null == expectedVersion || !expectedVersion.equals(remoteVersion))
+            if (!expectedVersion.equals(state.getSchemaVersion()))
                 return false;
         }
 
