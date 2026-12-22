@@ -59,6 +59,10 @@ An opt-in trie SSTable format (`trie`, version `aa`) is available when
 other storage compatibility mode cannot read `trie` SSTables; once `trie`
 SSTables are written, rolling back to a version that does not support `trie`
 is not possible without first compacting back to `bti` or `big`.
+A `trie` SSTable keeps its partitions in `Data.db` and their index in
+`Partitions.db`, which is not encrypted. Tables whose compression includes
+encryption automatically fall back to `bti` (or another writable format) when
+`trie` is selected.
 Storage-attached indexes (SAI/SASI) are not supported with the `trie` SSTable
 format. As with previous messaging-version increments, repair and schema pushes
 wait until all nodes in a rolling upgrade reach the new messaging version

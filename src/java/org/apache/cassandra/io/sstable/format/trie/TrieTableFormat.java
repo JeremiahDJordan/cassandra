@@ -35,8 +35,8 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.IPartitioner;
-import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
+import org.apache.cassandra.io.compress.ICompressor;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.GaugeProvider;
@@ -45,7 +45,6 @@ import org.apache.cassandra.io.sstable.MetricsProviders;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.filter.BloomFilterMetrics;
 import org.apache.cassandra.io.sstable.format.AbstractSSTableFormat;
-import org.apache.cassandra.io.sstable.format.CompressionInfoComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderLoadingBuilder;
@@ -58,6 +57,7 @@ import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.OutputHandler;
@@ -66,9 +66,9 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// On-disk deletion-aware trie SSTable format (`trie`, version `aa`).
 ///
-/// Stores the entire SSTable as a single page-aware on-disk [org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie]
-/// in `Data.db` with a self-contained checksummed [TrieTableFooter], eliminating separate `Partitions.db` / `Rows.db`
-/// / `Index.db` / `Summary.db` components.
+/// Stores each partition as an on-disk [org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie] in `Data.db`, in
+/// ascending key order, and indexes them with a trie of the partition keys in `Partitions.db`, which ends with a
+/// checksummed [TrieTableFooter]. See [TrieTablePartitionIndex].
 public class TrieTableFormat extends AbstractSSTableFormat<TrieTableReader, TrieTableWriter>
 {
     private static final Logger logger = LoggerFactory.getLogger(TrieTableFormat.class);
@@ -81,12 +81,20 @@ public class TrieTableFormat extends AbstractSSTableFormat<TrieTableReader, Trie
 
     public static class Components extends SSTableFormat.Components
     {
-        private static final Set<Component> REQUIRED_COMPONENTS = ImmutableSet.of(DATA, STATS);
-        private static final Set<Component> PRIMARY_COMPONENTS = ImmutableSet.of(DATA);
+        public static class Types extends AbstractSSTableFormat.Components.Types
+        {
+            public static final Component.Type PARTITION_INDEX = Component.Type.createSingleton("PARTITION_INDEX", "Partitions.db", true, TrieTableFormat.class);
+        }
+
+        public static final Component PARTITION_INDEX = Types.PARTITION_INDEX.getSingleton();
+
+        private static final Set<Component> REQUIRED_COMPONENTS = ImmutableSet.of(DATA, PARTITION_INDEX, STATS);
+        private static final Set<Component> PRIMARY_COMPONENTS = ImmutableSet.of(DATA, PARTITION_INDEX);
         private static final Set<Component> MUTABLE_COMPONENTS = ImmutableSet.of(STATS);
-        private static final Set<Component> UPLOAD_COMPONENTS = ImmutableSet.of(DATA, COMPRESSION_INFO, STATS);
-        private static final Set<Component> BATCH_COMPONENTS = ImmutableSet.of(DATA, COMPRESSION_INFO, FILTER, STATS);
+        private static final Set<Component> UPLOAD_COMPONENTS = ImmutableSet.of(DATA, PARTITION_INDEX, COMPRESSION_INFO, STATS);
+        private static final Set<Component> BATCH_COMPONENTS = ImmutableSet.of(DATA, PARTITION_INDEX, COMPRESSION_INFO, FILTER, STATS);
         private static final Set<Component> ALL_COMPONENTS = ImmutableSet.of(DATA,
+                                                                             PARTITION_INDEX,
                                                                              STATS,
                                                                              COMPRESSION_INFO,
                                                                              FILTER,
@@ -186,6 +194,13 @@ public class TrieTableFormat extends AbstractSSTableFormat<TrieTableReader, Trie
     }
 
     @Override
+    public boolean canWrite(TableMetadata metadata)
+    {
+        ICompressor compressor = metadata.params.compression.getSstableCompressor();
+        return compressor == null || compressor.encryptionOnly() == null;
+    }
+
+    @Override
     public IScrubber getScrubber(ColumnFamilyStore cfs, LifecycleTransaction transaction, OutputHandler outputHandler, IScrubber.Options options)
     {
         Preconditions.checkArgument(cfs.metadata().equals(transaction.onlyOne().metadata()), "SSTable metadata does not match current definition");
@@ -255,22 +270,15 @@ public class TrieTableFormat extends AbstractSSTableFormat<TrieTableReader, Trie
                 if (sm != null && sm.firstKey != null && sm.lastKey != null)
                     return Pair.create(partitioner.decorateKey(sm.firstKey), partitioner.decorateKey(sm.lastKey));
             }
-            File dataFile = descriptor.fileFor(Components.DATA);
-            if (!dataFile.exists())
+            File partitionsFile = descriptor.fileFor(Components.PARTITION_INDEX);
+            if (!partitionsFile.exists())
                 return null;
-            Set<Component> discovered = descriptor.discoverComponents();
-            try (CompressionMetadata compressionMetadata = CompressionInfoComponent.maybeLoad(descriptor, discovered, zeroCopyMetadata))
+            try (FileHandle fh = new FileHandle.Builder(partitionsFile).complete())
             {
-                FileHandle.Builder fhb = new FileHandle.Builder(dataFile);
-                if (compressionMetadata != null)
-                    fhb.withCompressionMetadata(compressionMetadata);
-                try (FileHandle fh = fhb.complete())
-                {
-                    TrieTableFooter footer = TrieTableFooter.read(fh);
-                    if (footer.firstKey == null || footer.lastKey == null)
-                        return null;
-                    return Pair.create(partitioner.decorateKey(footer.firstKey), partitioner.decorateKey(footer.lastKey));
-                }
+                TrieTableFooter footer = TrieTableFooter.read(fh);
+                if (footer.firstKey == null || footer.lastKey == null)
+                    return null;
+                return Pair.create(partitioner.decorateKey(footer.firstKey), partitioner.decorateKey(footer.lastKey));
             }
         }
 

@@ -61,6 +61,7 @@ import org.apache.cassandra.utils.concurrent.Ref;
 public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implements ISSTableScanner
 {
     private final TrieTableReader sstable;
+    @Nullable
     private final Ref<SSTableReader> sstableRef;
     private final TableMetadata metadata;
     private final ColumnFilter columnFilter;
@@ -95,7 +96,7 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
                      long totalLength,
                      boolean isSimpleScanner)
     {
-        Ref<SSTableReader> ref = sstable.ref();
+        Ref<SSTableReader> ref = sstable.refForRead();
         try
         {
             this.sstable = sstable;
@@ -110,7 +111,8 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
         }
         catch (Throwable t)
         {
-            ref.release();
+            if (ref != null)
+                ref.release();
             throw t;
         }
     }
@@ -453,7 +455,8 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
                 currentPartitionIterator = null;
             }
             nextPartition = null;
-            sstableRef.release();
+            if (sstableRef != null)
+                sstableRef.release();
         }
     }
 }

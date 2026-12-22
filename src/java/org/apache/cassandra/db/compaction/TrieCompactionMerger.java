@@ -32,7 +32,6 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.UnfilteredValidation;
@@ -51,7 +50,6 @@ import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
-import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.InMemoryRangeTrie;
 import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.RangeTrie;
@@ -65,6 +63,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionData;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
@@ -203,14 +202,21 @@ public final class TrieCompactionMerger implements AutoCloseable
         if (heap.isEmpty())
             return false;
 
+        // The output sstable numbers the columns as the table was when its writer was created, which a schema change
+        // during the compaction can make differ from the writers before it.
+        TrieTableWriter trieWriter = (TrieTableWriter) writer.trieWriterFor(heap.peek().currentKey);
+        TableMetadata target = trieWriter.writeMetadata();
+
         SourceReader first = heap.poll();
         DecoratedKey key = first.currentKey;
         byte[] pkPath = first.currentPkPath;
+        Object firstContent = first.currentContent;
+        DeletionAwareTrie<Object, TrieTombstoneMarker> firstTail = first.currentTailTrie;
 
         List<TrieTableReader> inputReaders = new ArrayList<>(2);
         List<DeletionAwareTrie<Object, TrieTombstoneMarker>> inputs = new ArrayList<>(2);
         inputReaders.add(first.sstable);
-        inputs.add(first.currentNormalizedTrie());
+        inputs.add(first.currentNormalizedTrie(target));
         advanceAndReheap(first);
         ++partitionsRead;
 
@@ -218,7 +224,7 @@ public final class TrieCompactionMerger implements AutoCloseable
         {
             SourceReader same = heap.poll();
             inputReaders.add(same.sstable);
-            inputs.add(same.currentNormalizedTrie());
+            inputs.add(same.currentNormalizedTrie(target));
             advanceAndReheap(same);
             ++partitionsRead;
         }
@@ -231,36 +237,62 @@ public final class TrieCompactionMerger implements AutoCloseable
             estimatedBytesRead = Math.min(totalUncompressedBytes,
                                           (long) (((double) totalUncompressedBytes * partitionsRead) / Math.max(totalEstKeys, partitionsRead)));
 
+        if (inputs.size() == 1 && copyAsIs(key, pkPath, inputReaders.get(0), firstContent, firstTail, trieWriter))
+        {
+            ++partitionsWritten;
+            return true;
+        }
+
         DeletionAwareTrie<Object, TrieTombstoneMarker> mergedView =
             inputs.size() == 1 ? inputs.get(0) : DeletionAwareTrie.merge(inputs, MERGE_RESOLVER);
 
-        MergedPartitionResult merged;
+        boolean written;
         try
         {
-            merged = mergeAndPurge(key, inputReaders, inputs, mergedView);
+            written = mergeAndPurge(key, pkPath, inputReaders, inputs, mergedView, trieWriter);
         }
         catch (TrieSpaceExhaustedException e)
         {
-            // Partition exceeded in-memory trie slab capacity; fall back to streaming row-by-row purge and append.
-            return compactLargePartitionFallback(key, inputReaders, inputs, mergedView, writer);
+            // The deletions of the partition exceeded in-memory trie capacity; fall back to row-by-row purge and append.
+            if (trieWriter.isWritingPartition())
+                trieWriter.abortCompactedPartition();
+            return compactLargePartitionFallback(key, inputReaders, inputs, mergedView, writer, target);
+        }
+        catch (Throwable t)
+        {
+            if (trieWriter.isWritingPartition())
+                trieWriter.abortCompactedPartition();
+            throw t;
         }
 
-        if (merged == null)
+        if (!written)
         {
             if (operationType == OperationType.COMPACTION)
                 controller.realm.invalidateCachedPartition(key);
             return false;
         }
-
-        writer.writePartitionTrie(key,
-                                  pkPath,
-                                  pkPath.length,
-                                  merged.trie,
-                                  merged.partitionData,
-                                  DeletionTime.LIVE,
-                                  merged.hasOnDiskCellMarkers,
-                                  metadata);
         ++partitionsWritten;
+        return true;
+    }
+
+    /// Copies the partition of a single input as it is when it has nothing that compaction could change: no
+    /// deletions, no tombstone or expiring cells, and the same encoding as the output.
+    private static boolean copyAsIs(DecoratedKey key,
+                                    byte[] pkPath,
+                                    TrieTableReader source,
+                                    Object rootContent,
+                                    DeletionAwareTrie<Object, TrieTombstoneMarker> partition,
+                                    TrieTableWriter writer)
+    {
+        if (!(rootContent instanceof TrieTablePartitionData))
+            return false;
+        TrieTablePartitionData partitionData = (TrieTablePartitionData) rootContent;
+        if (partitionData.hasDeletionBranch() || partitionData.hasCellOrExpiring() || !writer.canCopyPartitionsOf(source))
+            return false;
+        Long root = source.indexTrie().get(key);
+        if (root == null)
+            return false;
+        writer.copyPartition(key, pkPath, source, root, partition, partitionData);
         return true;
     }
 
@@ -268,18 +300,19 @@ public final class TrieCompactionMerger implements AutoCloseable
                                                   List<TrieTableReader> inputReaders,
                                                   List<DeletionAwareTrie<Object, TrieTombstoneMarker>> inputs,
                                                   DeletionAwareTrie<Object, TrieTombstoneMarker> mergedView,
-                                                  CompactionAwareWriter writer)
+                                                  CompactionAwareWriter writer,
+                                                  TableMetadata target)
     {
         try
         {
             TrieBackedPartition partition = TrieBackedPartition.create(key,
-                                                                       metadata.regularAndStaticColumns(),
+                                                                       target.regularAndStaticColumns(),
                                                                        EncodingStats.NO_STATS,
                                                                        0,
                                                                        0,
                                                                        mergedView,
-                                                                       metadata,
-                                                                       metadata,
+                                                                       target,
+                                                                       target,
                                                                        false,
                                                                        false);
             class SinglePartitionPurger extends PurgeFunction
@@ -290,7 +323,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                           gcBefore,
                           oldestUnrepairedTombstone,
                           onlyPurgeRepairedTombstones,
-                          metadata.enforceStrictLiveness());
+                          target.enforceStrictLiveness());
                 }
 
                 @Override
@@ -369,19 +402,34 @@ public final class TrieCompactionMerger implements AutoCloseable
         sources.clear();
     }
 
-    private static final class MergedPartitionResult
+    /// Gives the live content of a merged partition to the writer, starting the partition when there is some.
+    private static final class PartitionEmitter
     {
-        final InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie;
-        final TrieTablePartitionData partitionData;
-        final boolean hasOnDiskCellMarkers;
+        final TrieTableWriter writer;
+        final DecoratedKey key;
+        final byte[] keyPath;
+        boolean started;
 
-        MergedPartitionResult(InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie,
-                              TrieTablePartitionData partitionData,
-                              boolean hasOnDiskCellMarkers)
+        PartitionEmitter(TrieTableWriter writer, DecoratedKey key, byte[] keyPath)
         {
-            this.trie = trie;
-            this.partitionData = partitionData;
-            this.hasOnDiskCellMarkers = hasOnDiskCellMarkers;
+            this.writer = writer;
+            this.key = key;
+            this.keyPath = keyPath;
+        }
+
+        void emit(byte[] path, Object content)
+        {
+            start();
+            writer.addCompactedContent(path, path.length, content);
+        }
+
+        void start()
+        {
+            if (!started)
+            {
+                writer.startCompactedPartition(key, keyPath);
+                started = true;
+            }
         }
     }
 
@@ -397,18 +445,21 @@ public final class TrieCompactionMerger implements AutoCloseable
         }
     }
 
-    @Nullable
-    private MergedPartitionResult mergeAndPurge(DecoratedKey key,
-                                                List<TrieTableReader> inputReaders,
-                                                List<DeletionAwareTrie<Object, TrieTombstoneMarker>> inputs,
-                                                DeletionAwareTrie<Object, TrieTombstoneMarker> mergedView)
+    /// Merges and purges the partition `key`, streaming its live content to `writer`. Returns false if nothing is left
+    /// of it, in which case nothing is written.
+    private boolean mergeAndPurge(DecoratedKey key,
+                                  byte[] pkPath,
+                                  List<TrieTableReader> inputReaders,
+                                  List<DeletionAwareTrie<Object, TrieTombstoneMarker>> inputs,
+                                  DeletionAwareTrie<Object, TrieTombstoneMarker> mergedView,
+                                  TrieTableWriter writer)
     throws TrieSpaceExhaustedException
     {
         boolean ignoreGcGrace = controller.realm.shouldIgnoreGcGraceForKey(key);
         boolean validateDeletions = DatabaseDescriptor.getCorruptedTombstoneStrategy() != Config.CorruptedTombstoneStrategy.disabled;
         LazyPurger purger = new LazyPurger(key, ignoreGcGrace);
 
-        InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> out = TrieBackedRow.newTrie();
+        PartitionEmitter out = new PartitionEmitter(writer, key, pkPath);
         InMemoryRangeTrie<TrieTombstoneMarker> purgedDelBranch = InMemoryRangeTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
         InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> delMutator =
             purgedDelBranch.mutator(TrieBackedPartition.mergeTombstoneRanges(), Predicates.alwaysFalse());
@@ -418,8 +469,6 @@ public final class TrieCompactionMerger implements AutoCloseable
         int flags = 0;
         boolean hasMaxDelTs = false;
         long maxDelTs = Long.MIN_VALUE;
-
-        out.putSingleton(ByteComparable.EMPTY, TrieBackedPartition.PARTITION_MARKER, (a, b) -> b);
 
         // Step 1: Purge each source deletion branch independently and apply surviving spans through delMutator so
         // purging a higher-timestamp inner deletion (ROW/COLUMN/RANGE) never punches a hole in an enclosing deletion.
@@ -630,9 +679,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                         curRowLiveness = info;
                         if (!info.isEmpty())
                         {
-                            out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, curRowPath),
-                                             info,
-                                             (a, b) -> b);
+                            out.emit(curRowPath, info);
                             curRowEmitted = true;
                             ++liveRows;
                             if (info.isExpiring())
@@ -712,23 +759,17 @@ public final class TrieCompactionMerger implements AutoCloseable
                         {
                             if (!curRowEmitted && curRowPath != null)
                             {
-                                out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, curRowPath),
-                                                 curRowLiveness != null ? curRowLiveness : LivenessInfo.EMPTY,
-                                                 (a, b) -> b);
+                                out.emit(curRowPath, curRowLiveness != null ? curRowLiveness : LivenessInfo.EMPTY);
                                 curRowEmitted = true;
                                 ++liveRows;
                             }
                             if (pendingComplexColPath != null && !pendingComplexColEmitted
                                 && isPrefix(pendingComplexColPath, cellPathBytes))
                             {
-                                out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pendingComplexColPath),
-                                                 TrieBackedRow.COMPLEX_COLUMN_MARKER,
-                                                 (a, b) -> b);
+                                out.emit(pendingComplexColPath, TrieBackedRow.COMPLEX_COLUMN_MARKER);
                                 pendingComplexColEmitted = true;
                             }
-                            out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, cellPathBytes),
-                                             cell,
-                                             (a, b) -> b);
+                            out.emit(cellPathBytes, cell);
                             if (cell.isExpiring())
                             {
                                 flags |= TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING;
@@ -758,7 +799,7 @@ public final class TrieCompactionMerger implements AutoCloseable
         }
 
         if (liveRows == 0 && !hasAnyDeletion)
-            return null;
+            return false;
 
         int delBranchMarkers = 0;
         int tombstoneCount = 0;
@@ -796,20 +837,12 @@ public final class TrieCompactionMerger implements AutoCloseable
                     rpos = next;
                 }
             }
-
-            InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker>.Mutator<Object, TrieTombstoneMarker> outMut =
-                out.mutator((e, ed, u, id) -> u != null ? u : e,
-                            (e, u, r) -> e != null ? u.mergeWith(e) : u,
-                            false,
-                            x -> false,
-                            x -> false,
-                            null);
-            outMut.delete(purgedDelBranch);
         }
 
         TrieTablePartitionData pd = new TrieTablePartitionData(flags, liveRows, tombstoneCount, delBranchMarkers, maxDelTs);
-        out.putSingleton(ByteComparable.EMPTY, pd, (a, b) -> b);
-        return new MergedPartitionResult(out, pd, hasOnDiskCellMarkers);
+        out.start();
+        writer.finishCompactedPartition(pd, hasAnyDeletion ? purgedDelBranch : null, hasOnDiskCellMarkers);
+        return true;
     }
 
     private void applyCellPointWithParents(InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> delMutator,
@@ -1061,17 +1094,18 @@ public final class TrieCompactionMerger implements AutoCloseable
     private static final class SourceReader implements Comparable<SourceReader>, AutoCloseable
     {
         final TrieTableReader sstable;
-        final TableMetadata targetMetadata;
+        final TableMetadata metadata;
         @Nullable
         private TrieTailsIterator<Object, PartitionEntry, ?> iter;
         DecoratedKey currentKey;
         byte[] currentPkPath;
+        Object currentContent;
         DeletionAwareTrie<Object, TrieTombstoneMarker> currentTailTrie;
 
-        SourceReader(TrieTableReader sstable, @Nullable Range<Token> tokenRange, TableMetadata targetMetadata)
+        SourceReader(TrieTableReader sstable, @Nullable Range<Token> tokenRange, TableMetadata metadata)
         {
             this.sstable = sstable;
-            this.targetMetadata = targetMetadata;
+            this.metadata = metadata;
             try
             {
                 DeletionAwareTrie<Object, TrieTombstoneMarker> raw = sstable.rawTrie();
@@ -1119,8 +1153,8 @@ public final class TrieCompactionMerger implements AutoCloseable
                             DecoratedKey dk = BufferDecoratedKey.fromByteComparable(
                                 ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkCopy),
                                 TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                targetMetadata.partitioner);
-                            return new PartitionEntry(dk, pkCopy, tailTrie);
+                                metadata.partitioner);
+                            return new PartitionEntry(dk, pkCopy, content, tailTrie);
                         }
                     };
                 }
@@ -1142,12 +1176,14 @@ public final class TrieCompactionMerger implements AutoCloseable
                     PartitionEntry e = iter.next();
                     currentKey = e.key;
                     currentPkPath = e.pkPath;
+                    currentContent = e.content;
                     currentTailTrie = e.tailTrie;
                 }
                 else
                 {
                     currentKey = null;
                     currentPkPath = null;
+                    currentContent = null;
                     currentTailTrie = null;
                     close();
                 }
@@ -1164,9 +1200,9 @@ public final class TrieCompactionMerger implements AutoCloseable
             return currentKey != null;
         }
 
-        DeletionAwareTrie<Object, TrieTombstoneMarker> currentNormalizedTrie()
+        DeletionAwareTrie<Object, TrieTombstoneMarker> currentNormalizedTrie(TableMetadata target)
         {
-            return sstable.normalizePartitionTrie(currentTailTrie, targetMetadata);
+            return sstable.normalizePartitionTrie(currentTailTrie, target);
         }
 
         @Override
@@ -1190,12 +1226,14 @@ public final class TrieCompactionMerger implements AutoCloseable
     {
         final DecoratedKey key;
         final byte[] pkPath;
+        final Object content;
         final DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie;
 
-        PartitionEntry(DecoratedKey key, byte[] pkPath, DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie)
+        PartitionEntry(DecoratedKey key, byte[] pkPath, Object content, DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie)
         {
             this.key = key;
             this.pkPath = pkPath;
+            this.content = content;
             this.tailTrie = tailTrie;
         }
     }

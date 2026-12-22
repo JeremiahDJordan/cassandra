@@ -35,21 +35,17 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.CompactionTask;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
-import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
-import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
-import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionData;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Transactional;
@@ -162,23 +158,11 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
         return appendWithoutSwitchingWriters(partition);
     }
 
-    public AbstractRowIndexEntry writePartitionTrie(DecoratedKey key,
-                                                    byte[] pkPath,
-                                                    int pkPathLen,
-                                                    DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie,
-                                                    TrieTablePartitionData partData,
-                                                    DeletionTime partitionDeletionForStats,
-                                                    boolean hasOnDiskCellMarkers,
-                                                    TableMetadata sourceMetadata)
+    /// The writer of the trie compaction partition `key`, moving to the next sstable if the key belongs in it.
+    public TrieTableWriter trieWriterFor(DecoratedKey key)
     {
         maybeSwitchWriter(key);
-        return sstableWriter.writePartitionTrie(key, pkPath, pkPathLen, partitionTrie, partData, partitionDeletionForStats, hasOnDiskCellMarkers, sourceMetadata);
-    }
-
-    public MetadataCollector currentMetadataCollector()
-    {
-        SSTableWriter w = sstableWriter.currentWriter();
-        return w instanceof TrieTableWriter ? ((TrieTableWriter) w).metadataCollectorForCompaction() : null;
+        return sstableWriter.trieWriterFor(key);
     }
 
     @Override

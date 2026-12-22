@@ -18,7 +18,6 @@ package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -26,24 +25,28 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.zip.CRC32C;
 import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cache.ChunkCache;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
-import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.context.CounterContext;
+import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.guardrails.Threshold;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.memtable.TrieMemtable;
@@ -67,10 +70,10 @@ import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskNodeWriter;
-import org.apache.cassandra.db.tries.OnDiskPrewrittenTrieWriter;
 import org.apache.cassandra.db.tries.RangeCursor;
+import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
-import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
+import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -78,29 +81,32 @@ import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.CompressedSequentialWriter;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
+import org.apache.cassandra.io.sstable.Component;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.StorageHandler;
 import org.apache.cassandra.io.sstable.format.DataComponent;
 import org.apache.cassandra.io.sstable.format.FilterComponent;
+import org.apache.cassandra.io.sstable.format.IndexComponent;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader.OpenReason;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
-import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.storage.StorageProvider;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataPosition;
-import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
-import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.Clock;
@@ -119,58 +125,85 @@ import static org.apache.cassandra.io.util.FileHandle.Builder.NO_LENGTH_OVERRIDE
 
 /// Writes SSTables in [TrieTableFormat] (`trie`, version `aa`).
 ///
-/// Supports three zero-or-low-overhead ingestion modes:
-/// 1. Direct single-pass reverse flush from a [TrieMemtable] subtrie via [#writeTrie], writing directly into
-///    `Data.db` with [OnDiskDeletionAwareTrieWriter] and [OnDiskNodeWriter.Type#PAGE_AWARE].
-/// 2. Forward partition-trie ingestion via [#writePartitionTrie] (used by trie compaction), writing each partition
-///    subtree as it is merged and stitching the upper partition-prefix trie at finish via [OnDiskPrewrittenTrieWriter].
-/// 3. Standard [SSTableWriter#append(UnfilteredRowIterator)] and [org.apache.cassandra.db.compaction.writers.SSTableDataSink]
-///    streaming/legacy ingestion.
+/// Partitions are written in ascending key order, each as a contiguous frame in `Data.db` (see
+/// [TrieTablePartitionIndex]), and added to the partition index in `Partitions.db` as soon as they are finished. There
+/// are three ways to give the partitions:
+/// 1. [#writeTrie] flushes the partitions of a deletion-aware trie (e.g. a [TrieMemtable] subtrie) one after the other.
+/// 2. Trie compaction gives the content of each partition in order with [#startCompactedPartition] and the methods
+///    that follow it, or has a partition of an input copied as it is with [#copyPartition].
+/// 3. [SSTableWriter#append(UnfilteredRowIterator)] and the [org.apache.cassandra.db.compaction.writers.SSTableDataSink]
+///    methods take rows and range tombstone markers.
+///
+/// None of them holds a partition's data in memory except for its deletions (and, in `append()` when flush observers
+/// are attached, its rows until the partition finishes so `resetAndTruncate()` cannot leave orphaned rows in
+/// observers).
+///
+/// The writer uses the table metadata as it is when the writer is created for all it writes, as it numbers the
+/// columns in the footer with it.
 public class TrieTableWriter extends SSTableWriter
 {
     private static final Logger logger = LoggerFactory.getLogger(TrieTableWriter.class);
 
+    private final TableMetadata writeMetadata;
+    private final boolean isInternalKeyspace;
     private final SequentialWriter dataWriter;
+    private final TrieTableOutput dataOut;
     private final FileHandle.Builder dataFileBuilder = StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.DATA);
+    private final SequentialWriter partitionsWriter;
+    private final FileHandle.Builder partitionsFileBuilder;
+    private final TrieTablePartitionIndex.Writer partitionIndex;
+    private final OnDiskDeletionAwareTrieWriter<Object, TrieTombstoneMarker> trieWriter;
+    private final TrieTablePartitionWriter partitionWriter;
     private final Supplier<Double> crcCheckChanceSupplier;
     @Nullable
     private final ChunkCache chunkCache;
-    private final OnDiskDeletionAwareTrieWriter<Object, TrieTombstoneMarker> partitionTrieWriter;
-    private final PartitionRootBuffer rootBuffer;
+    private final LiveStats liveStats = new LiveStats();
     private IFilter bloomFilter;
 
     private int[] staticIndexes;
     private int[] regularIndexes;
-    private int formatFlags;
+    private int formatFlags = TrieTableFooter.FLAG_FORWARD_PARTITION_ORDER;
     private boolean hasMaxDeletionOrExpiringTs;
     private long maxDeletionOrExpiringTs = Long.MIN_VALUE;
     private long partitionCount;
-    /// The content size of each partition [#collectDirectTrieMetadata] finds, in order, which [#writeTrie] scales to
-    /// the bytes it writes.
-    private int[] directPartitionSizes;
-    private boolean wroteDirectTrie;
-    private long directRootPosition;
+    /// Where the frame of the last partition written ends.
+    private long dataLength;
     private boolean footerWritten;
     private TrieTableFooter writtenFooter;
     private boolean observerFailed;
 
-    // Active state for incremental SSTableDataSink calls (startPartition / addUnfiltered / endPartition).
+    // The partition being written through startPartition/addUnfiltered/endPartition or startCompactedPartition.
     private DecoratedKey activeKey;
-    private DeletionTime activePartitionDeletion;
-    private TrieBackedPartition.ContentBuilder activeBuilder;
+    private byte[] activeKeyPath;
+    private long activeFrameStart = -1;
+    private DataPosition activeFrameMark;
     private int activeFlags;
     private boolean activeHasMaxDelTs;
     private long activeMaxDelTs = Long.MIN_VALUE;
+    private int activeRowCount;
+    private int activeTombstoneCount;
+    private RangeTombstoneMarker activeOpenMarker;
+    /// The rows of the partition being appended, for the observers, which are only given partitions once written.
+    private List<Row> activeObserverRows;
 
     // Mark state for resetAndTruncate().
     private DataPosition dataMark;
-    private int rootBufferMarkCount;
+    private TrieTablePartitionIndex.Mark partitionsMark;
     private long markedPartitionCount;
+    private long markedDataLength;
     private DecoratedKey markedFirst;
     private DecoratedKey markedLast;
     private boolean markedHasMaxDelTs;
     private long markedMaxDelTs = Long.MIN_VALUE;
     private int markedFormatFlags;
+
+    // Early open: the flushed lengths of the files, and the open waiting for them.
+    private long dataFlushedTo;
+    private long partitionsFlushedTo;
+    private EarlyOpen pendingEarlyOpen;
+    private long lastEarlyOpenCount;
+    private long lastEarlyOpenDataLength;
+    private long lastEarlyOpenPartitionsLength;
 
     public TrieTableWriter(Builder builder, LifecycleNewTracker lifecycleNewTracker, SSTable.Owner owner)
     {
@@ -189,41 +222,63 @@ public class TrieTableWriter extends SSTableWriter
         }
 
         TableMetadataRef ref = builder.getTableMetadataRef();
+        this.writeMetadata = ref.getLocal();
+        this.isInternalKeyspace = SchemaConstants.isInternalKeyspace(writeMetadata.keyspace);
         this.crcCheckChanceSupplier = () -> ref.getLocal().params.crcCheckChance;
         this.chunkCache = builder.getChunkCache();
-        TableMetadata localMeta = ref.getLocal();
 
         OperationType opType = builder.operationType != null
                                ? builder.operationType
                                : (lifecycleNewTracker != null ? lifecycleNewTracker.opType() : OperationType.WRITE);
         SequentialWriter dw = null;
+        SequentialWriter pw = null;
         IFilter bf = null;
-        PartitionRootBuffer rb = null;
+        TrieTablePartitionIndex.Writer pi = null;
+        TrieTablePartitionWriter partWriter = null;
         try
         {
-            this.staticIndexes = TrieSchemaNormalizer.staticColumnIndexesFor(localMeta, header.columns().statics);
-            this.regularIndexes = TrieSchemaNormalizer.regularColumnIndexesFor(localMeta, header.columns().regulars);
+            this.staticIndexes = TrieSchemaNormalizer.staticColumnIndexesFor(writeMetadata, header.columns().statics);
+            this.regularIndexes = TrieSchemaNormalizer.regularColumnIndexesFor(writeMetadata, header.columns().regulars);
             dw = DataComponent.buildWriter(descriptor,
                                            builder.getCompressionParams(),
                                            ioOptions.writerOptions,
                                            metadataCollector,
                                            opType);
             checkNotNull(dw);
-            bf = FilterFactory.getFilterForWrite(Math.max(1L, keyCount), localMeta.params.bloomFilterFpChance, opType);
-            rb = new PartitionRootBuffer(descriptor);
+            if (dw instanceof CompressedSequentialWriter)
+            {
+                // The partition index holds the partition keys and is not encrypted.
+                CompressionParams params = ((CompressedSequentialWriter) dw).parameters();
+                if (params.getSstableCompressor() != null && params.getSstableCompressor().encryptionOnly() != null)
+                    throw new UnsupportedOperationException("TrieTable SSTable format does not support encrypted tables: " + writeMetadata);
+            }
+            pw = new SequentialWriter(descriptor.fileFor(Components.PARTITION_INDEX), ioOptions.writerOptions);
+            this.partitionsFileBuilder = IndexComponent.fileBuilder(Components.PARTITION_INDEX, builder, opType)
+                                                       .withMmappedRegionsCache(builder.getMmappedRegionsCache());
+            bf = FilterFactory.getFilterForWrite(Math.max(1L, keyCount), writeMetadata.params.bloomFilterFpChance, opType);
+            pi = new TrieTablePartitionIndex.Writer(pw, writeMetadata.params.minIndexInterval);
             this.dataWriter = dw;
+            this.partitionsWriter = pw;
             this.bloomFilter = bf;
-            this.rootBuffer = rb;
-            this.partitionTrieWriter = OnDiskDeletionAwareTrieWriter.create(
-                new TrieTableSerDe.ContentSerDe(header),
-                new TrieTableSerDe.MarkerSerDe(header),
-                dataWriter,
-                OnDiskNodeWriter.Type.PAGE_AWARE,
-                null);
+            this.partitionIndex = pi;
+            this.dataOut = new TrieTableOutput(dw, 0, true);
+            TrieTableSerDe.ContentSerDe contentSerDe = new TrieTableSerDe.ContentSerDe(header);
+            TrieTableSerDe.MarkerSerDe markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
+            this.trieWriter = OnDiskDeletionAwareTrieWriter.create(contentSerDe, markerSerDe, dataOut, OnDiskNodeWriter.Type.IMMEDIATE, null);
+            partWriter = new TrieTablePartitionWriter(dataOut, contentSerDe, markerSerDe);
+            this.partitionWriter = partWriter;
+            dw.setPostFlushListener(position -> {
+                dataFlushedTo = position;
+                maybeCompleteEarlyOpen();
+            });
+            pw.setPostFlushListener(position -> {
+                partitionsFlushedTo = position;
+                maybeCompleteEarlyOpen();
+            });
         }
         catch (RuntimeException | Error ex)
         {
-            Throwables.closeNonNullAndAddSuppressed(ex, bf, rb, dw);
+            Throwables.closeNonNullAndAddSuppressed(ex, partWriter, pi, bf, pw, dw);
             handleConstructionFailure(ex);
             throw ex;
         }
@@ -234,12 +289,13 @@ public class TrieTableWriter extends SSTableWriter
         this.formatFlags |= TrieTableFooter.FLAG_HAS_ON_DISK_CELL_MARKERS;
     }
 
-    public MetadataCollector metadataCollectorForCompaction()
+    /// The table metadata this writer encodes with, as it was when the writer was created.
+    public TableMetadata writeMetadata()
     {
-        return metadataCollector;
+        return writeMetadata;
     }
 
-    public void recordMaxDeletionOrExpiringTimestamp(long ts)
+    private void recordMaxDeletionOrExpiringTimestamp(long ts)
     {
         if (!hasMaxDeletionOrExpiringTs || ts > maxDeletionOrExpiringTs)
         {
@@ -265,78 +321,81 @@ public class TrieTableWriter extends SSTableWriter
         return observerFailed;
     }
 
-    /// Directly flushes a multi-partition deletion-aware trie (e.g. a [TrieMemtable] subtrie) into `Data.db` in a
-    /// single reverse pass without converting partitions or rows to [UnfilteredRowIterator].
+    /// Writes the partitions of a multi-partition deletion-aware trie (e.g. a [TrieMemtable] subtrie) without converting
+    /// them to rows. Returns the number of partitions written.
     public long writeTrie(DeletionAwareTrie<Object, TrieTombstoneMarker> sourceTrie, TableMetadata sourceMetadata)
     {
-        checkState(partitionCount == 0 && !wroteDirectTrie, "writeTrie must be called on an empty TrieTableWriter");
+        return writeTrie(sourceTrie, sourceMetadata, () -> false);
+    }
+
+    /// Variant of [#writeTrie] that stops between partitions when `isAborting` returns true.
+    public long writeTrie(DeletionAwareTrie<Object, TrieTombstoneMarker> sourceTrie, TableMetadata sourceMetadata, BooleanSupplier isAborting)
+    {
+        checkState(partitionCount == 0, "writeTrie must be called on an empty TrieTableWriter");
         checkState(supportsTrieWrite(), "writeTrie requires observers that accept primary keys only");
+        // The trie's columns are numbered as in the metadata it was built with.
         this.staticIndexes = TrieSchemaNormalizer.staticColumnIndexesFor(sourceMetadata, header.columns().statics);
         this.regularIndexes = TrieSchemaNormalizer.regularColumnIndexesFor(sourceMetadata, header.columns().regulars);
 
-        try
+        long written = 0;
+        try (TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<Object, TrieTombstoneMarker, SourcePartition> partitions =
+                 new TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<>(sourceTrie, Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY)
+                 {
+                     @Override
+                     protected SourcePartition mapContent(Object content, DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie, byte[] bytes, int byteLength)
+                     {
+                         return new SourcePartition(Arrays.copyOf(bytes, byteLength), content, tailTrie);
+                     }
+                 })
         {
-            // Collect stats, Bloom filter, first/last keys, and partition count in one lightweight cursor pass,
-            // then stream the trie directly through OnDiskDeletionAwareTrieWriter in reverse order.
-            collectDirectTrieMetadata(sourceTrie, sourceMetadata);
-            if (partitionCount == 0)
+            while (partitions.hasNext())
             {
-                wroteDirectTrie = true;
-                directRootPosition = 0L;
-                return 0L;
+                if (isAborting.getAsBoolean())
+                    break;
+                SourcePartition partition = partitions.next();
+                DecoratedKey key = BufferDecoratedKey.fromByteComparable(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, partition.keyPath),
+                                                                         TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                                         sourceMetadata.partitioner);
+                checkKeyOrder(key);
+                long frameStart = beginFrame(key);
+                collectPartitionStats(partition.trie, sourceMetadata.comparator);
+                long root = trieWriter.writeFrom(partition.trie);
+                endFrame(key, partition.keyPath, frameStart, root, TrieTablePartitionData.of(partition.content));
+                if (!observers.isEmpty())
+                    notifyObserversOfPrimaryKeys(key, partition.trie, sourceMetadata);
+                ++written;
             }
-            long startPos = dataWriter.position();
-            directRootPosition = partitionTrieWriter.writeFrom(sourceTrie);
-            addDirectPartitionSizes(Math.max(1L, dataWriter.position() - startPos));
-            if (!observers.isEmpty())
-                notifyObserversOfPrimaryKeys(sourceTrie, sourceMetadata);
-            wroteDirectTrie = true;
-            return directRootPosition;
         }
         catch (IOException e)
         {
             throw new FSWriteError(e, getFilename());
         }
+        return written;
     }
 
-    /// The trie is written in one pass, with nodes packed in pages across partitions, so the bytes of each partition
-    /// are not known. Each partition is given the share of the written bytes its content size has of the total.
-    private void addDirectPartitionSizes(long totalBytes)
+    private static final class SourcePartition
     {
-        int count = (int) partitionCount;
-        long totalContent = 0;
-        for (int i = 0; i < count; i++)
-            totalContent += directPartitionSizes[i];
-        double scale = (double) totalBytes / Math.max(1L, totalContent);
-        for (int i = 0; i < count; i++)
-            metadataCollector.addPartitionSizeInBytes(Math.max(1L, Math.round(directPartitionSizes[i] * scale)));
-        directPartitionSizes = null;
+        final byte[] keyPath;
+        final Object content;
+        final DeletionAwareTrie<Object, TrieTombstoneMarker> trie;
+
+        SourcePartition(byte[] keyPath, Object content, DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
+        {
+            this.keyPath = keyPath;
+            this.content = content;
+            this.trie = trie;
+        }
     }
 
-    private void recordDirectPartitionSize(long size)
+    private void notifyObserversOfPrimaryKeys(DecoratedKey key, DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie, TableMetadata sourceMetadata)
     {
-        int index = (int) partitionCount - 1;
-        if (directPartitionSizes == null)
-            directPartitionSizes = new int[64];
-        if (index >= directPartitionSizes.length)
-            directPartitionSizes = Arrays.copyOf(directPartitionSizes, Math.max(index + 1, directPartitionSizes.length * 2));
-        directPartitionSizes[index] = (int) Math.min(Integer.MAX_VALUE, size);
-    }
-
-    private void notifyObserversOfPrimaryKeys(DeletionAwareTrie<Object, TrieTombstoneMarker> sourceTrie, TableMetadata sourceMetadata)
-    {
+        for (SSTableFlushObserver observer : observers)
+            observer.startPartition(key, 0L, 0L);
         new TrieBackedPartition.RowWalker()
         {
-            private DecoratedKey key;
-
             @Override
             protected void onPartition(byte[] path, int keyLength)
             {
-                key = BufferDecoratedKey.fromByteComparable(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path, 0, keyLength),
-                                                            TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                            sourceMetadata.partitioner);
-                for (SSTableFlushObserver observer : observers)
-                    observer.startPartition(key, 0L, 0L);
             }
 
             @Override
@@ -346,39 +405,7 @@ public class TrieTableWriter extends SSTableWriter
                 for (SSTableFlushObserver observer : observers)
                     observer.addPrimaryKey(key, clustering);
             }
-        }.walk(sourceTrie);
-    }
-
-    /// Gives the observers the rows of a written partition, as [TrieBackedPartition.RowWalker] finds them in its trie.
-    private void notifyObserversOfRows(DecoratedKey key, DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie)
-    {
-        TableMetadata tableMetadata = metadata();
-        try
-        {
-            for (SSTableFlushObserver observer : observers)
-                observer.startPartition(key, 0L, 0L);
-            new TrieBackedPartition.RowWalker()
-            {
-                @Override
-                protected void onPartition(byte[] path, int keyLength)
-                {
-                }
-
-                @Override
-                protected void onRow(byte[] path, int rowStart, int rowEnd)
-                {
-                    Clustering<?> clustering = TrieBackedPartition.clusteringFromPath(tableMetadata.comparator, path, rowStart, rowEnd);
-                    Row row = TrieBackedRow.create(tableMetadata, clustering, rowTrie());
-                    for (SSTableFlushObserver observer : observers)
-                        notifyRow(observer, row);
-                }
-            }.walk(partitionTrie);
-        }
-        catch (Throwable t)
-        {
-            observerFailed = true;
-            throw t;
-        }
+        }.walk(partitionTrie);
     }
 
     /// Gives a row found by [TrieBackedPartition.RowWalker] to an observer. Every such row is given, even one that has
@@ -391,154 +418,201 @@ public class TrieTableWriter extends SSTableWriter
             observer.nextUnfilteredCluster(row);
     }
 
-    private void collectDirectTrieMetadata(DeletionAwareTrie<Object, TrieTombstoneMarker> sourceTrie,
-                                           TableMetadata sourceMetadata)
+    private void checkKeyOrder(DecoratedKey key)
     {
-        try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = sourceTrie.cursor(Direction.FORWARD))
-        {
-            TriePathReconstructor path = new TriePathReconstructor();
-            long pos = cursor.getPositionAndAssertFresh();
-            int currentPkLen = -1;
-            int currentRowEnd = -1;
-            long currentRowColumnCount = 0;
-            long currentPartitionSize = 0;
+        if (last != null && last.compareTo(key) >= 0)
+            throw new AssertionError("Partitions must be written in strictly ascending order: last=" + last + ", current=" + key + " writing into " + getDataFile());
+    }
 
+    /// Writes the header of the frame of the partition `key` and returns the position the frame starts at.
+    private long beginFrame(DecoratedKey key) throws IOException
+    {
+        ByteBuffer keyBytes = key.getKey();
+        assert keyBytes.remaining() <= FBUtilities.MAX_UNSIGNED_SHORT;
+        long start = dataWriter.position();
+        dataOut.resetChecksum();
+        dataOut.writeInt(TrieTablePartitionIndex.FRAME_MAGIC);
+        dataOut.writeShort(keyBytes.remaining());
+        dataOut.write(keyBytes.duplicate());
+        liveStats.start();
+        return start;
+    }
+
+    /// Writes the trailer of the frame of the partition `key`, whose root has just been written, and adds the
+    /// partition to the index and statistics.
+    private void endFrame(DecoratedKey key, byte[] keyPath, long frameStart, long root, TrieTablePartitionData partitionData) throws IOException
+    {
+        int checksum = dataOut.checksum();
+        dataWriter.writeLong(root - frameStart);
+        dataWriter.writeInt(checksum);
+        dataWriter.writeInt(TrieTablePartitionIndex.FRAME_END_MAGIC);
+        addPartition(key, keyPath, frameStart, root, partitionData);
+    }
+
+    /// Adds the partition `key`, whose frame is written up to the position of the output, to the index and the
+    /// statistics.
+    private void addPartition(DecoratedKey key, byte[] keyPath, long frameStart, long root, TrieTablePartitionData partitionData) throws IOException
+    {
+        long frameEnd = dataWriter.position();
+        if (frameEnd >= TrieTablePartitionIndex.PARTITIONS_BASE)
+            throw new IllegalStateException("TrieTable Data.db cannot exceed " + TrieTablePartitionIndex.PARTITIONS_BASE + " bytes: " + getFilename());
+        liveStats.finish();
+        if (partitionData.hasMaxDeletionOrExpiringTimestamp())
+            recordMaxDeletionOrExpiringTimestamp(partitionData.maxDeletionOrExpiringTimestamp);
+        long size = frameEnd - frameStart;
+        guardPartitionThreshold(Guardrails.partitionSize, key, size);
+        guardPartitionThreshold(Guardrails.partitionTombstones, key, metadataCollector.totalTombstones);
+        metadataCollector.addPartitionSizeInBytes(size);
+        metadataCollector.addKey(key.getKey());
+        metadataCollector.addCellPerPartitionCount();
+        bloomFilter.add(key);
+
+        partitionIndex.add(keyPath, keyPath.length, root, key.getKey(), frameStart);
+        dataLength = frameEnd;
+        if (first == null)
+            first = key;
+        last = key;
+        ++partitionCount;
+    }
+
+    private void guardPartitionThreshold(Threshold guardrail, DecoratedKey key, long size)
+    {
+        if (isInternalKeyspace)
+            return;
+
+        if (guardrail.triggersOn(size, null))
+        {
+            String message = String.format("%s.%s:%s on sstable %s",
+                                           writeMetadata.keyspace,
+                                           writeMetadata.name,
+                                           writeMetadata.partitionKeyType.getString(key.getKey()),
+                                           getFilename());
+            guardrail.guard(size, message, true, null);
+        }
+    }
+
+    /// Collects the statistics of the content of a partition given in order of paths: rows, complex column markers and
+    /// cells. A complex column with cells counts as one column, like a simple one, and only rows with live content
+    /// are counted.
+    private final class LiveStats
+    {
+        private boolean inRow;
+        private long rowColumns;
+        private byte[] complexPath = new byte[32];
+        private int complexPathLength = -1;
+        private boolean hasLegacyCounterShards;
+
+        void start()
+        {
+            inRow = false;
+            rowColumns = 0;
+            complexPathLength = -1;
+            hasLegacyCounterShards = false;
+        }
+
+        void add(byte[] path, int length, Object content, ClusteringComparator comparator)
+        {
+            if (content instanceof LivenessInfo)
+            {
+                if (inRow)
+                    metadataCollector.updateColumnSetPerRow(rowColumns);
+                inRow = true;
+                rowColumns = 0;
+                complexPathLength = -1;
+                LivenessInfo liveness = (LivenessInfo) content;
+                if (!liveness.isEmpty())
+                {
+                    metadataCollector.update(liveness);
+                    if (liveness.isExpiring())
+                        recordMaxDeletionOrExpiringTimestamp(liveness.timestamp());
+                }
+                if (length > 0 && !TrieBackedPartition.isExactStaticClusteringPath(path, 0, length))
+                    metadataCollector.updateClusteringValues(clusteringOf(comparator, path, length));
+            }
+            else if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
+            {
+                ++rowColumns;
+                if (complexPath.length < length)
+                    complexPath = Arrays.copyOf(complexPath, Math.max(length, complexPath.length * 2));
+                System.arraycopy(path, 0, complexPath, 0, length);
+                complexPathLength = length;
+            }
+            else if (content instanceof CellData)
+            {
+                CellData<?, ?> cell = (CellData<?, ?>) content;
+                metadataCollector.update(cell);
+                if (cell.isTombstone() || cell.isExpiring())
+                    recordMaxDeletionOrExpiringTimestamp(cell.timestamp());
+                if (cell.isCounterCell() && !hasLegacyCounterShards)
+                    hasLegacyCounterShards = hasLegacyCounterShards(cell);
+                if (!isInComplexColumn(path, length))
+                    ++rowColumns;
+            }
+        }
+
+        private boolean isInComplexColumn(byte[] path, int length)
+        {
+            if (complexPathLength < 0 || length <= complexPathLength)
+                return false;
+            return Arrays.equals(path, 0, complexPathLength, complexPath, 0, complexPathLength);
+        }
+
+        void finish()
+        {
+            if (inRow)
+                metadataCollector.updateColumnSetPerRow(rowColumns);
+            inRow = false;
+            metadataCollector.updateHasLegacyCounterShards(hasLegacyCounterShards);
+        }
+    }
+
+    private static Clustering<?> clusteringOf(ClusteringComparator comparator, byte[] path, int length)
+    {
+        if (comparator.size() == 0)
+            return Clustering.EMPTY;
+        return comparator.clusteringFromByteComparable(ByteBufferAccessor.instance,
+                                                       ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path, 0, length),
+                                                       TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+    }
+
+    private static <V> boolean hasLegacyCounterShards(CellData<V, ?> cell)
+    {
+        return CounterContext.instance().hasLegacyShards(cell.value(), cell.accessor());
+    }
+
+    /// Collects the statistics of the partition trie `partitionTrie`, rooted at the partition.
+    private void collectPartitionStats(DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie, ClusteringComparator comparator)
+    {
+        try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = partitionTrie.cursor(Direction.FORWARD))
+        {
+            long position = cursor.getPositionAndAssertFresh();
+            try (RangeCursor<TrieTombstoneMarker> deletionBranch = DeletionAwareCursor.deletionBranchCursor(cursor, position))
+            {
+                if (deletionBranch != null)
+                    collectDeletionBranchStats(deletionBranch, comparator);
+            }
+            TriePathReconstructor path = new TriePathReconstructor();
+            Object content = BasicCursor.content(cursor, position);
             while (true)
             {
-                Object content = BasicCursor.content(cursor, pos);
-                if (content != null && !Cursor.isOnReturnPath(pos))
-                {
-                    if (TrieBackedPartition.isPartitionBoundary(content))
-                    {
-                        if (currentRowEnd >= 0)
-                        {
-                            metadataCollector.updateColumnSetPerRow(currentRowColumnCount);
-                            currentRowColumnCount = 0;
-                        }
-                        if (currentPkLen >= 0)
-                        {
-                            metadataCollector.addCellPerPartitionCount();
-                            recordDirectPartitionSize(currentPartitionSize);
-                        }
-                        currentPkLen = path.keyPos;
-                        currentPartitionSize = currentPkLen;
-                        currentRowEnd = -1;
-                        DecoratedKey dk = BufferDecoratedKey.fromByteComparable(
-                            ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path.keyBytes, 0, currentPkLen),
-                            TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                            sourceMetadata.partitioner);
-                        if (first == null)
-                            first = dk;
-                        last = dk;
-                        bloomFilter.add(dk);
-                        metadataCollector.addKey(dk.getKey());
-                        ++partitionCount;
-
-                        if (content instanceof TrieMemtable.PartitionData)
-                        {
-                            TrieMemtable.PartitionData pd = (TrieMemtable.PartitionData) content;
-                            if (pd.hasMaxDeletionOrExpiringTimestamp())
-                                recordMaxDeletionOrExpiringTimestamp(pd.maxDeletionOrExpiringTimestamp());
-                        }
-                        else if (content instanceof TrieTablePartitionData)
-                        {
-                            TrieTablePartitionData pd = (TrieTablePartitionData) content;
-                            if (pd.hasMaxDeletionOrExpiringTimestamp())
-                                recordMaxDeletionOrExpiringTimestamp(pd.maxDeletionOrExpiringTimestamp);
-                        }
-
-                        // Inspect partition deletion branch for MetadataCollector stats & clustering bounds.
-                        try (RangeCursor<TrieTombstoneMarker> delBranch = DeletionAwareCursor.deletionBranchCursor(cursor, pos))
-                        {
-                            if (delBranch != null)
-                                currentPartitionSize += collectDeletionBranchStats(delBranch, sourceMetadata);
-                        }
-                    }
-                    else if (content instanceof LivenessInfo)
-                    {
-                        if (currentRowEnd >= 0)
-                            metadataCollector.updateColumnSetPerRow(currentRowColumnCount);
-                        currentRowColumnCount = 0;
-                        currentRowEnd = path.keyPos;
-                        currentPartitionSize += currentRowEnd - currentPkLen;
-                        LivenessInfo liveness = (LivenessInfo) content;
-                        if (!liveness.isEmpty())
-                        {
-                            metadataCollector.update(liveness);
-                            if (liveness.isExpiring())
-                                recordMaxDeletionOrExpiringTimestamp(liveness.timestamp());
-                        }
-                        if (currentPkLen >= 0 && currentRowEnd > currentPkLen)
-                        {
-                            boolean isStatic = TrieBackedPartition.isExactStaticClusteringPath(path.keyBytes,
-                                                                                                 currentPkLen,
-                                                                                                 currentRowEnd - currentPkLen);
-                            if (!isStatic)
-                            {
-                                Clustering<?> clustering = sourceMetadata.comparator.size() == 0
-                                    ? Clustering.EMPTY
-                                    : sourceMetadata.comparator.clusteringFromByteComparable(
-                                        ByteBufferAccessor.instance,
-                                        ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                                  path.keyBytes, currentPkLen, currentRowEnd - currentPkLen),
-                                        TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-                                metadataCollector.updateClusteringValues(clustering);
-                            }
-                        }
-                    }
-                    else if (content instanceof CellData)
-                    {
-                        CellData<?, ?> cell = (CellData<?, ?>) content;
-                        metadataCollector.update(cell);
-                        if (cell.isTombstone() || cell.isExpiring())
-                            recordMaxDeletionOrExpiringTimestamp(cell.timestamp());
-                        ++currentRowColumnCount;
-                        currentPartitionSize += cell.dataSizeWithoutPath() + path.keyPos - currentRowEnd;
-                    }
-                }
-
-                long next = cursor.advanceMultiple(path);
-                if (Cursor.isExhausted(next))
+                if (content != null && !TrieBackedPartition.isPartitionBoundary(content))
+                    liveStats.add(path.keyBytes, path.keyPos, content, comparator);
+                content = cursor.advanceToContent(path);
+                if (content == null)
                     break;
-                if (Cursor.ascended(next, pos))
-                {
-                    int depth = Cursor.depth(next);
-                    if (depth > 0)
-                    {
-                        path.resetPathLength(depth - 1);
-                        path.addPathByte(Cursor.incomingTransition(next));
-                    }
-                    else
-                        path.resetPathLength(0);
-                }
-                else
-                {
-                    path.addPathByte(Cursor.incomingTransition(next));
-                }
-                pos = next;
-            }
-            if (currentRowEnd >= 0)
-                metadataCollector.updateColumnSetPerRow(currentRowColumnCount);
-            if (currentPkLen >= 0)
-            {
-                metadataCollector.addCellPerPartitionCount();
-                recordDirectPartitionSize(currentPartitionSize);
             }
         }
     }
 
-    /// Returns the size of the branch's deletion markers.
-    private long collectDeletionBranchStats(RangeCursor<TrieTombstoneMarker> delBranch, TableMetadata tableMeta)
+    private void collectDeletionBranchStats(RangeCursor<TrieTombstoneMarker> delBranch, ClusteringComparator comparator)
     {
         TriePathReconstructor dpath = new TriePathReconstructor();
         long dpos = delBranch.getPositionAndAssertFresh();
-        long size = 0;
         while (true)
         {
             TrieTombstoneMarker marker = BasicCursor.content(delBranch, dpos);
             if (marker != null)
             {
-                size += dpath.keyPos + TypeSizes.LONG_SIZE + TypeSizes.INT_SIZE;
                 if (!Cursor.isOnReturnPath(dpos))
                 {
                     collectCoveringStats(marker.rightDeletion());
@@ -551,15 +625,9 @@ public class TrieTableWriter extends SSTableWriter
                     if (marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW)
                         || (marker.pointDeletion() != null && marker.pointDeletion().deletionKind() == TrieTombstoneMarker.Kind.ROW))
                     {
-                        Clustering<?> clustering = tableMeta.comparator.size() == 0
-                            ? Clustering.EMPTY
-                            : tableMeta.comparator.clusteringFromByteComparable(
-                                ByteBufferAccessor.instance,
-                                ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, dpath.keyBytes, 0, dpath.keyPos),
-                                TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-                        metadataCollector.updateClusteringValues(clustering);
+                        metadataCollector.updateClusteringValues(clusteringOf(comparator, dpath.keyBytes, dpath.keyPos));
                     }
-                    else if (tableMeta.comparator.size() > 0
+                    else if (comparator.size() > 0
                              && !isSubRowDeletionMarker(marker)
                              && !Objects.equals(marker.leftDeletion(), marker.rightDeletion()))
                     {
@@ -570,7 +638,7 @@ public class TrieTableWriter extends SSTableWriter
                             RangeTombstoneMarker rtm = marker.toRangeTombstoneMarker(
                                 ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, dpath.keyBytes, 0, dpath.keyPos),
                                 TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                tableMeta.comparator);
+                                comparator);
                             if (rtm != null)
                                 metadataCollector.updateClusteringValuesByBoundOrBoundary(rtm.clustering());
                         }
@@ -597,7 +665,6 @@ public class TrieTableWriter extends SSTableWriter
             }
             dpos = next;
         }
-        return size;
     }
 
     private static boolean isSubRowDeletionMarker(TrieTombstoneMarker marker)
@@ -630,152 +697,227 @@ public class TrieTableWriter extends SSTableWriter
         recordMaxDeletionOrExpiringTimestamp(covering.markedForDeleteAt());
     }
 
-    /// Writes a single pre-merged partition trie in ascending partition key order (used by trie compaction).
-    /// Pass `DeletionTime.LIVE` if the caller has already reported partition stats to `metadataCollector`, or pass
-    /// `collectStats = true` via [#writeCompactedPartitionTrie] to collect per-partition stats directly into this
-    /// writer's [org.apache.cassandra.io.sstable.metadata.MetadataCollector].
-    public AbstractRowIndexEntry writeCompactedPartitionTrie(DecoratedKey key,
-                                                             byte[] pkPath,
-                                                             int pkPathLen,
-                                                             DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie,
-                                                             TrieTablePartitionData partData,
-                                                             TableMetadata sourceMetadata)
+    /// Starts a partition of a trie compaction. Its live content is then given in order of paths with
+    /// [#addCompactedContent], and the partition is completed with [#finishCompactedPartition] or dropped with
+    /// [#abortCompactedPartition]. The content must be numbered as in [#writeMetadata].
+    public void startCompactedPartition(DecoratedKey key, byte[] keyPath)
     {
-        checkState(observers.isEmpty(), "Partition tries cannot be written with SSTable flush observers");
-        if (partitionCount == 0)
-        {
-            this.staticIndexes = TrieSchemaNormalizer.staticColumnIndexesFor(sourceMetadata, header.columns().statics);
-            this.regularIndexes = TrieSchemaNormalizer.regularColumnIndexesFor(sourceMetadata, header.columns().regulars);
-        }
-        collectSinglePartitionStats(partitionTrie, sourceMetadata);
-        return writePartitionTrie(key, pkPath, pkPathLen, partitionTrie, partData, DeletionTime.LIVE);
-    }
-
-    private void collectSinglePartitionStats(DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie,
-                                             TableMetadata tableMeta)
-    {
-        try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = partitionTrie.cursor(Direction.FORWARD))
-        {
-            TriePathReconstructor path = new TriePathReconstructor();
-            long pos = cursor.getPositionAndAssertFresh();
-            boolean inRow = false;
-            long rowColumnCount = 0;
-            while (true)
-            {
-                Object content = BasicCursor.content(cursor, pos);
-                if (content != null && !Cursor.isOnReturnPath(pos))
-                {
-                    if (TrieBackedPartition.isPartitionBoundary(content))
-                    {
-                        try (RangeCursor<TrieTombstoneMarker> delBranch = DeletionAwareCursor.deletionBranchCursor(cursor, pos))
-                        {
-                            if (delBranch != null)
-                                collectDeletionBranchStats(delBranch, tableMeta);
-                        }
-                    }
-                    else if (content instanceof LivenessInfo)
-                    {
-                        if (inRow)
-                            metadataCollector.updateColumnSetPerRow(rowColumnCount);
-                        inRow = true;
-                        rowColumnCount = 0;
-                        LivenessInfo liveness = (LivenessInfo) content;
-                        if (!liveness.isEmpty())
-                        {
-                            metadataCollector.update(liveness);
-                            if (liveness.isExpiring())
-                                recordMaxDeletionOrExpiringTimestamp(liveness.timestamp());
-                        }
-                        if (path.keyPos > 0)
-                        {
-                            boolean isStatic = TrieBackedPartition.isExactStaticClusteringPath(path.keyBytes, 0, path.keyPos);
-                            if (!isStatic)
-                            {
-                                Clustering<?> clustering = tableMeta.comparator.size() == 0
-                                    ? Clustering.EMPTY
-                                    : tableMeta.comparator.clusteringFromByteComparable(
-                                        ByteBufferAccessor.instance,
-                                        ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path.keyBytes, 0, path.keyPos),
-                                        TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-                                metadataCollector.updateClusteringValues(clustering);
-                            }
-                        }
-                    }
-                    else if (content instanceof CellData)
-                    {
-                        CellData<?, ?> cell = (CellData<?, ?>) content;
-                        metadataCollector.update(cell);
-                        if (cell.isTombstone() || cell.isExpiring())
-                            recordMaxDeletionOrExpiringTimestamp(cell.timestamp());
-                        ++rowColumnCount;
-                    }
-                }
-                long next = cursor.advanceMultiple(path);
-                if (Cursor.isExhausted(next))
-                    break;
-                if (Cursor.ascended(next, pos))
-                {
-                    int depth = Cursor.depth(next);
-                    if (depth > 0)
-                    {
-                        path.resetPathLength(depth - 1);
-                        path.addPathByte(Cursor.incomingTransition(next));
-                    }
-                    else
-                        path.resetPathLength(0);
-                }
-                else
-                {
-                    path.addPathByte(Cursor.incomingTransition(next));
-                }
-                pos = next;
-            }
-            if (inRow)
-                metadataCollector.updateColumnSetPerRow(rowColumnCount);
-        }
-    }
-
-    /// Writes a single pre-merged partition trie in ascending partition key order.
-    public AbstractRowIndexEntry writePartitionTrie(DecoratedKey key,
-                                                    byte[] pkPath,
-                                                    int pkPathLen,
-                                                    DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie,
-                                                    TrieTablePartitionData partData,
-                                                    DeletionTime partitionDeletionForStats)
-    {
-        checkState(!wroteDirectTrie, "Cannot mix writeTrie and forward partition writes");
-        if (last != null && last.compareTo(key) >= 0)
-            throw new AssertionError("Partitions must be written in strictly ascending order: last=" + last + ", current=" + key);
-
+        checkState(activeKey == null, "A partition is already being written");
+        checkKeyOrder(key);
         try
         {
-            long startPos = dataWriter.position();
-            if (partitionDeletionForStats != null && !partitionDeletionForStats.isLive())
-                metadataCollector.updatePartitionDeletion(partitionDeletionForStats);
-            if (partData.hasMaxDeletionOrExpiringTimestamp())
-                recordMaxDeletionOrExpiringTimestamp(partData.maxDeletionOrExpiringTimestamp);
-
-            long partRootPos = partitionTrieWriter.writeFrom(partitionTrie);
-            if (partRootPos <= 0)
-                return null;
-
-            long partSize = dataWriter.position() - startPos;
-            rootBuffer.add(pkPath, 0, pkPathLen, partRootPos);
-            bloomFilter.add(key);
-            metadataCollector.addPartitionSizeInBytes(partSize);
-            metadataCollector.addKey(key.getKey());
-            metadataCollector.addCellPerPartitionCount();
-
-            if (first == null)
-                first = key;
-            last = key;
-            ++partitionCount;
-            return new TrieTableReader.TrieRowIndexEntry(partRootPos);
+            activeFrameMark = dataWriter.mark();
+            activeKey = key;
+            activeKeyPath = keyPath;
+            activeFrameStart = beginFrame(key);
         }
         catch (IOException e)
         {
             throw new FSWriteError(e, getFilename());
         }
+    }
+
+    /// Adds live content to the partition started with [#startCompactedPartition].
+    public void addCompactedContent(byte[] path, int length, Object content)
+    {
+        try
+        {
+            liveStats.add(path, length, content, writeMetadata.comparator);
+            partitionWriter.addLive(path, length, content);
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, getFilename());
+        }
+    }
+
+    /// Completes the partition started with [#startCompactedPartition] with the given root content and deletion
+    /// branch.
+    public void finishCompactedPartition(TrieTablePartitionData partitionData,
+                                         @Nullable RangeTrie<TrieTombstoneMarker> deletionBranch,
+                                         boolean hasOnDiskCellMarkers)
+    {
+        checkState(activeKey != null, "No partition is being written");
+        try
+        {
+            if (deletionBranch != null)
+            {
+                try (RangeCursor<TrieTombstoneMarker> cursor = deletionBranch.cursor(Direction.FORWARD))
+                {
+                    collectDeletionBranchStats(cursor, writeMetadata.comparator);
+                }
+            }
+            if (hasOnDiskCellMarkers)
+                setHasOnDiskCellMarkers();
+            long root = partitionWriter.finish(partitionData, deletionBranch);
+            endFrame(activeKey, activeKeyPath, activeFrameStart, root, partitionData);
+            clearActive();
+            maybeCompleteEarlyOpen();
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, getFilename());
+        }
+    }
+
+    /// Whether a partition is started and not yet finished or aborted.
+    public boolean isWritingPartition()
+    {
+        return activeKey != null;
+    }
+
+    /// Drops the partition started with [#startCompactedPartition].
+    public void abortCompactedPartition()
+    {
+        checkState(activeKey != null, "No partition is being written");
+        partitionWriter.abort();
+        long dataFlushed = dataWriter.getLastFlushOffset();
+        dataWriter.resetAndTruncate(activeFrameMark);
+        afterTruncation(dataFlushed, partitionsWriter.getLastFlushOffset());
+        liveStats.start();
+        clearActive();
+        maybeCompleteEarlyOpen();
+    }
+
+    /// Brings the flushed lengths back to those of the truncated files. If a file was truncated below what was flushed,
+    /// a reader opened early may have cached the part that is rewritten, so the handles opened from now on use a fresh
+    /// id in the chunk cache, as [org.apache.cassandra.io.sstable.format.bti.BtiTableWriter] does.
+    private void afterTruncation(long dataFlushedBefore, long partitionsFlushedBefore)
+    {
+        dataFlushedTo = dataWriter.getLastFlushOffset();
+        partitionsFlushedTo = partitionsWriter.getLastFlushOffset();
+        if (dataFlushedTo < dataFlushedBefore)
+        {
+            invalidateChunkCache(dataChunkCache(), Components.DATA);
+            lastEarlyOpenDataLength = 0;
+        }
+        if (partitionsFlushedTo < partitionsFlushedBefore)
+        {
+            invalidateChunkCache(chunkCache, Components.PARTITION_INDEX);
+            lastEarlyOpenPartitionsLength = 0;
+        }
+    }
+
+    private ChunkCache dataChunkCache()
+    {
+        return chunkCache != null ? chunkCache : ChunkCache.instance;
+    }
+
+    /// Makes the handles of `component` opened from now on use a fresh id in `cache`. The handles already open keep
+    /// theirs.
+    private void invalidateChunkCache(@Nullable ChunkCache cache, Component component)
+    {
+        if (cache != null)
+            cache.invalidateFile(descriptor.fileFor(component));
+    }
+
+    private void clearActive()
+    {
+        activeKey = null;
+        activeKeyPath = null;
+        activeFrameStart = -1;
+        activeFrameMark = null;
+        activeOpenMarker = null;
+        activeObserverRows = null;
+    }
+
+    /// Whether [#copyPartition] can copy the partitions of `source`: their content is numbered and encoded as this
+    /// writer's.
+    public boolean canCopyPartitionsOf(TrieTableReader source)
+    {
+        return observers.isEmpty()
+               && !source.needsSchemaNormalization(writeMetadata)
+               && source.header.stats().equals(header.stats())
+               && source.header.columns().equals(header.columns())
+               && Arrays.equals(source.footer().staticIndexes, staticIndexes)
+               && Arrays.equals(source.footer().regularIndexes, regularIndexes);
+    }
+
+    /// Copies the frame of the partition `key` of `source`, whose root is at `sourceRoot`, as it is. The source must
+    /// pass [#canCopyPartitionsOf], and the partition must be written as it is, i.e. have nothing to purge. The header,
+    /// trailer and checksum of the frame are checked as it is copied.
+    public void copyPartition(DecoratedKey key, byte[] keyPath, TrieTableReader source, long sourceRoot,
+                              DeletionAwareTrie<Object, TrieTombstoneMarker> sourcePartition, TrieTablePartitionData partitionData)
+    {
+        checkState(activeKey == null, "A partition is being written");
+        checkKeyOrder(key);
+        long sourceStart;
+        try
+        {
+            sourceStart = source.frameStart(sourceRoot);
+        }
+        catch (CorruptSSTableException e)
+        {
+            throw source.corrupt(e);
+        }
+        long frameStart = dataWriter.position();
+        liveStats.start();
+        collectPartitionStats(sourcePartition, writeMetadata.comparator);
+        long checksummedLength = sourceRoot - sourceStart;
+        long frameLength = checksummedLength + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
+        byte[] header = new byte[(int) Math.min(checksummedLength, TrieTablePartitionIndex.frameHeaderSize(key.getKey().remaining()))];
+        byte[] trailer = new byte[TrieTablePartitionIndex.FRAME_TRAILER_SIZE];
+        CRC32C crc = new CRC32C();
+        try (FileDataInput in = source.dataFileHandle().createReader(sourceStart))
+        {
+            byte[] buffer = new byte[(int) Math.min(frameLength, 1 << 16)];
+            long copied = 0;
+            while (copied < frameLength)
+            {
+                int chunk = (int) Math.min(frameLength - copied, buffer.length);
+                in.readFully(buffer, 0, chunk);
+                if (copied < header.length)
+                    System.arraycopy(buffer, 0, header, (int) copied, (int) Math.min(chunk, header.length - copied));
+                int checksummed = (int) Math.max(0, Math.min(chunk, checksummedLength - copied));
+                crc.update(buffer, 0, checksummed);
+                if (checksummed < chunk)
+                    System.arraycopy(buffer, checksummed, trailer, (int) (copied + checksummed - checksummedLength), chunk - checksummed);
+                writeCopied(buffer, chunk);
+                copied += chunk;
+            }
+        }
+        catch (IOException | CorruptSSTableException e)
+        {
+            throw source.corrupt(e);
+        }
+        checkCopiedFrame(source, sourceStart, key.getKey(), header, trailer, checksummedLength, (int) crc.getValue());
+        try
+        {
+            addPartition(key, keyPath, frameStart, frameStart + checksummedLength, partitionData);
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, getFilename());
+        }
+    }
+
+    private void writeCopied(byte[] buffer, int length)
+    {
+        try
+        {
+            dataWriter.write(buffer, 0, length);
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, getFilename());
+        }
+    }
+
+    private static void checkCopiedFrame(TrieTableReader source, long start, ByteBuffer key, byte[] header, byte[] trailer, long checksummedLength, int checksum)
+    {
+        ByteBuffer headerBuffer = ByteBuffer.wrap(header);
+        if (header.length < 6 || headerBuffer.getInt() != TrieTablePartitionIndex.FRAME_MAGIC
+            || (headerBuffer.getShort() & 0xFFFF) != key.remaining()
+            || !headerBuffer.slice().equals(key))
+            throw source.corrupt(new IOException("TrieTable partition frame at " + start + " does not hold the key it is indexed with"));
+        ByteBuffer trailerBuffer = ByteBuffer.wrap(trailer);
+        long frameLength = trailerBuffer.getLong();
+        int storedChecksum = trailerBuffer.getInt();
+        if (frameLength != checksummedLength || trailerBuffer.getInt() != TrieTablePartitionIndex.FRAME_END_MAGIC)
+            throw source.corrupt(new IOException("Invalid TrieTable partition frame trailer at " + (start + checksummedLength)));
+        if (storedChecksum != checksum)
+            throw source.corrupt(new IOException(String.format("TrieTable partition frame at %d has checksum 0x%08x, expected 0x%08x",
+                                                               start, checksum, storedChecksum)));
     }
 
     @Override
@@ -797,62 +939,73 @@ public class TrieTableWriter extends SSTableWriter
         {
             throw new FSWriteError(e, getFilename());
         }
+        catch (RuntimeException | Error e)
+        {
+            if (activeKey != null)
+                abortCompactedPartition();
+            throw e;
+        }
     }
 
     @Override
     public boolean startPartition(DecoratedKey key, DeletionTime partitionLevelDeletion) throws IOException
     {
-        checkState(!wroteDirectTrie, "Cannot mix writeTrie and append/startPartition");
+        checkState(activeKey == null, "A partition is already being written");
         if (key.getKey().remaining() > FBUtilities.MAX_UNSIGNED_SHORT)
         {
             logger.error("Key size {} exceeds maximum of {}, skipping row", key.getKey().remaining(), FBUtilities.MAX_UNSIGNED_SHORT);
             return false;
         }
-        if (last != null && last.compareTo(key) >= 0)
-            throw new AssertionError("Last written key " + last + " >= current key " + key + " writing into " + getDataFile());
+        checkKeyOrder(key);
 
-        this.activeKey = key;
-        this.activePartitionDeletion = partitionLevelDeletion;
-        this.activeBuilder = new TrieBackedPartition.ContentBuilder(metadata(), partitionLevelDeletion, false, false);
-        this.activeFlags = 0;
-        this.activeHasMaxDelTs = false;
-        this.activeMaxDelTs = Long.MIN_VALUE;
+        activeFrameMark = dataWriter.mark();
+        activeKey = key;
+        activeKeyPath = ByteSourceInverse.readBytes(key.asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION));
+        activeFrameStart = beginFrame(key);
+        activeFlags = 0;
+        activeHasMaxDelTs = false;
+        activeMaxDelTs = Long.MIN_VALUE;
+        activeRowCount = 0;
+        activeTombstoneCount = 0;
+        activeOpenMarker = null;
+        activeObserverRows = observers.isEmpty() ? null : new ArrayList<>();
 
         metadataCollector.updatePartitionDeletion(partitionLevelDeletion);
         if (!partitionLevelDeletion.isLive())
         {
             activeFlags |= TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH | TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
             recordActiveDeletionTs(partitionLevelDeletion.markedForDeleteAt());
+            partitionWriter.addDeletion(RangeTrie.branch(ByteComparable.EMPTY,
+                                                         TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                         TrieTombstoneMarker.covering(partitionLevelDeletion, TrieTombstoneMarker.Kind.PARTITION)));
+            ++activeTombstoneCount;
         }
         return true;
     }
 
     @Override
-    public void addUnfiltered(Unfiltered unfiltered)
+    public void addUnfiltered(Unfiltered unfiltered) throws IOException
     {
-        checkNotNull(activeBuilder, "addUnfiltered called without startPartition");
+        checkNotNull(activeKey, "addUnfiltered called without startPartition");
         if (unfiltered.isRow())
         {
             Row row = (Row) unfiltered;
             if (row.isStatic())
             {
                 if (!row.isEmpty())
-                {
-                    activeBuilder.addStatic(row);
-                    collectAndTrackRow(row, true);
-                }
+                    collectAndTrackRow(row, true, addRow(row));
             }
             else
             {
-                activeBuilder.addRow(row);
+                boolean hasLiveContent = addRow(row);
                 metadataCollector.updateClusteringValues(row.clustering());
-                collectAndTrackRow(row, false);
+                collectAndTrackRow(row, false, hasLiveContent);
             }
         }
         else
         {
             RangeTombstoneMarker marker = (RangeTombstoneMarker) unfiltered;
-            activeBuilder.addRangeTombstoneMarker(marker);
+            addRangeTombstoneMarker(marker);
             metadataCollector.updateClusteringValuesByBoundOrBoundary(marker.clustering());
             activeFlags |= TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH;
             if (marker.isBoundary())
@@ -872,7 +1025,75 @@ public class TrieTableWriter extends SSTableWriter
         }
     }
 
-    private void collectAndTrackRow(Row row, boolean isStatic)
+    /// Writes the row and returns whether it has live content, i.e. it is not only a deletion.
+    private boolean addRow(Row row) throws IOException
+    {
+        TrieBackedRow trieRow;
+        if (row instanceof TrieBackedRow
+            && ((TrieBackedRow) row).usesColumnIdsOf(writeMetadata)
+            && !((TrieBackedRow) row).hasOnDiskCellOrColumnMarkers())
+            trieRow = (TrieBackedRow) row;
+        else
+            trieRow = TrieBackedRow.from(writeMetadata, row);
+
+        DeletionAwareTrie<Object, TrieTombstoneMarker> rowTrie = trieRow.trie();
+        byte[] clustering = ByteSourceInverse.readBytes(writeMetadata.comparator.asByteComparable(row.clustering())
+                                                                               .asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION));
+        partitionWriter.addLive(clustering, clustering.length, rowTrie.contentOnlyTrie());
+        // The deletions of a row are at its root.
+        if (rowTrie.hasDeletionBranchAtRoot())
+            partitionWriter.addDeletion(rowTrie.deletionBranchAtRoot().prefixedBy(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, clustering)));
+        // Only rows with live data are counted, as the memtable does.
+        boolean hasLiveContent = rowTrie.get(ByteComparable.EMPTY) != null;
+        if (hasLiveContent)
+            ++activeRowCount;
+        if (!row.deletion().isLive())
+            ++activeTombstoneCount;
+
+        if (activeObserverRows != null)
+        {
+            Clustering<?> rowClustering = row.clustering();
+            new TrieBackedPartition.RowWalker()
+            {
+                @Override
+                protected void onPartition(byte[] path, int keyLength)
+                {
+                }
+
+                @Override
+                protected void onRow(byte[] path, int rowStart, int rowEnd)
+                {
+                    activeObserverRows.add(TrieBackedRow.create(writeMetadata, rowClustering, rowTrie()));
+                }
+            }.walk(rowTrie);
+        }
+        return hasLiveContent;
+    }
+
+    private void addRangeTombstoneMarker(RangeTombstoneMarker marker)
+    {
+        if (activeOpenMarker != null)
+        {
+            DeletionTime deletionTime = activeOpenMarker.openDeletionTime(false);
+            assert deletionTime.equals(marker.closeDeletionTime(false));
+            ByteComparable start = writeMetadata.comparator.asByteComparable(activeOpenMarker.clustering());
+            ByteComparable end = writeMetadata.comparator.asByteComparable(marker.clustering());
+            partitionWriter.addDeletion(RangeTrie.range(start, true, end, false,
+                                                        TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                        TrieTombstoneMarker.covering(deletionTime, TrieTombstoneMarker.Kind.RANGE)));
+            // Only one side of a range is counted, to match DeletionInfo.rangeCount.
+            ++activeTombstoneCount;
+            activeOpenMarker = marker.isOpen(false) ? marker : null;
+        }
+        else
+        {
+            assert marker.isOpen(false);
+            activeOpenMarker = marker;
+        }
+    }
+
+    /// Collects the statistics of a row. Like the other ways of writing, only rows with live content are counted.
+    private void collectAndTrackRow(Row row, boolean isStatic, boolean countRow)
     {
         LivenessInfo liveness = row.primaryKeyLivenessInfo();
         metadataCollector.update(liveness);
@@ -940,7 +1161,8 @@ public class TrieTableWriter extends SSTableWriter
                 }
             }
         }
-        metadataCollector.updateColumnSetPerRow(colCount);
+        if (countRow)
+            metadataCollector.updateColumnSetPerRow(colCount);
         metadataCollector.updateHasLegacyCounterShards(hasLegacyCounterShards);
     }
 
@@ -960,74 +1182,53 @@ public class TrieTableWriter extends SSTableWriter
     }
 
     @Override
-    public AbstractRowIndexEntry endPartition()
+    public AbstractRowIndexEntry endPartition() throws IOException
     {
-        checkNotNull(activeBuilder, "endPartition called without startPartition");
-        DecoratedKey key = this.activeKey;
-        DeletionTime partDel = this.activePartitionDeletion;
-        TrieBackedPartition.ContentBuilder builder = this.activeBuilder;
-        this.activeKey = null;
-        this.activePartitionDeletion = null;
-        this.activeBuilder = null;
+        checkNotNull(activeKey, "endPartition called without startPartition");
+        checkState(activeOpenMarker == null, "Range tombstone left open at the end of partition %s", activeKey);
+        DecoratedKey key = activeKey;
+        long frameStart = activeFrameStart;
+        List<Row> observerRows = activeObserverRows;
+        TrieTablePartitionData partitionData = new TrieTablePartitionData(activeFlags,
+                                                                          activeRowCount,
+                                                                          activeTombstoneCount,
+                                                                          partitionWriter.deletionBoundaryCount(),
+                                                                          activeMaxDelTs);
+        long root = partitionWriter.finish(partitionData, null);
+        endFrame(key, activeKeyPath, frameStart, root, partitionData);
+        clearActive();
+        maybeCompleteEarlyOpen();
 
-        builder.complete();
-        int delBranchMarkers = countDeletionBranchMarkers(builder.trie());
-        TrieTablePartitionData pd = new TrieTablePartitionData(activeFlags,
-                                                               builder.rowCountIncludingStatic(),
-                                                               builder.tombstoneCount(),
-                                                               delBranchMarkers,
-                                                               activeMaxDelTs);
-        try
-        {
-            builder.trie().putSingleton(ByteComparable.EMPTY, pd, (a, b) -> b);
-        }
-        catch (TrieSpaceExhaustedException e)
-        {
-            throw new IllegalStateException("Partition " + key + " exceeds maximum TrieTable partition size", e);
-        }
-
-        byte[] pkPath = ByteSourceInverse.readBytes(key.asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION));
-        AbstractRowIndexEntry entry = writePartitionTrie(key, pkPath, pkPath.length, builder.trie(), pd, DeletionTime.LIVE);
         // Observers only see partitions once written, so that resetAndTruncate() never leaves them rows it removed.
-        if (entry != null && !observers.isEmpty())
-            notifyObserversOfRows(key, builder.trie());
-        return entry;
-    }
-
-    private static int countDeletionBranchMarkers(DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie)
-    {
-        int count = 0;
-        try (DeletionAwareCursor<Object, TrieTombstoneMarker> c = partitionTrie.cursor(Direction.FORWARD))
+        if (observerRows != null)
         {
-            long pos = c.getPositionAndAssertFresh();
-            try (RangeCursor<TrieTombstoneMarker> del = DeletionAwareCursor.deletionBranchCursor(c, pos))
+            try
             {
-                if (del != null)
+                for (SSTableFlushObserver observer : observers)
+                    observer.startPartition(key, frameStart, frameStart);
+                for (Row row : observerRows)
                 {
-                    long dpos = del.getPositionAndAssertFresh();
-                    while (true)
-                    {
-                        TrieTombstoneMarker m = BasicCursor.content(del, dpos);
-                        if (m != null && m.isBoundary())
-                            ++count;
-                        dpos = del.advance();
-                        if (Cursor.isExhausted(dpos))
-                            break;
-                    }
+                    for (SSTableFlushObserver observer : observers)
+                        notifyRow(observer, row);
                 }
             }
+            catch (Throwable t)
+            {
+                observerFailed = true;
+                throw t;
+            }
         }
-        return count;
+        return new TrieTableReader.TrieRowIndexEntry(frameStart);
     }
 
     @Override
     public void mark()
     {
-        checkState(!wroteDirectTrie, "mark() is not supported after writeTrie()");
+        checkState(activeKey == null, "mark() cannot be called while a partition is being written");
         dataMark = dataWriter.mark();
-        rootBufferMarkCount = rootBuffer.size();
-        rootBuffer.mark();
+        partitionsMark = partitionIndex.mark();
         markedPartitionCount = partitionCount;
+        markedDataLength = dataLength;
         markedFirst = first;
         markedLast = last;
         markedHasMaxDelTs = hasMaxDeletionOrExpiringTs;
@@ -1038,17 +1239,28 @@ public class TrieTableWriter extends SSTableWriter
     @Override
     public void resetAndTruncate()
     {
+        if (activeKey != null)
+            partitionWriter.abort();
+        // Before truncating, which flushes what is buffered and could complete the open.
+        if (pendingEarlyOpen != null && pendingEarlyOpen.partitionCount > markedPartitionCount)
+            pendingEarlyOpen = null;
+        long dataFlushed = dataWriter.getLastFlushOffset();
+        long partitionsFlushed = partitionsWriter.getLastFlushOffset();
         dataWriter.resetAndTruncate(dataMark);
-        rootBuffer.truncateTo(rootBufferMarkCount);
+        partitionIndex.resetAndTruncate(partitionsMark);
+        afterTruncation(dataFlushed, partitionsFlushed);
+        if (activeKey != null)
+            clearActive();
+        lastEarlyOpenCount = Math.min(lastEarlyOpenCount, markedPartitionCount);
         partitionCount = markedPartitionCount;
+        dataLength = markedDataLength;
         first = markedFirst;
         last = markedLast;
         hasMaxDeletionOrExpiringTs = markedHasMaxDelTs;
         maxDeletionOrExpiringTs = markedMaxDelTs;
         formatFlags = markedFormatFlags;
-        activeKey = null;
-        activePartitionDeletion = null;
-        activeBuilder = null;
+        liveStats.start();
+        maybeCompleteEarlyOpen();
     }
 
     @Override
@@ -1078,16 +1290,95 @@ public class TrieTableWriter extends SSTableWriter
         return ((CompressedSequentialWriter) dataWriter).parameters();
     }
 
+    /// An early open waiting for the files to be flushed up to the lengths it needs.
+    private static final class EarlyOpen
+    {
+        final Consumer<SSTableReader> callWhenReady;
+        final long root;
+        final ByteBuffer partitionsTail;
+        final long partitionsCutoff;
+        final long dataLength;
+        final long partitionCount;
+        final DecoratedKey last;
+        final TrieTablePartitionIndex.Samples samples;
+
+        EarlyOpen(Consumer<SSTableReader> callWhenReady, long root, ByteBuffer partitionsTail, long partitionsCutoff,
+                  long dataLength, long partitionCount, DecoratedKey last, TrieTablePartitionIndex.Samples samples)
+        {
+            this.callWhenReady = callWhenReady;
+            this.root = root;
+            this.partitionsTail = partitionsTail;
+            this.partitionsCutoff = partitionsCutoff;
+            this.dataLength = dataLength;
+            this.partitionCount = partitionCount;
+            this.last = last;
+            this.samples = samples;
+        }
+    }
+
+    /// Opens a reader of the partitions written so far once `Data.db` and `Partitions.db` are flushed far enough. The
+    /// index nodes that are not written yet are given to the reader from memory.
     @Override
     public void openEarly(Consumer<SSTableReader> doWhenReady)
     {
-        // TrieTable emits its combined upper partition-prefix trie at finish(), so early open is intentionally a no-op.
+        if (footerWritten || activeKey != null || pendingEarlyOpen != null)
+            return;
+        long count = partitionIndex.count();
+        if (count == 0 || count == lastEarlyOpenCount)
+            return;
+        try (DataOutputBuffer tail = new DataOutputBuffer())
+        {
+            long root = partitionIndex.writePartialRoot(tail);
+            pendingEarlyOpen = new EarlyOpen(doWhenReady,
+                                             root,
+                                             tail.asNewBuffer(),
+                                             partitionIndex.filePosition(),
+                                             dataLength,
+                                             count,
+                                             last,
+                                             partitionIndex.samplesSoFar());
+            lastEarlyOpenCount = count;
+        }
+        catch (IOException e)
+        {
+            // The partial nodes are written to memory.
+            throw new AssertionError(e);
+        }
+        // Flushing the index does not leave a partial chunk, as it is neither compressed nor encrypted.
+        try
+        {
+            partitionsWriter.flush();
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, descriptor.fileFor(Components.PARTITION_INDEX));
+        }
+        maybeCompleteEarlyOpen();
+    }
+
+    private void maybeCompleteEarlyOpen()
+    {
+        EarlyOpen open = pendingEarlyOpen;
+        // Complete only between partitions so a compressed chunk covered by the early reader cannot be truncated if
+        // the next partition aborts.
+        if (open == null || activeKey != null || dataFlushedTo < open.dataLength || partitionsFlushedTo < open.partitionsCutoff)
+            return;
+        pendingEarlyOpen = null;
+        TrieTableFooter footer = footerBuilder().rootPosition(open.root)
+                                                .partitionCount(open.partitionCount)
+                                                .dataLength(open.dataLength)
+                                                .keys(first.getKey(), open.last.getKey())
+                                                .build();
+        // Data.db is opened up to where it is flushed rather than where the last partition ends: compressed, that is
+        // the end of a chunk, which a reader then never caches cut at its length.
+        SSTableReader reader = openReader(OpenReason.EARLY, dataFlushedTo, footer, open.samples, open.partitionsTail, open.partitionsCutoff, first, open.last);
+        open.callWhenReady.accept(reader);
     }
 
     @Override
     public SSTableReader openFinalEarly()
     {
-        finishDataFileIfNeeded();
+        finishFilesIfNeeded();
         dataWriter.sync();
         return openFinal(OpenReason.EARLY);
     }
@@ -1098,38 +1389,26 @@ public class TrieTableWriter extends SSTableWriter
         txnProxy.openResult(storageHandler);
     }
 
-    private void finishDataFileIfNeeded()
+    private TrieTableFooter.Builder footerBuilder()
+    {
+        return TrieTableFooter.builder()
+                              .formatFlags(formatFlags)
+                              .columnIndexes(staticIndexes, regularIndexes)
+                              .maxDeletionOrExpiringTimestamp(hasMaxDeletionOrExpiringTs, maxDeletionOrExpiringTs);
+    }
+
+    private void finishFilesIfNeeded()
     {
         if (footerWritten)
             return;
+        checkState(activeKey == null, "A partition is still being written");
+        pendingEarlyOpen = null;
         try
         {
-            long rootPosition;
-            if (wroteDirectTrie)
-            {
-                rootPosition = directRootPosition;
-            }
-            else if (rootBuffer.size() == 0)
-            {
-                rootPosition = 0L;
-            }
-            else
-            {
-                OnDiskPrewrittenTrieWriter indexWriter = new OnDiskPrewrittenTrieWriter(dataWriter);
-                rootBuffer.feedReverse(indexWriter);
-                rootPosition = indexWriter.finish();
-            }
-
-            writtenFooter = TrieTableFooter.write(dataWriter,
-                                                  rootPosition,
-                                                  formatFlags,
-                                                  staticIndexes,
-                                                  regularIndexes,
-                                                  hasMaxDeletionOrExpiringTs,
-                                                  maxDeletionOrExpiringTs,
-                                                  partitionCount,
-                                                  first != null ? first.getKey() : null,
-                                                  last != null ? last.getKey() : null);
+            writtenFooter = partitionIndex.complete(footerBuilder().dataLength(dataLength)
+                                                                   .keys(first != null ? first.getKey() : null,
+                                                                         last != null ? last.getKey() : null));
+            partitionsWriter.sync();
             footerWritten = true;
             if (bloomFilter != null && bloomFilter != FilterFactory.AlwaysPresent && components().contains(Components.FILTER))
                 FilterComponent.save(bloomFilter, descriptor, false);
@@ -1146,57 +1425,112 @@ public class TrieTableWriter extends SSTableWriter
         if (maxDataAge < 0)
             maxDataAge = Clock.Global.currentTimeMillis();
 
-        finishDataFileIfNeeded();
+        finishFilesIfNeeded();
+        TrieTablePartitionIndex.Samples samples = partitionIndex.samplesSoFar();
+        return openReader(openReason, NO_LENGTH_OVERRIDE, writtenFooter, samples, null, 0, first, last);
+    }
+
+    private SSTableReader openReader(OpenReason openReason,
+                                     long dataLengthOverride,
+                                     TrieTableFooter footer,
+                                     TrieTablePartitionIndex.Samples samples,
+                                     @Nullable ByteBuffer partitionsTail,
+                                     long partitionsCutoff,
+                                     DecoratedKey firstKey,
+                                     DecoratedKey lastKey)
+    {
+        if (maxDataAge < 0)
+            maxDataAge = Clock.Global.currentTimeMillis();
 
         IFilter filterCopy = null;
         FileHandle dataFile = null;
+        FileHandle partitionsFile = null;
         try
         {
             TrieTableReader.Builder builder = unbuildTo(new TrieTableReader.Builder(descriptor), true)
                                               .setMaxDataAge(maxDataAge)
                                               .setSerializationHeader(header)
                                               .setOpenReason(openReason)
-                                              .setFooter(writtenFooter);
+                                              .setFooter(footer)
+                                              .setSamples(samples)
+                                              .setPartitionsTail(partitionsTail, partitionsCutoff);
             Map<MetadataType, MetadataComponent> finalMetadata = finalizeMetadata();
             StatsMetadata statsMetadata = (StatsMetadata) finalMetadata.get(MetadataType.STATS);
             builder.setStatsMetadata(statsMetadata);
             builder.setCompactionMetadata(Optional.ofNullable((CompactionMetadata) finalMetadata.get(MetadataType.COMPACTION)));
 
-            dataFile = openDataFile(statsMetadata);
+            dataFile = openDataFile(dataLengthOverride, statsMetadata);
+            partitionsFile = openPartitionsFile();
+            if (dataLengthOverride != NO_LENGTH_OVERRIDE)
+            {
+                isolateIfLastChunkPartial(dataFile, dataChunkCache(), Components.DATA);
+                isolateIfLastChunkPartial(partitionsFile, chunkCache, Components.PARTITION_INDEX);
+            }
             filterCopy = bloomFilter != null ? bloomFilter.sharedCopy() : FilterFactory.AlwaysPresent;
 
-            return builder.setFirst(first)
-                          .setLast(last)
+            return builder.setFirst(firstKey)
+                          .setLast(lastKey)
                           .setDataFile(dataFile)
+                          .setPartitionsFile(partitionsFile)
                           .setFilter(filterCopy)
                           .build(owner().orElse(null), true, true);
         }
         catch (RuntimeException | Error ex)
         {
-            Throwables.closeNonNullAndAddSuppressed(ex, filterCopy, dataFile);
+            Throwables.closeNonNullAndAddSuppressed(ex, filterCopy, dataFile, partitionsFile);
             JVMStabilityInspector.inspectThrowable(ex);
             throw ex;
         }
     }
 
-    private FileHandle openDataFile(StatsMetadata statsMetadata)
+    /// Makes the handles opened after `file`, a handle of a reader opened early, use a fresh id in the chunk cache if
+    /// the last chunk of `file` is partial: that reader can cache the chunk cut at its length at any time, also after
+    /// a handle opened later invalidated it.
+    private void isolateIfLastChunkPartial(FileHandle file, @Nullable ChunkCache cache, Component component)
+    {
+        int chunkSize = file.rebuffererFactory().chunkSize();
+        if (chunkSize > 0 && file.dataLength() % chunkSize != 0)
+            invalidateChunkCache(cache, component);
+    }
+
+    private FileHandle openPartitionsFile()
+    {
+        partitionsWriter.updateFileHandle(partitionsFileBuilder);
+        FileHandle partitionsFile = partitionsFileBuilder.complete();
+        try
+        {
+            // A chunk read by an earlier early-open reader may have been cached while partly written.
+            if (lastEarlyOpenPartitionsLength != 0 && partitionsFile.dataLength() > lastEarlyOpenPartitionsLength)
+                partitionsFile.rebuffererFactory().invalidateIfCached(lastEarlyOpenPartitionsLength);
+            lastEarlyOpenPartitionsLength = partitionsFile.dataLength();
+        }
+        catch (RuntimeException | Error ex)
+        {
+            Throwables.closeNonNullAndAddSuppressed(ex, partitionsFile);
+            throw ex;
+        }
+        return partitionsFile;
+    }
+
+    private FileHandle openDataFile(long lengthOverride, StatsMetadata statsMetadata)
     {
         int dataBufferSize = ioOptions.diskOptimizationStrategy.bufferSize(
             statsMetadata.estimatedPartitionSize.percentile(ioOptions.diskOptimizationEstimatePercentile));
         CompressionMetadata compressionMetadata = null;
         if (compression)
-            compressionMetadata = ((CompressedSequentialWriter) dataWriter).open(NO_LENGTH_OVERRIDE);
+            compressionMetadata = ((CompressedSequentialWriter) dataWriter).open(lengthOverride);
+        FileHandle dataFile;
         try
         {
             FileHandle.Builder b = dataFileBuilder.mmapped(ioOptions.defaultDiskAccessMode)
                                                   .withMmappedRegionsCache(mmappedRegionsCache)
-                                                  .withChunkCache(chunkCache != null ? chunkCache : ChunkCache.instance)
+                                                  .withChunkCache(chunkCache)
                                                   .bufferSize(dataBufferSize)
                                                   .withCrcCheckChance(crcCheckChanceSupplier)
-                                                  .withLengthOverride(NO_LENGTH_OVERRIDE);
+                                                  .withLengthOverride(lengthOverride);
             if (compressionMetadata != null)
                 b.withCompressionMetadata(compressionMetadata);
-            return b.complete();
+            dataFile = b.complete();
         }
         finally
         {
@@ -1211,12 +1545,25 @@ public class TrieTableWriter extends SSTableWriter
                 }
             }
         }
+        try
+        {
+            // A chunk read by an earlier early-open reader may have been cached while partly written.
+            if (lastEarlyOpenDataLength != 0 && dataFile.dataLength() > lastEarlyOpenDataLength)
+                dataFile.rebuffererFactory().invalidateIfCached(lastEarlyOpenDataLength);
+            lastEarlyOpenDataLength = dataFile.dataLength();
+        }
+        catch (RuntimeException | Error ex)
+        {
+            Throwables.closeNonNullAndAddSuppressed(ex, dataFile);
+            throw ex;
+        }
+        return dataFile;
     }
 
     @Override
     protected TransactionalProxy txnProxy()
     {
-        return new TrieTransactionalProxy(() -> FBUtilities.immutableListWithFilteredNulls(dataWriter));
+        return new TrieTransactionalProxy(() -> FBUtilities.immutableListWithFilteredNulls(partitionsWriter, dataWriter));
     }
 
     private final class TrieTransactionalProxy extends SSTableWriter.TransactionalProxy
@@ -1229,270 +1576,22 @@ public class TrieTableWriter extends SSTableWriter
         @Override
         protected void doPrepare()
         {
-            finishDataFileIfNeeded();
+            finishFilesIfNeeded();
             super.doPrepare();
         }
 
         @Override
         protected Throwable doPostCleanup(Throwable accumulate)
         {
-            accumulate = Throwables.close(accumulate, rootBuffer, bloomFilter);
+            accumulate = Throwables.close(accumulate, partitionWriter, partitionIndex, bloomFilter);
             bloomFilter = null;
             return super.doPostCleanup(accumulate);
-        }
-    }
-
-    /// Bounded append-only buffer recording `(pkPathBytes, partitionRootPosition)` pairs in ascending order for
-    /// reverse emission into [OnDiskPrewrittenTrieWriter] at SSTable finish. Keeps entries in direct slabs up to
-    /// [MAX_IN_MEMORY_BYTES] and spills to a temporary file next to the SSTable when exceeded so large SSTables
-    /// build their top-level trie in bounded memory.
-    private static final class PartitionRootBuffer implements AutoCloseable
-    {
-        private static final int SLAB_SIZE = 1024 * 1024; // 1 MiB direct slabs
-        private final long maxInMemoryBytes;
-
-        private final Descriptor descriptor;
-        private final List<ByteBuffer> slabs = new ArrayList<>();
-        // Record metadata for the in-memory fast path: slab index, offset inside slab, key length, root position.
-        private int[] recordSlab = new int[256];
-        private int[] recordOffset = new int[256];
-        private int[] recordKeyLen = new int[256];
-        private long[] recordPos = new long[256];
-        private int count = 0;
-        private long inMemoryBytes = 0L;
-
-        private ByteBuffer currentSlab;
-        private int currentSlabIdx = -1;
-
-        // Spill-file state (created lazily only when inMemoryBytes exceeds maxInMemoryBytes).
-        // Each spilled record is: [long rootPos (8B)][byte[keyLen] keyBytes][int keyLen (4B)].
-        private File spillFile;
-        private FileChannel spillChannel;
-        private long spillFileLength;
-        private int markedCount = -1;
-        private long markedSpillFileLength;
-
-        PartitionRootBuffer(Descriptor descriptor)
-        {
-            this.descriptor = descriptor;
-            long fileCacheBytes = Math.max(0L, (long) DatabaseDescriptor.getFileCacheSizeInMiB() << 20);
-            this.maxInMemoryBytes = Math.max(SLAB_SIZE, fileCacheBytes / 16);
-        }
-
-        void add(byte[] key, int offset, int length, long rootPos) throws IOException
-        {
-            if (spillChannel == null && inMemoryBytes + length > maxInMemoryBytes)
-                spillToDisk();
-
-            if (spillChannel != null)
-            {
-                writeSpillRecord(key, offset, length, rootPos);
-                ++count;
-                return;
-            }
-
-            if (currentSlab == null || currentSlab.remaining() < length)
-            {
-                int allocSize = Math.max(SLAB_SIZE, length);
-                currentSlab = ByteBuffer.allocateDirect(allocSize);
-                slabs.add(currentSlab);
-                currentSlabIdx = slabs.size() - 1;
-            }
-            int slabOffset = currentSlab.position();
-            currentSlab.put(key, offset, length);
-            inMemoryBytes += length;
-
-            if (count == recordSlab.length)
-            {
-                int newCap = count * 2;
-                recordSlab = Arrays.copyOf(recordSlab, newCap);
-                recordOffset = Arrays.copyOf(recordOffset, newCap);
-                recordKeyLen = Arrays.copyOf(recordKeyLen, newCap);
-                recordPos = Arrays.copyOf(recordPos, newCap);
-            }
-            recordSlab[count] = currentSlabIdx;
-            recordOffset[count] = slabOffset;
-            recordKeyLen[count] = length;
-            recordPos[count] = rootPos;
-            ++count;
-        }
-
-        private void spillToDisk() throws IOException
-        {
-            spillFile = FileUtils.createTempFile(descriptor.id.toString() + "-roots-", ".tmp", descriptor.directory);
-            spillChannel = spillFile.newReadWriteChannel();
-            spillFileLength = 0L;
-            byte[] scratch = new byte[128];
-            for (int i = 0; i < count; i++)
-            {
-                if (i == markedCount)
-                    markedSpillFileLength = spillFileLength;
-                int len = recordKeyLen[i];
-                if (scratch.length < len)
-                    scratch = new byte[Math.max(len, scratch.length * 2)];
-                ByteBuffer slab = slabs.get(recordSlab[i]).duplicate();
-                slab.position(recordOffset[i]);
-                slab.get(scratch, 0, len);
-                writeSpillRecord(scratch, 0, len, recordPos[i]);
-            }
-            if (count == markedCount)
-                markedSpillFileLength = spillFileLength;
-            cleanSlabs();
-            recordSlab = new int[0];
-            recordOffset = new int[0];
-            recordKeyLen = new int[0];
-            recordPos = new long[0];
-            inMemoryBytes = 0L;
-        }
-
-        private void writeSpillRecord(byte[] key, int offset, int length, long rootPos) throws IOException
-        {
-            ByteBuffer rec = ByteBuffer.allocate(8 + length + 4);
-            rec.putLong(rootPos);
-            rec.put(key, offset, length);
-            rec.putInt(length);
-            rec.flip();
-            long pos = spillFileLength;
-            while (rec.hasRemaining())
-                pos += spillChannel.write(rec, pos);
-            spillFileLength = pos;
-        }
-
-        private static void readFully(FileChannel ch, ByteBuffer buf, long pos) throws IOException
-        {
-            while (buf.hasRemaining())
-            {
-                int n = ch.read(buf, pos);
-                if (n < 0)
-                    throw new IOException("Unexpected EOF reading TrieTable partition root spill file");
-                pos += n;
-            }
-        }
-
-        private void cleanSlabs()
-        {
-            for (ByteBuffer slab : slabs)
-                FileUtils.clean(slab);
-            slabs.clear();
-            currentSlab = null;
-            currentSlabIdx = -1;
-        }
-
-        int size()
-        {
-            return count;
-        }
-
-        void mark()
-        {
-            markedCount = count;
-            markedSpillFileLength = spillFileLength;
-        }
-
-        void truncateTo(int targetCount)
-        {
-            if (targetCount >= count)
-                return;
-            count = targetCount;
-            if (spillChannel != null)
-            {
-                try
-                {
-                    spillFileLength = targetCount == 0 ? 0L : markedSpillFileLength;
-                    spillChannel.truncate(spillFileLength);
-                }
-                catch (IOException e)
-                {
-                    throw new FSWriteError(e, spillFile);
-                }
-                return;
-            }
-            if (count == 0)
-            {
-                cleanSlabs();
-                inMemoryBytes = 0L;
-            }
-            else
-            {
-                int lastSlab = recordSlab[count - 1];
-                while (slabs.size() > lastSlab + 1)
-                    FileUtils.clean(slabs.remove(slabs.size() - 1));
-                currentSlabIdx = lastSlab;
-                currentSlab = slabs.get(lastSlab);
-                currentSlab.position(recordOffset[count - 1] + recordKeyLen[count - 1]);
-            }
-        }
-
-        void feedReverse(OnDiskPrewrittenTrieWriter writer) throws IOException
-        {
-            byte[] scratch = new byte[128];
-            if (spillChannel != null)
-            {
-                ByteBuffer intBuf = ByteBuffer.allocate(4);
-                ByteBuffer longBuf = ByteBuffer.allocate(8);
-                long cursor = spillFileLength;
-                for (int i = count - 1; i >= 0; i--)
-                {
-                    intBuf.clear();
-                    readFully(spillChannel, intBuf, cursor - 4L);
-                    intBuf.flip();
-                    int len = intBuf.getInt();
-                    long recStart = cursor - 4L - len - 8L;
-                    longBuf.clear();
-                    readFully(spillChannel, longBuf, recStart);
-                    longBuf.flip();
-                    long rootPos = longBuf.getLong();
-                    if (scratch.length < len)
-                        scratch = new byte[Math.max(len, scratch.length * 2)];
-                    ByteBuffer keyBuf = ByteBuffer.wrap(scratch, 0, len);
-                    readFully(spillChannel, keyBuf, recStart + 8L);
-                    writer.addReverse(scratch, 0, len, rootPos);
-                    cursor = recStart;
-                }
-                return;
-            }
-            for (int i = count - 1; i >= 0; i--)
-            {
-                int len = recordKeyLen[i];
-                if (scratch.length < len)
-                    scratch = new byte[Math.max(len, scratch.length * 2)];
-                ByteBuffer slab = slabs.get(recordSlab[i]).duplicate();
-                slab.position(recordOffset[i]);
-                slab.get(scratch, 0, len);
-                writer.addReverse(scratch, 0, len, recordPos[i]);
-            }
-        }
-
-        @Override
-        public void close()
-        {
-            cleanSlabs();
-            inMemoryBytes = 0L;
-            count = 0;
-            if (spillChannel != null)
-            {
-                try
-                {
-                    spillChannel.close();
-                }
-                catch (IOException ignored)
-                {
-                }
-                spillChannel = null;
-            }
-            if (spillFile != null)
-            {
-                spillFile.deleteIfExists();
-                spillFile = null;
-            }
-            spillFileLength = 0L;
         }
     }
 
     public static class Builder extends SSTableWriter.Builder<TrieTableWriter, Builder>
     {
         private MmappedRegionsCache mmappedRegionsCache;
-        private ChunkCache chunkCache;
         private OperationType operationType;
 
         public Builder(Descriptor descriptor)
@@ -1512,17 +1611,6 @@ public class TrieTableWriter extends SSTableWriter
             return mmappedRegionsCache;
         }
 
-        public Builder setChunkCache(ChunkCache chunkCache)
-        {
-            this.chunkCache = chunkCache;
-            return this;
-        }
-
-        public ChunkCache getChunkCache()
-        {
-            return chunkCache;
-        }
-
         public Builder setOperationType(OperationType operationType)
         {
             this.operationType = operationType;
@@ -1533,6 +1621,7 @@ public class TrieTableWriter extends SSTableWriter
         public Builder addDefaultComponents(Collection<Index.Group> indexGroups)
         {
             super.addDefaultComponents(indexGroups);
+            addComponents(ImmutableSet.of(Components.PARTITION_INDEX));
             if (getTableMetadataRef().getLocal().params.bloomFilterFpChance < 1.0)
                 addComponents(ImmutableList.of(Components.FILTER));
             return this;
@@ -1541,6 +1630,9 @@ public class TrieTableWriter extends SSTableWriter
         @Override
         protected TrieTableWriter buildInternal(LifecycleNewTracker lifecycleNewTracker, SSTable.Owner owner)
         {
+            // The partition index is part of every TrieTable sstable.
+            if (!getComponents().contains(Components.PARTITION_INDEX))
+                addComponents(ImmutableSet.of(Components.PARTITION_INDEX));
             return new TrieTableWriter(this, lifecycleNewTracker, owner);
         }
     }

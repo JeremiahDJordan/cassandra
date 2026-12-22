@@ -1,0 +1,1078 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.io.sstable.format.trie;
+
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.google.common.base.Throwables;
+import com.google.common.collect.Iterables;
+import org.junit.After;
+import org.junit.AfterClass;
+import org.junit.Before;
+import org.junit.Test;
+
+import org.apache.cassandra.cache.ChunkCache;
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.BufferCellData;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.compress.EncryptorTest;
+import org.apache.cassandra.io.sstable.Component;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.IScrubber;
+import org.apache.cassandra.io.sstable.IVerifier;
+import org.apache.cassandra.io.sstable.KeyReader;
+import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.OutputHandler;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+public class TrieTableLayoutTest extends CQLTester
+{
+    private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
+
+    static
+    {
+        CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(StorageCompatibilityMode.NONE.name());
+    }
+
+    private SSTableFormat<?, ?> previousFormat;
+
+    @AfterClass
+    public static void restoreStorageCompatMode()
+    {
+        if (SAVED_STORAGE_COMPAT_MODE != null)
+            CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.setString(SAVED_STORAGE_COMPAT_MODE);
+    }
+
+    @Before
+    public void selectTrieFormat()
+    {
+        previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+    }
+
+    @After
+    public void restoreFormat()
+    {
+        if (previousFormat != null)
+            DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
+    }
+
+    @Test
+    public void testWriterKeepsColumnNumberingWhenColumnAdded() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, b text, d text, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata before = cfs.metadata();
+        List<DecoratedKey> keys = new ArrayList<>();
+        for (int pk = 0; pk < 2; pk++)
+            keys.add(cfs.decorateKey(Int32Type.instance.decompose(pk)));
+        Collections.sort(keys);
+
+        File dir = new File(Files.createTempDirectory("trietable-alter-"));
+        try
+        {
+            TrieTableReader reader;
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+            {
+                TrieTableWriter writer = newWriter(cfs, dir, txn);
+                writer.append(partition(before, keys.get(0)));
+                // The added column sorts before the existing ones.
+                execute("ALTER TABLE %s ADD a text");
+                writer.append(partition(before, keys.get(1)));
+                reader = (TrieTableReader) writer.finish(true, null);
+                txn.finish();
+            }
+            try
+            {
+                TableMetadata after = cfs.metadata();
+                for (DecoratedKey key : keys)
+                {
+                    int pk = Int32Type.instance.compose(key.getKey());
+                    int rows = 0;
+                    try (UnfilteredRowIterator it = reader.rowIterator(key, Slices.ALL,
+                                                                        ColumnFilter.all(after), false, SSTableReadsListener.NOOP_LISTENER))
+                    {
+                        while (it.hasNext())
+                        {
+                            Row row = (Row) it.next();
+                            int ck = Int32Type.instance.compose(row.clustering().bufferAt(0));
+                            assertNull(row.getCell(after.getColumn(ByteBufferUtil.bytes("a"))));
+                            assertEquals("b" + pk + ck, value(row.getCell(after.getColumn(ByteBufferUtil.bytes("b")))));
+                            assertEquals("d" + pk + ck, value(row.getCell(after.getColumn(ByteBufferUtil.bytes("d")))));
+                            ++rows;
+                        }
+                    }
+                    assertEquals(3, rows);
+                }
+            }
+            finally
+            {
+                reader.selfRef().release();
+            }
+        }
+        finally
+        {
+            dir.deleteRecursive();
+        }
+    }
+
+    private static UnfilteredRowIterator partition(TableMetadata metadata, DecoratedKey key)
+    {
+        int pk = Int32Type.instance.compose(key.getKey());
+        PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, key).timestamp(100);
+        for (int ck = 0; ck < 3; ck++)
+            builder.row(ck).add("b", "b" + pk + ck).add("d", "d" + pk + ck);
+        return builder.build().unfilteredIterator();
+    }
+
+    private static String value(Cell<?> cell)
+    {
+        assertNotNull(cell);
+        return UTF8Type.instance.compose(cell.buffer());
+    }
+
+    private static TrieTableWriter newWriter(ColumnFamilyStore cfs, File dir, LifecycleTransaction txn)
+    {
+        TableMetadata metadata = cfs.metadata();
+        Descriptor desc = new Descriptor(TrieTableFormat.getInstance().getLatestVersion(),
+                                         dir,
+                                         metadata.keyspace,
+                                         metadata.name,
+                                         cfs.newSSTableDescriptor(dir).id);
+        SerializationHeader header = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), EncodingStats.NO_STATS);
+        return (TrieTableWriter) TrieTableFormat.getInstance().getWriterFactory()
+                                                .builder(desc)
+                                                .setKeyCount(10)
+                                                .setTableMetadataRef(cfs.metadata)
+                                                .setMetadataCollector(new MetadataCollector(metadata.comparator))
+                                                .setSerializationHeader(header)
+                                                .addDefaultComponents(Collections.emptyList())
+                                                .build(txn, cfs);
+    }
+
+    @Test
+    public void testCompactionCopiesPartitionsWithNothingToPurge() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        for (int pk = 0; pk < 50; pk++)
+            for (int ck = 0; ck < 5; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?) USING TIMESTAMP 1000", pk, ck, "v" + pk + ck);
+        flush();
+
+        SSTableReader flushed = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        byte[] flushedData = Files.readAllBytes(flushed.descriptor.fileFor(TrieTableFormat.Components.DATA).toPath());
+
+        compact();
+        Set<SSTableReader> live = getCurrentColumnFamilyStore().getLiveSSTables();
+        assertEquals(1, live.size());
+        SSTableReader compacted = live.iterator().next();
+        assertTrue(compacted != flushed);
+        assertArrayEquals(flushedData, Files.readAllBytes(compacted.descriptor.fileFor(TrieTableFormat.Components.DATA).toPath()));
+        assertRows(execute("SELECT ck, v FROM %s WHERE pk = 7"),
+                   row(0, "v70"), row(1, "v71"), row(2, "v72"), row(3, "v73"), row(4, "v74"));
+    }
+
+    @Test
+    public void testWidePartitionWithDeletionsThroughAppendAndCompaction() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        String large = "x".repeat(200);
+        for (int ck = 0; ck < 5000; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?) USING TIMESTAMP 10", ck, large + ck);
+        flush();
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck >= 100 AND ck < 200");
+        for (int ck = 1000; ck < 1100; ck++)
+            execute("DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck = ?", ck);
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 150, 'new') USING TIMESTAMP 30");
+        flush();
+
+        compact();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        assertEquals(1, cfs.getLiveSSTables().size());
+        TrieTableReader compacted = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+        assertEquals(1, compacted.estimatedKeys());
+        assertEquals(4801L, execute("SELECT count(*) FROM %s WHERE pk = 0").one().getLong("count"));
+        assertRows(execute("SELECT ck, v FROM %s WHERE pk = 0 AND ck >= 99 AND ck <= 150 AND ck != 99 ALLOW FILTERING"),
+                   row(150, "new"));
+
+        // Rewrite the compacted partition through append, as scrub and the iterator compaction do.
+        File dir = new File(Files.createTempDirectory("trietable-wide-"));
+        try
+        {
+            TrieTableReader appended;
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+            {
+                TrieTableWriter writer = newWriter(cfs, dir, txn);
+                try (var scanner = compacted.getScanner())
+                {
+                    while (scanner.hasNext())
+                    {
+                        try (UnfilteredRowIterator partition = scanner.next())
+                        {
+                            writer.append(partition);
+                        }
+                    }
+                }
+                appended = (TrieTableReader) writer.finish(true, null);
+                txn.finish();
+            }
+            try
+            {
+                assertEquals(contents(compacted), contents(appended));
+            }
+            finally
+            {
+                appended.selfRef().release();
+            }
+        }
+        finally
+        {
+            dir.deleteRecursive();
+        }
+    }
+
+    private static List<String> contents(SSTableReader reader)
+    {
+        List<String> contents = new ArrayList<>();
+        try (var scanner = reader.getScanner())
+        {
+            while (scanner.hasNext())
+            {
+                try (UnfilteredRowIterator partition = scanner.next())
+                {
+                    contents.add(partition.partitionKey() + " " + partition.partitionLevelDeletion() + " " + partition.staticRow().toString(reader.metadata(), true));
+                    while (partition.hasNext())
+                    {
+                        Unfiltered unfiltered = partition.next();
+                        contents.add(unfiltered.toString(reader.metadata(), true));
+                    }
+                }
+            }
+        }
+        return contents;
+    }
+
+    @Test
+    public void testNoPaddingBetweenPartitions() throws Throwable
+    {
+        for (String compression : new String[]{ "{'enabled': false}",
+                                                "{'class': 'LZ4Compressor', 'chunk_length_in_kb': 16}",
+                                                "{'class': 'ZstdCompressor', 'chunk_length_in_kb': 64}" })
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, v blob) WITH memtable = 'trie' AND compression = " + compression);
+            disableCompaction();
+            // Rows of large values, each a partition of its own.
+            int partitions = 200;
+            int valueSize = 6000;
+            for (int pk = 0; pk < partitions; pk++)
+                execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, ByteBuffer.allocate(valueSize));
+            flush();
+
+            TrieTableReader reader = (TrieTableReader) getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+            long dataLength = reader.uncompressedLength();
+            assertTrue(compression + ": Data.db of " + dataLength + " bytes for " + partitions * valueSize + " bytes of values",
+                       dataLength < partitions * (valueSize + 100L));
+            StatsMetadata stats = reader.getSSTableMetadata();
+            assertEquals(partitions, stats.estimatedPartitionSize.count());
+            // The histogram buckets are about 20% apart; a frame padded to a page boundary would land two buckets up.
+            assertTrue(compression + ": " + stats.estimatedPartitionSize.max(), stats.estimatedPartitionSize.max() < valueSize + valueSize / 4);
+
+            // The frames are contiguous and checksummed.
+            try (IVerifier verifier = reader.getVerifier(getCurrentColumnFamilyStore(), new OutputHandler.LogOutput(), true,
+                                                         IVerifier.options().extendedVerification(true).build()))
+            {
+                verifier.verify();
+            }
+        }
+    }
+
+    @Test
+    public void testSamplesAndPositions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie' AND min_index_interval = 16");
+        disableCompaction();
+        int partitions = 2000;
+        for (int pk = 0; pk < partitions; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, pk);
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+        assertEquals(partitions / 16, reader.samples().size());
+
+        // The keys in order with the positions of their frames, which grow with the keys.
+        List<DecoratedKey> keys = new ArrayList<>();
+        List<Long> positions = new ArrayList<>();
+        try (KeyReader keyReader = reader.keyReader())
+        {
+            while (!keyReader.isExhausted())
+            {
+                keys.add(cfs.decorateKey(keyReader.key()));
+                long position = keyReader.dataPosition();
+                if (!positions.isEmpty())
+                    assertTrue(position > positions.get(positions.size() - 1));
+                positions.add(position);
+                keyReader.advance();
+            }
+        }
+        assertEquals(partitions, keys.size());
+        assertEquals(0L, (long) positions.get(0));
+
+        for (int i : new int[]{ 0, 1, 17, 500, 1000, 1500, 1999 })
+        {
+            DecoratedKey key = keys.get(i);
+            assertEquals((long) positions.get(i), reader.getPosition(key, SSTableReader.Operator.EQ));
+        }
+
+        for (int[] bounds : new int[][]{ { 10, 990 }, { 0, 1999 }, { 1500, 1520 }, { 700, 701 } })
+        {
+            Token left = keys.get(bounds[0]).getToken();
+            Token right = keys.get(bounds[1]).getToken();
+            Range<Token> range = new Range<>(left, right);
+            int expected = bounds[1] - bounds[0];
+            long estimated = reader.estimatedKeysForRanges(Collections.singleton(range));
+            assertTrue("estimated " + estimated + " for " + expected, Math.abs(estimated - expected) <= 16);
+
+            // Exact positions: from the frame of the first key after `left` to the frame of the first key after `right`.
+            List<SSTableReader.PartitionPositionBounds> exact = reader.getPositionsForRanges(Collections.singleton(range));
+            assertEquals(1, exact.size());
+            assertEquals((long) positions.get(bounds[0] + 1), exact.get(0).lowerPosition);
+            long expectedUpper = bounds[1] + 1 < partitions ? positions.get(bounds[1] + 1) : reader.uncompressedLength();
+            assertEquals(expectedUpper, exact.get(0).upperPosition);
+
+            // Approximate positions cover the exact ones.
+            SSTableReader.PartitionPositionBounds approximate = reader.getApproximatePositionsForBounds(Range.makeRowRange(range));
+            assertTrue(approximate.lowerPosition <= exact.get(0).lowerPosition);
+            assertTrue(approximate.upperPosition >= exact.get(0).upperPosition);
+
+            for (DecoratedKey sample : reader.getKeySamples(range))
+                assertTrue(range.contains(sample.getToken()));
+        }
+    }
+
+    @Test
+    public void testFilterRebuiltFromPartitionIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        for (int pk = 0; pk < 100; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, pk);
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader reader = cfs.getLiveSSTables().iterator().next();
+        Descriptor desc = reader.descriptor;
+        File dataFile = desc.fileFor(TrieTableFormat.Components.DATA);
+        long dataLength = dataFile.length();
+        byte[] dataCopy = Files.readAllBytes(dataFile.toPath());
+        cfs.clearUnsafe();
+        assertTrue(desc.fileFor(TrieTableFormat.Components.FILTER).tryDelete());
+        // The partitions cannot be read; the filter is built from the index.
+        try (RandomAccessFile file = new RandomAccessFile(dataFile.toJavaIOFile(), "rw"))
+        {
+            file.write(new byte[(int) dataLength]);
+        }
+
+        Set<Component> components = desc.discoverComponents();
+        SSTableReader reopened = SSTableReader.open(cfs, desc, components, cfs.metadata);
+        try
+        {
+            assertTrue(desc.fileFor(TrieTableFormat.Components.FILTER).exists());
+            for (int pk = 0; pk < 100; pk++)
+                assertTrue(reopened.mayContainAssumingKeyIsInRange(cfs.decorateKey(Int32Type.instance.decompose(pk))));
+        }
+        finally
+        {
+            reopened.selfRef().release();
+            Files.write(dataFile.toPath(), dataCopy);
+        }
+    }
+
+    @Test
+    public void testVerifierDetectsCorruptFrame() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        for (int pk = 0; pk < 20; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, "value-" + pk);
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+        // A byte of a value in the middle of the first frame.
+        long firstRoot;
+        try (KeyReader keyReader = reader.keyReader())
+        {
+            DecoratedKey first = cfs.decorateKey(keyReader.key());
+            firstRoot = reader.indexTrie().get(first);
+            assertEquals(0L, reader.verifyFrame(firstRoot, first.getKey()));
+        }
+        File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFileNow(dataFile);
+        try (RandomAccessFile file = new RandomAccessFile(dataFile.toJavaIOFile(), "rw"))
+        {
+            long position = firstRoot / 2;
+            file.seek(position);
+            int b = file.read();
+            file.seek(position);
+            file.write(b ^ 0x40);
+        }
+        cfs.clearUnsafe();
+        // Without the digest of the whole file, the verifier checks the frames.
+        for (Component component : reader.descriptor.discoverComponents())
+        {
+            if (component.type == SSTableFormat.Components.Types.DIGEST || component.type == SSTableFormat.Components.Types.DIGEST_CRC32C
+                || component.type == SSTableFormat.Components.Types.DIGEST_CRC64NVME || component.type == SSTableFormat.Components.Types.CRC)
+                assertTrue(reader.descriptor.fileFor(component).tryDelete());
+        }
+        SSTableReader reopened = SSTableReader.open(cfs, reader.descriptor, reader.descriptor.discoverComponents(), cfs.metadata);
+        try (IVerifier verifier = reopened.getVerifier(cfs, new OutputHandler.LogOutput(), true,
+                                                       IVerifier.options().extendedVerification(true).build()))
+        {
+            RuntimeException e = assertThrows(RuntimeException.class, verifier::verify);
+            assertTrue(Throwables.getStackTraceAsString(e), Throwables.getStackTraceAsString(e).contains("has checksum"));
+        }
+        finally
+        {
+            reopened.selfRef().release();
+        }
+    }
+
+    @Test
+    public void testOpenEarly() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata metadata = cfs.metadata();
+        List<DecoratedKey> keys = new ArrayList<>();
+        for (int pk = 0; pk < 200; pk++)
+            keys.add(cfs.decorateKey(Int32Type.instance.decompose(pk)));
+        Collections.sort(keys);
+
+        File dir = new File(Files.createTempDirectory("trietable-early-"));
+        try
+        {
+            AtomicReference<SSTableReader> early = new AtomicReference<>();
+            SSTableReader finalReader;
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+            {
+                TrieTableWriter writer = newWriter(cfs, dir, txn);
+                for (int i = 0; i < keys.size(); i++)
+                {
+                    PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, keys.get(i)).timestamp(100);
+                    for (int ck = 0; ck < 10; ck++)
+                        builder.row(ck).add("v", ByteBuffer.allocate(1000));
+                    writer.append(builder.build().unfilteredIterator());
+                    if (i == 100)
+                        writer.openEarly(early::set);
+                }
+                SSTableReader opened = early.get();
+                assertNotNull("The early open should have completed once the data was flushed", opened);
+                try
+                {
+                    assertEquals(SSTableReader.OpenReason.EARLY, opened.openReason);
+                    assertEquals(keys.get(0), opened.getFirst());
+                    assertEquals(keys.get(100), opened.getLast());
+                    assertEquals(101, opened.estimatedKeys());
+                    for (int i = 0; i <= 100; i++)
+                    {
+                        try (UnfilteredRowIterator it = opened.rowIterator(keys.get(i), Slices.ALL, ColumnFilter.all(metadata), false, SSTableReadsListener.NOOP_LISTENER))
+                        {
+                            int rows = 0;
+                            while (it.hasNext())
+                            {
+                                it.next();
+                                ++rows;
+                            }
+                            assertEquals(10, rows);
+                        }
+                    }
+                    try (KeyReader keyReader = opened.keyReader())
+                    {
+                        int count = 0;
+                        while (!keyReader.isExhausted())
+                        {
+                            assertEquals(keys.get(count++), cfs.decorateKey(keyReader.key()));
+                            keyReader.advance();
+                        }
+                        assertEquals(101, count);
+                    }
+                }
+                finally
+                {
+                    opened.selfRef().release();
+                }
+                finalReader = writer.finish(true, null);
+                txn.finish();
+            }
+            try
+            {
+                assertEquals(keys.size(), finalReader.estimatedKeys());
+                assertEquals(keys.get(keys.size() - 1), finalReader.getLast());
+            }
+            finally
+            {
+                finalReader.selfRef().release();
+            }
+        }
+        finally
+        {
+            dir.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void testFinalReaderAfterEarlyReaderReadsIncompressibleChunk() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) " +
+                    "WITH compression = {'class': 'LZ4Compressor', 'min_compress_ratio': '1.1'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata metadata = cfs.metadata();
+        List<DecoratedKey> keys = sortedKeys(cfs, 200);
+        Random random = new Random(1);
+
+        File dir = new File(Files.createTempDirectory("trietable-early-"));
+        try
+        {
+            AtomicReference<SSTableReader> early = new AtomicReference<>();
+            SSTableReader finalReader;
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+            {
+                TrieTableWriter writer = newWriter(cfs, dir, txn);
+                for (int i = 0; i < keys.size(); i++)
+                {
+                    writer.append(randomPartition(metadata, keys.get(i), 10, random));
+                    if (i == 100)
+                        writer.openEarly(early::set);
+                }
+                finalReader = writer.finish(true, null);
+                txn.finish();
+            }
+            SSTableReader opened = early.get();
+            assertNotNull(opened);
+            try
+            {
+                // The early reader reads the chunk its last partition ends in once the final reader is open.
+                assertEquals(10, rowCount(opened, opened.getLast()));
+                for (DecoratedKey key : keys)
+                    assertEquals(10, rowCount(finalReader, key));
+            }
+            finally
+            {
+                opened.selfRef().release();
+                finalReader.selfRef().release();
+            }
+        }
+        finally
+        {
+            dir.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void testReadersAfterTruncationBelowFlushedData() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH compression = {'enabled': false}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata metadata = cfs.metadata();
+        List<DecoratedKey> keys = sortedKeys(cfs, 200);
+
+        File dir = new File(Files.createTempDirectory("trietable-early-"));
+        try
+        {
+            AtomicReference<SSTableReader> early = new AtomicReference<>();
+            AtomicReference<SSTableReader> earlyAfterTruncation = new AtomicReference<>();
+            SSTableReader finalReader;
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+            {
+                TrieTableWriter writer = newWriter(cfs, dir, txn);
+                for (int i = 0; i <= 100; i++)
+                    writer.append(filledPartition(metadata, keys.get(i), 10, (byte) 1));
+                writer.openEarly(early::set);
+                writer.mark();
+                // A partition larger than the write buffer, so that it is flushed before it is truncated.
+                writer.append(filledPartition(metadata, keys.get(101), 100, (byte) 1));
+                assertNotNull(early.get());
+                try
+                {
+                    assertEquals(10, rowCount(early.get(), keys.get(100)));
+                    writer.resetAndTruncate();
+                    writer.append(filledPartition(metadata, keys.get(101), 10, (byte) 2));
+                    // Opens once the partition written again is flushed.
+                    writer.openEarly(earlyAfterTruncation::set);
+                    for (int i = 102; i < keys.size() && earlyAfterTruncation.get() == null; i++)
+                        writer.append(filledPartition(metadata, keys.get(i), 10, (byte) 1));
+                    assertNotNull(earlyAfterTruncation.get());
+                    try
+                    {
+                        assertRewrittenPartition(earlyAfterTruncation.get(), keys.get(101));
+                    }
+                    finally
+                    {
+                        earlyAfterTruncation.get().selfRef().release();
+                    }
+                    finalReader = writer.finish(true, null);
+                    txn.finish();
+                }
+                finally
+                {
+                    early.get().selfRef().release();
+                }
+            }
+            try
+            {
+                assertRewrittenPartition(finalReader, keys.get(101));
+            }
+            finally
+            {
+                finalReader.selfRef().release();
+            }
+        }
+        finally
+        {
+            dir.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void testCompressedEarlyOpenDeferredAcrossAbortedPartition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) "
+                    + "WITH compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 16}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata metadata = cfs.metadata();
+        List<DecoratedKey> keys = sortedKeys(cfs, 80);
+
+        File dir = new File(Files.createTempDirectory("trietable-comp-early-"));
+        try
+        {
+            AtomicReference<SSTableReader> early = new AtomicReference<>();
+            SSTableReader finalReader;
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+            {
+                TrieTableWriter writer = newWriter(cfs, dir, txn);
+                for (int i = 0; i < 10; i++)
+                    writer.append(filledPartition(metadata, keys.get(i), 5, (byte) 1));
+                writer.openEarly(early::set);
+
+                // Start a compacted partition and flush multiple compressed chunks while activeKey != null.
+                DecoratedKey abortedKey = keys.get(10);
+                byte[] abortedPath = ByteSourceInverse.readBytes(abortedKey.asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION));
+                writer.startCompactedPartition(abortedKey, abortedPath);
+                byte[] payload = filledValue((byte) 9);
+                for (int r = 0; r < 60; r++)
+                {
+                    Clustering<?> c = Clustering.make(ByteBufferUtil.bytes(r));
+                    byte[] cPath = ByteSourceInverse.readBytes(metadata.comparator.asByteComparable(c)
+                                                                                   .asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION));
+                    writer.addCompactedContent(cPath, cPath.length, LivenessInfo.create(1000L, 1000));
+                    byte[] cellPath = Arrays.copyOf(cPath, cPath.length + 1);
+                    cellPath[cPath.length] = 0;
+                    writer.addCompactedContent(cellPath, cellPath.length,
+                                               new BufferCellData(ByteBuffer.wrap(payload), 1000L, Cell.NO_DELETION_TIME, Cell.NO_TTL, false));
+                }
+                // Early open must stay deferred while the partition is in progress so abortCompactedPartition()
+                // cannot truncate a compressed chunk already exposed to a live early reader.
+                assertNull(early.get());
+
+                writer.abortCompactedPartition();
+                // Rewrite key 10 cleanly and continue so the deferred early open completes safely.
+                writer.append(filledPartition(metadata, abortedKey, 10, (byte) 2));
+                for (int i = 11; i < keys.size(); i++)
+                    writer.append(filledPartition(metadata, keys.get(i), 5, (byte) 1));
+
+                finalReader = writer.finish(true, null);
+                txn.finish();
+            }
+            try
+            {
+                assertNotNull(early.get());
+                for (int i = 0; i < 10; i++)
+                    assertEquals(5, rowCount(early.get(), keys.get(i)));
+                assertRewrittenPartition(finalReader, keys.get(10));
+            }
+            finally
+            {
+                if (early.get() != null)
+                    early.get().selfRef().release();
+                finalReader.selfRef().release();
+            }
+        }
+        finally
+        {
+            dir.deleteRecursive();
+        }
+    }
+
+    private static void assertRewrittenPartition(SSTableReader reader, DecoratedKey key)
+    {
+        TableMetadata metadata = reader.metadata();
+        try (UnfilteredRowIterator it = reader.rowIterator(key, Slices.ALL, ColumnFilter.all(metadata), false, SSTableReadsListener.NOOP_LISTENER))
+        {
+            int rows = 0;
+            while (it.hasNext())
+            {
+                Row row = (Row) it.next();
+                assertEquals(ByteBuffer.wrap(filledValue((byte) 2)), row.getCell(metadata.getColumn(ByteBufferUtil.bytes("v"))).buffer());
+                ++rows;
+            }
+            assertEquals(10, rows);
+        }
+    }
+
+    private static List<DecoratedKey> sortedKeys(ColumnFamilyStore cfs, int count)
+    {
+        List<DecoratedKey> keys = new ArrayList<>();
+        for (int pk = 0; pk < count; pk++)
+            keys.add(cfs.decorateKey(Int32Type.instance.decompose(pk)));
+        Collections.sort(keys);
+        return keys;
+    }
+
+    private static UnfilteredRowIterator randomPartition(TableMetadata metadata, DecoratedKey key, int rows, Random random)
+    {
+        PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, key).timestamp(100);
+        for (int ck = 0; ck < rows; ck++)
+        {
+            byte[] value = new byte[1000];
+            random.nextBytes(value);
+            builder.row(ck).add("v", ByteBuffer.wrap(value));
+        }
+        return builder.build().unfilteredIterator();
+    }
+
+    private static UnfilteredRowIterator filledPartition(TableMetadata metadata, DecoratedKey key, int rows, byte fill)
+    {
+        PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, key).timestamp(100);
+        for (int ck = 0; ck < rows; ck++)
+            builder.row(ck).add("v", ByteBuffer.wrap(filledValue(fill)));
+        return builder.build().unfilteredIterator();
+    }
+
+    private static byte[] filledValue(byte fill)
+    {
+        byte[] value = new byte[1000];
+        Arrays.fill(value, fill);
+        return value;
+    }
+
+    private static int rowCount(SSTableReader reader, DecoratedKey key)
+    {
+        try (UnfilteredRowIterator it = reader.rowIterator(key, Slices.ALL, ColumnFilter.all(reader.metadata()), false, SSTableReadsListener.NOOP_LISTENER))
+        {
+            int rows = 0;
+            while (it.hasNext())
+            {
+                it.next();
+                ++rows;
+            }
+            return rows;
+        }
+    }
+
+    @Test
+    public void testCompactionRefusesToCopyDamagedFrame() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        for (int pk = 0; pk < 20; pk++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 0, ?) USING TIMESTAMP 1000", pk, "value-" + pk + "-xxxxxxxxxxxxxxxxxxxx");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+        File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
+        byte[] data = Files.readAllBytes(dataFile.toPath());
+        // A byte of a value, which reads correctly but fails the checksum of its frame.
+        byte[] value = "value-7-xxxxxxxxxxxxxxxxxxxx".getBytes(StandardCharsets.UTF_8);
+        int position = -1;
+        for (int i = 0; i <= data.length - value.length && position < 0; i++)
+        {
+            if (Arrays.equals(data, i, i + value.length, value, 0, value.length))
+                position = i + 10;
+        }
+        assertTrue(position > 0);
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFileNow(dataFile);
+        try (RandomAccessFile file = new RandomAccessFile(dataFile.toJavaIOFile(), "rw"))
+        {
+            file.seek(position);
+            file.write(data[position] ^ 0x01);
+        }
+
+        Throwable failure = assertThrows(Throwable.class, cfs::forceMajorCompaction);
+        String trace = Throwables.getStackTraceAsString(failure);
+        assertTrue(trace, Iterables.any(Throwables.getCausalChain(failure), t -> t instanceof CorruptSSTableException));
+        assertTrue(trace, trace.contains("has checksum"));
+        assertTrue(reader.isMarkedSuspect());
+        reader.unmarkSuspect();
+        assertEquals(Collections.singleton(reader), cfs.getLiveSSTables());
+    }
+
+    @Test
+    public void testSampleKeysStayWithinTheirBytes()
+    {
+        long maxKeyBytes = 1 << 20;
+        TrieTablePartitionIndex.SamplesBuilder builder = new TrieTablePartitionIndex.SamplesBuilder(1, maxKeyBytes);
+        int partitions = 1000;
+        for (int i = 0; i < partitions; i++)
+        {
+            ByteBuffer key = ByteBuffer.allocate(FBUtilities.MAX_UNSIGNED_SHORT);
+            key.putInt(0, i);
+            builder.maybeAdd(i, key, 100L * i);
+        }
+
+        TrieTablePartitionIndex.Samples samples = builder.build();
+        assertTrue(samples.size() > 1);
+        long keyBytes = 0;
+        for (int i = 0; i < samples.size(); i++)
+        {
+            ByteBuffer key = samples.key(i);
+            keyBytes += key.remaining();
+            assertEquals(samples.ordinal(i), key.getInt(key.position()));
+            assertEquals(100L * samples.ordinal(i), samples.position(i));
+            assertEquals(0, samples.ordinal(i) % samples.interval);
+        }
+        assertTrue(keyBytes + " bytes of keys", keyBytes <= maxKeyBytes);
+    }
+
+    @Test
+    public void testFlushAppendAndCompactionAgree() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s text static, v int, l list<int>, m map<text, int>, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie'");
+        disableCompaction();
+        for (int pk = 0; pk < 20; pk++)
+        {
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?) USING TIMESTAMP 10", pk, "s" + pk);
+            for (int ck = 0; ck < 5; ck++)
+                execute("INSERT INTO %s (pk, ck, v, l, m) VALUES (?, ?, ?, ?, ?) USING TIMESTAMP 10", pk, ck, ck, list(ck, ck + 1), map("k" + ck, ck));
+            execute("UPDATE %s USING TTL 100000 AND TIMESTAMP 11 SET v = 7 WHERE pk = ? AND ck = 1", pk);
+            execute("DELETE FROM %s USING TIMESTAMP 12 WHERE pk = ? AND ck = 2", pk);
+            execute("DELETE m['k3'] FROM %s USING TIMESTAMP 12 WHERE pk = ? AND ck = 3", pk);
+            execute("DELETE l FROM %s USING TIMESTAMP 12 WHERE pk = ? AND ck = 4", pk);
+            execute("DELETE FROM %s USING TIMESTAMP 12 WHERE pk = ? AND ck > 10 AND ck < 20", pk);
+        }
+        execute("DELETE FROM %s USING TIMESTAMP 13 WHERE pk = 0");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieTableReader flushed = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+        List<String> flushedContents = contents(flushed);
+        List<String> flushedRows = indexedRows(flushed);
+
+        File dir = new File(Files.createTempDirectory("trietable-parity-"));
+        try
+        {
+            TrieTableReader appended;
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+            {
+                TrieTableWriter writer = newWriter(cfs, dir, txn);
+                try (var scanner = flushed.getScanner())
+                {
+                    while (scanner.hasNext())
+                    {
+                        try (UnfilteredRowIterator partition = scanner.next())
+                        {
+                            writer.append(partition);
+                        }
+                    }
+                }
+                appended = (TrieTableReader) writer.finish(true, null);
+                txn.finish();
+            }
+            try
+            {
+                assertEquals(flushedContents, contents(appended));
+                assertEquals(flushedRows, indexedRows(appended));
+                assertSameStats(flushed, appended);
+            }
+            finally
+            {
+                appended.selfRef().release();
+            }
+        }
+        finally
+        {
+            dir.deleteRecursive();
+        }
+
+        // A second sstable makes the compaction merge rather than copy.
+        execute("INSERT INTO %s (pk, ck, v) VALUES (100, 0, 0) USING TIMESTAMP 10");
+        flush();
+        compact();
+        TrieTableReader compacted = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+        String added = cfs.decorateKey(Int32Type.instance.decompose(100)).toString();
+        assertEquals(flushedContents, withoutPartition(contents(compacted), added));
+        assertEquals(flushedRows, withoutPartition(indexedRows(compacted), added));
+    }
+
+    /// The lines of `lines` other than the ones of the partition `key`, which start with the line of the key.
+    private static List<String> withoutPartition(List<String> lines, String key)
+    {
+        List<String> result = new ArrayList<>();
+        boolean skipping = false;
+        for (String line : lines)
+        {
+            if (line.startsWith("DecoratedKey("))
+                skipping = line.startsWith(key);
+            if (!skipping)
+                result.add(line);
+        }
+        return result;
+    }
+
+    /// The partitions and rows an index build is given, in order.
+    private static List<String> indexedRows(TrieTableReader reader)
+    {
+        List<String> rows = new ArrayList<>();
+        reader.scanRowsForIndexBuild(reader.metadata(), new TrieTableReader.IndexBuildConsumer()
+        {
+            @Override
+            public void startPartition(DecoratedKey key, long position)
+            {
+                rows.add(key.toString());
+            }
+
+            @Override
+            public void row(Row row)
+            {
+                rows.add(row.clustering().toString(reader.metadata()));
+            }
+        });
+        return rows;
+    }
+
+    private static void assertSameStats(SSTableReader expected, SSTableReader actual)
+    {
+        StatsMetadata e = expected.getSSTableMetadata();
+        StatsMetadata a = actual.getSSTableMetadata();
+        assertEquals(e.minTimestamp, a.minTimestamp);
+        assertEquals(e.maxTimestamp, a.maxTimestamp);
+        assertEquals(e.minLocalDeletionTime, a.minLocalDeletionTime);
+        assertEquals(e.maxLocalDeletionTime, a.maxLocalDeletionTime);
+        assertEquals(e.minTTL, a.minTTL);
+        assertEquals(e.maxTTL, a.maxTTL);
+        assertEquals(e.totalRows, a.totalRows);
+        assertEquals(e.estimatedCellPerPartitionCount, a.estimatedCellPerPartitionCount);
+        assertEquals(e.coveredClustering, a.coveredClustering);
+        assertEquals(e.hasPartitionLevelDeletions, a.hasPartitionLevelDeletions);
+        assertEquals(e.estimatedPartitionSize.count(), a.estimatedPartitionSize.count());
+    }
+
+    @Test
+    public void testKeyBoundsOfEmptyRange() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie'");
+        disableCompaction();
+        for (int pk = 0; pk < 10; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, pk);
+        flush();
+        TrieTableReader reader = (TrieTableReader) getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        PartitionPosition afterLast = reader.getLast().getToken().maxKeyBound();
+        assertNull(reader.firstKeyBeyond(afterLast));
+        assertEquals(reader.getFirst(), reader.firstKeyBeyond(reader.getPartitioner().getMinimumToken().minKeyBound()));
+    }
+
+    @Test
+    public void testEncryptedTableFallsBackToWritableFormatWhenTrieSelected() throws Throwable
+    {
+        assertEquals(TrieTableFormat.NAME, DatabaseDescriptor.getSelectedSSTableFormat().name());
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) "
+                    + "WITH memtable = 'trie' AND compression = {'class': 'Encryptor', "
+                    + "'cipher_algorithm': 'AES/ECB/PKCS5Padding', "
+                    + "'secret_key_strength': 128, "
+                    + "'key_provider': '" + EncryptorTest.KeyProviderFactoryStub.class.getName() + "'}");
+        disableCompaction();
+        for (int ck = 0; ck < 20; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, "enc_" + ck);
+        flush();
+        for (int ck = 10; ck < 30; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, "enc2_" + ck);
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        assertEquals(2, cfs.getLiveSSTables().size());
+        for (SSTableReader r : cfs.getLiveSSTables())
+            assertEquals(BtiFormat.NAME, r.descriptor.getFormat().name());
+
+        compact();
+        assertEquals(1, cfs.getLiveSSTables().size());
+        SSTableReader compacted = cfs.getLiveSSTables().iterator().next();
+        assertEquals(BtiFormat.NAME, compacted.descriptor.getFormat().name());
+        assertEquals(30, execute("SELECT ck FROM %s WHERE pk = 1").size());
+        assertRows(execute("SELECT v FROM %s WHERE pk = 1 AND ck = 15"), row("enc2_15"));
+
+        cfs.scrub(true, IScrubber.options().checkData().build(), 1);
+        assertEquals(30, execute("SELECT ck FROM %s WHERE pk = 1").size());
+    }
+}

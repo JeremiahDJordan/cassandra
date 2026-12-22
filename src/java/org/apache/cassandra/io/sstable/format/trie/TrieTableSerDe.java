@@ -195,9 +195,6 @@ public final class TrieTableSerDe
 
     public static final class MarkerSerDe implements OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker>, OnDiskCursor.DataDeserializer<TrieTombstoneMarker>
     {
-        private static final TrieTombstoneMarker.Kind[] KINDS = TrieTombstoneMarker.Kind.values();
-        private static final TrieTombstoneMarker.LevelMarker[] LEVEL_MARKERS = TrieTombstoneMarker.LevelMarker.values();
-
         private final EncodingStats stats;
 
         public MarkerSerDe(SerializationHeader header)
@@ -219,7 +216,7 @@ public final class TrieTableSerDe
             serializeCovering(marker.pointDeletion(), out);
             TrieTombstoneMarker.LevelMarker lm = marker.levelMarker();
             assert marker.pointDeletion() == null || lm == null : "Point deletion with a level marker: " + marker;
-            out.writeByte(lm == null ? 0 : lm.ordinal() + 1);
+            out.writeByte(levelCode(lm));
         }
 
         @Override
@@ -235,13 +232,7 @@ public final class TrieTableSerDe
             int levelCode = in.readUnsignedByte();
             checkReadToEnd(in, start, length);
 
-            TrieTombstoneMarker.LevelMarker levelMarker;
-            if (levelCode == 0)
-                levelMarker = null;
-            else if (levelCode <= LEVEL_MARKERS.length)
-                levelMarker = LEVEL_MARKERS[levelCode - 1];
-            else
-                throw new IOException("Invalid TrieTombstoneMarker.LevelMarker code: " + levelCode);
+            TrieTombstoneMarker.LevelMarker levelMarker = levelMarker(levelCode);
 
             if (point != null)
             {
@@ -265,7 +256,7 @@ public final class TrieTableSerDe
                 out.writeBoolean(true);
                 out.writeUnsignedVInt(covering.markedForDeleteAt() - stats.minTimestamp);
                 out.writeUnsignedVInt32((int) (covering.localDeletionTime() - stats.minLocalDeletionTime));
-                out.writeByte(covering.deletionKind().ordinal());
+                out.writeByte(kindCode(covering.deletionKind()));
             }
         }
 
@@ -280,10 +271,58 @@ public final class TrieTableSerDe
             if (localDeletionTime < 0)
                 localDeletionTime = CellData.deletionTimeUnsignedIntegerToLong((int) localDeletionTime);
             DeletionTime dt = DeletionTime.build(markedAt, localDeletionTime);
-            int ordinal = in.readByte() & 0xFF;
-            if (ordinal >= KINDS.length)
-                throw new IOException("Invalid TrieTombstoneMarker.Kind ordinal: " + ordinal);
-            return TrieTombstoneMarker.covering(dt, KINDS[ordinal]);
+            return TrieTombstoneMarker.covering(dt, kind(in.readByte() & 0xFF));
+        }
+
+        // The codes of the deletion kinds and level markers are part of the format and must not change.
+
+        private static int kindCode(TrieTombstoneMarker.Kind kind)
+        {
+            switch (kind)
+            {
+                case PARTITION: return 0;
+                case RANGE:     return 1;
+                case ROW:       return 2;
+                case COLUMN:    return 3;
+                case CELL:      return 4;
+                default:        throw new AssertionError(kind);
+            }
+        }
+
+        private static TrieTombstoneMarker.Kind kind(int code) throws IOException
+        {
+            switch (code)
+            {
+                case 0:  return TrieTombstoneMarker.Kind.PARTITION;
+                case 1:  return TrieTombstoneMarker.Kind.RANGE;
+                case 2:  return TrieTombstoneMarker.Kind.ROW;
+                case 3:  return TrieTombstoneMarker.Kind.COLUMN;
+                case 4:  return TrieTombstoneMarker.Kind.CELL;
+                default: throw new IOException("Invalid TrieTombstoneMarker.Kind code: " + code);
+            }
+        }
+
+        private static int levelCode(TrieTombstoneMarker.LevelMarker level)
+        {
+            if (level == null)
+                return 0;
+            switch (level)
+            {
+                case ROW:    return 1;
+                case COLUMN: return 2;
+                default:     throw new AssertionError(level);
+            }
+        }
+
+        private static TrieTombstoneMarker.LevelMarker levelMarker(int code) throws IOException
+        {
+            switch (code)
+            {
+                case 0:  return null;
+                case 1:  return TrieTombstoneMarker.LevelMarker.ROW;
+                case 2:  return TrieTombstoneMarker.LevelMarker.COLUMN;
+                default: throw new IOException("Invalid TrieTombstoneMarker.LevelMarker code: " + code);
+            }
         }
     }
 }

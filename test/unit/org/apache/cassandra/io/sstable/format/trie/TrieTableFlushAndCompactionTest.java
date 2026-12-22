@@ -36,10 +36,17 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.compaction.CompactionRealm;
+import org.apache.cassandra.db.compaction.CompactionTask;
+import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
+import org.apache.cassandra.db.compaction.writers.MaxSSTableSizeWriter;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
@@ -309,6 +316,67 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         assertRows(execute("SELECT pk, ck, s1, s2, r2 FROM %s WHERE pk = 1"),
                    row(1, 1, "new-static", "static-val", 20),
                    row(1, 2, "new-static", "static-val", 22));
+    }
+
+    @Test
+    public void testCompactionAcrossOutputSSTablesWithColumnAddedInBetween() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, b int, c int, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        int partitions = 10;
+        for (int pk = 0; pk < partitions; pk++)
+            execute("INSERT INTO %s (pk, ck, b, c) VALUES (?, 1, ?, ?) USING TIMESTAMP 100", pk, pk, pk);
+        flush();
+        for (int pk = 0; pk < partitions; pk++)
+        {
+            execute("INSERT INTO %s (pk, ck, b, c) VALUES (?, 2, ?, ?) USING TIMESTAMP 200", pk, pk + 100, pk + 100);
+            execute("DELETE c FROM %s USING TIMESTAMP 200 WHERE pk = ? AND ck = 1", pk);
+            execute("DELETE FROM %s USING TIMESTAMP 200 WHERE pk = ? AND ck = 3", pk);
+        }
+        flush();
+
+        // Each partition is written to an sstable of its own, and a column that sorts before the others is added once
+        // the first one is written.
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String addColumn = formatQuery("ALTER TABLE %s ADD a int");
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION))
+        {
+            new CompactionTask(cfs, txn, 0, false, null)
+            {
+                @Override
+                public CompactionAwareWriter getCompactionAwareWriter(CompactionRealm realm,
+                                                                      Directories directories,
+                                                                      Set<SSTableReader> nonExpiredSSTables)
+                {
+                    return new MaxSSTableSizeWriter(realm, directories, transaction, nonExpiredSSTables, 1, 0)
+                    {
+                        private int writers;
+
+                        @Override
+                        protected void switchCompactionWriter(Directories.DataDirectory directory, DecoratedKey nextKey)
+                        {
+                            if (writers++ == 1)
+                                schemaChange(addColumn);
+                            super.switchCompactionWriter(directory, nextKey);
+                        }
+                    };
+                }
+            }.execute(CompactionManager.instance.active);
+        }
+        assertTrue(cfs.getLiveSSTables().size() > 2);
+
+        // Writes older than the deletions, which they still shadow.
+        for (int pk = 0; pk < partitions; pk++)
+        {
+            execute("INSERT INTO %s (pk, ck, c) VALUES (?, 1, -1) USING TIMESTAMP 150", pk);
+            execute("INSERT INTO %s (pk, ck, b) VALUES (?, 3, -1) USING TIMESTAMP 150", pk);
+        }
+        flush();
+        for (int pk = 0; pk < partitions; pk++)
+            assertRows(execute("SELECT ck, a, b, c FROM %s WHERE pk = ?", pk),
+                       row(1, null, pk, null),
+                       row(2, null, pk + 100, pk + 100));
     }
 
     @Test

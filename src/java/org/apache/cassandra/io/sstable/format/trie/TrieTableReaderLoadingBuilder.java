@@ -26,6 +26,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.compress.CompressionMetadata;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.format.CompressionInfoComponent;
@@ -37,6 +38,7 @@ import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.schema.TableMetadata;
@@ -60,21 +62,22 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
     {
         StatsComponent statsComponent = StatsComponent.load(descriptor, MetadataType.STATS, MetadataType.HEADER, MetadataType.VALIDATION);
         TableMetadata metadata = tableMetadataRef.getLocal();
-        SerializationHeader header = statsComponent.serializationHeader(descriptor, metadata, false);
         try (CompressionMetadata compressionMetadata = CompressionInfoComponent.maybeLoad(descriptor, components, statsComponent.statsMetadata().zeroCopyMetadata))
         {
             FileHandle dFile = dataFileBuilder(statsComponent.statsMetadata())
                                .withCompressionMetadata(compressionMetadata)
                                .withCrcCheckChance(() -> tableMetadataRef.getLocal().params.crcCheckChance)
                                .complete();
+            FileHandle pFile = null;
             try
             {
-                TrieTableFooter footer = TrieTableFooter.read(dFile);
-                return TrieTableReader.openStandaloneKeyReader(dFile, footer, header, metadata, descriptor.version.correspondingMessagingVersion());
+                pFile = partitionsFileBuilder().complete();
+                TrieTableFooter footer = TrieTableFooter.read(pFile);
+                return TrieTableReader.openStandaloneKeyReader(dFile, pFile, footer, metadata);
             }
             catch (Throwable t)
             {
-                dFile.close();
+                Throwables.closeNonNullAndAddSuppressed(t, dFile, pFile);
                 throw t;
             }
         }
@@ -106,8 +109,14 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
                 builder.setDataFile(dataFile);
             }
 
-            TrieTableFooter footer = TrieTableFooter.read(builder.getDataFile());
+            builder.setPartitionsFile(partitionsFileBuilder().complete());
+            TrieTableFooter footer = TrieTableFooter.read(builder.getPartitionsFile());
+            if (footer.dataLength != builder.getDataFile().dataLength())
+                throw new CorruptSSTableException(new IOException(String.format("TrieTable Data.db has length %d, its index expects %d",
+                                                                                builder.getDataFile().dataLength(), footer.dataLength)),
+                                                  descriptor.fileFor(Components.DATA));
             builder.setFooter(footer);
+            builder.setSamples(footer.readSamples(builder.getPartitionsFile()));
 
             IPartitioner partitioner = localMeta.partitioner;
             if (statsMetadata != null && statsMetadata.firstKey != null && statsMetadata.lastKey != null)
@@ -128,7 +137,7 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
 
             if (rebuildFilter)
             {
-                IFilter filter = buildBloomFilter(builder.getDataFile(), footer, header, localMeta);
+                IFilter filter = buildBloomFilter(builder.getDataFile(), builder.getPartitionsFile(), footer, localMeta);
                 builder.setFilter(filter);
                 FilterComponent.save(filter, descriptor, false);
                 if (validationMetadata.bloomFilterFPChance != localMeta.params.bloomFilterFpChance)
@@ -146,22 +155,29 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
         }
         catch (IOException | RuntimeException | Error ex)
         {
-            Throwables.closeNonNullAndAddSuppressed(ex, builder.getDataFile(), builder.getFilter());
+            Throwables.closeNonNullAndAddSuppressed(ex, builder.getDataFile(), builder.getPartitionsFile(), builder.getFilter());
             throw ex;
         }
     }
 
+    private FileHandle.Builder partitionsFileBuilder()
+    {
+        return StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.PARTITION_INDEX)
+                                       .withChunkCache(chunkCache)
+                                       .mmapped(ioOptions.indexDiskAccessMode);
+    }
+
+    /// Builds the filter from the keys of the partition index, without reading the data file.
     private IFilter buildBloomFilter(FileHandle dataFile,
+                                     FileHandle partitionsFile,
                                      TrieTableFooter footer,
-                                     SerializationHeader header,
                                      TableMetadata metadata) throws IOException
     {
         IFilter bf = null;
         try (KeyReader keyReader = TrieTableReader.openStandaloneKeyReader(dataFile.sharedCopy(),
+                                                                           partitionsFile.sharedCopy(),
                                                                            footer,
-                                                                           header,
-                                                                           metadata,
-                                                                           descriptor.version.correspondingMessagingVersion()))
+                                                                           metadata))
         {
             bf = FilterFactory.getFilter(Math.max(1L, footer.partitionCount), metadata.params.bloomFilterFpChance);
             while (!keyReader.isExhausted())

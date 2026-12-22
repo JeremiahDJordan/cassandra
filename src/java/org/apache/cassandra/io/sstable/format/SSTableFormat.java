@@ -23,6 +23,7 @@ import java.util.Set;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
@@ -34,9 +35,11 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.MetricsProviders;
 import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
@@ -89,6 +92,35 @@ public interface SSTableFormat<R extends SSTableReader, W extends SSTableWriter>
     Set<Component> generatedOnLoadComponents();
 
     KeyCacheValueSerializer<R, ?> getKeyCacheValueSerializer();
+
+    /**
+     * Whether sstables of this format can be written for the table {@code metadata}.
+     */
+    default boolean canWrite(TableMetadata metadata)
+    {
+        return true;
+    }
+
+    /**
+     * Returns the selected SSTable format if it can write {@code metadata}, otherwise falls back to {@code bti}
+     * (or another writable registered format).
+     */
+    static SSTableFormat<?, ?> selectedFor(TableMetadata metadata)
+    {
+        SSTableFormat<?, ?> selected = DatabaseDescriptor.getSelectedSSTableFormat();
+        if (selected.canWrite(metadata))
+            return selected;
+        Map<String, SSTableFormat<?, ?>> formats = DatabaseDescriptor.getSSTableFormats();
+        SSTableFormat<?, ?> bti = formats.get(BtiFormat.NAME);
+        if (bti != null && bti.canWrite(metadata))
+            return bti;
+        for (SSTableFormat<?, ?> format : formats.values())
+        {
+            if (format.canWrite(metadata))
+                return format;
+        }
+        return selected;
+    }
 
     /**
      * Returns a new scrubber for an sstable. Note that the transaction must contain only one reader

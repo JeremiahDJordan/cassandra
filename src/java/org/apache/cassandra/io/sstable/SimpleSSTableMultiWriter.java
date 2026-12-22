@@ -68,7 +68,7 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
     {
         if (isAborting.getAsBoolean())
             return false;
-        ((TrieTableWriter) writer).writeTrie(sourceTrie, sourceMetadata);
+        ((TrieTableWriter) writer).writeTrie(sourceTrie, sourceMetadata, isAborting);
         return !isAborting.getAsBoolean();
     }
 

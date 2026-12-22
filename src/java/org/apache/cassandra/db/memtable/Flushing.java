@@ -30,7 +30,6 @@ import com.google.common.base.Throwables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.DiskBoundaries;
@@ -135,7 +134,7 @@ public class Flushing
                                        Directories.DataDirectory flushLocation)
     {
         Memtable.FlushablePartitionSet<?> flushSet = memtable.getFlushSet(from, to);
-        SSTableFormat<?, ?> format = DatabaseDescriptor.getSelectedSSTableFormat();
+        SSTableFormat<?, ?> format = SSTableFormat.selectedFor(cfs.metadata());
         long estimatedSize = format.getWriterFactory().estimateSize(flushSet);
 
         Descriptor descriptor;

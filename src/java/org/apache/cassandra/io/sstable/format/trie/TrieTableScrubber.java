@@ -130,7 +130,7 @@ public class TrieTableScrubber implements IScrubber
         {
             try
             {
-                TrieTableFooter.read(sstable.dataFileHandle());
+                TrieTableFooter.read(sstable.partitionsFileHandle());
                 DataIntegrityMetadata.FileDigestValidator validator = sstable.maybeGetDigestValidator();
                 if (validator != null)
                     validator.validate();

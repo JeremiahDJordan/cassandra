@@ -61,6 +61,16 @@ public final class TrieTablePartitionData implements TrieBackedPartition.Partiti
                                           maxTs);
     }
 
+    /// The partition data of the root content of a partition trie, as written to a [TrieTableFormat] sstable.
+    public static TrieTablePartitionData of(Object rootContent)
+    {
+        if (rootContent instanceof TrieTablePartitionData)
+            return (TrieTablePartitionData) rootContent;
+        if (rootContent instanceof TrieMemtable.PartitionData)
+            return fromMemtable((TrieMemtable.PartitionData) rootContent);
+        return new TrieTablePartitionData(0, 0, 0, 0, Long.MIN_VALUE);
+    }
+
     public boolean hasDeletionBranch()
     {
         return (flags & TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH) != 0;

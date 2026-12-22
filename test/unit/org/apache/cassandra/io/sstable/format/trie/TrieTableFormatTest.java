@@ -16,11 +16,13 @@
 
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -100,6 +102,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class TrieTableFormatTest extends CQLTester
 {
@@ -183,9 +186,8 @@ public class TrieTableFormatTest extends CQLTester
                                                                           .setSerializationHeader(header)
                                                                           .addDefaultComponents(Collections.emptyList())
                                                                           .build(txn, cfs);
-                // Exercise direct single-pass writeTrie from TrieMemtable
-                long rootPos = writer.writeTrie(mt.mergedSubtrie(null, null), mt.actualMetadata());
-                assertTrue("Expected positive root position", rootPos > 0);
+                // Exercise the direct writeTrie from TrieMemtable
+                assertEquals(3L, writer.writeTrie(mt.mergedSubtrie(null, null), mt.actualMetadata()));
                 reader = (TrieTableReader) writer.finish(true, null);
                 txn.finish();
             }
@@ -511,7 +513,7 @@ public class TrieTableFormatTest extends CQLTester
             }
 
             // Flip a byte in the footer and verify CorruptSSTableException on reopen
-            File dataFile = openedDesc.fileFor(TrieTableFormat.Components.DATA);
+            File dataFile = openedDesc.fileFor(TrieTableFormat.Components.PARTITION_INDEX);
             byte[] all = Files.readAllBytes(dataFile.toPath());
             all[all.length - 12] ^= 0x55;
             Files.write(dataFile.toPath(), all);
@@ -682,22 +684,14 @@ public class TrieTableFormatTest extends CQLTester
         try
         {
             // Verify 0-length keys round-trip as empty ByteBuffers distinct from null.
-            File emptyKeyFile = new File(dir, "empty-key-Data.db");
-            try (SequentialWriter writer = new SequentialWriter(emptyKeyFile, SequentialWriterOption.DEFAULT))
-            {
-                writer.write(new byte[16]);
-                TrieTableFooter.write(writer,
-                                      16L,
-                                      0,
-                                      new int[0],
-                                      new int[]{ 0 },
-                                      false,
-                                      Long.MIN_VALUE,
-                                      1L,
-                                      ByteBufferUtil.EMPTY_BYTE_BUFFER,
-                                      ByteBufferUtil.EMPTY_BYTE_BUFFER);
-                writer.finish();
-            }
+            File emptyKeyFile = writeFooter(new File(dir, "empty-key-Partitions.db"),
+                                            16,
+                                            TrieTableFooter.builder()
+                                                           .rootPosition(TrieTablePartitionIndex.PARTITIONS_BASE + 16)
+                                                           .columnIndexes(new int[0], new int[]{ 0 })
+                                                           .partitionCount(1)
+                                                           .samples(16, 0, 1, 128, 0)
+                                                           .keys(ByteBufferUtil.EMPTY_BYTE_BUFFER, ByteBufferUtil.EMPTY_BYTE_BUFFER));
             try (FileHandle fh = new FileHandle.Builder(emptyKeyFile).complete())
             {
                 TrieTableFooter footer = TrieTableFooter.read(fh);
@@ -705,26 +699,12 @@ public class TrieTableFormatTest extends CQLTester
                 assertNotNull("Empty partition key should not deserialize as null", footer.lastKey);
                 assertEquals(0, footer.firstKey.remaining());
                 assertEquals(0, footer.lastKey.remaining());
-                assertEquals(16L, footer.rootPosition);
+                assertEquals(TrieTablePartitionIndex.PARTITIONS_BASE + 16, footer.rootPosition);
                 assertEquals(1L, footer.partitionCount);
             }
 
             // Verify null keys still round-trip as null.
-            File nullKeyFile = new File(dir, "null-key-Data.db");
-            try (SequentialWriter writer = new SequentialWriter(nullKeyFile, SequentialWriterOption.DEFAULT))
-            {
-                TrieTableFooter.write(writer,
-                                      0L,
-                                      0,
-                                      new int[0],
-                                      new int[0],
-                                      false,
-                                      Long.MIN_VALUE,
-                                      0L,
-                                      null,
-                                      null);
-                writer.finish();
-            }
+            File nullKeyFile = writeFooter(new File(dir, "null-key-Partitions.db"), 0, TrieTableFooter.builder());
             try (FileHandle fh = new FileHandle.Builder(nullKeyFile).complete())
             {
                 TrieTableFooter footer = TrieTableFooter.read(fh);
@@ -737,6 +717,80 @@ public class TrieTableFormatTest extends CQLTester
         finally
         {
             dir.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void testFooterRejectsUnknownFlagsAndInvalidLengths() throws Throwable
+    {
+        File dir = new File(Files.createTempDirectory("trietable-footer-invalid"));
+        try
+        {
+            File unknownFlag = writeFooter(new File(dir, "flag-Partitions.db"), 0,
+                                           TrieTableFooter.builder().formatFlags(TrieTableFooter.FLAG_FORWARD_PARTITION_ORDER | (1 << 7)));
+            assertFooterRejected(unknownFlag, "Unknown TrieTable format flags");
+
+            File reverseOrder = writeFooter(new File(dir, "order-Partitions.db"), 0, TrieTableFooter.builder().formatFlags(0));
+            assertFooterRejected(reverseOrder, "not in forward order");
+
+            File futureVersion = writeFooter(new File(dir, "version-Partitions.db"), 0,
+                                             TrieTableFooter.builder().formatVersion(TrieTableFooter.FORMAT_VERSION + 1));
+            assertFooterRejected(futureVersion, "Unsupported TrieTable footer version");
+
+            File noSamples = writeFooter(new File(dir, "count-Partitions.db"), 16,
+                                         TrieTableFooter.builder()
+                                                        .rootPosition(TrieTablePartitionIndex.PARTITIONS_BASE + 16)
+                                                        .samples(16, 0, 0, 128, 0)
+                                                        .partitionCount(1)
+                                                        .keys(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(1)));
+            assertFooterRejected(noSamples, "Invalid TrieTable samples");
+
+            File rootOutsideIndex = writeFooter(new File(dir, "root-Partitions.db"), 16,
+                                                TrieTableFooter.builder()
+                                                               .rootPosition(16)
+                                                               .partitionCount(1)
+                                                               .samples(16, 0, 1, 128, 0)
+                                                               .keys(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(1)));
+            assertFooterRejected(rootOutsideIndex, "Invalid TrieTable index positions");
+
+            // A metadata length beyond the file is refused before the metadata is read.
+            File bogusLength = writeFooter(new File(dir, "length-Partitions.db"), 0, TrieTableFooter.builder());
+            byte[] bytes = Files.readAllBytes(bogusLength.toPath());
+            ByteBuffer.wrap(bytes).putInt(bytes.length - TrieTableFooter.TRAILER_SIZE + 16, Integer.MAX_VALUE);
+            Files.write(bogusLength.toPath(), bytes);
+            assertFooterRejected(bogusLength, "Invalid TrieTable footer offsets");
+        }
+        finally
+        {
+            dir.deleteRecursive();
+        }
+    }
+
+    private static File writeFooter(File file, int indexBytes, TrieTableFooter.Builder footer) throws IOException
+    {
+        try (SequentialWriter writer = new SequentialWriter(file, SequentialWriterOption.DEFAULT))
+        {
+            writer.write(new byte[indexBytes]);
+            footer.write(writer);
+            writer.finish();
+        }
+        return file;
+    }
+
+    private static void assertFooterRejected(File file, String message)
+    {
+        try (FileHandle fh = new FileHandle.Builder(file).complete())
+        {
+            TrieTableFooter.read(fh);
+            fail("Expected " + file + " to be rejected");
+        }
+        catch (CorruptSSTableException e)
+        {
+            assertTrue(e.getCause().getMessage(), e.getCause().getMessage().contains(message));
+        }
+        catch (IOException e)
+        {
+            throw new AssertionError(e);
         }
     }
 
@@ -1045,11 +1099,14 @@ public class TrieTableFormatTest extends CQLTester
             // 4. Corrupting an early partition in Data.db: resilient scrub with skipCorrupted must recover later intact
             //    partitions instead of throwing on scanner construction.
             long p0 = OnDiskDeletionAwareTrie.tailRootNodePosition(reader.rawTrie().tailTrie(reader.getFirst()));
-            assertTrue(p0 > 0);
+            assertTrue(p0 > 16);
+            // The root node of the first partition and the nodes before it.
+            byte[] garbage = new byte[16];
+            Arrays.fill(garbage, (byte) 0xFF);
             try (FileChannel ch = FileChannel.open(reader.descriptor.fileFor(TrieTableFormat.Components.DATA).toPath(), StandardOpenOption.WRITE))
             {
-                ch.position(p0);
-                ch.write(ByteBuffer.wrap(new byte[16]));
+                ch.position(p0 - 16);
+                ch.write(ByteBuffer.wrap(garbage));
             }
             if (ChunkCache.instance != null)
                 ChunkCache.instance.invalidateFileNow(reader.getDataFile());

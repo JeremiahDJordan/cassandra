@@ -57,6 +57,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.ScannerList;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
@@ -322,7 +323,7 @@ public class CompactionTask extends AbstractCompactionTask
         }
 
         if (allTrieInputs
-            && DatabaseDescriptor.getSelectedSSTableFormat() instanceof TrieTableFormat
+            && SSTableFormat.selectedFor(realm.metadata()) instanceof TrieTableFormat
             && !controller.shouldProvideTombstoneSources()
             && !realm.getIndexManager().hasIndexes()
             && !realm.metadata().enforceStrictLiveness()

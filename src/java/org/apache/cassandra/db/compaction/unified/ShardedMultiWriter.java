@@ -178,7 +178,7 @@ public class ShardedMultiWriter implements SSTableMultiWriter
         {
             if (isAborting.getAsBoolean())
                 return false;
-            ((TrieTableWriter) writers[0]).writeTrie(sourceTrie, sourceMetadata);
+            ((TrieTableWriter) writers[0]).writeTrie(sourceTrie, sourceMetadata, isAborting);
             return !isAborting.getAsBoolean();
         }
 
@@ -212,7 +212,7 @@ public class ShardedMultiWriter implements SSTableMultiWriter
                 // An index created since the first writer was opened may need the rows of this shard.
                 if (writer.supportsTrieWrite())
                 {
-                    writer.writeTrie(shardSubtrie, sourceMetadata);
+                    writer.writeTrie(shardSubtrie, sourceMetadata, isAborting);
                 }
                 else
                 {

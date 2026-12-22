@@ -21,10 +21,12 @@ import java.io.UncheckedIOException;
 import java.util.Collection;
 import java.util.Collections;
 
+import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.AbstractTableOperation;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
@@ -32,6 +34,7 @@ import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
@@ -48,6 +51,7 @@ import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.TimeUUID;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// Verifier for [TrieTableFormat] SSTables.
 ///
@@ -103,7 +107,7 @@ public class TrieTableVerifier implements IVerifier
             }
 
             // Validate footer magic + CRC32C on Data.db
-            TrieTableFooter.read(sstable.dataFileHandle());
+            TrieTableFooter.read(sstable.partitionsFileHandle());
 
             verifyStorageAttachedIndexes();
 
@@ -193,8 +197,9 @@ public class TrieTableVerifier implements IVerifier
         }
     }
 
-    private void verifyExtended(Collection<Range<Token>> ownedRanges)
+    private void verifyExtended(Collection<Range<Token>> ownedRanges) throws IOException
     {
+        verifyFrames();
         DecoratedKey prevKey = null;
         try (ISSTableScanner scanner = sstable.getScanner())
         {
@@ -229,6 +234,27 @@ public class TrieTableVerifier implements IVerifier
                 }
             }
         }
+    }
+
+    /// Checks that the partitions of the index are framed in `Data.db` in order, each with its key and checksum, and
+    /// that the frames take up the whole file.
+    private void verifyFrames() throws IOException
+    {
+        long[] end = { 0L };
+        TrieTablePartitionIndex.walk(sstable.indexTrie(), Direction.FORWARD, (path, length, root) -> {
+            DecoratedKey key = BufferDecoratedKey.fromByteComparable(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path, 0, length),
+                                                                     TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                                     sstable.getPartitioner());
+            long start = sstable.verifyFrame(root, key.getKey());
+            if (start != end[0])
+                throw new CorruptSSTableException(new IOException("TrieTable partition frame of " + key + " starts at " + start + ", expected " + end[0]),
+                                                  sstable.getFilename());
+            end[0] = root + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
+            return true;
+        });
+        if (end[0] != sstable.uncompressedLength())
+            throw new CorruptSSTableException(new IOException("TrieTable partition frames end at " + end[0] + ", Data.db at " + sstable.uncompressedLength()),
+                                              sstable.getFilename());
     }
 
     private void validateRow(Row row)
