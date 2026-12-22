@@ -18,6 +18,7 @@ package org.apache.cassandra.distributed.upgrade;
 
 import org.junit.Test;
 
+import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
@@ -48,7 +49,8 @@ public class Cassandra5ModeJoinTest extends ApacheMixedClusterTestBase
                                                            .start())
         {
             IInstanceConfig config = cluster.newInstanceConfig();
-            config.set("storage_compatibility_mode", "CASSANDRA_5");
+            config.set("storage_compatibility_mode", "CASSANDRA_5")
+                  .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false);
             IUpgradeableInstance mode = cluster.bootstrap(config, CURRENT_VERSION);
             assertThatThrownBy(() -> mode.startup(cluster))
             .hasMessageContaining("Nodes at messaging version 12 are in the cluster: ")

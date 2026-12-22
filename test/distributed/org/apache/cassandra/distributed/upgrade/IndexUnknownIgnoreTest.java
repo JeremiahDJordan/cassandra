@@ -18,6 +18,8 @@ package org.apache.cassandra.distributed.upgrade;
 
 import org.junit.Test;
 
+import org.apache.cassandra.distributed.Constants;
+
 import static org.apache.cassandra.config.CassandraRelevantProperties.INDEX_UNKNOWN_IGNORE;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -137,7 +139,9 @@ public class IndexUnknownIgnoreTest extends UpgradeTestBase
         return testCase
                 .nodes(2)
                 .nodesToUpgrade(1, 2)
-                .withConfig(config -> config.with(GOSSIP, NETWORK).set("enable_sasi_indexes", true))
+                .withConfig(config -> config.with(GOSSIP, NETWORK)
+                                            .set("enable_sasi_indexes", true)
+                                            .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
                 .setup((cluster) -> {
                     cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
                     cluster.schemaChange("CREATE CUSTOM INDEX index_name ON " + KEYSPACE + ".tbl (ck) USING 'org.apache.cassandra.index.sasi.SASIIndex'");

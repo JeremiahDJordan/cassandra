@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.commons.lang3.ArrayUtils;
 import org.junit.Test;
 
+import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
@@ -118,7 +119,8 @@ public class Apache60MetadataTest extends UpgradeTestBase
 
             peer.nodetoolResult("drain").asserts().success();
             peer.shutdown().get();
-            peer.config().set("uuid_sstable_identifiers_enabled", true);
+            peer.config().set("uuid_sstable_identifiers_enabled", true)
+                         .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false);
             peer.setVersion(apache);
             assertThatThrownBy(() -> peer.startup()).hasStackTraceContaining("Unsupported metadata version (1010)");
         }
