@@ -48,7 +48,8 @@ public class DsePreflightToolTest extends OfflineToolUtils
     private static final String[] OPTIONAL_THREADS = { "Reference-Reaper", "NonPeriodicTasks:[1-9]", "ScheduledTasks:[1-9]", "ScheduledFastTasks:[1-9]",
                                                        "OptionalTasks:[1-9]", "ForkJoinPool.commonPool-worker-[0-9]+",
                                                        "process reaper", "ObjectCleanerThread", "Strong-Reference-Leak-Detector:[1-9]",
-                                                       "LocalPool-Cleaner(-networking|-chunk-cache)", "JNA Cleaner", "Attach Listener" };
+                                                       "LocalPool-Cleaner(-networking|-chunk-cache)", "JNA Cleaner", "Attach Listener",
+                                                       "ThreadLocalMetrics-Cleaner" };
 
     @BeforeClass
     public static void assumeShipped()

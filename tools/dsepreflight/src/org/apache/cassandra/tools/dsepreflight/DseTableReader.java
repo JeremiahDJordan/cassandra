@@ -477,7 +477,7 @@ final class DseTableReader
             header.getRegularColumns().forEach(regulars::putIfAbsent);
         }
 
-        TableMetadata.Builder builder = TableMetadata.builder(keyspace, table).partitioner(partitioner);
+        TableMetadata.Builder builder = TableMetadata.builder(keyspace, table).partitioner(partitioner).offline();
         AbstractType<?> keyType = first.getKeyType();
         if (partitionKey.size() > 1 && keyType instanceof CompositeType)
         {

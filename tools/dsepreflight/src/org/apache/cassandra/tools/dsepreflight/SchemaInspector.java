@@ -727,7 +727,8 @@ final class SchemaInspector
         {
             Types keyspaceTypes = typesByKeyspace.getOrDefault(keyspace, Types.none());
             TableMetadata.Builder builder = TableMetadata.builder(keyspace, table, TableId.fromUUID(row.getUUID("id")))
-                                                         .partitioner(partitioner);
+                                                         .partitioner(partitioner)
+                                                         .offline();
             builder.flags(flags);
             if (params != null)
                 builder.params(params);
