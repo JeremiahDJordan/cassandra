@@ -41,6 +41,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
@@ -144,6 +145,9 @@ public class TrieTableWriter extends SSTableWriter
     private boolean hasMaxDeletionOrExpiringTs;
     private long maxDeletionOrExpiringTs = Long.MIN_VALUE;
     private long partitionCount;
+    /// The content size of each partition [#collectDirectTrieMetadata] finds, in order, which [#writeTrie] scales to
+    /// the bytes it writes.
+    private int[] directPartitionSizes;
     private boolean wroteDirectTrie;
     private long directRootPosition;
     private boolean footerWritten;
@@ -283,10 +287,7 @@ public class TrieTableWriter extends SSTableWriter
             }
             long startPos = dataWriter.position();
             directRootPosition = partitionTrieWriter.writeFrom(sourceTrie);
-            long totalBytes = Math.max(1L, dataWriter.position() - startPos);
-            long avgPartBytes = Math.max(1L, totalBytes / partitionCount);
-            for (long i = 0; i < partitionCount; i++)
-                metadataCollector.addPartitionSizeInBytes(avgPartBytes);
+            addDirectPartitionSizes(Math.max(1L, dataWriter.position() - startPos));
             if (!observers.isEmpty())
                 notifyObserversOfPrimaryKeys(sourceTrie, sourceMetadata);
             wroteDirectTrie = true;
@@ -296,6 +297,30 @@ public class TrieTableWriter extends SSTableWriter
         {
             throw new FSWriteError(e, getFilename());
         }
+    }
+
+    /// The trie is written in one pass, with nodes packed in pages across partitions, so the bytes of each partition
+    /// are not known. Each partition is given the share of the written bytes its content size has of the total.
+    private void addDirectPartitionSizes(long totalBytes)
+    {
+        int count = (int) partitionCount;
+        long totalContent = 0;
+        for (int i = 0; i < count; i++)
+            totalContent += directPartitionSizes[i];
+        double scale = (double) totalBytes / Math.max(1L, totalContent);
+        for (int i = 0; i < count; i++)
+            metadataCollector.addPartitionSizeInBytes(Math.max(1L, Math.round(directPartitionSizes[i] * scale)));
+        directPartitionSizes = null;
+    }
+
+    private void recordDirectPartitionSize(long size)
+    {
+        int index = (int) partitionCount - 1;
+        if (directPartitionSizes == null)
+            directPartitionSizes = new int[64];
+        if (index >= directPartitionSizes.length)
+            directPartitionSizes = Arrays.copyOf(directPartitionSizes, Math.max(index + 1, directPartitionSizes.length * 2));
+        directPartitionSizes[index] = (int) Math.min(Integer.MAX_VALUE, size);
     }
 
     private void notifyObserversOfPrimaryKeys(DeletionAwareTrie<Object, TrieTombstoneMarker> sourceTrie, TableMetadata sourceMetadata)
@@ -376,6 +401,7 @@ public class TrieTableWriter extends SSTableWriter
             int currentPkLen = -1;
             int currentRowEnd = -1;
             long currentRowColumnCount = 0;
+            long currentPartitionSize = 0;
 
             while (true)
             {
@@ -390,8 +416,12 @@ public class TrieTableWriter extends SSTableWriter
                             currentRowColumnCount = 0;
                         }
                         if (currentPkLen >= 0)
+                        {
                             metadataCollector.addCellPerPartitionCount();
+                            recordDirectPartitionSize(currentPartitionSize);
+                        }
                         currentPkLen = path.keyPos;
+                        currentPartitionSize = currentPkLen;
                         currentRowEnd = -1;
                         DecoratedKey dk = BufferDecoratedKey.fromByteComparable(
                             ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path.keyBytes, 0, currentPkLen),
@@ -421,7 +451,7 @@ public class TrieTableWriter extends SSTableWriter
                         try (RangeCursor<TrieTombstoneMarker> delBranch = DeletionAwareCursor.deletionBranchCursor(cursor, pos))
                         {
                             if (delBranch != null)
-                                collectDeletionBranchStats(delBranch, sourceMetadata);
+                                currentPartitionSize += collectDeletionBranchStats(delBranch, sourceMetadata);
                         }
                     }
                     else if (content instanceof LivenessInfo)
@@ -430,6 +460,7 @@ public class TrieTableWriter extends SSTableWriter
                             metadataCollector.updateColumnSetPerRow(currentRowColumnCount);
                         currentRowColumnCount = 0;
                         currentRowEnd = path.keyPos;
+                        currentPartitionSize += currentRowEnd - currentPkLen;
                         LivenessInfo liveness = (LivenessInfo) content;
                         if (!liveness.isEmpty())
                         {
@@ -462,6 +493,7 @@ public class TrieTableWriter extends SSTableWriter
                         if (cell.isTombstone() || cell.isExpiring())
                             recordMaxDeletionOrExpiringTimestamp(cell.timestamp());
                         ++currentRowColumnCount;
+                        currentPartitionSize += cell.dataSizeWithoutPath() + path.keyPos - currentRowEnd;
                     }
                 }
 
@@ -488,19 +520,25 @@ public class TrieTableWriter extends SSTableWriter
             if (currentRowEnd >= 0)
                 metadataCollector.updateColumnSetPerRow(currentRowColumnCount);
             if (currentPkLen >= 0)
+            {
                 metadataCollector.addCellPerPartitionCount();
+                recordDirectPartitionSize(currentPartitionSize);
+            }
         }
     }
 
-    private void collectDeletionBranchStats(RangeCursor<TrieTombstoneMarker> delBranch, TableMetadata tableMeta)
+    /// Returns the size of the branch's deletion markers.
+    private long collectDeletionBranchStats(RangeCursor<TrieTombstoneMarker> delBranch, TableMetadata tableMeta)
     {
         TriePathReconstructor dpath = new TriePathReconstructor();
         long dpos = delBranch.getPositionAndAssertFresh();
+        long size = 0;
         while (true)
         {
             TrieTombstoneMarker marker = BasicCursor.content(delBranch, dpos);
             if (marker != null)
             {
+                size += dpath.keyPos + TypeSizes.LONG_SIZE + TypeSizes.INT_SIZE;
                 if (!Cursor.isOnReturnPath(dpos))
                 {
                     collectCoveringStats(marker.rightDeletion());
@@ -559,6 +597,7 @@ public class TrieTableWriter extends SSTableWriter
             }
             dpos = next;
         }
+        return size;
     }
 
     private static boolean isSubRowDeletionMarker(TrieTombstoneMarker marker)

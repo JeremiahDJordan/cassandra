@@ -87,6 +87,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.BloomFilter;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.EstimatedHistogram;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -249,6 +250,65 @@ public class TrieTableFormatTest extends CQLTester
             {
                 if (reader.selfRef().globalCount() > 0)
                     reader.selfRef().release();
+            }
+        }
+        finally
+        {
+            dir.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void testDirectTrieWriteRecordsEachPartitionSize() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+
+        String large = "x".repeat(1000);
+        for (int ck = 0; ck < 200; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?)", ck, large);
+        for (int pk = 1; pk <= 20; pk++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 0, 'small')", pk);
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieMemtable mt = (TrieMemtable) cfs.getTracker().getView().getCurrentMemtable();
+        TableMetadata meta = cfs.metadata();
+
+        File dir = new File(Files.createTempDirectory("trietable-sizes-"));
+        try
+        {
+            Descriptor desc = new Descriptor(TrieTableFormat.getInstance().getLatestVersion(),
+                                             dir,
+                                             meta.keyspace,
+                                             meta.name,
+                                             cfs.newSSTableDescriptor(dir).id);
+            SerializationHeader header = new SerializationHeader(false, meta, meta.regularAndStaticColumns(), EncodingStats.NO_STATS);
+            TrieTableReader reader;
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.FLUSH, cfs.metadata))
+            {
+                TrieTableWriter writer = (TrieTableWriter) TrieTableFormat.getInstance().getWriterFactory()
+                                                                          .builder(desc)
+                                                                          .setKeyCount(21)
+                                                                          .setTableMetadataRef(cfs.metadata)
+                                                                          .setMetadataCollector(new MetadataCollector(meta.comparator))
+                                                                          .setSerializationHeader(header)
+                                                                          .addDefaultComponents(Collections.emptyList())
+                                                                          .build(txn, cfs);
+                writer.writeTrie(mt.mergedSubtrie(null, null), mt.actualMetadata());
+                reader = (TrieTableReader) writer.finish(true, null);
+                txn.finish();
+            }
+
+            try
+            {
+                EstimatedHistogram sizes = reader.getEstimatedPartitionSize();
+                assertEquals(21, sizes.count());
+                assertTrue("Largest partition size " + sizes.max(), sizes.max() > 100_000);
+                assertTrue("Smallest partition size " + sizes.min(), sizes.min() < 1_000);
+            }
+            finally
+            {
+                reader.selfRef().release();
             }
         }
         finally
