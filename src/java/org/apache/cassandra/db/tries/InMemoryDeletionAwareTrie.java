@@ -22,6 +22,7 @@ import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
 
@@ -175,13 +176,62 @@ extends InMemoryBaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>> 
     public RangeTrie<D> deletionBranchAtRoot()
     {
         // The root is read when a cursor is opened, as everywhere else, so that the returned trie is a live view.
-        return dir -> {
-            int db = getAlternateBranch(root);
-            if (isNull(db))
-                return RangeCursor.empty(dir, byteComparableVersion);
-            else
-                return new InMemoryRangeTrie.InMemoryRangeCursor<>((InMemoryReadTrie<D>) this, dir, db);
-        };
+        return dir -> deletionBranchCursor(dir, root);
+    }
+
+    private RangeCursor<D> deletionBranchCursor(Direction direction, int node)
+    {
+        RangeCursor<D> cursor = makeRangeCursor(direction, getAlternateBranch(node));
+        return cursor != null ? cursor : RangeCursor.empty(direction, byteComparableVersion);
+    }
+
+    /// The branch at a key that has content and no deletion branch above it, or null if the key has no content. This
+    /// gives the same as [#tailTrie], but only follows the pointers to the branch.
+    @Nullable
+    public DeletionAwareTrie<T, D> branchWithContent(ByteComparable key)
+    {
+        int node = findNode(root, key);
+        return isNull(node) || getNodeContent(node) == null ? null : new Branch(node);
+    }
+
+    private class Branch implements DeletionAwareTrie<T, D>
+    {
+        private final int node;
+
+        Branch(int node)
+        {
+            this.node = node;
+        }
+
+        @Override
+        public DeletionAwareCursor<T, D> makeCursor(Direction direction)
+        {
+            return new DeletionAwareInMemoryCursor<>(InMemoryDeletionAwareTrie.this, direction, node);
+        }
+
+        @Override
+        public T get(ByteComparable key)
+        {
+            return getNodeContent(findNode(node, key));
+        }
+
+        @Override
+        public RangeTrie<D> deletionBranchAtRoot()
+        {
+            return dir -> deletionBranchCursor(dir, node);
+        }
+
+        @Override
+        public boolean hasDeletionBranchAtRoot()
+        {
+            return !isNull(getAlternateBranch(node));
+        }
+
+        @Override
+        public D deletionAtRoot()
+        {
+            return (D) getNodeContent(getAlternateBranch(node));
+        }
     }
 
     @Override

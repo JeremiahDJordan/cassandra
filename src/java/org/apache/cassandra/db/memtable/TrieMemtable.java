@@ -607,7 +607,7 @@ public class TrieMemtable extends AbstractShardedMemtable
     /// Returns the tail trie for a single partition key from the owning shard, or null if absent.
     public DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie(DecoratedKey key)
     {
-        return shards[boundaries.getShardForKey(key)].data.tailTrie(key);
+        return shards[boundaries.getShardForKey(key)].data.branchWithContent(key);
     }
 
     /// Sentinel returned by [#partitionWriteEpoch] and [#totalWriteEpoch] when a concurrent shard write is in flight.
