@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.service.reads.trie;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -60,11 +59,12 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 /// Result of a coordinator trie read holding one or more resolved [TrieReadResponse.TrieDataResponse] segments.
 /// Converts lazily to a [PartitionIterator] or exposes raw segments for direct native protocol encoding.
-public final class TrieReadResult
+public final class TrieReadResult implements AutoCloseable
 {
     private final ReadCommand command;
     private final TableMetadata metadata;
     private final List<TrieReadResponse.TrieDataResponse> segments;
+    private boolean released;
 
     public TrieReadResult(ReadCommand command,
                           TableMetadata metadata,
@@ -94,27 +94,54 @@ public final class TrieReadResult
 
     public List<TrieReadResponse.TrieDataResponse> segments()
     {
+        if (released)
+            throw new IllegalStateException("TrieReadResult has already been released");
         return segments;
+    }
+
+    /// Releases any pooled off-heap buffers owned by segments in this result. Idempotent.
+    public void release()
+    {
+        if (released)
+            return;
+        released = true;
+        for (int i = 0; i < segments.size(); i++)
+            segments.get(i).release();
+    }
+
+    @Override
+    public void close()
+    {
+        release();
     }
 
     /// Converts all segments to a Cassandra [PartitionIterator], applying the static-only partition rule
     /// (`command.selectsFullPartition()` / `returnStaticContentOnPartitionWithNoRows`) and omitting unqueried columns.
     public PartitionIterator toPartitionIterator()
     {
-        List<MaterializedPartition> partitions = new ArrayList<>();
-        boolean selectsFullPartition = command.selectsFullPartition();
+        if (released)
+            throw new IllegalStateException("TrieReadResult has already been released");
+        try
+        {
+            List<MaterializedPartition> partitions = new ArrayList<>();
+            boolean selectsFullPartition = command.selectsFullPartition();
 
-        for (int i = 0; i < segments.size(); i++)
-            decodeSegmentInto(segments.get(i), selectsFullPartition, partitions);
+            for (int i = 0; i < segments.size(); i++)
+                decodeSegmentInto(segments.get(i), selectsFullPartition, partitions);
 
-        return new ListPartitionIterator(partitions);
+            return new ListPartitionIterator(partitions);
+        }
+        finally
+        {
+            release();
+        }
     }
 
     private void decodeSegmentInto(TrieReadResponse.TrieDataResponse segment,
                                    boolean selectsFullPartition,
                                    List<MaterializedPartition> out)
     {
-        if (segment.liveTrieBytes.length == 0 || segment.liveTrieRootPos <= 0)
+        if (segment.liveTrieLength() == 0 || segment.liveTrieRootPos <= 0)
             return;
 
         SerializationHeader header = new SerializationHeader(false,
@@ -124,7 +151,7 @@ public final class TrieReadResult
         DeserializationHelper desHelper = new DeserializationHelper(metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
         TrieTableSerDe.ContentSerDe contentSerDe = new TrieTableSerDe.ContentSerDe(header, desHelper, false);
 
-        Trie<Object> trie = OnDiskTrie.open(ByteBuffer.wrap(segment.liveTrieBytes),
+        Trie<Object> trie = OnDiskTrie.open(segment.liveTrieBuffer(),
                                             contentSerDe,
                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                             false,

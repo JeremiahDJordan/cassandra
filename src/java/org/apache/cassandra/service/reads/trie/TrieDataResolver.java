@@ -84,9 +84,10 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
-import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.net.Message;
@@ -104,6 +105,7 @@ import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
+import org.apache.cassandra.utils.memory.BufferPools;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
@@ -590,8 +592,16 @@ public final class TrieDataResolver
             this.replicaStates = new ArrayList<>(initialResponses.size());
             for (int i = 0; i < initialResponses.size(); i++)
                 replicaStates.add(new ReplicaState(i, initialResponses.get(i).replica));
-            for (int i = 0; i < initialResponses.size(); i++)
-                ingestResponse(replicaStates.get(i), initialResponses.get(i).response, true, null);
+            try
+            {
+                for (int i = 0; i < initialResponses.size(); i++)
+                    ingestResponse(replicaStates.get(i), initialResponses.get(i).response, true, null);
+            }
+            finally
+            {
+                for (int i = 0; i < initialResponses.size(); i++)
+                    initialResponses.get(i).response.release();
+            }
         }
 
         private static ColumnMetadata[] toArray(Columns cols)
@@ -645,124 +655,131 @@ public final class TrieDataResolver
                                     boolean updatesGlobalFrontier,
                                     @Nullable DecoratedKey perPartitionFollowUpKey)
         {
-            Int2IntHashMap staticMap = TrieReadMergeResolver.buildColumnIndexRemap(
-                rsp.staticColumnNames, rsp.staticColumnIndexes, metadata.regularAndStaticColumns().statics);
-            Int2IntHashMap regularMap = TrieReadMergeResolver.buildColumnIndexRemap(
-                rsp.regularColumnNames, rsp.regularColumnIndexes, metadata.regularAndStaticColumns().regulars);
-
-            RangeTrie<TrieTombstoneMarker> exactDelTrie = null;
-            List<TrieReadResponse.OmittedLiveEntry> exactOmitted = new ArrayList<>();
-            if (rsp.summaryMode() == TrieSummaryMode.EXACT)
+            try
             {
-                TrieReadResponse.DeletionSummary sum = rsp.deletionSummary;
-                if (sum.exactDeletionTrieBytes.length > 0 && sum.exactDeletionRootPos > 0)
+                Int2IntHashMap staticMap = TrieReadMergeResolver.buildColumnIndexRemap(
+                    rsp.staticColumnNames, rsp.staticColumnIndexes, metadata.regularAndStaticColumns().statics);
+                Int2IntHashMap regularMap = TrieReadMergeResolver.buildColumnIndexRemap(
+                    rsp.regularColumnNames, rsp.regularColumnIndexes, metadata.regularAndStaticColumns().regulars);
+
+                RangeTrie<TrieTombstoneMarker> exactDelTrie = null;
+                List<TrieReadResponse.OmittedLiveEntry> exactOmitted = new ArrayList<>();
+                if (rsp.summaryMode() == TrieSummaryMode.EXACT)
                 {
-                    SerializationHeader delHeader = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), sum.deletionEncodingStats);
-                    exactDelTrie = OnDiskRangeTrie.open(ByteBuffer.wrap(sum.exactDeletionTrieBytes),
-                                                        new TrieTableSerDe.MarkerSerDe(delHeader),
-                                                        TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                        sum.exactDeletionRootPos);
-                }
-                if (sum.exactOmittedLiveEntriesBytes.length > 0)
-                {
-                    try
+                    TrieReadResponse.DeletionSummary sum = rsp.deletionSummary;
+                    if (sum.exactDeletionTrieBytes.length > 0 && sum.exactDeletionRootPos > 0)
                     {
-                        exactOmitted = TrieReadResponse.OmittedLiveEntry.decodeAll(sum.exactOmittedLiveEntriesBytes, sum.deletionEncodingStats);
+                        SerializationHeader delHeader = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), sum.deletionEncodingStats);
+                        exactDelTrie = OnDiskRangeTrie.open(ByteBuffer.wrap(sum.exactDeletionTrieBytes),
+                                                            new TrieTableSerDe.MarkerSerDe(delHeader),
+                                                            TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                            sum.exactDeletionRootPos);
                     }
-                    catch (IOException e)
+                    if (sum.exactOmittedLiveEntriesBytes.length > 0)
                     {
-                        throw new IllegalStateException("Failed decoding exact omitted entries", e);
-                    }
-                }
-            }
-
-            ReplicaChunk chunk = new ReplicaChunk(rsp, staticMap, regularMap, exactDelTrie, exactOmitted);
-            rs.chunks.add(chunk);
-
-            // Update frontier tracking.
-            if (updatesGlobalFrontier)
-            {
-                if (rsp.hasMoreData() && rsp.rowCount > 0 && rsp.lastClusteringPath != null)
-                {
-                    DecoratedKey lastPk = rsp.isSinglePartition()
-                                          ? metadata.partitioner.decorateKey(rsp.singlePartitionKey)
-                                          : metadata.partitioner.decorateKey(rsp.lastPartitionKey);
-                    rs.globalHasMoreData = true;
-                    rs.globalEffectiveEnd = new Frontier(lastPk, rsp.lastClusteringPath, reversed);
-                }
-                else
-                {
-                    rs.globalHasMoreData = false;
-                    rs.globalEffectiveEnd = null;
-                }
-                for (int i = 0; i < rsp.truncatedPartitions.size(); i++)
-                {
-                    TrieReadResponse.TruncatedPartition tp = rsp.truncatedPartitions.get(i);
-                    DecoratedKey tdk = metadata.partitioner.decorateKey(tp.partitionKey);
-                    rs.truncatedPartitions.put(tdk, tp.lastClusteringPath);
-                }
-            }
-            else if (perPartitionFollowUpKey != null)
-            {
-                if (rsp.hasMoreData() && rsp.rowCount > 0 && rsp.lastClusteringPath != null)
-                    rs.truncatedPartitions.put(perPartitionFollowUpKey, rsp.lastClusteringPath);
-                else
-                    rs.truncatedPartitions.remove(perPartitionFollowUpKey);
-            }
-
-            // Decode and merge live trie entries into coordinator partitions map.
-            if (rsp.liveTrieBytes.length == 0 || rsp.liveTrieRootPos <= 0)
-                return;
-
-            SerializationHeader liveHeader = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), rsp.liveEncodingStats);
-            DeserializationHelper desHelper = new DeserializationHelper(metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
-            Trie<Object> liveTrie = OnDiskTrie.open(ByteBuffer.wrap(rsp.liveTrieBytes),
-                                                    new TrieTableSerDe.ContentSerDe(liveHeader, desHelper, false),
-                                                    TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                    false,
-                                                    rsp.liveTrieRootPos);
-
-            if (rsp.isSinglePartition())
-            {
-                DecoratedKey dk = metadata.partitioner.decorateKey(rsp.singlePartitionKey);
-                ingestSinglePartitionLiveTrie(rs.index, dk, liveTrie, staticMap, regularMap);
-            }
-            else
-            {
-                List<byte[]> pkPrefixes = new ArrayList<>();
-                try (Cursor<Object> cursor = liveTrie.cursor(Direction.FORWARD))
-                {
-                    TriePathReconstructor path = new TriePathReconstructor();
-                    long pos = cursor.getPositionAndAssertFresh();
-                    while (true)
-                    {
-                        Object content = BasicCursor.content(cursor, pos);
-                        if (TrieBackedPartition.isPartitionBoundary(content))
+                        try
                         {
-                            pkPrefixes.add(Arrays.copyOf(path.keyBytes, path.keyPos));
-                            long next = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
+                            exactOmitted = TrieReadResponse.OmittedLiveEntry.decodeAll(sum.exactOmittedLiveEntriesBytes, sum.deletionEncodingStats);
+                        }
+                        catch (IOException e)
+                        {
+                            throw new IllegalStateException("Failed decoding exact omitted entries", e);
+                        }
+                    }
+                }
+
+                ReplicaChunk chunk = new ReplicaChunk(rsp, staticMap, regularMap, exactDelTrie, exactOmitted);
+                rs.chunks.add(chunk);
+
+                // Update frontier tracking.
+                if (updatesGlobalFrontier)
+                {
+                    if (rsp.hasMoreData() && rsp.rowCount > 0 && rsp.lastClusteringPath != null)
+                    {
+                        DecoratedKey lastPk = rsp.isSinglePartition()
+                                              ? metadata.partitioner.decorateKey(rsp.singlePartitionKey)
+                                              : metadata.partitioner.decorateKey(rsp.lastPartitionKey);
+                        rs.globalHasMoreData = true;
+                        rs.globalEffectiveEnd = new Frontier(lastPk, rsp.lastClusteringPath, reversed);
+                    }
+                    else
+                    {
+                        rs.globalHasMoreData = false;
+                        rs.globalEffectiveEnd = null;
+                    }
+                    for (int i = 0; i < rsp.truncatedPartitions.size(); i++)
+                    {
+                        TrieReadResponse.TruncatedPartition tp = rsp.truncatedPartitions.get(i);
+                        DecoratedKey tdk = metadata.partitioner.decorateKey(tp.partitionKey);
+                        rs.truncatedPartitions.put(tdk, tp.lastClusteringPath);
+                    }
+                }
+                else if (perPartitionFollowUpKey != null)
+                {
+                    if (rsp.hasMoreData() && rsp.rowCount > 0 && rsp.lastClusteringPath != null)
+                        rs.truncatedPartitions.put(perPartitionFollowUpKey, rsp.lastClusteringPath);
+                    else
+                        rs.truncatedPartitions.remove(perPartitionFollowUpKey);
+                }
+
+                // Decode and merge live trie entries into coordinator partitions map, then release any pooled live buffer.
+                if (rsp.liveTrieLength() == 0 || rsp.liveTrieRootPos <= 0)
+                    return;
+
+                SerializationHeader liveHeader = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), rsp.liveEncodingStats);
+                DeserializationHelper desHelper = new DeserializationHelper(metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
+                Trie<Object> liveTrie = OnDiskTrie.open(rsp.liveTrieBuffer(),
+                                                        new TrieTableSerDe.ContentSerDe(liveHeader, desHelper, false),
+                                                        TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                        false,
+                                                        rsp.liveTrieRootPos);
+
+                if (rsp.isSinglePartition())
+                {
+                    DecoratedKey dk = metadata.partitioner.decorateKey(rsp.singlePartitionKey);
+                    ingestSinglePartitionLiveTrie(rs.index, dk, liveTrie, staticMap, regularMap);
+                }
+                else
+                {
+                    List<byte[]> pkPrefixes = new ArrayList<>();
+                    try (Cursor<Object> cursor = liveTrie.cursor(Direction.FORWARD))
+                    {
+                        TriePathReconstructor path = new TriePathReconstructor();
+                        long pos = cursor.getPositionAndAssertFresh();
+                        while (true)
+                        {
+                            Object content = BasicCursor.content(cursor, pos);
+                            if (TrieBackedPartition.isPartitionBoundary(content))
+                            {
+                                pkPrefixes.add(Arrays.copyOf(path.keyBytes, path.keyPos));
+                                long next = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
+                                if (Cursor.isExhausted(next))
+                                    break;
+                                TrieReadMergeResolver.advancePath(path, pos, next);
+                                pos = next;
+                                continue;
+                            }
+                            long next = cursor.advanceMultiple(path);
                             if (Cursor.isExhausted(next))
                                 break;
                             TrieReadMergeResolver.advancePath(path, pos, next);
                             pos = next;
-                            continue;
                         }
-                        long next = cursor.advanceMultiple(path);
-                        if (Cursor.isExhausted(next))
-                            break;
-                        TrieReadMergeResolver.advancePath(path, pos, next);
-                        pos = next;
+                    }
+                    for (int i = 0; i < pkPrefixes.size(); i++)
+                    {
+                        byte[] pkPrefix = pkPrefixes.get(i);
+                        ByteComparable pkBc = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkPrefix);
+                        DecoratedKey dk = BufferDecoratedKey.fromByteComparable(pkBc, TrieBackedPartition.BYTE_COMPARABLE_VERSION, metadata.partitioner);
+                        Trie<Object> tail = liveTrie.tailTrie(pkBc);
+                        if (tail != null)
+                            ingestSinglePartitionLiveTrie(rs.index, dk, tail, staticMap, regularMap);
                     }
                 }
-                for (int i = 0; i < pkPrefixes.size(); i++)
-                {
-                    byte[] pkPrefix = pkPrefixes.get(i);
-                    ByteComparable pkBc = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkPrefix);
-                    DecoratedKey dk = BufferDecoratedKey.fromByteComparable(pkBc, TrieBackedPartition.BYTE_COMPARABLE_VERSION, metadata.partitioner);
-                    Trie<Object> tail = liveTrie.tailTrie(pkBc);
-                    if (tail != null)
-                        ingestSinglePartitionLiveTrie(rs.index, dk, tail, staticMap, regularMap);
-                }
+            }
+            finally
+            {
+                rsp.release();
             }
         }
 
@@ -2401,78 +2418,101 @@ public final class TrieDataResolver
 
         private TrieReadResponse.TrieDataResponse buildMergedResponse(FinalizedWindow window, boolean hasMore)
         {
-            InMemoryTrie<Object> outTrie = InMemoryTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+            InMemoryTrie<Object> outTrie = InMemoryTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION, BufferType.ON_HEAP);
             EncodingStats.Collector statsCollector = new EncodingStats.Collector();
             boolean hasAny = false;
+            ByteBuffer liveBuffer = ByteBufferUtil.EMPTY_BYTE_BUFFER;
+            boolean ownsPooled = false;
+            long liveRoot = 0L;
+            EncodingStats liveStats;
 
             try
             {
-                for (int i = 0; i < window.partitions.size(); i++)
+                try
                 {
-                    FinalizedPartition fp = window.partitions.get(i);
-                    byte[] pkPrefix = singlePartition ? EMPTY_BYTES : fp.pm.pkOss50;
-                    outTrie.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkPrefix),
-                                         TrieBackedPartition.PARTITION_MARKER,
-                                         (a, b) -> b);
-                    hasAny = true;
+                    for (int i = 0; i < window.partitions.size(); i++)
+                    {
+                        FinalizedPartition fp = window.partitions.get(i);
+                        byte[] pkPrefix = singlePartition ? EMPTY_BYTES : fp.pm.pkOss50;
+                        outTrie.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkPrefix),
+                                             TrieBackedPartition.PARTITION_MARKER,
+                                             (a, b) -> b);
+                        hasAny = true;
 
-                    if (fp.staticRow != null)
-                        emitRowToTrie(outTrie, statsCollector, pkPrefix, fp.staticRow);
-                    for (int r = 0; r < fp.rows.size(); r++)
-                        emitRowToTrie(outTrie, statsCollector, pkPrefix, fp.rows.get(r));
+                        if (fp.staticRow != null)
+                            emitRowToTrie(outTrie, statsCollector, pkPrefix, fp.staticRow);
+                        for (int r = 0; r < fp.rows.size(); r++)
+                            emitRowToTrie(outTrie, statsCollector, pkPrefix, fp.rows.get(r));
+                    }
+                }
+                catch (TrieSpaceExhaustedException e)
+                {
+                    throw new IllegalStateException("Merged coordinator live trie exceeded capacity", e);
+                }
+
+                liveStats = hasAny ? statsCollector.get() : EncodingStats.NO_STATS;
+                if (hasAny)
+                {
+                    SerializationHeader header = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), liveStats);
+                    DeserializationHelper des = new DeserializationHelper(metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
+                    try (PooledDirectDataOutputBuffer out = new PooledDirectDataOutputBuffer(4096))
+                    {
+                        liveRoot = OnDiskTrieWriter.write(outTrie, false, new TrieTableSerDe.ContentSerDe(header, des, false), out);
+                        if (out.getLength() > 0)
+                        {
+                            liveBuffer = out.detach();
+                            ownsPooled = true;
+                        }
+                    }
+                    catch (IOException e)
+                    {
+                        throw new IllegalStateException("Failed to serialize merged live trie", e);
+                    }
                 }
             }
-            catch (TrieSpaceExhaustedException e)
+            finally
             {
-                throw new IllegalStateException("Merged coordinator live trie exceeded capacity", e);
+                outTrie.discardBuffers();
             }
 
-            EncodingStats liveStats = hasAny ? statsCollector.get() : EncodingStats.NO_STATS;
-            byte[] liveBytes = EMPTY_BYTES;
-            long liveRoot = 0L;
-            if (hasAny)
+            try
             {
-                SerializationHeader header = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), liveStats);
-                DeserializationHelper des = new DeserializationHelper(metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
-                try (DataOutputBuffer out = new DataOutputBuffer())
-                {
-                    liveRoot = OnDiskTrieWriter.write(outTrie, false, new TrieTableSerDe.ContentSerDe(header, des, false), out);
-                    liveBytes = out.toByteArray();
-                }
-                catch (IOException e)
-                {
-                    throw new IllegalStateException("Failed to serialize merged live trie", e);
-                }
+                int flags = 0;
+                if (singlePartition)
+                    flags |= TrieReadResponse.FLAG_SINGLE_PARTITION;
+                if (reversed)
+                    flags |= TrieReadResponse.FLAG_REVERSED;
+                if (hasMore)
+                    flags |= TrieReadResponse.FLAG_HAS_MORE_DATA;
+
+                ByteBuffer singlePk = singlePartition ? ((SinglePartitionReadCommand) command).partitionKey().getKey() : null;
+                return new TrieReadResponse.TrieDataResponse(
+                    flags,
+                    TrieReadMergeResolver.tableSchemaVersion(metadata),
+                    0L,
+                    0L,
+                    window.totalRows,
+                    window.totalBytes,
+                    singlePk,
+                    !singlePartition && window.lastPk != null ? window.lastPk.getKey() : null,
+                    window.lastClustering,
+                    window.truncatedPartitions,
+                    liveStats,
+                    coordStaticNames,
+                    coordStaticIndexes,
+                    coordRegularNames,
+                    coordRegularIndexes,
+                    liveBuffer,
+                    ownsPooled,
+                    liveRoot,
+                    TrieReadResponse.DeletionSummary.summarized(Collections.emptyList()));
             }
-
-            int flags = 0;
-            if (singlePartition)
-                flags |= TrieReadResponse.FLAG_SINGLE_PARTITION;
-            if (reversed)
-                flags |= TrieReadResponse.FLAG_REVERSED;
-            if (hasMore)
-                flags |= TrieReadResponse.FLAG_HAS_MORE_DATA;
-
-            ByteBuffer singlePk = singlePartition ? ((SinglePartitionReadCommand) command).partitionKey().getKey() : null;
-            return new TrieReadResponse.TrieDataResponse(
-                flags,
-                TrieReadMergeResolver.tableSchemaVersion(metadata),
-                0L,
-                0L,
-                window.totalRows,
-                window.totalBytes,
-                singlePk,
-                !singlePartition && window.lastPk != null ? window.lastPk.getKey() : null,
-                window.lastClustering,
-                window.truncatedPartitions,
-                liveStats,
-                coordStaticNames,
-                coordStaticIndexes,
-                coordRegularNames,
-                coordRegularIndexes,
-                liveBytes,
-                liveRoot,
-                TrieReadResponse.DeletionSummary.summarized(Collections.emptyList()));
+            catch (Throwable t)
+            {
+                if (ownsPooled)
+                    BufferPools.forNetworking().put(liveBuffer);
+                throw t;
+            }
         }
 
         private static void emitRowToTrie(InMemoryTrie<Object> outTrie,

@@ -29,8 +29,10 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
 import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.apache.cassandra.db.tries.TrieUtil.VERSION;
 import static org.junit.Assert.assertEquals;
@@ -54,9 +56,9 @@ public class ForwardOnDiskTrieWriterTest
     @Test
     public void testEmpty() throws Exception
     {
-        try (DataOutputBuffer out = new DataOutputBuffer())
+        try (DataOutputBuffer out = new DataOutputBuffer();
+             ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
         {
-            ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER);
             assertEquals(0, writer.finish());
             assertEquals(0, out.getLength());
         }
@@ -122,9 +124,9 @@ public class ForwardOnDiskTrieWriterTest
     @Test
     public void testRejectsKeysOutOfOrder() throws Exception
     {
-        try (DataOutputBuffer out = new DataOutputBuffer())
+        try (DataOutputBuffer out = new DataOutputBuffer();
+             ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
         {
-            ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER);
             byte[] key = bytes(0x10, 0x20);
             writer.add(key, key.length, value(1, 1));
             assertThrows(IllegalArgumentException.class, () -> writer.add(key, key.length, value(2, 1)));
@@ -134,15 +136,53 @@ public class ForwardOnDiskTrieWriterTest
         }
     }
 
+    @Test
+    public void testPooledDirectBufferRoundTripAndZeroLeak() throws Exception
+    {
+        long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+        TreeMap<byte[], byte[]> entries = new TreeMap<>(Arrays::compareUnsigned);
+        Random rand = new Random(7);
+        for (int i = 0; i < 400; ++i)
+            entries.put(bytes((i >> 8) & 0xFF, i & 0xFF), value(rand.nextInt(), 256));
+
+        for (int iter = 0; iter < 5; ++iter)
+        {
+            ByteBuffer direct;
+            long root;
+            try (PooledDirectDataOutputBuffer out = new PooledDirectDataOutputBuffer(256);
+                 ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
+            {
+                for (Map.Entry<byte[], byte[]> e : entries.entrySet())
+                    writer.add(e.getKey(), e.getKey().length, e.getValue());
+                root = writer.finish();
+                direct = out.detach();
+            }
+            try
+            {
+                assertEquals(direct.remaining(), root);
+                OnDiskTrie<byte[]> trie = OnDiskTrie.open(direct.duplicate(), DESERIALIZER, VERSION, false, root);
+                int count = 0;
+                for (Map.Entry<ByteComparable.Preencoded, byte[]> ignored : trie.entrySet(Direction.FORWARD))
+                    count++;
+                assertEquals(entries.size(), count);
+            }
+            finally
+            {
+                BufferPools.forNetworking().put(direct);
+            }
+        }
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+    }
+
     /// Writes `entries` in order, half of them with [ForwardOnDiskTrieWriter#addRaw] when `useRaw`, and checks that
     /// the result passes the validator and reads back in both directions as an in-memory trie of the same entries.
     private static void checkRoundTrip(TreeMap<byte[], byte[]> entries, boolean useRaw) throws Exception
     {
         byte[] trieBytes;
         long root;
-        try (DataOutputBuffer out = new DataOutputBuffer())
+        try (DataOutputBuffer out = new DataOutputBuffer();
+             ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
         {
-            ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER);
             int i = 0;
             for (Map.Entry<byte[], byte[]> e : entries.entrySet())
             {

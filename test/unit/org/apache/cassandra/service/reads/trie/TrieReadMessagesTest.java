@@ -50,12 +50,13 @@ import static org.junit.Assert.assertTrue;
 public class TrieReadMessagesTest
 {
     /// A live trie holding only a partition marker at its root.
-    private static final byte[] LIVE_TRIE = partitionMarkerTrie();
+    private static byte[] LIVE_TRIE;
 
     @BeforeClass
     public static void setupDD()
     {
         DatabaseDescriptor.daemonInitialization();
+        LIVE_TRIE = partitionMarkerTrie();
     }
 
     @Test
@@ -316,9 +317,9 @@ public class TrieReadMessagesTest
 
     private static byte[] partitionMarkerTrie()
     {
-        try (DataOutputBuffer out = new DataOutputBuffer())
+        try (DataOutputBuffer out = new DataOutputBuffer();
+             ForwardOnDiskTrieWriter<Object> writer = new ForwardOnDiskTrieWriter<>(out, (o, v) -> o.writeByte(TrieTableSerDe.TYPE_PARTITION_MARKER)))
         {
-            ForwardOnDiskTrieWriter<Object> writer = new ForwardOnDiskTrieWriter<>(out, (o, v) -> o.writeByte(TrieTableSerDe.TYPE_PARTITION_MARKER));
             writer.add(new byte[0], 0, TrieBackedPartition.PARTITION_MARKER);
             writer.finish();
             return out.toByteArray();

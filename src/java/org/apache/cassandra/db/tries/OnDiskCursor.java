@@ -25,6 +25,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.io.util.RebufferingInputStream;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
@@ -157,6 +158,17 @@ public class OnDiskCursor<T> implements Cursor<T>
             return currentBufferOffset + buffer.position();
         }
 
+        ByteBuffer currentBufferSlice(int length)
+        {
+            if (!buffer.isDirect() || buffer.remaining() < length)
+                return null;
+            int pos = buffer.position();
+            ByteBuffer slice = buffer.duplicate().asReadOnlyBuffer();
+            slice.limit(pos + length);
+            buffer.position(pos + length);
+            return slice;
+        }
+
         /// Drop the reference to the cursor's buffer when the cursor gives it back.
         void releaseBuffer()
         {
@@ -196,6 +208,25 @@ public class OnDiskCursor<T> implements Cursor<T>
     public static long position(DataInputPlus rdr)
     {
         return ((OnDiskCursor<?>.SharedStream) rdr).position();
+    }
+
+    /// Reads `length` bytes from `rdr`, returning a read-only zero-copy view of the cursor's current direct rebufferer
+    /// buffer when all `length` bytes lie within it, or a fresh heap buffer if the buffer is on-heap or the value spans
+    /// a chunk boundary. Safe only for leaf values with no nested deletion branch (e.g. cell values), because loading a
+    /// prefix node with a deletion branch may seek before returning. The returned direct view is valid only until the
+    /// cursor advances or closes.
+    public static ByteBuffer readSliceOrCopy(DataInputPlus rdr, int length) throws IOException
+    {
+        if (length == 0)
+            return ByteBufferUtil.EMPTY_BYTE_BUFFER;
+        if (rdr instanceof OnDiskCursor<?>.SharedStream)
+        {
+            OnDiskCursor<?>.SharedStream stream = (OnDiskCursor<?>.SharedStream) rdr;
+            ByteBuffer buf = stream.currentBufferSlice(length);
+            if (buf != null)
+                return buf;
+        }
+        return ByteBufferUtil.read(rdr, length);
     }
 
     final SharedStream rdr;

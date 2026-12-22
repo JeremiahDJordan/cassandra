@@ -17,6 +17,7 @@
 package org.apache.cassandra.service.reads.trie;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -27,7 +28,11 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import com.dynatrace.hash4j.hashing.HashStream128;
+import com.dynatrace.hash4j.hashing.Hashing;
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.Clustering;
@@ -58,8 +63,10 @@ import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.dht.ExcludingBounds;
+import org.apache.cassandra.io.compress.DeflateCompressor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.ReplicaUtils;
@@ -68,6 +75,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -733,7 +741,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
 
         // The same live entries encoded against other stats.
         EncodingStats otherStats = new EncodingStats(1, 1, 0);
-        OnDiskTrie<Object> live = OnDiskTrie.open(ByteBuffer.wrap(rsp.liveTrieBytes),
+        OnDiskTrie<Object> live = OnDiskTrie.open(rsp.liveTrieBuffer(),
                                                   new TrieTableSerDe.ContentSerDe(rsp.liveHeaderFor(meta)),
                                                   TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                                   false,
@@ -746,7 +754,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
             otherRoot = OnDiskTrieWriter.write(live, false, new TrieTableSerDe.ContentSerDe(otherHeader), out);
             otherBytes = out.toByteArray();
         }
-        assertFalse(Arrays.equals(rsp.liveTrieBytes, otherBytes));
+        assertFalse(Arrays.equals(rsp.liveTrieBytesCopy(), otherBytes));
 
         TrieReadResponse.TrieDataResponse other = new TrieReadResponse.TrieDataResponse(rsp.flags,
                                                                                         rsp.tableSchemaVersion,
@@ -937,6 +945,186 @@ public class TrieLocalReadExecutorTest extends CQLTester
     {
         Clustering<?> clustering = Clustering.make(Int32Type.instance.decompose(ck));
         return TrieReadMergeResolver.toOss50Bytes(meta.comparator.asByteComparable(clustering));
+    }
+
+    @Test
+    public void testPooledOffHeapReadZeroLeakAndXxh3DigestBufferParity() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        byte[] payload = new byte[512];
+        for (int i = 0; i < payload.length; i++)
+            payload[i] = (byte) (i * 31 + 7);
+        for (int ck = 0; ck < 40; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, ByteBuffer.wrap(payload));
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
+        ReadCommand cmd = SinglePartitionReadCommand.create(meta,
+                                                            FBUtilities.nowInSeconds(),
+                                                            ColumnFilter.all(meta),
+                                                            RowFilter.none(),
+                                                            DataLimits.NONE,
+                                                            dk,
+                                                            new ClusteringIndexSliceFilter(Slices.ALL, false));
+
+        long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+        ByteBuffer firstDigest = null;
+        for (int i = 0; i < 20; i++)
+        {
+            TrieReadResponse.TrieDataResponse rsp;
+            try (ReadExecutionController controller = cmd.executionController(false))
+            {
+                rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executePooled(cmd, cfs, controller);
+            }
+            try
+            {
+                assertTrue(rsp.liveTrieBuffer().isDirect());
+                assertEquals(40, rsp.rowCount);
+                ByteBuffer d = rsp.digest();
+                assertEquals(16, d.remaining());
+                if (firstDigest == null)
+                    firstDigest = d;
+                else
+                    assertEquals(firstDigest, d);
+            }
+            finally
+            {
+                rsp.release();
+            }
+            try
+            {
+                rsp.liveTrieBuffer();
+                throw new AssertionError("Expected IllegalStateException after release");
+            }
+            catch (IllegalStateException expected)
+            {
+                // expected
+            }
+        }
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+
+        // Verify XXH3-128 ByteBuffer hashing matches across byte[], big-endian/little-endian heap, and direct buffers.
+        ByteBuffer heapBe = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN);
+        ByteBuffer heapLe = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer directBe = ByteBuffer.allocateDirect(payload.length).order(ByteOrder.BIG_ENDIAN);
+        directBe.put(payload).flip();
+        ByteBuffer directLe = ByteBuffer.allocateDirect(payload.length).order(ByteOrder.LITTLE_ENDIAN);
+        directLe.put(payload).flip();
+
+        HashStream128 hArr = Hashing.xxh3_128().hashStream();
+        hArr.putInt(payload.length).putBytes(payload);
+        HashStream128 hHeapBe = Hashing.xxh3_128().hashStream();
+        TrieReadResponse.LiveDigestAccumulator.putBufferWithLength(hHeapBe, heapBe);
+        HashStream128 hHeapLe = Hashing.xxh3_128().hashStream();
+        TrieReadResponse.LiveDigestAccumulator.putBufferWithLength(hHeapLe, heapLe);
+        HashStream128 hDirectBe = Hashing.xxh3_128().hashStream();
+        TrieReadResponse.LiveDigestAccumulator.putBufferWithLength(hDirectBe, directBe);
+        HashStream128 hDirectLe = Hashing.xxh3_128().hashStream();
+        TrieReadResponse.LiveDigestAccumulator.putBufferWithLength(hDirectLe, directLe);
+
+        assertEquals(hArr.get(), hHeapBe.get());
+        assertEquals(hArr.get(), hHeapLe.get());
+        assertEquals(hArr.get(), hDirectBe.get());
+        assertEquals(hArr.get(), hDirectLe.get());
+    }
+
+    @Test
+    public void testDeflateStaticRowAcrossChunkBoundaryNoCorruption() throws Throwable
+    {
+        // Force table DeflateCompressor on flush (bypassing LZ4 fast flush) and disable ChunkCache so the SSTable
+        // reads through an on-heap BufferManagingRebufferer, verifying static cells spanning 4 KiB chunks stay intact.
+        Config.FlushCompression prevFlushComp = DatabaseDescriptor.getFlushCompression();
+        boolean prevCacheEnabled = ChunkCache.instance != null && ChunkCache.instance.isEnabled();
+        DatabaseDescriptor.setFlushCompression(Config.FlushCompression.table);
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.enable(false);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, s1 blob static, s2 blob static, s3 blob static, s4 blob static, v blob, PRIMARY KEY (pk, ck)) "
+                        + "WITH memtable = 'trie' AND compression = {'class': 'DeflateCompressor', 'chunk_length_in_kb': 4}");
+
+            byte[][] statics = new byte[4][3072];
+            for (int s = 0; s < statics.length; s++)
+            {
+                for (int i = 0; i < statics[s].length; i++)
+                    statics[s][i] = (byte) ((s + 1) * 53 + (i * 17));
+            }
+            byte[] reg = new byte[5120];
+            for (int i = 0; i < reg.length; i++)
+                reg[i] = (byte) (i * 29 + 11);
+
+            execute("INSERT INTO %s (pk, ck, s1, s2, s3, s4, v) VALUES (1, 1, ?, ?, ?, ?, ?)",
+                    ByteBuffer.wrap(statics[0]),
+                    ByteBuffer.wrap(statics[1]),
+                    ByteBuffer.wrap(statics[2]),
+                    ByteBuffer.wrap(statics[3]),
+                    ByteBuffer.wrap(reg));
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, ?)", ByteBuffer.wrap(reg));
+            flush();
+
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            TrieTableReader sstable = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+            assertTrue("Expected DeflateCompressor on flushed SSTable",
+                       sstable.getCompressionMetadata().compressor() instanceof DeflateCompressor);
+
+            TableMetadata meta = cfs.metadata();
+            DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
+            ReadCommand cmd = SinglePartitionReadCommand.create(meta,
+                                                                FBUtilities.nowInSeconds(),
+                                                                ColumnFilter.all(meta),
+                                                                RowFilter.none(),
+                                                                DataLimits.NONE,
+                                                                dk,
+                                                                new ClusteringIndexSliceFilter(Slices.ALL, false));
+
+            long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+            TrieReadResponse.TrieDataResponse rsp;
+            try (ReadExecutionController controller = cmd.executionController(false))
+            {
+                rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executePooled(cmd, cfs, controller);
+            }
+            TrieReadResult result = TrieReadResult.single(cmd, meta, rsp);
+            try (PartitionIterator pi = result.toPartitionIterator())
+            {
+                assertTrue(pi.hasNext());
+                try (RowIterator ri = pi.next())
+                {
+                    Row staticRow = ri.staticRow();
+                    for (int s = 0; s < statics.length; s++)
+                    {
+                        ColumnMetadata col = meta.getColumn(ByteBufferUtil.bytes("s" + (s + 1)));
+                        assertEquals(ByteBuffer.wrap(statics[s]), staticRow.getCell(col).buffer());
+                    }
+                    int count = 0;
+                    ColumnMetadata colV = meta.getColumn(ByteBufferUtil.bytes("v"));
+                    while (ri.hasNext())
+                    {
+                        Row r = ri.next();
+                        assertEquals(ByteBuffer.wrap(reg), r.getCell(colV).buffer());
+                        count++;
+                    }
+                    assertEquals(2, count);
+                }
+            }
+            assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+            try
+            {
+                result.toPartitionIterator();
+                throw new AssertionError("Expected IllegalStateException on second toPartitionIterator()");
+            }
+            catch (IllegalStateException expected)
+            {
+                // expected
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setFlushCompression(prevFlushComp);
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.enable(prevCacheEnabled);
+        }
     }
 
     @Test

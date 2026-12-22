@@ -383,6 +383,12 @@ public abstract class Message
         {
             return warnings;
         }
+
+        /// Releases any pooled off-heap resources held by this response once it has been encoded or discarded. The
+        /// flusher encodes it on the channel's event loop, so it's released with its flush item.
+        public void release()
+        {
+        }
     }
 
     public Envelope encode(ProtocolVersion version, int streamId)

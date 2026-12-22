@@ -201,39 +201,50 @@ public final class TrieCoordinatorExecutor
         TrieReadResult[] resolvedResults = new TrieReadResult[cmdCount];
         TrieBlockingReadRepair[] deferredRepairs = new TrieBlockingReadRepair[cmdCount];
 
-        for (int i = 0; i < cmdCount; i++)
+        try
         {
-            SinglePartitionReadCommand cmd = commands.get(i);
-            ReplicaPlan.ForTokenRead plan = plans[i];
-            recordReadCoordinationMetrics(plan);
-            readTracker.onReplicaPlan(plan);
-            ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(cmd.metadata().keyspace);
-            if (plan.lookup(FBUtilities.getBroadcastAddressAndPort()) != null)
-                metrics.readMetrics.localRequests.mark();
-            else
-                metrics.readMetrics.remoteRequests.mark();
-
-            long deadlineNanos = requestTime.computeDeadline(cmd.getTimeout(NANOSECONDS));
-            TrieDataResolver.ResolvedRead resolved = null;
-            for (int attempt = 0; attempt < 2; attempt++)
+            for (int i = 0; i < cmdCount; i++)
             {
-                if (attempt > 0 && !TrieReadEligibility.allReplicasEligible(plan.readCandidates()))
-                    break;
-                try
+                SinglePartitionReadCommand cmd = commands.get(i);
+                ReplicaPlan.ForTokenRead plan = plans[i];
+                recordReadCoordinationMetrics(plan);
+                readTracker.onReplicaPlan(plan);
+                ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(cmd.metadata().keyspace);
+                if (plan.lookup(FBUtilities.getBroadcastAddressAndPort()) != null)
+                    metrics.readMetrics.localRequests.mark();
+                else
+                    metrics.readMetrics.remoteRequests.mark();
+
+                long deadlineNanos = requestTime.computeDeadline(cmd.getTimeout(NANOSECONDS));
+                TrieDataResolver.ResolvedRead resolved = null;
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    resolved = executeSinglePartitionOnce(stores[i], policies[i], cmd, plan, consistencyLevel, requestTime, deadlineNanos, true);
-                    break;
+                    if (attempt > 0 && !TrieReadEligibility.allReplicasEligible(plan.readCandidates()))
+                        break;
+                    try
+                    {
+                        resolved = executeSinglePartitionOnce(stores[i], policies[i], cmd, plan, consistencyLevel, requestTime, deadlineNanos, true);
+                        break;
+                    }
+                    catch (TrieDataResolver.TrieReadRetryException retry)
+                    {
+                        if (Clock.Global.nanoTime() >= deadlineNanos)
+                            throw new ReadTimeoutException(consistencyLevel, 0, plan.readQuorum(), false);
+                    }
                 }
-                catch (TrieDataResolver.TrieReadRetryException retry)
+                if (resolved == null)
                 {
-                    if (Clock.Global.nanoTime() >= deadlineNanos)
-                        throw new ReadTimeoutException(consistencyLevel, 0, plan.readQuorum(), false);
+                    releaseResults(resolvedResults, i);
+                    return null;
                 }
+                resolvedResults[i] = TrieReadResult.single(cmd, cmd.metadata(), resolved.response);
+                deferredRepairs[i] = resolved.pendingRepair;
             }
-            if (resolved == null)
-                return null;
-            resolvedResults[i] = TrieReadResult.single(cmd, cmd.metadata(), resolved.response);
-            deferredRepairs[i] = resolved.pendingRepair;
+        }
+        catch (Throwable t)
+        {
+            releaseResults(resolvedResults, cmdCount);
+            throw t;
         }
 
         return new PartitionIterator()
@@ -281,6 +292,7 @@ public final class TrieCoordinatorExecutor
                     current.close();
                     current = null;
                 }
+                releaseResults(resolvedResults, cmdCount);
                 nextIndex = cmdCount;
             }
         };
@@ -426,19 +438,36 @@ public final class TrieCoordinatorExecutor
         if (respondingPayloads.size() == 1)
             return new TrieDataResolver.ResolvedRead(dataRsp, null);
 
-        ByteBuffer expectedDigest = dataRsp.digest();
         boolean allMatch = true;
-        for (int i = 0; i < respondingPayloads.size(); i++)
+        try
         {
-            if (!expectedDigest.equals(respondingPayloads.get(i).digest()))
+            ByteBuffer expectedDigest = dataRsp.digest();
+            for (int i = 0; i < respondingPayloads.size(); i++)
             {
-                allMatch = false;
-                break;
+                if (!expectedDigest.equals(respondingPayloads.get(i).digest()))
+                {
+                    allMatch = false;
+                    break;
+                }
             }
+        }
+        catch (Throwable t)
+        {
+            for (int i = 0; i < respondingPayloads.size(); i++)
+                releaseResponse(respondingPayloads.get(i));
+            throw t;
         }
 
         if (allMatch)
+        {
+            for (int i = 0; i < respondingPayloads.size(); i++)
+            {
+                TrieReadResponse rsp = respondingPayloads.get(i);
+                if (rsp != dataRsp)
+                    releaseResponse(rsp);
+            }
             return new TrieDataResolver.ResolvedRead(dataRsp, null);
+        }
 
         // Digest mismatch: fetch full data from every responding digest-only replica and run TrieDataResolver.
         List<TrieDataResolver.ReplicaResponse> allData = new ArrayList<>(respondingReplicas.size());
@@ -459,43 +488,59 @@ public final class TrieCoordinatorExecutor
             }
         }
 
-        if (!needDataReplicas.isEmpty())
+        try
         {
-            ParallelReadResult fullResult = sendParallel(needDataReplicas,
-                                                         dataCommands,
-                                                         Verb.TRIE_READ_REQ,
-                                                         cl,
-                                                         needDataReplicas.size(),
-                                                         true,
-                                                         null,
-                                                         null,
-                                                         command,
-                                                         false,
-                                                         false,
-                                                         false,
-                                                         requestTime,
-                                                         deadlineNanos);
-            for (int i = 0; i < fullResult.responses.length; i++)
+            if (!needDataReplicas.isEmpty())
             {
-                if (fullResult.responses[i] != null)
-                    allData.add(new TrieDataResolver.ReplicaResponse(needDataReplicas.get(i),
-                                                                     (TrieReadResponse.TrieDataResponse) fullResult.responses[i]));
+                ParallelReadResult fullResult = sendParallel(needDataReplicas,
+                                                             dataCommands,
+                                                             Verb.TRIE_READ_REQ,
+                                                             cl,
+                                                             needDataReplicas.size(),
+                                                             true,
+                                                             null,
+                                                             null,
+                                                             command,
+                                                             false,
+                                                             false,
+                                                             false,
+                                                             requestTime,
+                                                             deadlineNanos);
+                for (int i = 0; i < fullResult.responses.length; i++)
+                {
+                    if (fullResult.responses[i] != null)
+                        allData.add(new TrieDataResolver.ReplicaResponse(needDataReplicas.get(i),
+                                                                         (TrieReadResponse.TrieDataResponse) fullResult.responses[i]));
+                }
             }
-        }
 
-        TrieDataResolver.ResolvedRead resolved = TrieDataResolver.resolveWithDeferredRepair(
-            command,
-            command.metadata(),
-            cl,
-            requestTime,
-            allData,
-            (replica, followUp, remNanos) -> sendSingleRequest(replica, followUp, Verb.TRIE_READ_REQ, cl, 1, requestTime, Clock.Global.nanoTime() + remNanos));
-        if (!deferRepair && resolved.pendingRepair != null)
-        {
-            resolved.pendingRepair.sendAndAwaitWrites(ReplicaPlan.shared(replicaPlan));
-            return new TrieDataResolver.ResolvedRead(resolved.response, null);
+            TrieDataResolver.ResolvedRead resolved = TrieDataResolver.resolveWithDeferredRepair(
+                command,
+                command.metadata(),
+                cl,
+                requestTime,
+                allData,
+                (replica, followUp, remNanos) -> sendSingleRequest(replica, followUp, Verb.TRIE_READ_REQ, cl, 1, requestTime, Clock.Global.nanoTime() + remNanos));
+            if (!deferRepair && resolved.pendingRepair != null)
+            {
+                try
+                {
+                    resolved.pendingRepair.sendAndAwaitWrites(ReplicaPlan.shared(replicaPlan));
+                }
+                catch (Throwable t)
+                {
+                    resolved.response.release();
+                    throw t;
+                }
+                return new TrieDataResolver.ResolvedRead(resolved.response, null);
+            }
+            return resolved;
         }
-        return resolved;
+        finally
+        {
+            for (int i = 0; i < allData.size(); i++)
+                allData.get(i).response.release();
+        }
     }
 
     private static TrieReadResponse.TrieDataResponse executeRangeOnce(PartitionRangeReadCommand command,
@@ -539,23 +584,41 @@ public final class TrieCoordinatorExecutor
                 dataList.add(new TrieDataResolver.ReplicaResponse(queried.get(i), (TrieReadResponse.TrieDataResponse) result.responses[i]));
         }
 
-        TrieDataResolver.ResolvedRead resolved = TrieDataResolver.resolveWithDeferredRepair(
-            command,
-            command.metadata(),
-            cl,
-            requestTime,
-            dataList,
-            (replica, followUp, remNanos) -> sendSingleRequest(
-                replica,
-                followUp,
-                followUp.isSinglePartitionRead() ? Verb.TRIE_READ_REQ : Verb.TRIE_RANGE_REQ,
+        try
+        {
+            TrieDataResolver.ResolvedRead resolved = TrieDataResolver.resolveWithDeferredRepair(
+                command,
+                command.metadata(),
                 cl,
-                1,
                 requestTime,
-                Clock.Global.nanoTime() + remNanos));
-        if (resolved.pendingRepair != null)
-            resolved.pendingRepair.sendAndAwaitWrites(ReplicaPlan.shared(replicaPlan));
-        return resolved.response;
+                dataList,
+                (replica, followUp, remNanos) -> sendSingleRequest(
+                    replica,
+                    followUp,
+                    followUp.isSinglePartitionRead() ? Verb.TRIE_READ_REQ : Verb.TRIE_RANGE_REQ,
+                    cl,
+                    1,
+                    requestTime,
+                    Clock.Global.nanoTime() + remNanos));
+            if (resolved.pendingRepair != null)
+            {
+                try
+                {
+                    resolved.pendingRepair.sendAndAwaitWrites(ReplicaPlan.shared(replicaPlan));
+                }
+                catch (Throwable t)
+                {
+                    resolved.response.release();
+                    throw t;
+                }
+            }
+            return resolved.response;
+        }
+        finally
+        {
+            for (int i = 0; i < dataList.size(); i++)
+                dataList.get(i).response.release();
+        }
     }
 
     private static TrieReadResponse.TrieDataResponse sendSingleRequest(Replica target,
@@ -626,91 +689,105 @@ public final class TrieCoordinatorExecutor
         final WarningContext[] warningContextHolder = new WarningContext[1];
         final Verb internalRespVerb = verb == Verb.TRIE_RANGE_REQ ? Verb.TRIE_RANGE_RSP : Verb.TRIE_READ_RSP;
 
-        for (int i = 0; i < initialCount; i++)
-        {
-            dispatchSlot(i,
-                         initialReplicas.get(i),
-                         initialCommands.get(i),
-                         verb,
-                         internalRespVerb,
-                         requestTime,
-                         deadlineNanos,
-                         monitor,
-                         finished,
-                         results,
-                         failures,
-                         counters,
-                         localError,
-                         warningContextHolder);
-        }
-
         boolean speculated = alwaysSpeculate;
-        boolean canSpeculateNow = (dynamicSpeculate || logInsufficientReplicas) && cfs != null;
-        if (canSpeculateNow)
+        try
         {
-            long sampleLatencyNanos = MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros);
-            long nowPrecise = MonotonicClock.Global.preciseTime.now();
-            if (sampleLatencyNanos <= baseCommand.getTimeout(NANOSECONDS)
-                && nowPrecise + sampleLatencyNanos <= requestTime.clientDeadline())
+            for (int i = 0; i < initialCount; i++)
             {
-                long specDeadline = requestTime.startedAtNanos() + sampleLatencyNanos;
-                awaitUntil(monitor, counters, required, requireData, Math.min(specDeadline, deadlineNanos), dynamicSpeculate);
+                dispatchSlot(i,
+                             initialReplicas.get(i),
+                             initialCommands.get(i),
+                             verb,
+                             internalRespVerb,
+                             requestTime,
+                             deadlineNanos,
+                             monitor,
+                             finished,
+                             results,
+                             failures,
+                             counters,
+                             localError,
+                             warningContextHolder);
+            }
 
-                boolean needMore;
-                boolean haveData;
-                boolean stillPossibleWithExtra;
-                synchronized (monitor)
+            boolean canSpeculateNow = (dynamicSpeculate || logInsufficientReplicas) && cfs != null;
+            if (canSpeculateNow)
+            {
+                long sampleLatencyNanos = MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros);
+                long nowPrecise = MonotonicClock.Global.preciseTime.now();
+                if (sampleLatencyNanos <= baseCommand.getTimeout(NANOSECONDS)
+                    && nowPrecise + sampleLatencyNanos <= requestTime.clientDeadline())
                 {
-                    needMore = counters[0] < required || (requireData && counters[2] == 0);
-                    haveData = counters[2] > 0;
-                    stillPossibleWithExtra = (counters[3] + (dynamicSpeculate ? 1 : 0) - counters[1]) >= required;
-                }
+                    long specDeadline = requestTime.startedAtNanos() + sampleLatencyNanos;
+                    awaitUntil(monitor, counters, required, requireData, Math.min(specDeadline, deadlineNanos), dynamicSpeculate);
 
-                if (needMore && stillPossibleWithExtra && Clock.Global.nanoTime() < deadlineNanos)
-                {
-                    if (logInsufficientReplicas)
+                    boolean needMore;
+                    boolean haveData;
+                    boolean stillPossibleWithExtra;
+                    synchronized (monitor)
                     {
-                        cfs.metric.speculativeInsufficientReplicas.inc();
+                        needMore = counters[0] < required || (requireData && counters[2] == 0);
+                        haveData = counters[2] > 0;
+                        stillPossibleWithExtra = (counters[3] + (dynamicSpeculate ? 1 : 0) - counters[1]) >= required;
                     }
-                    else if (dynamicSpeculate && tokenPlan != null)
+
+                    if (needMore && stillPossibleWithExtra && Clock.Global.nanoTime() < deadlineNanos)
                     {
-                        Replica extra = haveData
-                                        ? tokenPlan.firstUncontactedCandidate(r -> true)
-                                        : tokenPlan.firstUncontactedCandidate(Replica::isFull);
-                        if (extra != null)
-                        {
-                            cfs.metric.speculativeRetries.inc();
-                            speculated = true;
-                            ReadCommand retryCmd = haveData
-                                                   ? (extra.isTransient() ? baseCommand.copyAsTransientQuery(extra) : baseCommand.copyAsDigestQuery(extra))
-                                                   : baseCommand;
-                            int extraSlot = replicas.size();
-                            replicas.add(extra);
-                            dispatchSlot(extraSlot,
-                                         extra,
-                                         retryCmd,
-                                         verb,
-                                         internalRespVerb,
-                                         requestTime,
-                                         deadlineNanos,
-                                         monitor,
-                                         finished,
-                                         results,
-                                         failures,
-                                         counters,
-                                         localError,
-                                         warningContextHolder);
-                        }
-                        else
+                        if (logInsufficientReplicas)
                         {
                             cfs.metric.speculativeInsufficientReplicas.inc();
+                        }
+                        else if (dynamicSpeculate && tokenPlan != null)
+                        {
+                            Replica extra = haveData
+                                            ? tokenPlan.firstUncontactedCandidate(r -> true)
+                                            : tokenPlan.firstUncontactedCandidate(Replica::isFull);
+                            if (extra != null)
+                            {
+                                cfs.metric.speculativeRetries.inc();
+                                speculated = true;
+                                ReadCommand retryCmd = haveData
+                                                       ? (extra.isTransient() ? baseCommand.copyAsTransientQuery(extra) : baseCommand.copyAsDigestQuery(extra))
+                                                       : baseCommand;
+                                int extraSlot = replicas.size();
+                                replicas.add(extra);
+                                dispatchSlot(extraSlot,
+                                             extra,
+                                             retryCmd,
+                                             verb,
+                                             internalRespVerb,
+                                             requestTime,
+                                             deadlineNanos,
+                                             monitor,
+                                             finished,
+                                             results,
+                                             failures,
+                                             counters,
+                                             localError,
+                                             warningContextHolder);
+                            }
+                            else
+                            {
+                                cfs.metric.speculativeInsufficientReplicas.inc();
+                            }
                         }
                     }
                 }
             }
-        }
 
-        awaitUntil(monitor, counters, required, requireData, deadlineNanos, false);
+            awaitUntil(monitor, counters, required, requireData, deadlineNanos, false);
+        }
+        catch (Throwable t)
+        {
+            TrieReadResponse[] leaked;
+            synchronized (monitor)
+            {
+                finished[0] = true;
+                leaked = Arrays.copyOf(results, results.length);
+            }
+            releaseResponses(leaked);
+            throw t;
+        }
 
         int received;
         boolean hasData;
@@ -740,6 +817,7 @@ public final class TrieCoordinatorExecutor
         boolean satisfied = received >= required && (!requireData || hasData);
         if (!satisfied)
         {
+            releaseResponses(snapshot);
             if (warningsSnapshot != null)
                 warningsSnapshot.maybeAbort(baseCommand, cl, received, blockFor, hasData, failureSnapshot);
 
@@ -835,9 +913,11 @@ public final class TrieCoordinatorExecutor
                 }
                 InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
                 MessageParams.reset();
+                TrieReadResponse localRsp = null;
+                boolean stored = false;
                 try
                 {
-                    TrieReadResponse localRsp = executeLocally(cmd, requestTime, deadlineNanos);
+                    localRsp = executeLocally(cmd, requestTime, deadlineNanos);
                     Map<ParamType, Object> params = MessageParams.addToMessage(Message.internalResponse(internalRespVerb, localRsp)).header.params();
                     synchronized (monitor)
                     {
@@ -855,6 +935,7 @@ public final class TrieCoordinatorExecutor
                             }
                         }
                         results[idx] = localRsp;
+                        stored = true;
                         counters[0]++;
                         if (!localRsp.isDigestResponse())
                             counters[2]++;
@@ -936,6 +1017,8 @@ public final class TrieCoordinatorExecutor
                 }
                 finally
                 {
+                    if (!stored && localRsp != null)
+                        releaseResponse(localRsp);
                     MessageParams.reset();
                 }
             });
@@ -1015,7 +1098,31 @@ public final class TrieCoordinatorExecutor
         ColumnFamilyStore cfs = Keyspace.openAndGetStore(metadata);
         try (ReadExecutionController controller = command.executionController(false))
         {
-            return TrieLocalReadExecutor.execute(command, cfs, controller);
+            return TrieLocalReadExecutor.executePooled(command, cfs, controller);
+        }
+    }
+
+    private static void releaseResponse(@Nullable TrieReadResponse rsp)
+    {
+        if (rsp instanceof TrieReadResponse.TrieDataResponse)
+            ((TrieReadResponse.TrieDataResponse) rsp).release();
+    }
+
+    private static void releaseResponses(TrieReadResponse[] responses)
+    {
+        for (int i = 0; i < responses.length; i++)
+            releaseResponse(responses[i]);
+    }
+
+    private static void releaseResults(TrieReadResult[] results, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            if (results[i] != null)
+            {
+                results[i].release();
+                results[i] = null;
+            }
         }
     }
 }

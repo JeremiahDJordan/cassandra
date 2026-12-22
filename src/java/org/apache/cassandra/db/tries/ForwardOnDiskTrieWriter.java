@@ -20,9 +20,8 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
-import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
 
 /// Writes a plain unordered trie in the on-disk trie format from entries given in strictly ascending key order,
 /// without building the trie in memory first. The result reads back with `OnDiskTrie.open(buffer, deserializer,
@@ -33,7 +32,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 /// in ascending order of their transitions, which puts the first child furthest from the node: a node with more than
 /// one child is preceded by a relay to its first child (see [OnDiskWriteNodeType.WithRelay]), or is written as a dense
 /// node, which points to all of its children.
-public final class ForwardOnDiskTrieWriter<T>
+public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
 {
     private static final class PathNode
     {
@@ -68,7 +67,6 @@ public final class ForwardOnDiskTrieWriter<T>
 
     private final DataOutputPlus out;
     private final OnDiskTrieWriter.DataSerializer<T> serializer;
-    private final DataOutputBuffer serializationBuffer = new DataOutputBuffer();
 
     /// The key of the last entry; its first [#keyLength] bytes, or none while the latter is -1.
     private byte[] key = new byte[64];
@@ -77,10 +75,10 @@ public final class ForwardOnDiskTrieWriter<T>
     private PathNode[] nodes = new PathNode[16];
     private int nodeCount = 0;
 
-    /// The serialized content of the nodes on the path, which complete in the reverse order of their creation.
-    private byte[] content = new byte[256];
-    private int contentEnd = 0;
-    private final OnDiskTrieWriter.DataSerializer<PathNode> contentWriter = (o, node) -> o.write(content, node.contentStart, node.contentLength);
+    /// The serialized content of the nodes on the path, stored off-heap and completed in LIFO order.
+    private final PooledDirectDataOutputBuffer contentBuffer = new PooledDirectDataOutputBuffer(512);
+    private final OnDiskTrieWriter.DataSerializer<PathNode> contentWriter =
+        (o, node) -> o.write(contentBuffer.slice(node.contentStart, node.contentLength));
 
     private long[] scratchPositions = new long[16];
     private byte[] scratchTransitions = new byte[16];
@@ -91,12 +89,15 @@ public final class ForwardOnDiskTrieWriter<T>
         this.serializer = serializer;
     }
 
-    /// Add the entry `key[0, keyLength)` with the given content, serialized by this writer's serializer.
+    /// Add the entry `key[0, keyLength)` with the given content, serialized directly into the off-heap staging buffer.
     public void add(byte[] key, int keyLength, T value) throws IOException
     {
-        serializationBuffer.clear();
-        serializer.serialize(serializationBuffer, value);
-        add(key, keyLength, serializationBuffer.getData(), 0, serializationBuffer.getLength());
+        startEntry(key, keyLength);
+        PathNode node = nodes[nodeCount - 1];
+        int start = contentBuffer.getLength();
+        serializer.serialize(contentBuffer, value);
+        node.contentStart = start;
+        node.contentLength = contentBuffer.getLength() - start;
     }
 
     /// Add the entry `key[0, keyLength)` with the content `raw[offset, offset + length)`, already in the form the
@@ -104,15 +105,16 @@ public final class ForwardOnDiskTrieWriter<T>
     public void addRaw(byte[] key, int keyLength, ByteBuffer raw, int offset, int length) throws IOException
     {
         startEntry(key, keyLength);
-        int start = reserveContent(length);
-        ByteBufferUtil.copyBytes(raw, offset, content, start, length);
-    }
-
-    private void add(byte[] key, int keyLength, byte[] serialized, int offset, int length) throws IOException
-    {
-        startEntry(key, keyLength);
-        int start = reserveContent(length);
-        System.arraycopy(serialized, offset, content, start, length);
+        PathNode node = nodes[nodeCount - 1];
+        int start = contentBuffer.getLength();
+        if (length > 0)
+        {
+            ByteBuffer dup = raw.duplicate();
+            dup.position(offset).limit(offset + length);
+            contentBuffer.write(dup);
+        }
+        node.contentStart = start;
+        node.contentLength = length;
     }
 
     /// Check the order of the new key, complete the nodes the walk leaves for it, and place a node for it on the path.
@@ -134,18 +136,6 @@ public final class ForwardOnDiskTrieWriter<T>
         System.arraycopy(newKey, 0, key, 0, newLength);
         keyLength = newLength;
         pushNode(newLength);
-    }
-
-    private int reserveContent(int length)
-    {
-        PathNode node = nodes[nodeCount - 1];
-        int start = contentEnd;
-        if (content.length < start + length)
-            content = Arrays.copyOf(content, Math.max(start + length, content.length * 2));
-        node.contentStart = start;
-        node.contentLength = length;
-        contentEnd = start + length;
-        return start;
     }
 
     private PathNode pushNode(int depth)
@@ -199,8 +189,8 @@ public final class ForwardOnDiskTrieWriter<T>
         if (hasContent)
         {
             OnDiskWriteNodeType.writePayload(out, contentWriter, node, null, 0, hasChildren);
-            assert contentEnd == node.contentStart + node.contentLength;
-            contentEnd = node.contentStart;
+            assert contentBuffer.getLength() == node.contentStart + node.contentLength;
+            contentBuffer.truncateTo(node.contentStart);
         }
     }
 
@@ -233,8 +223,14 @@ public final class ForwardOnDiskTrieWriter<T>
         if (keyLength < 0)
             return 0;
         long root = completeTo(-1);
-        assert nodeCount == 0 && contentEnd == 0;
+        assert nodeCount == 0 && contentBuffer.getLength() == 0;
         keyLength = -1;
         return root;
+    }
+
+    @Override
+    public void close()
+    {
+        contentBuffer.close();
     }
 }

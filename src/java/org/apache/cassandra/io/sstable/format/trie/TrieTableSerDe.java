@@ -75,19 +75,24 @@ public final class TrieTableSerDe
         private final SerializationHeader header;
         private final DeserializationHelper desHelper;
         private final boolean isCounterTable;
+        private final boolean zeroCopyValueSlices;
 
         public ContentSerDe(SerializationHeader header)
         {
-            this.header = header;
-            this.desHelper = null;
-            this.isCounterTable = false;
+            this(header, null, false, false);
         }
 
         public ContentSerDe(SerializationHeader header, DeserializationHelper desHelper, boolean isCounterTable)
         {
+            this(header, desHelper, isCounterTable, false);
+        }
+
+        public ContentSerDe(SerializationHeader header, DeserializationHelper desHelper, boolean isCounterTable, boolean zeroCopyValueSlices)
+        {
             this.header = header;
             this.desHelper = desHelper;
             this.isCounterTable = isCounterTable;
+            this.zeroCopyValueSlices = zeroCopyValueSlices && !isCounterTable;
         }
 
         @Override
@@ -217,7 +222,9 @@ public final class TrieTableSerDe
             int maxValueSize = DatabaseDescriptor.getMaxValueSize();
             if (valueLength > maxValueSize)
                 throw new IOException("Cell value size " + valueLength + " exceeds max_value_size " + maxValueSize);
-            ByteBuffer value = ByteBufferUtil.read(in, (int) valueLength);
+            ByteBuffer value = zeroCopyValueSlices
+                               ? OnDiskCursor.readSliceOrCopy(in, (int) valueLength)
+                               : ByteBufferUtil.read(in, (int) valueLength);
             if (isCounter && valueLength > 0 && desHelper != null)
                 value = desHelper.maybeClearCounterValue(value, ByteBufferAccessor.instance);
 

@@ -101,6 +101,7 @@ public class PreV5Handlers
             // pipeline from Envelope.Encoder, so releasing them is handled by the pipeline itself.
             long itemSize = item.requestEnvelope.header.bodySizeInBytes;
             item.requestEnvelope.release();
+            item.response.release();
 
             // since the request has been processed, decrement inflight payload at channel, endpoint and global levels
             channelPayloadBytesInFlight -= itemSize;

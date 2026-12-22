@@ -533,6 +533,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
     {
         release(flushItem.requestEnvelope.header);
         flushItem.requestEnvelope.release();
+        flushItem.response.release();
     }
 
     private void release(Envelope.Header header)
