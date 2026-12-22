@@ -321,6 +321,8 @@ public class Config
     @Replaces(oldName = "native_transport_max_concurrent_requests_in_bytes", converter = Converters.BYTES_CUSTOM_DATASTORAGE, deprecated = true)
     public volatile DataStorageSpec.LongBytesBound native_transport_max_request_data_in_flight = null;
     public volatile boolean native_transport_rate_limiting_enabled = false;
+    public boolean native_transport_async_read_completion_enabled = false;
+    public volatile Integer native_transport_max_concurrent_async_reads;
     public volatile int native_transport_max_requests_per_second = 1000000;
     @Replaces(oldName = "native_transport_receive_queue_capacity_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
     public IntBytesBound native_transport_receive_queue_capacity = new IntBytesBound("1MiB");

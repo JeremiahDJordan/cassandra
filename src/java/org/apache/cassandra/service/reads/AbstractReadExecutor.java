@@ -16,10 +16,20 @@
  * limitations under the License.
  */
 package org.apache.cassandra.service.reads;
+
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+
 import com.google.common.base.Preconditions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.netty.util.HashedWheelTimer;
+import io.netty.util.Timeout;
+import io.netty.util.internal.ThreadExecutorMap;
+import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -29,6 +39,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.transform.DuplicateRowChecker;
+import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.UnavailableException;
@@ -48,10 +59,14 @@ import org.apache.cassandra.tracing.TraceState;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
+import org.apache.cassandra.utils.concurrent.Future;
 
 import static com.google.common.collect.Iterables.all;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.MonotonicClock.Global.preciseTime;
 
 /**
@@ -66,6 +81,11 @@ public abstract class AbstractReadExecutor
 {
     private static final Logger logger = LoggerFactory.getLogger(AbstractReadExecutor.class);
 
+    private static final long NO_SPECULATION = Long.MIN_VALUE;
+    // speculation and timeouts of reads that complete without a waiting thread (see completeAsync), created on first use
+    private static volatile HashedWheelTimer timer;
+    private static volatile Thread timerThread;
+
     protected final ReadCommand command;
     private   final ReplicaPlan.SharedForTokenRead replicaPlan;
     protected final ReadRepair<EndpointsForToken, ReplicaPlan.ForTokenRead> readRepair;
@@ -78,6 +98,16 @@ public abstract class AbstractReadExecutor
     private   final int initialDataRequestCount;
     protected volatile PartitionIterator result = null;
     protected final QueryInfoTracker.ReadTracker readTracker;
+    // the armed timeouts of completeAsync, or CANCELLED once the read has completed
+    private volatile Object deadlineTimer;
+    private volatile Object speculationTimer;
+    private static final Object CANCELLED = new Object();
+    private static final AtomicReferenceFieldUpdater<AbstractReadExecutor, Object> deadlineTimerUpdater
+        = AtomicReferenceFieldUpdater.newUpdater(AbstractReadExecutor.class, Object.class, "deadlineTimer");
+    private static final AtomicReferenceFieldUpdater<AbstractReadExecutor, Object> speculationTimerUpdater
+        = AtomicReferenceFieldUpdater.newUpdater(AbstractReadExecutor.class, Object.class, "speculationTimer");
+    // the time completeAsync's tasks waited for its executor (see completionWaitNanos)
+    private volatile long completionWaitNanos;
     static
     {
         MessagingService.instance().latencySubscribers.subscribe(ReadCoordinationMetrics::updateReplicaLatency);
@@ -188,6 +218,20 @@ public abstract class AbstractReadExecutor
     public abstract void maybeTryAdditionalReplicas();
 
     /**
+     * As {@link #maybeTryAdditionalReplicas()} once it has waited, or decided not to wait. {@code speculate} is
+     * whether the speculation time passed before the read completed.
+     */
+    abstract void maybeTryAdditionalReplicas(boolean speculate);
+
+    /**
+     * Whether {@link #maybeTryAdditionalReplicas()} waits for the speculation time at all.
+     */
+    boolean waitsToSpeculate()
+    {
+        return true;
+    }
+
+    /**
      * send the initial set of requests
      */
     public void executeAsync()
@@ -254,10 +298,28 @@ public abstract class AbstractReadExecutor
     }
 
     /**
+     * Whether this node is the only replica the read contacts, as long as it doesn't speculate.
+     */
+    public boolean contactsOnlySelf()
+    {
+        EndpointsForToken contacts = replicaPlan().contacts();
+        return contacts.size() == 1 && contacts.get(0).isSelf();
+    }
+
+    /**
      *  Returns true if speculation should occur and if it should then block until it is time to
      *  send the speculative reads
      */
     boolean shouldSpeculateAndMaybeWait()
+    {
+        long speculateAt = speculationTime();
+        return speculateAt != NO_SPECULATION && !handler.awaitUntil(speculateAt);
+    }
+
+    /**
+     * Returns when to speculate if the read hasn't completed, or {@link #NO_SPECULATION}.
+     */
+    private long speculationTime()
     {
         long now = preciseTime.now();
         long sampleLatencyNanos = MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros);
@@ -265,13 +327,13 @@ public abstract class AbstractReadExecutor
         if (sampleLatencyNanos > command.getTimeout(NANOSECONDS))
         {
             logger.trace("Decided not to speculate as {}ns > {}ns", sampleLatencyNanos, command.getTimeout(NANOSECONDS));
-            return false;
+            return NO_SPECULATION;
         }
 
         if (now + sampleLatencyNanos > requestTime.clientDeadline())
         {
             logger.trace("Decided not to speculate as native transport timeout will be reached before speculating");
-            return false;
+            return NO_SPECULATION;
         }
 
         // We track latency based on request processing time, since the amount of time that request spends in the queue
@@ -279,7 +341,7 @@ public abstract class AbstractReadExecutor
         if (logger.isTraceEnabled())
             logger.trace("Awaiting {}ns before speculating", sampleLatencyNanos);
 
-        return !handler.awaitUntil(requestTime.startedAtNanos() + sampleLatencyNanos);
+        return requestTime.startedAtNanos() + sampleLatencyNanos;
     }
 
     ReplicaPlan.ForTokenRead replicaPlan()
@@ -306,10 +368,21 @@ public abstract class AbstractReadExecutor
 
         public void maybeTryAdditionalReplicas()
         {
-            if (shouldSpeculateAndMaybeWait() && logFailedSpeculation)
+            maybeTryAdditionalReplicas(shouldSpeculateAndMaybeWait());
+        }
+
+        void maybeTryAdditionalReplicas(boolean speculate)
+        {
+            if (speculate && logFailedSpeculation)
             {
                 cfs.metric.speculativeInsufficientReplicas.inc();
             }
+        }
+
+        @Override
+        boolean waitsToSpeculate()
+        {
+            return logFailedSpeculation;
         }
     }
 
@@ -331,7 +404,12 @@ public abstract class AbstractReadExecutor
 
         public void maybeTryAdditionalReplicas()
         {
-            if (shouldSpeculateAndMaybeWait())
+            maybeTryAdditionalReplicas(shouldSpeculateAndMaybeWait());
+        }
+
+        void maybeTryAdditionalReplicas(boolean speculate)
+        {
+            if (speculate)
             {
                 //Handle speculation stats first in case the callback fires immediately
                 cfs.metric.speculativeRetries.inc();
@@ -390,10 +468,9 @@ public abstract class AbstractReadExecutor
         @Override
         void onReadTimeout()
         {
-            //Shouldn't be possible to get here without first attempting to speculate even if the
-            //timing is bad
-            assert speculated;
-            cfs.metric.speculativeFailedRetries.inc();
+            // a read that completes asynchronously doesn't speculate if its deadline comes first
+            if (speculated)
+                cfs.metric.speculativeFailedRetries.inc();
         }
     }
 
@@ -413,6 +490,17 @@ public abstract class AbstractReadExecutor
         public void maybeTryAdditionalReplicas()
         {
             // no-op
+        }
+
+        void maybeTryAdditionalReplicas(boolean speculate)
+        {
+            // no-op
+        }
+
+        @Override
+        boolean waitsToSpeculate()
+        {
+            return false;
         }
 
         @Override
@@ -464,20 +552,218 @@ public abstract class AbstractReadExecutor
 
         // return immediately, or begin a read repair
         if (digestResolver.responsesMatch())
-        {
             setResult(digestResolver.getData());
-        }
         else
+            startRepair(logBlockingReadRepairAttempt);
+    }
+
+    private void startRepair(boolean logBlockingReadRepairAttempt)
+    {
+        Tracing.trace("Digest mismatch: Mismatch for key {}", getKey());
+        readRepair.startRepair(digestResolver, this::setResult);
+        if (logBlockingReadRepairAttempt)
         {
-            Tracing.trace("Digest mismatch: Mismatch for key {}", getKey());
-            readRepair.startRepair(digestResolver, this::setResult);
-            if (logBlockingReadRepairAttempt)
+            logger.info("Blocking Read Repair triggered for query [{}] at CL.{} with endpoints {}",
+                        command.toRedactedCQLString(),
+                        replicaPlan().consistencyLevel(),
+                        replicaPlan().contacts());
+        }
+    }
+
+    /**
+     * Does what {@link #maybeTryAdditionalReplicas()}, {@link #awaitResponses(boolean)},
+     * {@link #maybeSendAdditionalDataRequests()} and {@link #awaitReadRepair()} do after {@link #executeAsync()},
+     * without waiting. Speculation and the timeout run on a timer, and the rest on the thread of the response that
+     * completes the read, in the given context. A digest mismatch, which may block, and a completion that the timer
+     * would run, run on {@code executor}. The returned future completes once {@link #getResult()} is set.
+     */
+    public Future<Void> completeAsync(RequestContext context, Executor executor, boolean logBlockingReadRepairAttempt)
+    {
+        AsyncPromise<Void> done = new AsyncPromise<>();
+        long deadline = requestTime.computeDeadline(command.getTimeout(NANOSECONDS));
+        long speculationTime = waitsToSpeculate() ? speculationTime() : NO_SPECULATION;
+        long speculateAt = speculationTime < deadline ? speculationTime : NO_SPECULATION;
+        if (speculateAt == NO_SPECULATION)
+            maybeTryAdditionalReplicas(false);
+
+        handler.whenSignalled(() -> {
+            cancel(deadlineTimerUpdater);
+            cancel(speculationTimerUpdater);
+            Runnable completion = () -> context.run(() -> onResponses(done, context, executor, logBlockingReadRepairAttempt));
+            // the timer thread and the netty event loops (messaging and native) only signal reads
+            if (Thread.currentThread() == timerThread || ThreadExecutorMap.currentExecutor() != null)
+                execute(executor, countingWait(completion), context, done);
+            else
+                completion.run();
+        });
+        if (handler.isSignalled())
+            return done;
+
+        arm(deadlineTimerUpdater, deadline, handler::expire);
+        if (speculateAt != NO_SPECULATION)
+        {
+            if (speculateAt > preciseTime.now())
+                arm(speculationTimerUpdater, speculateAt, () -> speculate(deadline, context));
+            else
+                speculate(deadline, context);
+        }
+        return done;
+    }
+
+    /**
+     * The time the tasks of {@link #completeAsync} waited for its executor once the read was signalled, or its digests
+     * mismatched. A read that waits on its own thread doesn't wait for that, so its latency doesn't include it.
+     */
+    public long completionWaitNanos()
+    {
+        return completionWaitNanos;
+    }
+
+    private Runnable countingWait(Runnable task)
+    {
+        long handedOffAt = nanoTime();
+        return () -> {
+            completionWaitNanos += nanoTime() - handedOffAt;
+            task.run();
+        };
+    }
+
+    /**
+     * Runs the task on the executor, or fails the read if the executor doesn't take it or is shut down: a SEP
+     * executor that is shut down still accepts tasks, but may not run them.
+     */
+    private static void execute(Executor executor, Runnable task, RequestContext context, AsyncPromise<Void> done)
+    {
+        AtomicBoolean claimed = new AtomicBoolean();
+        try
+        {
+            executor.execute(() -> {
+                if (claimed.compareAndSet(false, true))
+                    task.run();
+            });
+        }
+        catch (Throwable t)
+        {
+            if (claimed.compareAndSet(false, true))
+                context.run(() -> done.tryFailure(new OverloadedException("Unable to complete the read: " + t.getMessage())));
+            return;
+        }
+
+        if (executor instanceof ExecutorService && ((ExecutorService) executor).isShutdown() && claimed.compareAndSet(false, true))
+            context.run(() -> done.tryFailure(new OverloadedException("Server is shutting down")));
+    }
+
+    private static HashedWheelTimer timer()
+    {
+        HashedWheelTimer current = timer;
+        if (current != null)
+            return current;
+
+        synchronized (AbstractReadExecutor.class)
+        {
+            if (timer == null)
             {
-                logger.info("Blocking Read Repair triggered for query [{}] at CL.{} with endpoints {}",
-                            command.toRedactedCQLString(),
-                            replicaPlan().consistencyLevel(),
-                            replicaPlan().contacts());
+                NamedThreadFactory threadFactory = new NamedThreadFactory("ReadTimer");
+                timer = new HashedWheelTimer(task -> {
+                    Thread thread = threadFactory.newThread(task);
+                    timerThread = thread;
+                    return thread;
+                }, 1, MILLISECONDS);
             }
+            return timer;
+        }
+    }
+
+    /**
+     * Stops the timer of {@link #completeAsync}; reads still waiting for it don't time out or speculate. The next
+     * read that needs it starts a new one.
+     */
+    public static void shutdownTimer()
+    {
+        synchronized (AbstractReadExecutor.class)
+        {
+            if (timer != null)
+                timer.stop();
+            timer = null;
+        }
+    }
+
+    private void cancel(AtomicReferenceFieldUpdater<AbstractReadExecutor, Object> timerUpdater)
+    {
+        Object armed = timerUpdater.getAndSet(this, CANCELLED);
+        if (armed instanceof Timeout)
+            ((Timeout) armed).cancel();
+    }
+
+    private void arm(AtomicReferenceFieldUpdater<AbstractReadExecutor, Object> timerUpdater, long at, Runnable task)
+    {
+        Timeout armed = timer().newTimeout(ignored -> task.run(), Math.max(0, at - preciseTime.now()), NANOSECONDS);
+        if (!timerUpdater.compareAndSet(this, null, armed))
+            armed.cancel();
+    }
+
+    private void speculate(long deadline, RequestContext context)
+    {
+        // past the deadline the deadline timer completes the read
+        if (handler.isSignalled() || preciseTime.now() >= deadline)
+            return;
+        try
+        {
+            // a digest mismatch waits for this before starting its read repair, so the repair sees the replica it adds
+            synchronized (this)
+            {
+                boolean speculate = !handler.isSignalled();
+                context.run(() -> maybeTryAdditionalReplicas(speculate));
+            }
+        }
+        catch (Throwable t)
+        {
+            logger.error("Failed to speculate for read {}", command.toRedactedCQLString(), t);
+            handler.onNoSpeculativeRetry();
+        }
+    }
+
+    private void onResponses(AsyncPromise<Void> done, RequestContext context, Executor executor, boolean logBlockingReadRepairAttempt)
+    {
+        try
+        {
+            try
+            {
+                handler.checkResults();
+                assert digestResolver.isDataPresent() : "checkResults returned with no data present.";
+            }
+            catch (ReadTimeoutException e)
+            {
+                onReadTimeout();
+                throw e;
+            }
+
+            if (digestResolver.responsesMatch())
+            {
+                setResult(digestResolver.getData());
+                done.trySuccess(null);
+                return;
+            }
+
+            execute(executor, countingWait(() -> context.run(() -> {
+                try
+                {
+                    // the read is signalled, so no speculation starts after this; wait for one in progress
+                    synchronized (this) {}
+                    startRepair(logBlockingReadRepairAttempt);
+                    maybeSendAdditionalDataRequests();
+                    awaitReadRepair();
+                    done.trySuccess(null);
+                }
+                catch (Throwable t)
+                {
+                    done.tryFailure(t);
+                }
+            })), context, done);
+        }
+        catch (Throwable t)
+        {
+            done.tryFailure(t);
         }
     }
 

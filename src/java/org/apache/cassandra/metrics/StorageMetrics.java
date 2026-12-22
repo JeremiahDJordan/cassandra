@@ -24,6 +24,7 @@ import com.codahale.metrics.Counter;
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.Meter;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.service.StorageProxy;
 
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
 
@@ -45,6 +46,9 @@ public class StorageMetrics
     public static final Counter uncaughtExceptions = Metrics.counter(factory.createMetricName("Exceptions"));
     public static final Counter totalHintsInProgress  = Metrics.counter(factory.createMetricName("TotalHintsInProgress"));
     public static final Counter totalHints = Metrics.counter(factory.createMetricName("TotalHints"));
+    public static final Gauge<Integer> asyncReadsInFlight = Metrics.register(factory.createMetricName("AsyncReadsInFlight"),
+                                                                             (Gauge<Integer>) StorageProxy::asyncReadsInFlight);
+    public static final Counter asyncReadsOverLimit = Metrics.counter(factory.createMetricName("AsyncReadsOverLimit"));
     public static final Counter repairExceptions = Metrics.counter(factory.createMetricName("RepairExceptions"));
 
     /**

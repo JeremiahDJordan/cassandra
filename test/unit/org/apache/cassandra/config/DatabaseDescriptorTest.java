@@ -51,6 +51,7 @@ import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.security.EncryptionContextGenerator;
 import org.apache.cassandra.utils.ClassLoadingTestNonAssignable;
 import org.apache.cassandra.utils.ClassLoadingTestSupport;
+import org.apache.cassandra.utils.FBUtilities;
 import org.assertj.core.api.Assertions;
 import org.mockito.MockedStatic;
 import org.apache.cassandra.io.util.File;
@@ -628,6 +629,20 @@ public class DatabaseDescriptorTest
         conf.concurrent_validations = conf.concurrent_compactors + 1;
         DatabaseDescriptor.applyConcurrentValidations(conf);
         assertThat(conf.concurrent_validations).isEqualTo(conf.concurrent_compactors + 1);
+    }
+
+    @Test
+    public void testAsyncCompletionLimits()
+    {
+        Config conf = new Config();
+        conf.native_transport_max_concurrent_async_reads = 7;
+        DatabaseDescriptor.applyAsyncCompletionLimits(conf);
+        assertThat(conf.native_transport_max_concurrent_async_reads).isEqualTo(7);
+
+        conf = new Config();
+        DatabaseDescriptor.applyAsyncCompletionLimits(conf);
+        int processors = FBUtilities.getAvailableProcessors();
+        assertThat(conf.native_transport_max_concurrent_async_reads).isGreaterThanOrEqualTo(processors);
     }
 
     @Test

@@ -92,6 +92,14 @@ public final class TrieReadEligibility
         return isTableEligible(command.metadata());
     }
 
+    /// Whether the trie read path would take `command` if the replicas of its partition support it.
+    public static boolean mayUseTrieReadPath(ReadCommand command)
+    {
+        return DatabaseDescriptor.isTrieReadPathEnabled()
+               && isCommandEligible(command)
+               && isTableEligible(command.metadata());
+    }
+
     public static boolean isCommandEligible(ReadCommand command)
     {
         TableMetadata meta = command.metadata();

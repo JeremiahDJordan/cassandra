@@ -1151,6 +1151,21 @@ native_transport_allow_older_protocols: true
 # native_transport_rate_limiting_enabled: false
 # native_transport_max_requests_per_second: 1000000
 
+# When enabled, a CQL SELECT of one partition doesn't hold a native transport request thread while it waits for
+# replicas. The thread that receives the last replica response needed builds the result. Not affected are serial reads,
+# reads that use an index, filtering, a user-defined function or an aggregate, paged reads with an OFFSET, reads of
+# tables with masked columns or of keyspaces with transient replicas, reads that contact only this node, traced
+# requests, all requests while audit or full query logging is on, and reads of a custom query handler that doesn't
+# implement the asynchronous methods.
+# native_transport_max_concurrent_async_reads bounds such reads; reads above it, or all of them if it is 0, wait on a
+# request thread, as all reads do with this off. Without the bound, a burst of requests would start all its reads at
+# once and wait in the replicas' read stages instead of for a request thread, which raises the coordinator read
+# latency the speculative retry threshold follows for minutes after. It defaults to 128 per available processor, above
+# the reads a node keeps in flight under load.
+# Reads that the trie read path may take (see trie_read_path_enabled) always wait on a request thread.
+# native_transport_async_read_completion_enabled: false
+# native_transport_max_concurrent_async_reads:
+
 # The address or interface to bind the native transport server to.
 #
 # Set rpc_address OR rpc_interface, not both.
