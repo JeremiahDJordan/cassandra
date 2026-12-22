@@ -97,10 +97,6 @@ public interface Compressor
                 output.release();
                 throw e;
             }
-            finally
-            {
-                uncompressed.release();
-            }
 
             return uncompressed.with(output);
         }
@@ -187,10 +183,6 @@ public interface Compressor
             {
                 outputBuf.release();
                 throw e;
-            }
-            finally
-            {
-                uncompressed.release();
             }
         }
 
