@@ -263,6 +263,21 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         return restrictions;
     }
 
+    public StatementType statementType()
+    {
+        return type;
+    }
+
+    public Operations operations()
+    {
+        return operations;
+    }
+
+    public Attributes attributes()
+    {
+        return attrs;
+    }
+
     public abstract void addUpdateForKey(PartitionUpdate.Builder updateBuilder, Clustering<?> clustering, UpdateParameters params);
 
     public abstract void addUpdateForKey(PartitionUpdate.Builder updateBuilder, Slice slice, UpdateParameters params);

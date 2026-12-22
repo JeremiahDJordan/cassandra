@@ -158,7 +158,7 @@ public class TriePartitionUpdateSerializer
     /// among all the static or regular columns of the update's table, as [TrieBackedRow] numbers them. A receiver
     /// whose schema numbers the columns differently -- one that has added or dropped a column the sender has not, or
     /// the other way round -- cannot use the trie's keys as they are, and needs these to translate them.
-    private static void serializeColumnIndexes(TableMetadata metadata, RegularAndStaticColumns columns, DataOutputPlus out) throws IOException
+    static void serializeColumnIndexes(TableMetadata metadata, RegularAndStaticColumns columns, DataOutputPlus out) throws IOException
     {
         Object2IntHashMap<ColumnIdentifier> staticIds = TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().statics);
         for (ColumnMetadata column : columns.statics)
@@ -195,7 +195,7 @@ public class TriePartitionUpdateSerializer
         return localIds.getValue(column.name);
     }
 
-    private static int[] deserializeColumnIndexes(DataInputPlus in, Columns columns) throws IOException
+    static int[] deserializeColumnIndexes(DataInputPlus in, Columns columns) throws IOException
     {
         int[] indexes = new int[columns.size()];
         for (int i = 0; i < indexes.length; ++i)
@@ -393,7 +393,7 @@ public class TriePartitionUpdateSerializer
     }
 
     /// The latest time any of the given columns was dropped here, or `Long.MIN_VALUE` if none of them was.
-    private static long latestDropTime(RegularAndStaticColumns columns, TableMetadata metadata)
+    static long latestDropTime(RegularAndStaticColumns columns, TableMetadata metadata)
     {
         long latest = Long.MIN_VALUE;
         if (metadata.droppedColumns.isEmpty())
@@ -721,7 +721,7 @@ public class TriePartitionUpdateSerializer
      * Encodes and decodes the payloads of the trie's live branch, each behind a tag: {@link CellData},
      * {@link LivenessInfo}, and the row and partition markers.
      */
-    private static final class ContentSerDe implements OnDiskTrieWriter.DataSerializer<Object>, OnDiskCursor.DataDeserializer<Object>
+    static final class ContentSerDe implements OnDiskTrieWriter.DataSerializer<Object>, OnDiskCursor.DataDeserializer<Object>
     {
         private final SerializationHeader header;
         /// Only set for reading.
@@ -909,7 +909,7 @@ public class TriePartitionUpdateSerializer
      * Encodes and decodes the deletion markers of the trie's deletion branches, each behind
      * {@link #TYPE_TRIE_TOMBSTONE_MARKER}, the only tag a deletion branch can hold.
      */
-    private static final class MarkerSerDe implements OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker>, OnDiskCursor.DataDeserializer<TrieTombstoneMarker>
+    static final class MarkerSerDe implements OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker>, OnDiskCursor.DataDeserializer<TrieTombstoneMarker>
     {
         static
         {
