@@ -74,6 +74,8 @@ public class TriePartitionUpdater
         try
         {
             mutator.apply(update);
+            if (this.currentPartition != null)
+                this.currentPartition.incrementWriteEpoch();
         }
         finally
         {

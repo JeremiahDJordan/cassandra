@@ -330,6 +330,26 @@ extends BaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>>, BasicDe
                                                                                                deletionResolver));
     }
 
+    /// Returns a view of this trie that applies `coveringRange` to live data and skips entire subtrees whenever
+    /// `coveringRange` is strictly ahead with a covering state satisfying `shouldSkipCovering`.
+    default DeletionAwareTrie<T, D> skipCoveredBy(RangeTrie<D> coveringRange,
+                                                  Predicate<? super D> shouldSkipCovering,
+                                                  BiFunction<D, T, T> deleter)
+    {
+        return dir -> {
+            RangeCursor<D> rangeCursor = coveringRange.cursor(dir);
+            try
+            {
+                return new RangeApplyCursor.SkippingDeletionAware<>(deleter, shouldSkipCovering, rangeCursor, cursor(dir));
+            }
+            catch (Throwable t)
+            {
+                rangeCursor.close();
+                throw t;
+            }
+        };
+    }
+
     /// See [MergeResolver]
     interface CollectionMergeResolver<T, D extends RangeState<D>>
     extends MergeResolver<T, D>, Trie.CollectionMergeResolver<T>

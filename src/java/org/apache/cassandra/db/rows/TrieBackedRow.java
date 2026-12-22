@@ -1187,7 +1187,7 @@ public class TrieBackedRow extends AbstractRow
         throw new AssertionError("Unknown content type: " + existing);
     }
 
-    static ByteComparable encodeUnsignedInt(long id)
+    public static ByteComparable encodeUnsignedInt(long id)
     {
         return v -> ByteSource.variableLengthUnsignedInteger(id);
     }

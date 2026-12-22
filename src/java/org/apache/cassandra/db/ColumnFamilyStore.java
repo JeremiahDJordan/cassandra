@@ -2454,6 +2454,16 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         return data;
     }
 
+    public long getTrieViewGeneration()
+    {
+        return data.viewGeneration();
+    }
+
+    public long getTrieTruncateGeneration()
+    {
+        return data.truncateGeneration();
+    }
+
 
     /**
      * Convenience method for getting the set of live sstables associated with this ColumnFamilyStore. Note that this

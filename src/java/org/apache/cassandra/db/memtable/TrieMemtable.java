@@ -507,10 +507,54 @@ public class TrieMemtable extends AbstractShardedMemtable
         return mergedTrie.subtrie(toComparableBound(from, true), toComparableBound(to, true));
     }
 
+    /// Returns a direct view over the merged trie restricted to the given [AbstractBounds] key range.
+    public DeletionAwareTrie<Object, TrieTombstoneMarker> mergedSubtrie(AbstractBounds<PartitionPosition> keyRange)
+    {
+        boolean isBound = keyRange instanceof Bounds;
+        boolean includeStart = isBound || keyRange instanceof IncludingExcludingBounds;
+        boolean includeStop = isBound || keyRange instanceof Range;
+        return mergedTrie.subtrie(toComparableBound(keyRange.left, includeStart),
+                                  toComparableBound(keyRange.right, !includeStop));
+    }
+
     /// Returns the tail trie for a single partition key from the owning shard, or null if absent.
     public DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie(DecoratedKey key)
     {
         return shards[boundaries.getShardForKey(key)].data.tailTrie(key);
+    }
+
+    /// Sentinel returned by [#partitionWriteEpoch] and [#totalWriteEpoch] when a concurrent shard write is in flight.
+    public static final long UNSTABLE_WRITE_EPOCH = Long.MIN_VALUE;
+
+    /// Returns the monotonic write epoch for `key` in this memtable, `0` if absent, or [#UNSTABLE_WRITE_EPOCH] if a
+    /// concurrent write is active on the owning shard.
+    public long partitionWriteEpoch(DecoratedKey key)
+    {
+        MemtableShard shard = shards[boundaries.getShardForKey(key)];
+        long e1 = shard.writeEpoch();
+        if ((e1 & 1L) != 0L)
+            return UNSTABLE_WRITE_EPOCH;
+        Object root = shard.data.get(key);
+        long partEpoch = root instanceof PartitionData ? ((PartitionData) root).writeEpoch() : 0L;
+        long e2 = shard.writeEpoch();
+        if (e1 != e2)
+            return UNSTABLE_WRITE_EPOCH;
+        return partEpoch;
+    }
+
+    /// Returns a monotonic write epoch across all shards of this memtable, or [#UNSTABLE_WRITE_EPOCH] if any shard
+    /// currently has a write in flight.
+    public long totalWriteEpoch()
+    {
+        long total = 0L;
+        for (MemtableShard shard : shards)
+        {
+            long e = shard.writeEpoch();
+            if ((e & 1L) != 0L)
+                return UNSTABLE_WRITE_EPOCH;
+            total += e;
+        }
+        return total;
     }
 
     /// Returns the table metadata with which this memtable's column indices are numbered.
@@ -682,6 +726,7 @@ public class TrieMemtable extends AbstractShardedMemtable
     static final int PARTITIONDATA_OFFSET_MAX_DELETION_TS = 8;
     static final int PARTITIONDATA_OFFSET_DELETION_MARKER_COUNT = 16;
     static final int PARTITIONDATA_OFFSET_FLAGS = 20;
+    static final int PARTITIONDATA_OFFSET_WRITE_EPOCH = 24;
 
     public static final int PARTITION_FLAG_HAS_DELETION_BRANCH = 1 << 0;
     public static final int PARTITION_FLAG_HAS_CELL_OR_EXPIRING = 1 << 1;
@@ -745,6 +790,20 @@ public class TrieMemtable extends AbstractShardedMemtable
         public int deletionFlags()
         {
             return buffer.getIntVolatile(inBufferPos + PARTITIONDATA_OFFSET_FLAGS);
+        }
+
+        public long writeEpoch()
+        {
+            return buffer.getLongVolatile(inBufferPos + PARTITIONDATA_OFFSET_WRITE_EPOCH);
+        }
+
+        public void incrementWriteEpoch()
+        {
+            if (buffer != null)
+            {
+                long next = buffer.getLong(inBufferPos + PARTITIONDATA_OFFSET_WRITE_EPOCH) + 1L;
+                buffer.putLongVolatile(inBufferPos + PARTITIONDATA_OFFSET_WRITE_EPOCH, next);
+            }
         }
 
         public boolean hasMaxDeletionOrExpiringTimestamp()
@@ -892,6 +951,9 @@ public class TrieMemtable extends AbstractShardedMemtable
 
         private volatile long currentOperations = 0;
 
+        /// Seqlock-style monotonic write epoch for this shard: odd while a mutation is in flight, even when quiescent.
+        private volatile long writeEpoch = 0L;
+
         private volatile int partitionCount = 0;
 
         @Unmetered
@@ -1010,6 +1072,8 @@ public class TrieMemtable extends AbstractShardedMemtable
                 columns = columns.mergeTo(update.columns());
 
                 Throwable mergeFailure = null;
+                // Mark shard write in-flight (odd epoch) before mutating or publishing any trie data.
+                writeEpoch = writeEpoch + 1L;
                 try
                 {
                     this.cellDataBufferManager.opOrderGroup = opGroup;
@@ -1039,6 +1103,8 @@ public class TrieMemtable extends AbstractShardedMemtable
                         indexer.commit();
                     else
                         abortIndexTransaction(indexer, mergeFailure);
+                    // Mark shard write quiescent (even epoch) only after trie mutation and partition epoch complete.
+                    writeEpoch = writeEpoch + 1L;
                 }
                 this.cellDataBufferManager.opOrderGroup = null;
             }
@@ -1047,6 +1113,11 @@ public class TrieMemtable extends AbstractShardedMemtable
                 writeLock.unlock();
             }
             return updater.colUpdateTimeDelta;
+        }
+
+        long writeEpoch()
+        {
+            return writeEpoch;
         }
 
         public boolean isClean()
@@ -1498,7 +1569,7 @@ public class TrieMemtable extends AbstractShardedMemtable
                 // statistics as we descend into the partition.
                 partitionData.buffer = buffer;
                 partitionData.inBufferPos = inBufferPos;
-                // we don't need to set anything else as the buffer is filled with 0s when allocated
+                buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_WRITE_EPOCH, 1L);
             }
             else
             {
@@ -1508,6 +1579,7 @@ public class TrieMemtable extends AbstractShardedMemtable
                 buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TS, partitionData.maxDeletionOrExpiringTimestamp());
                 buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_DELETION_MARKER_COUNT, partitionData.totalDeletionBranchMarkers());
                 buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_FLAGS, partitionData.deletionFlags());
+                buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_WRITE_EPOCH, partitionData.writeEpoch() + 1L);
             }
             return TYPE_PARTITION_DATA;
         }
