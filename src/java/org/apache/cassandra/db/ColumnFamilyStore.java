@@ -1242,7 +1242,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     @Override
     public Descriptor newSSTableDescriptor(File directory)
     {
-        return newSSTableDescriptor(directory, SSTableFormat.selectedFor(metadata()).getLatestVersion());
+        return newSSTableDescriptor(directory, DatabaseDescriptor.getSelectedSSTableFormat().getLatestVersion());
     }
 
     public Descriptor newSSTableDescriptor(File directory, SSTableFormat<?, ?> format)

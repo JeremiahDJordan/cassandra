@@ -160,8 +160,6 @@ public class TrieTableScrubber implements IScrubber
                                                                  metadata.regularAndStaticColumns(),
                                                                  SerializationHeader.make(metadata, Collections.singleton(sstable)).stats());
             SSTableFormat<?, ?> format = sstable.descriptor.getFormat();
-            if (!format.canWrite(metadata))
-                format = SSTableFormat.selectedFor(metadata);
             Descriptor outDesc = cfs.newSSTableDescriptor(sstable.descriptor.directory, format);
             SSTableWriter sstableWriter = format.getWriterFactory()
                                                 .builder(outDesc)
