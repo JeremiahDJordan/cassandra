@@ -172,7 +172,10 @@ public class InboundMessageHandler extends AbstractMessageHandler
         {
             Message<?> m = serializer.deserialize(in, header, version);
             if (in.available() > 0) // bytes remaining after deser: deserializer is busted
+            {
+                releasePayload(m);
                 throw new InvalidSerializedSizeException(header.verb, size, size - in.available());
+            }
             message = m;
         }
         catch (IncompatibleSchemaException e)
@@ -203,7 +206,18 @@ public class InboundMessageHandler extends AbstractMessageHandler
         }
 
         if (null != message)
-            dispatch(new ProcessSmallMessage(message, size, messageProcessingStartTimeNanos));
+        {
+            try
+            {
+                dispatch(new ProcessSmallMessage(message, size, messageProcessingStartTimeNanos));
+            }
+            catch (Throwable t)
+            {
+                releasePayload(message);
+                releaseCapacity(size);
+                throw t;
+            }
+        }
     }
 
     private void logRefused(DseRefusedMessageException e)
@@ -215,7 +229,16 @@ public class InboundMessageHandler extends AbstractMessageHandler
     // for various reasons, it's possible for a large message to be contained in a single frame
     private void processLargeMessage(ShareableBytes bytes, int size, Header header, long handlingStartNanos)
     {
-        new LargeMessage(size, header, bytes.sliceAndConsume(size).share(), handlingStartNanos).schedule();
+        LargeMessage msg = new LargeMessage(size, header, bytes.sliceAndConsume(size).share(), handlingStartNanos);
+        try
+        {
+            msg.schedule();
+        }
+        catch (Throwable t)
+        {
+            msg.releaseBuffersAndCapacity();
+            throw t;
+        }
     }
 
     /*
@@ -394,7 +417,10 @@ public class InboundMessageHandler extends AbstractMessageHandler
                 Message<?> m = serializer.deserialize(input, header, version);
                 int remainder = input.remainder();
                 if (remainder > 0)
+                {
+                    releasePayload(m);
                     throw new InvalidSerializedSizeException(header.verb, size, size - remainder);
+                }
                 return m;
             }
             catch (IncompatibleSchemaException e)
@@ -436,8 +462,16 @@ public class InboundMessageHandler extends AbstractMessageHandler
         header.verb.stage.execute(task, ExecutorLocals.create(state));
     }
 
+    private static void releasePayload(Message<?> message)
+    {
+        if (message != null && message.payload instanceof SharedMessagePayload)
+            ((SharedMessagePayload) message.payload).release();
+    }
+
     private abstract class ProcessMessage implements Runnable
     {
+        protected boolean dispatched;
+
         /**
          * Actually handle the message. Runs on the appropriate {@link Stage} for the {@link Verb}.
          * <p>
@@ -464,6 +498,7 @@ public class InboundMessageHandler extends AbstractMessageHandler
                 Message message = provideMessage();
                 if (null != message)
                 {
+                    dispatched = true;
                     consumer.accept(message);
                     processed = true;
                     callbacks.onProcessed(size(), header);
@@ -523,6 +558,13 @@ public class InboundMessageHandler extends AbstractMessageHandler
         Message provideMessage()
         {
             return message;
+        }
+
+        @Override
+        void releaseResources()
+        {
+            if (!dispatched)
+                releasePayload(message);
         }
     }
 

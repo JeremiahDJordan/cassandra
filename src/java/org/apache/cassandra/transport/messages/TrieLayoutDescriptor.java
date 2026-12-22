@@ -46,7 +46,6 @@ import org.apache.cassandra.transport.DataType;
 import org.apache.cassandra.transport.ProtocolException;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.Pair;
-import org.apache.cassandra.utils.vint.VIntCoding;
 
 /// Self-contained table and projection layout descriptor carried inline on [ResultMessage.TrieRows].
 ///
@@ -430,71 +429,41 @@ public final class TrieLayoutDescriptor
 
     public static void writeUnsignedVInt(long value, ByteBuf dest)
     {
-        int size = VIntCoding.computeUnsignedVIntSize(value);
-        if (size == 1)
-        {
-            dest.writeByte((int) value);
-            return;
-        }
-        int extraBytes = size - 1;
-        if (size == 9)
-        {
-            dest.writeByte(0xFF);
-            dest.writeLong(value);
-            return;
-        }
-        int firstByteMask = (~0) << (8 - extraBytes);
-        dest.writeByte(firstByteMask | (int) (value >>> (extraBytes * 8)));
-        for (int shift = (extraBytes - 1) * 8; shift >= 0; shift -= 8)
-            dest.writeByte((int) (value >>> shift));
+        TrieWireUtil.writeUnsignedVInt(value, dest);
     }
 
     public static void writeUnsignedVInt32(int value, ByteBuf dest)
     {
-        writeUnsignedVInt(Integer.toUnsignedLong(value), dest);
+        TrieWireUtil.writeUnsignedVInt32(value, dest);
     }
 
     public static void writeSignedVInt(long value, ByteBuf dest)
     {
-        writeUnsignedVInt(VIntCoding.encodeZigZag64(value), dest);
+        TrieWireUtil.writeSignedVInt(value, dest);
     }
 
     public static long readUnsignedVInt(ByteBuf body)
     {
-        if (!body.isReadable())
-            throw new ProtocolException("Unexpected end of frame while reading unsigned vint");
-        int firstByte = body.readByte();
-        if (firstByte >= 0)
-            return firstByte;
-        int extraBytes = Integer.numberOfLeadingZeros(~(firstByte << 24));
-        if (body.readableBytes() < extraBytes)
-            throw new ProtocolException("Truncated unsigned vint in frame");
-        long retval = firstByte & (0xFF >>> extraBytes);
-        for (int i = 0; i < extraBytes; i++)
-            retval = (retval << 8) | (body.readByte() & 0xFFL);
-        return retval;
+        return TrieWireUtil.readUnsignedVInt(body);
     }
 
     public static int readUnsignedVInt32(ByteBuf body)
     {
-        long v = readUnsignedVInt(body);
-        if (v < 0 || v > Integer.MAX_VALUE)
-            throw new ProtocolException("Unsigned vint32 out of range: " + v);
-        return (int) v;
+        return TrieWireUtil.readUnsignedVInt32(body);
     }
 
     public static long readSignedVInt(ByteBuf body)
     {
-        return VIntCoding.decodeZigZag64(readUnsignedVInt(body));
+        return TrieWireUtil.readSignedVInt(body);
     }
 
     public static int sizeOfUnsignedVInt(long value)
     {
-        return VIntCoding.computeUnsignedVIntSize(value);
+        return TrieWireUtil.sizeOfUnsignedVInt(value);
     }
 
     public static int sizeOfSignedVInt(long value)
     {
-        return VIntCoding.computeVIntSize(value);
+        return TrieWireUtil.sizeOfSignedVInt(value);
     }
 }

@@ -17,47 +17,41 @@
 package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.Objects;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.SerializationHeader;
-import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
-import org.apache.cassandra.db.rows.BufferCellData;
-import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieBackedRow;
+import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.utils.ByteBufferUtil;
 
 /// On-disk payload serializers and deserializers for [TrieTableFormat] SSTables.
 ///
-/// Tags 4..9 match [org.apache.cassandra.db.partitions.TriePartitionUpdateSerializer] byte-for-byte.
+/// Tags 4..9 match [TrieCellCodec] byte-for-byte.
 /// Tag 10 (`TYPE_PARTITION_DATA`) encodes [TrieTablePartitionData] at every partition root.
 /// The deletion branch [MarkerSerDe] additionally supports on-disk-only [TrieTombstoneMarker.Kind#CELL] markers.
 public final class TrieTableSerDe
 {
-    public static final int TYPE_LIVENESS = 4;
-    public static final int TYPE_COMPLEX_MARKER = 5;
-    public static final int TYPE_PARTITION_MARKER = 6;
-    public static final int TYPE_TRIE_TOMBSTONE_MARKER = 7;
-    public static final int TYPE_EMPTY_LIVENESS = 8;
-    public static final int TYPE_CELL = 9;
-    public static final int TYPE_PARTITION_DATA = 10;
+    public static final int TYPE_LIVENESS = TrieCellCodec.TYPE_LIVENESS;
+    public static final int TYPE_COMPLEX_MARKER = TrieCellCodec.TYPE_COMPLEX_MARKER;
+    public static final int TYPE_PARTITION_MARKER = TrieCellCodec.TYPE_PARTITION_MARKER;
+    public static final int TYPE_TRIE_TOMBSTONE_MARKER = TrieCellCodec.TYPE_TRIE_TOMBSTONE_MARKER;
+    public static final int TYPE_EMPTY_LIVENESS = TrieCellCodec.TYPE_EMPTY_LIVENESS;
+    public static final int TYPE_CELL = TrieCellCodec.TYPE_CELL;
+    public static final int TYPE_PARTITION_DATA = TrieCellCodec.TYPE_PARTITION_DATA;
 
-    public static final int CELL_IS_DELETED = 0x01;
-    public static final int CELL_IS_EXPIRING = 0x02;
+    public static final int CELL_IS_DELETED = TrieCellCodec.CELL_IS_DELETED;
+    public static final int CELL_IS_EXPIRING = TrieCellCodec.CELL_IS_EXPIRING;
 
     private TrieTableSerDe()
     {
@@ -65,9 +59,7 @@ public final class TrieTableSerDe
 
     private static void checkReadToEnd(DataInputPlus in, long start, int length) throws IOException
     {
-        long read = OnDiskCursor.position(in) - start;
-        if (read != length)
-            throw new IOException("Read " + read + " bytes of a payload of " + length);
+        TrieCellCodec.checkReadToEnd(in, start, length);
     }
 
     public static final class ContentSerDe implements OnDiskTrieWriter.DataSerializer<Object>, OnDiskCursor.DataDeserializer<Object>
@@ -182,94 +174,22 @@ public final class TrieTableSerDe
 
         private <V> void serializeCell(CellData<V, ?> cell, DataOutputPlus out) throws IOException
         {
-            boolean isDeleted = cell.isTombstone();
-            boolean isExpiring = cell.isExpiring();
-            int flags = 0;
-            if (isDeleted)
-                flags |= CELL_IS_DELETED;
-            else if (isExpiring)
-                flags |= CELL_IS_EXPIRING;
-            out.writeByte(flags);
-
-            header.writeTimestamp(cell.timestamp(), out);
-            if (isDeleted || isExpiring)
-                header.writeLocalDeletionTime(cell.localDeletionTime(), out);
-            if (isExpiring)
-                header.writeTTL(cell.ttl(), out);
-            cell.accessor().write(cell.value(), out);
+            TrieCellCodec.serializeCell(cell, header, out);
         }
 
         private CellData<?, ?> deserializeCell(DataInputPlus in, long end) throws IOException
         {
-            int flags = in.readUnsignedByte();
-            if ((flags & ~(CELL_IS_DELETED | CELL_IS_EXPIRING)) != 0)
-                throw new IOException("Invalid TrieTable cell flags: " + flags);
-            boolean isDeleted = (flags & CELL_IS_DELETED) != 0;
-            boolean isExpiring = (flags & CELL_IS_EXPIRING) != 0;
-            if (isDeleted && isExpiring)
-                throw new IOException("Invalid TrieTable cell flags (both deleted and expiring): " + flags);
-            boolean isCounter = isCounterTable && !isDeleted;
-
-            long timestamp = header.readTimestamp(in);
-            long localDeletionTime = isDeleted || isExpiring ? header.readLocalDeletionTime(in, MessagingService.VERSION_DS_21) : CellData.NO_DELETION_TIME;
-            int ttl = isExpiring ? header.readTTL(in) : CellData.NO_TTL;
-            if (ttl < 0)
-                throw new IOException("Invalid TTL: " + ttl);
-
-            long valueLength = end - OnDiskCursor.position(in);
-            if (valueLength < 0)
-                throw new IOException("Cell read " + -valueLength + " bytes past the end of its payload");
-            int maxValueSize = DatabaseDescriptor.getMaxValueSize();
-            if (valueLength > maxValueSize)
-                throw new IOException("Cell value size " + valueLength + " exceeds max_value_size " + maxValueSize);
-            ByteBuffer value = zeroCopyValueSlices
-                               ? OnDiskCursor.readSliceOrCopy(in, (int) valueLength)
-                               : ByteBufferUtil.read(in, (int) valueLength);
-            if (isCounter && valueLength > 0 && desHelper != null)
-                value = desHelper.maybeClearCounterValue(value, ByteBufferAccessor.instance);
-
-            if (desHelper != null)
-                localDeletionTime = Cell.decodeLocalDeletionTime(localDeletionTime, ttl, desHelper);
-            else if (localDeletionTime < 0)
-                localDeletionTime = CellData.deletionTimeUnsignedIntegerToLong((int) localDeletionTime);
-            return new BufferCellData(value, timestamp, localDeletionTime, ttl, isCounter);
+            return TrieCellCodec.deserializeCell(in, end, header, desHelper, isCounterTable, zeroCopyValueSlices, true);
         }
 
         private void serializeLiveness(LivenessInfo info, DataOutputPlus out) throws IOException
         {
-            if (info.isEmpty())
-            {
-                out.writeByte(TYPE_EMPTY_LIVENESS);
-                return;
-            }
-            out.writeByte(TYPE_LIVENESS);
-            boolean isExpiring = info.isExpiring();
-            out.writeBoolean(isExpiring);
-            header.writeTimestamp(info.timestamp(), out);
-            if (isExpiring)
-            {
-                header.writeTTL(info.ttl(), out);
-                header.writeLocalDeletionTime(info.localExpirationTime(), out);
-            }
+            TrieCellCodec.serializeLiveness(info, header, out);
         }
 
         private LivenessInfo deserializeLiveness(DataInputPlus in) throws IOException
         {
-            boolean isExpiring = in.readBoolean();
-            long ts = header.readTimestamp(in);
-            if (ts == LivenessInfo.NO_TIMESTAMP)
-                throw new IOException("Empty liveness under the tag of a non-empty one");
-            if (isExpiring)
-            {
-                int ttl = header.readTTL(in);
-                long localExp = header.readLocalDeletionTime(in, MessagingService.VERSION_DS_21);
-                if (desHelper != null)
-                    localExp = Cell.decodeLocalDeletionTime(localExp, ttl, desHelper);
-                else if (localExp < 0)
-                    localExp = CellData.deletionTimeUnsignedIntegerToLong((int) localExp);
-                return LivenessInfo.withExpirationTime(ts, ttl, localExp);
-            }
-            return LivenessInfo.create(ts, 0);
+            return TrieCellCodec.deserializeLiveness(in, header, desHelper, true);
         }
     }
 

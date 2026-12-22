@@ -87,14 +87,6 @@ public final class TrieSaiReadExecutor
                                                                 ColumnFamilyStore cfs,
                                                                 ReadExecutionController executionController)
     {
-        return executeData(command, cfs, executionController, false);
-    }
-
-    public static TrieReadResponse.TrieDataResponse executeData(ReadCommand command,
-                                                                ColumnFamilyStore cfs,
-                                                                ReadExecutionController executionController,
-                                                                boolean poolLiveTrieBuffer)
-    {
         StorageAttachedIndexQueryPlan indexQueryPlan = (StorageAttachedIndexQueryPlan) command.indexQueryPlan();
         cfs.indexManager.checkQueryability(indexQueryPlan);
         IndexedKeysQuery query = IndexedKeysQuery.plan(command, indexQueryPlan);
@@ -103,9 +95,9 @@ public final class TrieSaiReadExecutor
         try
         {
             if (query.ordering() != null)
-                response = new OrderedRead(query, cfs, executionController, poolLiveTrieBuffer).execute();
+                response = new OrderedRead(query, cfs, executionController).execute();
             else
-                response = new FilteredRead(query, cfs, executionController, poolLiveTrieBuffer).execute();
+                response = new FilteredRead(query, cfs, executionController).execute();
             query.queryContext().addRowsReturned(response.rowCount);
             finished = true;
             query.finish();
@@ -152,18 +144,16 @@ public final class TrieSaiReadExecutor
         final QueryContext queryContext;
         final FilterTree filterTree;
         final long nowInSec;
-        final boolean poolLiveTrieBuffer;
         @Nullable
         final ColumnMetadata orderOnlySortColumn;
 
-        Read(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController, boolean poolLiveTrieBuffer)
+        Read(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController)
         {
             this.query = query;
             this.command = query.command();
             this.cfs = cfs;
             this.metadata = cfs.metadata();
             this.executionController = executionController;
-            this.poolLiveTrieBuffer = poolLiveTrieBuffer;
             this.queryContext = query.queryContext();
             this.filterTree = query.filterTree();
             this.nowInSec = command.nowInSec();
@@ -224,9 +214,9 @@ public final class TrieSaiReadExecutor
         @Nullable
         private PrimaryKey lastKey;
 
-        FilteredRead(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController, boolean poolLiveTrieBuffer)
+        FilteredRead(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController)
         {
-            super(query, cfs, executionController, poolLiveTrieBuffer);
+            super(query, cfs, executionController);
             this.keys = query.keys();
             this.keyRanges = query.keyRanges();
         }
@@ -242,7 +232,7 @@ public final class TrieSaiReadExecutor
             {
                 try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(select);
                      TrieLocalReadExecutor.IndexedReadSession session =
-                         new TrieLocalReadExecutor.IndexedReadSession(command, cfs, executionController, view, inspectedColumns(command), poolLiveTrieBuffer))
+                         new TrieLocalReadExecutor.IndexedReadSession(command, cfs, executionController, view, inspectedColumns(command)))
                 {
                     if (command.isTopK())
                     {
@@ -499,9 +489,9 @@ public final class TrieSaiReadExecutor
         private final HashSet<DecoratedKey> returnedPartitions = new HashSet<>();
         private final int limit;
 
-        OrderedRead(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController, boolean poolLiveTrieBuffer)
+        OrderedRead(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController)
         {
-            super(query, cfs, executionController, poolLiveTrieBuffer);
+            super(query, cfs, executionController);
             this.orderer = query.ordering();
             this.sortColumn = orderer.context.getDefinition();
             if (!sortColumn.isRegular())
@@ -521,7 +511,7 @@ public final class TrieSaiReadExecutor
             try
             {
                 try (TrieLocalReadExecutor.IndexedReadSession session =
-                         new TrieLocalReadExecutor.IndexedReadSession(command, cfs, executionController, query.orderingView(), inspected, poolLiveTrieBuffer))
+                         new TrieLocalReadExecutor.IndexedReadSession(command, cfs, executionController, query.orderingView(), inspected))
                 {
                     ScoreCollector scores = new ScoreCollector(orderer.isANN() || orderer.isBM25());
                     int matched = 0;

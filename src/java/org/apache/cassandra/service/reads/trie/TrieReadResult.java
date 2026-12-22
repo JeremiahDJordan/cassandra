@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 
 import org.agrona.collections.Int2IntHashMap;
@@ -67,7 +68,7 @@ public final class TrieReadResult implements AutoCloseable
     /// For a top-k read, result position `i` holds the row at key order `rowOrder[i]` of the only segment.
     @Nullable
     private final int[] rowOrder;
-    private boolean released;
+    private final AtomicBoolean released = new AtomicBoolean();
 
     public TrieReadResult(ReadCommand command,
                           TableMetadata metadata,
@@ -107,7 +108,7 @@ public final class TrieReadResult implements AutoCloseable
 
     public List<TrieReadResponse.TrieDataResponse> segments()
     {
-        if (released)
+        if (released.get())
             throw new IllegalStateException("TrieReadResult has already been released");
         return segments;
     }
@@ -121,9 +122,8 @@ public final class TrieReadResult implements AutoCloseable
     /// Releases any pooled off-heap buffers owned by segments in this result. Idempotent.
     public void release()
     {
-        if (released)
+        if (!released.compareAndSet(false, true))
             return;
-        released = true;
         for (int i = 0; i < segments.size(); i++)
             segments.get(i).release();
     }
@@ -138,7 +138,7 @@ public final class TrieReadResult implements AutoCloseable
     /// (`command.selectsFullPartition()` / `returnStaticContentOnPartitionWithNoRows`) and omitting unqueried columns.
     public PartitionIterator toPartitionIterator()
     {
-        if (released)
+        if (released.get())
             throw new IllegalStateException("TrieReadResult has already been released");
         try
         {

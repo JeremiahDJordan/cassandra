@@ -111,78 +111,69 @@ public class TrieReadMessagesTest
             byte[] omittedBytes1 = TrieReadResponse.OmittedLiveEntry.encodeAll(omitted, delStats);
             byte[] omittedBytes2 = TrieReadResponse.OmittedLiveEntry.encodeAll(omitted, delStats2);
 
-            TrieReadResponse.TrieDataResponse rsp1 = new TrieReadResponse.TrieDataResponse(
-                TrieReadResponse.FLAG_SINGLE_PARTITION | TrieReadResponse.FLAG_SUMMARY_IS_EXACT,
-                schemaVer,
-                11L,
-                2L,
-                1,
-                42L,
-                ByteBufferUtil.bytes("pk1"),
-                null,
-                new byte[]{ 0x40, 0x01 },
-                Collections.emptyList(),
-                liveStats,
-                new ByteBuffer[0],
-                new int[0],
-                new ByteBuffer[]{ ByteBufferUtil.bytes("v") },
-                new int[]{ 0 },
-                LIVE_TRIE,
-                LIVE_TRIE.length,
-                TrieReadResponse.DeletionSummary.exact(delStats, delTrieBytes1, delRoot1, omittedBytes1));
+            TrieReadResponse.TrieDataResponse rsp1 = TrieReadResponse.TrieDataResponse.builder()
+                .flags(TrieReadResponse.FLAG_SINGLE_PARTITION | TrieReadResponse.FLAG_SUMMARY_IS_EXACT)
+                .tableSchemaVersion(schemaVer)
+                .generations(11L, 2L)
+                .rowCount(1)
+                .logicalLiveDataSize(42L)
+                .singlePartitionKey(ByteBufferUtil.bytes("pk1"))
+                .lastRow(null, new byte[]{ 0x40, 0x01 })
+                .liveEncodingStats(liveStats)
+                .regularColumns(new ByteBuffer[]{ ByteBufferUtil.bytes("v") }, new int[]{ 0 })
+                .liveTrie(LIVE_TRIE, LIVE_TRIE.length)
+                .deletionSummary(TrieReadResponse.DeletionSummary.exact(delStats, delTrieBytes1, delRoot1, omittedBytes1))
+                .build();
 
-            TrieReadResponse.TrieDataResponse rsp2 = new TrieReadResponse.TrieDataResponse(
-                TrieReadResponse.FLAG_SINGLE_PARTITION | TrieReadResponse.FLAG_SUMMARY_IS_EXACT,
-                schemaVer,
-                12L,
-                2L,
-                1,
-                42L,
-                ByteBufferUtil.bytes("pk1"),
-                null,
-                new byte[]{ 0x40, 0x01 },
-                Collections.emptyList(),
-                liveStats,
-                new ByteBuffer[0],
-                new int[0],
-                new ByteBuffer[]{ ByteBufferUtil.bytes("v") },
-                new int[]{ 0 },
-                LIVE_TRIE,
-                LIVE_TRIE.length,
-                TrieReadResponse.DeletionSummary.exact(delStats2, delTrieBytes2, delRoot2, omittedBytes2));
+            TrieReadResponse.TrieDataResponse rsp2 = TrieReadResponse.TrieDataResponse.builder()
+                .flags(TrieReadResponse.FLAG_SINGLE_PARTITION | TrieReadResponse.FLAG_SUMMARY_IS_EXACT)
+                .tableSchemaVersion(schemaVer)
+                .generations(12L, 2L)
+                .rowCount(1)
+                .logicalLiveDataSize(42L)
+                .singlePartitionKey(ByteBufferUtil.bytes("pk1"))
+                .lastRow(null, new byte[]{ 0x40, 0x01 })
+                .liveEncodingStats(liveStats)
+                .regularColumns(new ByteBuffer[]{ ByteBufferUtil.bytes("v") }, new int[]{ 0 })
+                .liveTrie(LIVE_TRIE, LIVE_TRIE.length)
+                .deletionSummary(TrieReadResponse.DeletionSummary.exact(delStats2, delTrieBytes2, delRoot2, omittedBytes2))
+                .build();
 
             assertEquals("Canonical digests must match across differing tombstone localDeletionTime and deletion EncodingStats",
                          rsp1.digest(), rsp2.digest());
 
             // Differing tableSchemaVersion must force a digest mismatch so coordinator reconciles under its schema.
-            TrieReadResponse.TrieDataResponse rspDiffSchema = new TrieReadResponse.TrieDataResponse(
-                TrieReadResponse.FLAG_SINGLE_PARTITION | TrieReadResponse.FLAG_SUMMARY_IS_EXACT,
-                UUID.randomUUID(),
-                11L,
-                2L,
-                1,
-                42L,
-                ByteBufferUtil.bytes("pk1"),
-                null,
-                new byte[]{ 0x40, 0x01 },
-                Collections.emptyList(),
-                liveStats,
-                new ByteBuffer[0],
-                new int[0],
-                new ByteBuffer[]{ ByteBufferUtil.bytes("v") },
-                new int[]{ 0 },
-                LIVE_TRIE,
-                LIVE_TRIE.length,
-                TrieReadResponse.DeletionSummary.exact(delStats, delTrieBytes1, delRoot1, omittedBytes1));
+            TrieReadResponse.TrieDataResponse rspDiffSchema = TrieReadResponse.TrieDataResponse.builder()
+                .flags(TrieReadResponse.FLAG_SINGLE_PARTITION | TrieReadResponse.FLAG_SUMMARY_IS_EXACT)
+                .tableSchemaVersion(UUID.randomUUID())
+                .generations(11L, 2L)
+                .rowCount(1)
+                .logicalLiveDataSize(42L)
+                .singlePartitionKey(ByteBufferUtil.bytes("pk1"))
+                .lastRow(null, new byte[]{ 0x40, 0x01 })
+                .liveEncodingStats(liveStats)
+                .regularColumns(new ByteBuffer[]{ ByteBufferUtil.bytes("v") }, new int[]{ 0 })
+                .liveTrie(LIVE_TRIE, LIVE_TRIE.length)
+                .deletionSummary(TrieReadResponse.DeletionSummary.exact(delStats, delTrieBytes1, delRoot1, omittedBytes1))
+                .build();
             assertNotEquals("Differing schema version must change canonical digest", rsp1.digest(), rspDiffSchema.digest());
 
             // Round-trip EXACT response and verify serializedSize matches exact bytes written.
+            long activeBefore = RefCountedTrieBuffer.activePooledCount();
             TrieReadResponse.TrieDataResponse decoded = (TrieReadResponse.TrieDataResponse) roundTrip(rsp1, ver);
-            assertEquals(TrieSummaryMode.EXACT, decoded.summaryMode());
-            assertEquals(rsp1.digest(), decoded.digest());
-            assertEquals(11L, decoded.viewGeneration);
-            assertEquals(2L, decoded.truncateGeneration);
-            assertArrayEquals(new byte[]{ 0x40, 0x01 }, decoded.lastClusteringPath);
+            try
+            {
+                assertTrue(decoded.liveTrieBuffer().isDirect());
+                assertEquals(TrieSummaryMode.EXACT, decoded.summaryMode());
+                assertEquals(rsp1.digest(), decoded.digest());
+                assertEquals(11L, decoded.viewGeneration);
+                assertEquals(2L, decoded.truncateGeneration);
+                assertArrayEquals(new byte[]{ 0x40, 0x01 }, decoded.lastClusteringPath);
+            }
+            finally
+            {
+                decoded.release();
+            }
 
             // Round-trip TrieDigestResponse.
             TrieReadResponse.TrieDigestResponse digestRsp = rsp1.toDigestResponse();
@@ -192,36 +183,39 @@ public class TrieReadMessagesTest
             assertEquals(rsp1.digest(), decodedDigest.digest());
 
             // Round-trip SUMMARIZED response with truncated partitions and potentially deleted spans.
-            TrieReadResponse.TrieDataResponse sumRsp = new TrieReadResponse.TrieDataResponse(
-                TrieReadResponse.FLAG_HAS_MORE_DATA,
-                schemaVer,
-                15L,
-                3L,
-                2,
-                120L,
-                null,
-                ByteBufferUtil.bytes("pk2"),
-                new byte[]{ 0x40, 0x05 },
-                Collections.singletonList(new TrieReadResponse.TruncatedPartition(ByteBufferUtil.bytes("pk1"), new byte[]{ 0x40, 0x03 })),
-                liveStats,
-                new ByteBuffer[]{ ByteBufferUtil.bytes("s") },
-                new int[]{ 0 },
-                new ByteBuffer[]{ ByteBufferUtil.bytes("v") },
-                new int[]{ 0 },
-                LIVE_TRIE,
-                LIVE_TRIE.length,
-                TrieReadResponse.DeletionSummary.summarized(Collections.singletonList(
+            TrieReadResponse.TrieDataResponse sumRsp = TrieReadResponse.TrieDataResponse.builder()
+                .flags(TrieReadResponse.FLAG_HAS_MORE_DATA)
+                .tableSchemaVersion(schemaVer)
+                .generations(15L, 3L)
+                .rowCount(2)
+                .logicalLiveDataSize(120L)
+                .lastRow(ByteBufferUtil.bytes("pk2"), new byte[]{ 0x40, 0x05 })
+                .truncatedPartitions(Collections.singletonList(new TrieReadResponse.TruncatedPartition(ByteBufferUtil.bytes("pk1"), new byte[]{ 0x40, 0x03 })))
+                .liveEncodingStats(liveStats)
+                .staticColumns(new ByteBuffer[]{ ByteBufferUtil.bytes("s") }, new int[]{ 0 })
+                .regularColumns(new ByteBuffer[]{ ByteBufferUtil.bytes("v") }, new int[]{ 0 })
+                .liveTrie(LIVE_TRIE, LIVE_TRIE.length)
+                .deletionSummary(TrieReadResponse.DeletionSummary.summarized(Collections.singletonList(
                     new TrieReadResponse.PotentiallyDeletedSpan(new byte[]{ 0x10 },
                                                                 new byte[]{ 0x20 },
                                                                 999L,
-                                                                (byte) (TrieReadResponse.SPAN_FLAG_STATIC_OR_PARTITION | TrieReadResponse.SPAN_FLAG_HAS_CELL_OR_EXPIRING)))));
+                                                                (byte) (TrieReadResponse.SPAN_FLAG_STATIC_OR_PARTITION | TrieReadResponse.SPAN_FLAG_HAS_CELL_OR_EXPIRING)))))
+                .build();
             TrieReadResponse.TrieDataResponse decodedSum = (TrieReadResponse.TrieDataResponse) roundTrip(sumRsp, ver);
-            assertEquals(TrieSummaryMode.SUMMARIZED, decodedSum.summaryMode());
-            assertTrue(decodedSum.hasMoreData());
-            assertEquals(1, decodedSum.truncatedPartitions.size());
-            assertEquals(1, decodedSum.deletionSummary.spans.size());
-            assertEquals(999L, decodedSum.deletionSummary.spans.get(0).maxDeletionOrExpiringTs);
-            assertNotEquals(rsp1.digest(), decodedSum.digest());
+            try
+            {
+                assertEquals(TrieSummaryMode.SUMMARIZED, decodedSum.summaryMode());
+                assertTrue(decodedSum.hasMoreData());
+                assertEquals(1, decodedSum.truncatedPartitions.size());
+                assertEquals(1, decodedSum.deletionSummary.spans.size());
+                assertEquals(999L, decodedSum.deletionSummary.spans.get(0).maxDeletionOrExpiringTs);
+                assertNotEquals(rsp1.digest(), decodedSum.digest());
+            }
+            finally
+            {
+                decodedSum.release();
+            }
+            assertEquals(activeBefore, RefCountedTrieBuffer.activePooledCount());
         }
     }
 
@@ -297,6 +291,49 @@ public class TrieReadMessagesTest
         {
             assertEquals(TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY,
                          TrieDeletionCheckResponse.serializer.deserialize(in, ver).status);
+        }
+    }
+
+    @Test
+    public void testRefCountedTrieBufferLifecycle() throws IOException
+    {
+        long activeBefore = RefCountedTrieBuffer.activePooledCount();
+        byte[] payload = new byte[]{ 10, 20, 30, 40, 50 };
+        RefCountedTrieBuffer buf;
+        try (DataInputBuffer in = new DataInputBuffer(payload))
+        {
+            buf = RefCountedTrieBuffer.readPooled(in, payload.length);
+        }
+        assertTrue(buf.isPooled());
+        assertTrue(buf.buffer().isDirect());
+        assertEquals(activeBefore + 1, RefCountedTrieBuffer.activePooledCount());
+        assertArrayEquals(payload, buf.copyToByteArray());
+
+        buf.retain();
+        assertEquals(2, buf.refCount());
+        buf.release();
+        assertEquals(1, buf.refCount());
+        assertEquals(activeBefore + 1, RefCountedTrieBuffer.activePooledCount());
+        buf.release();
+        assertEquals(activeBefore, RefCountedTrieBuffer.activePooledCount());
+
+        try
+        {
+            buf.buffer();
+            throw new AssertionError("Expected IllegalStateException after final release");
+        }
+        catch (IllegalStateException expected)
+        {
+            // expected
+        }
+        try
+        {
+            buf.release();
+            throw new AssertionError("Expected IllegalStateException on double release");
+        }
+        catch (IllegalStateException expected)
+        {
+            // expected
         }
     }
 

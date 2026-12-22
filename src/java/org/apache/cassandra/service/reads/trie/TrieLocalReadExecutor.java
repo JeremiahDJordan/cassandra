@@ -117,7 +117,6 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
-import org.apache.cassandra.utils.memory.BufferPools;
 import org.apache.cassandra.utils.memory.HeapCloner;
 
 /// Replica-local trie read execution engine for [SinglePartitionReadCommand] and [PartitionRangeReadCommand].
@@ -140,41 +139,56 @@ public final class TrieLocalReadExecutor
     }
 
     /// Executes `command`, answering a digest query with a [TrieReadResponse.TrieDigestResponse] whose digest is
-    /// computed as the live entries are read, without serializing them. Returned data responses hold owned heap arrays
-    /// and require no explicit release.
+    /// computed as the live entries are read, without serializing them. Returned data responses own a pooled off-heap
+    /// [RefCountedTrieBuffer] and must be released by the caller.
     public static TrieReadResponse execute(ReadCommand command,
                                            ColumnFamilyStore cfs,
                                            ReadExecutionController controller)
     {
-        return execute(command, cfs, controller, command.isDigestQuery(), false);
+        return execute(command, cfs, controller, command.isDigestQuery());
     }
 
-    /// Variant of [#execute] for local coordinator paths that deterministically release returned [TrieDataResponse]
-    /// instances (or detach their pooled off-heap buffer into [ResultMessage.TrieRows]).
-    public static TrieReadResponse executePooled(ReadCommand command,
-                                                 ColumnFamilyStore cfs,
-                                                 ReadExecutionController controller)
-    {
-        return execute(command, cfs, controller, command.isDigestQuery(), true);
-    }
-
+    /// Test convenience returning an unpooled heap-backed data response that requires no release.
     public static TrieReadResponse.TrieDataResponse executeData(ReadCommand command,
                                                                 ColumnFamilyStore cfs,
                                                                 ReadExecutionController controller)
     {
-        return (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, false, false);
+        TrieReadResponse.TrieDataResponse pooled = (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, false);
+        try
+        {
+            byte[] copy = pooled.liveTrieBytesCopy();
+            return TrieReadResponse.TrieDataResponse.builder()
+                                                    .flags(pooled.flags)
+                                                    .tableSchemaVersion(pooled.tableSchemaVersion)
+                                                    .generations(pooled.viewGeneration, pooled.truncateGeneration)
+                                                    .rowCount(pooled.rowCount)
+                                                    .logicalLiveDataSize(pooled.logicalLiveDataSize)
+                                                    .singlePartitionKey(pooled.singlePartitionKey)
+                                                    .lastRow(pooled.lastPartitionKey, pooled.lastClusteringPath)
+                                                    .truncatedPartitions(pooled.truncatedPartitions)
+                                                    .liveEncodingStats(pooled.liveEncodingStats)
+                                                    .staticColumns(pooled.staticColumnNames, pooled.staticColumnIndexes)
+                                                    .regularColumns(pooled.regularColumnNames, pooled.regularColumnIndexes)
+                                                    .liveTrie(copy, pooled.liveTrieRootPos)
+                                                    .deletionSummary(pooled.deletionSummary)
+                                                    .rowScores(pooled.rowScores, pooled.rowScoreTimestamps)
+                                                    .build();
+        }
+        finally
+        {
+            pooled.release();
+        }
     }
 
     private static TrieReadResponse execute(ReadCommand command,
                                             ColumnFamilyStore cfs,
                                             ReadExecutionController controller,
-                                            boolean digestOnly,
-                                            boolean poolLiveTrieBuffer)
+                                            boolean digestOnly)
     {
         assert controller != null;
         if (command.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan)
         {
-            TrieReadResponse.TrieDataResponse rsp = TrieSaiReadExecutor.executeData(command, cfs, controller, poolLiveTrieBuffer && !digestOnly);
+            TrieReadResponse.TrieDataResponse rsp = TrieSaiReadExecutor.executeData(command, cfs, controller);
             if (!digestOnly)
                 return rsp;
             try
@@ -187,17 +201,16 @@ public final class TrieLocalReadExecutor
             }
         }
         if (command instanceof SinglePartitionReadCommand)
-            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, poolLiveTrieBuffer);
+            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly);
         if (command instanceof PartitionRangeReadCommand)
-            return executeRange((PartitionRangeReadCommand) command, cfs, controller, digestOnly, poolLiveTrieBuffer);
+            return executeRange((PartitionRangeReadCommand) command, cfs, controller, digestOnly);
         throw new UnsupportedOperationException("Unsupported read command for trie read path: " + command.getClass().getName());
     }
 
     private static TrieReadResponse executeSinglePartition(SinglePartitionReadCommand command,
                                                            ColumnFamilyStore cfs,
                                                            ReadExecutionController controller,
-                                                           boolean digestOnly,
-                                                           boolean poolLiveTrieBuffer)
+                                                           boolean digestOnly)
     {
         DecoratedKey key = command.partitionKey();
         TableMetadata currentMeta = cfs.metadata();
@@ -207,7 +220,7 @@ public final class TrieLocalReadExecutor
             long tokenBefore = TrieReadMergeResolver.computeViewToken(cfs, view, key);
             long truncGen = cfs.getTrieTruncateGeneration();
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             true, key, view, digestOnly, poolLiveTrieBuffer))
+                                                             true, key, view, digestOnly))
             {
                 List<PartitionSource> sources = null;
                 try
@@ -236,8 +249,7 @@ public final class TrieLocalReadExecutor
     private static TrieReadResponse executeRange(PartitionRangeReadCommand command,
                                                  ColumnFamilyStore cfs,
                                                  ReadExecutionController controller,
-                                                 boolean digestOnly,
-                                                 boolean poolLiveTrieBuffer)
+                                                 boolean digestOnly)
     {
         DataRange dataRange = command.dataRange();
         AbstractBounds<PartitionPosition> keyRange = dataRange.keyRange();
@@ -248,7 +260,7 @@ public final class TrieLocalReadExecutor
             long tokenBefore = TrieReadMergeResolver.computeViewToken(cfs, view, null);
             long truncGen = cfs.getTrieTruncateGeneration();
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             false, null, view, digestOnly, poolLiveTrieBuffer))
+                                                             false, null, view, digestOnly))
             {
                 List<RangeSourceCursor> cursors = openRangeSourceCursors(command, keyRange, view, currentMeta, ctx);
                 Throwable closeError = null;
@@ -920,7 +932,6 @@ public final class TrieLocalReadExecutor
         // deletion times of the sources read (streamingStats); an entry below those bounds moves what was written so
         // far and the rest of the entries to liveOutTrie, which a reversed read uses from the start.
         final boolean digestOnly;
-        final boolean poolLiveTrieBuffer;
         @Nullable
         final TrieReadResponse.LiveDigestAccumulator liveDigest;
         @Nullable
@@ -981,10 +992,9 @@ public final class TrieLocalReadExecutor
                          boolean singlePartition,
                          @Nullable DecoratedKey singlePartitionKey,
                          ColumnFamilyStore.ViewFragment view,
-                         boolean digestOnly,
-                         boolean poolLiveTrieBuffer)
+                         boolean digestOnly)
         {
-            this(command, cfs, controller, currentMeta, viewGen, truncGen, singlePartition, singlePartitionKey, view, digestOnly, poolLiveTrieBuffer, true);
+            this(command, cfs, controller, currentMeta, viewGen, truncGen, singlePartition, singlePartitionKey, view, digestOnly, true);
         }
 
         ExecutionContext(ReadCommand command,
@@ -997,7 +1007,6 @@ public final class TrieLocalReadExecutor
                          @Nullable DecoratedKey singlePartitionKey,
                          ColumnFamilyStore.ViewFragment view,
                          boolean digestOnly,
-                         boolean poolLiveTrieBuffer,
                          boolean allowStreaming)
         {
             this.command = command;
@@ -1088,7 +1097,6 @@ public final class TrieLocalReadExecutor
             }
 
             this.digestOnly = digestOnly;
-            this.poolLiveTrieBuffer = poolLiveTrieBuffer;
             boolean streaming = allowStreaming && !command.isReversed();
             this.liveDigest = digestOnly && streaming ? new TrieReadResponse.LiveDigestAccumulator() : null;
             this.streamingStats = streaming && !digestOnly ? streamingStatsLowerBound(view) : EncodingStats.NO_STATS;
@@ -2699,8 +2707,7 @@ public final class TrieLocalReadExecutor
             recordMetricsAndWarnings();
 
             EncodingStats liveEncodingStats = hasAnyLiveOutput ? liveStats.get() : EncodingStats.NO_STATS;
-            ByteBuffer liveTrieBuffer = ByteBufferUtil.EMPTY_BYTE_BUFFER;
-            boolean ownsPooledBuffer = false;
+            RefCountedTrieBuffer liveTrieBuf = RefCountedTrieBuffer.EMPTY;
             long liveTrieRoot = 0L;
 
             if (forwardWriter != null)
@@ -2716,15 +2723,8 @@ public final class TrieLocalReadExecutor
                     {
                         throw new IllegalStateException("Failed to serialize live trie response", e);
                     }
-                    if (poolLiveTrieBuffer && forwardOut.getLength() > 0)
-                    {
-                        liveTrieBuffer = forwardOut.detach();
-                        ownsPooledBuffer = true;
-                    }
-                    else
-                    {
-                        liveTrieBuffer = ByteBuffer.wrap(forwardOut.copyToByteArray());
-                    }
+                    if (forwardOut.getLength() > 0)
+                        liveTrieBuf = RefCountedTrieBuffer.wrapPooled(forwardOut.detach());
                 }
             }
             else if (hasAnyLiveOutput)
@@ -2738,15 +2738,8 @@ public final class TrieLocalReadExecutor
                 try (PooledDirectDataOutputBuffer out = new PooledDirectDataOutputBuffer(4096))
                 {
                     liveTrieRoot = OnDiskTrieWriter.write(liveOutTrie, false, contentSerDe, out);
-                    if (poolLiveTrieBuffer && out.getLength() > 0)
-                    {
-                        liveTrieBuffer = out.detach();
-                        ownsPooledBuffer = true;
-                    }
-                    else
-                    {
-                        liveTrieBuffer = ByteBuffer.wrap(out.copyToByteArray());
-                    }
+                    if (out.getLength() > 0)
+                        liveTrieBuf = RefCountedTrieBuffer.wrapPooled(out.detach());
                 }
                 catch (IOException e)
                 {
@@ -2771,33 +2764,27 @@ public final class TrieLocalReadExecutor
                     flags |= TrieReadResponse.FLAG_HAS_ROW_SCORES;
 
                 UUID schemaVersion = TrieReadMergeResolver.tableSchemaVersion(currentMeta);
-                return new TrieReadResponse.TrieDataResponse(
-                    flags,
-                    schemaVersion,
-                    viewGen,
-                    truncGen,
-                    rowCount,
-                    logicalLiveDataSize,
-                    singlePartition && singlePartitionKey != null ? singlePartitionKey.getKey() : null,
-                    !singlePartition && rowCount > 0 && lastPartitionKey != null ? lastPartitionKey.getKey() : null,
-                    rowCount > 0 ? Arrays.copyOf(lastCkBuf, lastCkLen) : null,
-                    truncatedPartitions,
-                    liveEncodingStats,
-                    staticColNames,
-                    staticColIndexes,
-                    regularColNames,
-                    regularColIndexes,
-                    liveTrieBuffer,
-                    ownsPooledBuffer,
-                    liveTrieRoot,
-                    summary,
-                    rowScores,
-                    rowScoreTimestamps);
+                return TrieReadResponse.TrieDataResponse.builder()
+                                                        .flags(flags)
+                                                        .tableSchemaVersion(schemaVersion)
+                                                        .generations(viewGen, truncGen)
+                                                        .rowCount(rowCount)
+                                                        .logicalLiveDataSize(logicalLiveDataSize)
+                                                        .singlePartitionKey(singlePartition && singlePartitionKey != null ? singlePartitionKey.getKey() : null)
+                                                        .lastRow(!singlePartition && rowCount > 0 && lastPartitionKey != null ? lastPartitionKey.getKey() : null,
+                                                                 rowCount > 0 ? Arrays.copyOf(lastCkBuf, lastCkLen) : null)
+                                                        .truncatedPartitions(truncatedPartitions)
+                                                        .liveEncodingStats(liveEncodingStats)
+                                                        .staticColumns(staticColNames, staticColIndexes)
+                                                        .regularColumns(regularColNames, regularColIndexes)
+                                                        .liveTrie(liveTrieBuf, liveTrieRoot)
+                                                        .deletionSummary(summary)
+                                                        .rowScores(rowScores, rowScoreTimestamps)
+                                                        .build();
             }
             catch (Throwable t)
             {
-                if (ownsPooledBuffer)
-                    BufferPools.forNetworking().put(liveTrieBuffer);
+                liveTrieBuf.release();
                 throw t;
             }
         }
@@ -3007,23 +2994,13 @@ public final class TrieLocalReadExecutor
                                   ColumnFamilyStore.ViewFragment view,
                                   Iterable<ColumnMetadata> inspectedColumns)
         {
-            this(command, cfs, controller, view, inspectedColumns, false);
-        }
-
-        public IndexedReadSession(ReadCommand command,
-                                  ColumnFamilyStore cfs,
-                                  ReadExecutionController controller,
-                                  ColumnFamilyStore.ViewFragment view,
-                                  Iterable<ColumnMetadata> inspectedColumns,
-                                  boolean poolLiveTrieBuffer)
-        {
             this.command = command;
             this.metadata = cfs.metadata();
             this.view = view;
             boolean singlePartition = command instanceof SinglePartitionReadCommand;
             DecoratedKey key = singlePartition ? ((SinglePartitionReadCommand) command).partitionKey() : null;
             this.ctx = new ExecutionContext(command, cfs, controller, metadata, TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN,
-                                            cfs.getTrieTruncateGeneration(), singlePartition, key, view, false, poolLiveTrieBuffer, false);
+                                            cfs.getTrieTruncateGeneration(), singlePartition, key, view, false, false);
             this.inspectedStatics = new boolean[ctx.staticByIdx.length];
             this.inspectedRegulars = new boolean[ctx.regularByIdx.length];
             for (ColumnMetadata column : inspectedColumns)

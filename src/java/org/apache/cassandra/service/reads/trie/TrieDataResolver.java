@@ -105,7 +105,6 @@ import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
-import org.apache.cassandra.utils.memory.BufferPools;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
@@ -604,16 +603,8 @@ public final class TrieDataResolver
             this.replicaStates = new ArrayList<>(initialResponses.size());
             for (int i = 0; i < initialResponses.size(); i++)
                 replicaStates.add(new ReplicaState(i, initialResponses.get(i).replica));
-            try
-            {
-                for (int i = 0; i < initialResponses.size(); i++)
-                    ingestResponse(replicaStates.get(i), initialResponses.get(i).response, true, null);
-            }
-            finally
-            {
-                for (int i = 0; i < initialResponses.size(); i++)
-                    initialResponses.get(i).response.release();
-            }
+            for (int i = 0; i < initialResponses.size(); i++)
+                ingestResponse(replicaStates.get(i), initialResponses.get(i).response, true, null);
         }
 
         private static ColumnMetadata[] toArray(Columns cols)
@@ -2433,8 +2424,7 @@ public final class TrieDataResolver
             InMemoryTrie<Object> outTrie = InMemoryTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION, BufferType.ON_HEAP);
             EncodingStats.Collector statsCollector = new EncodingStats.Collector();
             boolean hasAny = false;
-            ByteBuffer liveBuffer = ByteBufferUtil.EMPTY_BYTE_BUFFER;
-            boolean ownsPooled = false;
+            RefCountedTrieBuffer liveTrieBuf = RefCountedTrieBuffer.EMPTY;
             long liveRoot = 0L;
             EncodingStats liveStats;
 
@@ -2463,6 +2453,7 @@ public final class TrieDataResolver
                 }
 
                 liveStats = hasAny ? statsCollector.get() : EncodingStats.NO_STATS;
+                RefCountedTrieBuffer liveBuf = RefCountedTrieBuffer.EMPTY;
                 if (hasAny)
                 {
                     SerializationHeader header = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), liveStats);
@@ -2471,16 +2462,14 @@ public final class TrieDataResolver
                     {
                         liveRoot = OnDiskTrieWriter.write(outTrie, false, new TrieTableSerDe.ContentSerDe(header, des, false), out);
                         if (out.getLength() > 0)
-                        {
-                            liveBuffer = out.detach();
-                            ownsPooled = true;
-                        }
+                            liveBuf = RefCountedTrieBuffer.wrapPooled(out.detach());
                     }
                     catch (IOException e)
                     {
                         throw new IllegalStateException("Failed to serialize merged live trie", e);
                     }
                 }
+                liveTrieBuf = liveBuf;
             }
             finally
             {
@@ -2498,31 +2487,26 @@ public final class TrieDataResolver
                     flags |= TrieReadResponse.FLAG_HAS_MORE_DATA;
 
                 ByteBuffer singlePk = singlePartition ? ((SinglePartitionReadCommand) command).partitionKey().getKey() : null;
-                return new TrieReadResponse.TrieDataResponse(
-                    flags,
-                    TrieReadMergeResolver.tableSchemaVersion(metadata),
-                    0L,
-                    0L,
-                    window.totalRows,
-                    window.totalBytes,
-                    singlePk,
-                    !singlePartition && window.lastPk != null ? window.lastPk.getKey() : null,
-                    window.lastClustering,
-                    window.truncatedPartitions,
-                    liveStats,
-                    coordStaticNames,
-                    coordStaticIndexes,
-                    coordRegularNames,
-                    coordRegularIndexes,
-                    liveBuffer,
-                    ownsPooled,
-                    liveRoot,
-                    TrieReadResponse.DeletionSummary.summarized(Collections.emptyList()));
+                return TrieReadResponse.TrieDataResponse.builder()
+                                                        .flags(flags)
+                                                        .tableSchemaVersion(TrieReadMergeResolver.tableSchemaVersion(metadata))
+                                                        .generations(0L, 0L)
+                                                        .rowCount(window.totalRows)
+                                                        .logicalLiveDataSize(window.totalBytes)
+                                                        .singlePartitionKey(singlePk)
+                                                        .lastRow(!singlePartition && window.lastPk != null ? window.lastPk.getKey() : null,
+                                                                 window.lastClustering)
+                                                        .truncatedPartitions(window.truncatedPartitions)
+                                                        .liveEncodingStats(liveStats)
+                                                        .staticColumns(coordStaticNames, coordStaticIndexes)
+                                                        .regularColumns(coordRegularNames, coordRegularIndexes)
+                                                        .liveTrie(liveTrieBuf, liveRoot)
+                                                        .deletionSummary(TrieReadResponse.DeletionSummary.summarized(Collections.emptyList()))
+                                                        .build();
             }
             catch (Throwable t)
             {
-                if (ownsPooled)
-                    BufferPools.forNetworking().put(liveBuffer);
+                liveTrieBuf.release();
                 throw t;
             }
         }

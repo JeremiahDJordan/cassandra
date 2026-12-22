@@ -341,10 +341,7 @@ public final class TrieNativeReadExecutor
             {
                 TrieReadResponse.TrieDataResponse rsp = rawSegments.get(i);
                 if (rsp.rowCount == 0)
-                {
-                    rsp.release();
                     continue;
-                }
 
                 totalRows += rsp.rowCount;
                 totalProjectedBytes += estimateProjectedSegmentBytes(rsp, duplicateProjectionFactor);
@@ -453,11 +450,9 @@ public final class TrieNativeReadExecutor
         }
         finally
         {
+            releaseDataResponses(rawSegments);
             if (!returnedTrieRows)
-            {
-                releaseDataResponses(rawSegments);
                 releaseWireSegments(wireSegments);
-            }
             if (fellBack)
             {
                 RequestTracker.instance.set(previousSensors);
@@ -880,21 +875,16 @@ public final class TrieNativeReadExecutor
         if (rowOrder != null)
             segFlags |= ResultMessage.TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER;
 
-        ByteBuffer liveBuf = rsp.liveTrieBuffer();
-        ByteBuffer ownedBuf = rsp.detachOwnedPoolBuffer();
-        return new ResultMessage.TrieRows.Segment(
-            segFlags,
-            rsp.rowCount,
-            rsp.singlePartitionKey,
-            rsp.liveEncodingStats,
-            sTrie,
-            sLayout,
-            rTrie,
-            rLayout,
-            rsp.liveTrieRootPos,
-            liveBuf,
-            ownedBuf,
-            rowOrder);
+        return ResultMessage.TrieRows.Segment.builder()
+                                             .flags(segFlags)
+                                             .rowCount(rsp.rowCount)
+                                             .singlePartitionKey(rsp.singlePartitionKey)
+                                             .encodingStats(rsp.liveEncodingStats)
+                                             .staticColumnMap(sTrie, sLayout)
+                                             .regularColumnMap(rTrie, rLayout)
+                                             .liveTrie(rsp.retainLiveTrieBuffer(), rsp.liveTrieRootPos)
+                                             .rowOrder(rowOrder)
+                                             .build();
     }
 
     private static long estimateProjectedSegmentBytes(TrieReadResponse.TrieDataResponse rsp, int dupFactor)

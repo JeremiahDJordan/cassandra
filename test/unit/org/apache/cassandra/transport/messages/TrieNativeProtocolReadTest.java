@@ -241,28 +241,21 @@ public class TrieNativeProtocolReadTest extends CQLTester
         }
 
         EncodingStats stats = new EncodingStats(1_000_000L, 1_700_000_000L, 60);
-        ResultMessage.TrieRows.Segment seg1 = new ResultMessage.TrieRows.Segment(
-            (byte) (ResultMessage.TrieRows.SEGMENT_FLAG_SINGLE_PARTITION | ResultMessage.TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW),
-            3,
-            ByteBufferUtil.bytes(42),
-            stats,
-            new int[]{ 0 },
-            new int[]{ 0 },
-            new int[]{ 0, 2 },
-            new int[]{ 0, 1 },
-            128L,
-            new byte[]{ 1, 2, 3, 4, 5 });
-        ResultMessage.TrieRows.Segment seg2 = new ResultMessage.TrieRows.Segment(
-            ResultMessage.TrieRows.SEGMENT_FLAG_REVERSED,
-            2,
-            null,
-            EncodingStats.NO_STATS,
-            new int[0],
-            new int[0],
-            new int[]{ 1 },
-            new int[]{ 3 },
-            64L,
-            new byte[]{ 9, 8, 7 });
+        ResultMessage.TrieRows.Segment seg1 = ResultMessage.TrieRows.Segment.builder()
+            .flags((byte) (ResultMessage.TrieRows.SEGMENT_FLAG_SINGLE_PARTITION | ResultMessage.TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW))
+            .rowCount(3)
+            .singlePartitionKey(ByteBufferUtil.bytes(42))
+            .encodingStats(stats)
+            .staticColumnMap(new int[]{ 0 }, new int[]{ 0 })
+            .regularColumnMap(new int[]{ 0, 2 }, new int[]{ 0, 1 })
+            .liveTrie(new byte[]{ 1, 2, 3, 4, 5 }, 128L)
+            .build();
+        ResultMessage.TrieRows.Segment seg2 = ResultMessage.TrieRows.Segment.builder()
+            .flags(ResultMessage.TrieRows.SEGMENT_FLAG_REVERSED)
+            .rowCount(2)
+            .regularColumnMap(new int[]{ 1 }, new int[]{ 3 })
+            .liveTrie(new byte[]{ 9, 8, 7 }, 64L)
+            .build();
 
         ResultSet.ResultMetadata rsMeta = new ResultSet.ResultMetadata(Arrays.asList(
             meta.partitionKeyColumns().get(0),

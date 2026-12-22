@@ -757,24 +757,21 @@ public class TrieLocalReadExecutorTest extends CQLTester
         }
         assertFalse(Arrays.equals(rsp.liveTrieBytesCopy(), otherBytes));
 
-        TrieReadResponse.TrieDataResponse other = new TrieReadResponse.TrieDataResponse(rsp.flags,
-                                                                                        rsp.tableSchemaVersion,
-                                                                                        rsp.viewGeneration,
-                                                                                        rsp.truncateGeneration,
-                                                                                        rsp.rowCount,
-                                                                                        rsp.logicalLiveDataSize,
-                                                                                        rsp.singlePartitionKey,
-                                                                                        rsp.lastPartitionKey,
-                                                                                        rsp.lastClusteringPath,
-                                                                                        rsp.truncatedPartitions,
-                                                                                        otherStats,
-                                                                                        rsp.staticColumnNames,
-                                                                                        rsp.staticColumnIndexes,
-                                                                                        rsp.regularColumnNames,
-                                                                                        rsp.regularColumnIndexes,
-                                                                                        otherBytes,
-                                                                                        otherRoot,
-                                                                                        rsp.deletionSummary);
+        TrieReadResponse.TrieDataResponse other = TrieReadResponse.TrieDataResponse.builder()
+            .flags(rsp.flags)
+            .tableSchemaVersion(rsp.tableSchemaVersion)
+            .generations(rsp.viewGeneration, rsp.truncateGeneration)
+            .rowCount(rsp.rowCount)
+            .logicalLiveDataSize(rsp.logicalLiveDataSize)
+            .singlePartitionKey(rsp.singlePartitionKey)
+            .lastRow(rsp.lastPartitionKey, rsp.lastClusteringPath)
+            .truncatedPartitions(rsp.truncatedPartitions)
+            .liveEncodingStats(otherStats)
+            .staticColumns(rsp.staticColumnNames, rsp.staticColumnIndexes)
+            .regularColumns(rsp.regularColumnNames, rsp.regularColumnIndexes)
+            .liveTrie(otherBytes, otherRoot)
+            .deletionSummary(rsp.deletionSummary)
+            .build();
         assertEquals(rsp.digest(), other.digest());
     }
 
@@ -977,7 +974,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
             TrieReadResponse.TrieDataResponse rsp;
             try (ReadExecutionController controller = cmd.executionController(false))
             {
-                rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executePooled(cmd, cfs, controller);
+                rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.execute(cmd, cfs, controller);
             }
             try
             {
@@ -1084,7 +1081,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
             TrieReadResponse.TrieDataResponse rsp;
             try (ReadExecutionController controller = cmd.executionController(false))
             {
-                rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executePooled(cmd, cfs, controller);
+                rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.execute(cmd, cfs, controller);
             }
             TrieReadResult result = TrieReadResult.single(cmd, meta, rsp);
             try (PartitionIterator pi = result.toPartitionIterator())
@@ -1170,7 +1167,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
             TrieReadResponse.TrieDataResponse rsp;
             try (ReadExecutionController controller = cmd.executionController(false))
             {
-                rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executePooled(cmd, cfs, controller);
+                rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.execute(cmd, cfs, controller);
             }
             TrieReadResult result = TrieReadResult.single(cmd, meta, rsp);
             try (PartitionIterator pi = result.toPartitionIterator())

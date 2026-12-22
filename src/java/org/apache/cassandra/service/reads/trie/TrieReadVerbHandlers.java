@@ -17,7 +17,6 @@
 package org.apache.cassandra.service.reads.trie;
 
 import java.nio.ByteBuffer;
-import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -37,7 +36,6 @@ import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RejectException;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
-import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.index.Index;
@@ -123,14 +121,19 @@ public final class TrieReadVerbHandlers
         if (command.isTopK() && command instanceof PartitionRangeReadCommand)
             ((PartitionRangeReadCommand) command).setReplicatedRanges(message.header.customParams());
 
-        TrieReadResponse response;
+        TrieReadResponse response = null;
         long readStartNanos = Clock.Global.nanoTime();
-        try (ReadExecutionController controller = command.executionController(false))
+        try
         {
-            response = TrieLocalReadExecutor.execute(command, cfs, controller);
+            try (ReadExecutionController controller = command.executionController(false))
+            {
+                response = TrieLocalReadExecutor.execute(command, cfs, controller);
+            }
         }
         catch (RejectException e)
         {
+            if (response != null)
+                response.release();
             if (!command.isTrackingWarnings() || e instanceof TombstoneOverwhelmingException)
                 throw e;
 
@@ -142,35 +145,53 @@ public final class TrieReadVerbHandlers
         }
         catch (AssertionError t)
         {
+            if (response != null)
+                response.release();
             throw new AssertionError(String.format("Caught an error while trying to process trie read command: %s", command.toRedactedCQLString()), t);
         }
         catch (QueryCancelledException e)
         {
+            if (response != null)
+                response.release();
             logger.debug("Trie read query cancelled (timeout)", e);
             response = null;
             assert !command.isCompleted() : "Trie read marked as completed despite being aborted by timeout to table " + metadata;
         }
-
-        if (command.complete())
+        catch (Throwable t)
         {
-            long readElapsedNanos = Clock.Global.nanoTime() - readStartNanos;
-            requestSensors.registerSensor(context, Type.READ_EXECUTION_TIME);
-            requestSensors.incrementSensor(context, Type.READ_EXECUTION_TIME, readElapsedNanos);
-
-            Message.Builder<TrieReadResponse> replyBuilder = message.responseWithBuilder(response);
-            int size = replyBuilder.currentPayloadSize(MessagingService.current_version);
-            requestSensors.incrementSensor(context, Type.INTERNODE_BYTES, size);
-            requestSensors.syncAllSensors();
-            SensorsCustomParams.addSensorsToInternodeResponse(requestSensors, replyBuilder);
-
-            Tracing.trace("Enqueuing trie read response to {}", message.from());
-            Message<TrieReadResponse> reply = MessageParams.addToMessage(replyBuilder.build());
-            MessagingService.instance().send(reply, message.from());
+            if (response != null)
+                response.release();
+            throw t;
         }
-        else
+
+        try
         {
-            Tracing.trace("Discarding partial trie read response to {} (timed out)", message.from());
-            MessagingService.instance().metrics.recordDroppedMessage(message, message.elapsedSinceCreated(NANOSECONDS), NANOSECONDS);
+            if (command.complete())
+            {
+                long readElapsedNanos = Clock.Global.nanoTime() - readStartNanos;
+                requestSensors.registerSensor(context, Type.READ_EXECUTION_TIME);
+                requestSensors.incrementSensor(context, Type.READ_EXECUTION_TIME, readElapsedNanos);
+
+                Message.Builder<TrieReadResponse> replyBuilder = message.responseWithBuilder(response);
+                int size = replyBuilder.currentPayloadSize(MessagingService.current_version);
+                requestSensors.incrementSensor(context, Type.INTERNODE_BYTES, size);
+                requestSensors.syncAllSensors();
+                SensorsCustomParams.addSensorsToInternodeResponse(requestSensors, replyBuilder);
+
+                Tracing.trace("Enqueuing trie read response to {}", message.from());
+                Message<TrieReadResponse> reply = MessageParams.addToMessage(replyBuilder.build());
+                MessagingService.instance().send(reply, message.from());
+            }
+            else
+            {
+                Tracing.trace("Discarding partial trie read response to {} (timed out)", message.from());
+                MessagingService.instance().metrics.recordDroppedMessage(message, message.elapsedSinceCreated(NANOSECONDS), NANOSECONDS);
+            }
+        }
+        finally
+        {
+            if (response != null)
+                response.release();
         }
     }
 
@@ -227,24 +248,12 @@ public final class TrieReadVerbHandlers
         ByteBuffer singlePk = command.isSinglePartitionRead()
                               ? ((SinglePartitionReadCommand) command).partitionKey().getKey()
                               : null;
-        return new TrieReadResponse.TrieDataResponse(flags,
-                                                     TrieReadMergeResolver.tableSchemaVersion(metadata),
-                                                     TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN,
-                                                     0L,
-                                                     0,
-                                                     0L,
-                                                     singlePk,
-                                                     null,
-                                                     null,
-                                                     Collections.emptyList(),
-                                                     EncodingStats.NO_STATS,
-                                                     new ByteBuffer[0],
-                                                     new int[0],
-                                                     new ByteBuffer[0],
-                                                     new int[0],
-                                                     new byte[0],
-                                                     0L,
-                                                     TrieReadResponse.DeletionSummary.exact(EncodingStats.NO_STATS, new byte[0], 0L, new byte[0]));
+        return TrieReadResponse.TrieDataResponse.builder()
+                                                .flags(flags)
+                                                .tableSchemaVersion(TrieReadMergeResolver.tableSchemaVersion(metadata))
+                                                .generations(TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN, 0L)
+                                                .singlePartitionKey(singlePk)
+                                                .build();
     }
 
     private static boolean isOutOfRangeRead(String keyspace, DecoratedKey key)

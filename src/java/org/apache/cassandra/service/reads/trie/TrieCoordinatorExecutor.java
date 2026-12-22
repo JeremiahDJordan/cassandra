@@ -1179,6 +1179,7 @@ public final class TrieCoordinatorExecutor
                             return;
                         }
                     }
+                    response.payload.retain();
                     results[idx] = response.payload;
                     counters[0]++;
                     if (!response.payload.isDigestResponse())
@@ -1229,7 +1230,7 @@ public final class TrieCoordinatorExecutor
         ColumnFamilyStore cfs = Keyspace.openAndGetStore(metadata);
         try (ReadExecutionController controller = command.executionController(false))
         {
-            return TrieLocalReadExecutor.executePooled(command, cfs, controller);
+            return TrieLocalReadExecutor.execute(command, cfs, controller);
         }
     }
 

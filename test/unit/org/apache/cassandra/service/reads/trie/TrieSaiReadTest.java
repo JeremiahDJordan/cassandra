@@ -53,7 +53,6 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
-import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.tries.BasicCursor;
@@ -342,27 +341,16 @@ public class TrieSaiReadTest extends SAITester
     {
         float[] scores = { 0.5f, Float.NaN, -0.0f };
         long[] timestamps = { 10L, Long.MIN_VALUE, 30L };
-        TrieReadResponse.TrieDataResponse response = new TrieReadResponse.TrieDataResponse(
-            TrieReadResponse.FLAG_SUMMARY_IS_EXACT | TrieReadResponse.FLAG_HAS_ROW_SCORES,
-            UUID.randomUUID(),
-            1L,
-            2L,
-            scores.length,
-            10L,
-            null,
-            ByteBufferUtil.bytes(7),
-            new byte[]{ 0x40 },
-            Collections.emptyList(),
-            EncodingStats.NO_STATS,
-            new ByteBuffer[0],
-            new int[0],
-            new ByteBuffer[0],
-            new int[0],
-            new byte[]{ 1, 2, 3 },
-            0L,
-            TrieReadResponse.DeletionSummary.exact(EncodingStats.NO_STATS, new byte[0], 0L, new byte[0]),
-            scores,
-            timestamps);
+        TrieReadResponse.TrieDataResponse response = TrieReadResponse.TrieDataResponse.builder()
+            .flags(TrieReadResponse.FLAG_SUMMARY_IS_EXACT | TrieReadResponse.FLAG_HAS_ROW_SCORES)
+            .tableSchemaVersion(UUID.randomUUID())
+            .generations(1L, 2L)
+            .rowCount(scores.length)
+            .logicalLiveDataSize(10L)
+            .lastRow(ByteBufferUtil.bytes(7), new byte[]{ 0x40 })
+            .liveTrie(new byte[]{ 1, 2, 3 }, 0L)
+            .rowScores(scores, timestamps)
+            .build();
 
         byte[] bytes;
         try (DataOutputBuffer out = new DataOutputBuffer())
@@ -377,10 +365,17 @@ public class TrieSaiReadTest extends SAITester
         {
             decoded = (TrieReadResponse.TrieDataResponse) TrieReadResponse.serializer.deserialize(in, MessagingService.current_version);
         }
-        assertTrue(decoded.hasRowScores());
-        assertArrayEquals(scores, decoded.rowScores, 0f);
-        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(decoded.rowScores[2]));
-        assertArrayEquals(timestamps, decoded.rowScoreTimestamps);
+        try
+        {
+            assertTrue(decoded.hasRowScores());
+            assertArrayEquals(scores, decoded.rowScores, 0f);
+            assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(decoded.rowScores[2]));
+            assertArrayEquals(timestamps, decoded.rowScoreTimestamps);
+        }
+        finally
+        {
+            decoded.release();
+        }
 
         byte[] unknownFlag = bytes.clone();
         unknownFlag[1] |= 1 << 5;
@@ -395,27 +390,15 @@ public class TrieSaiReadTest extends SAITester
         }
 
         // Score sidecar with rowCount > liveTrieBytes.length must be rejected before allocation.
-        TrieReadResponse.TrieDataResponse emptyLiveWithScores = new TrieReadResponse.TrieDataResponse(
-            TrieReadResponse.FLAG_SUMMARY_IS_EXACT | TrieReadResponse.FLAG_HAS_ROW_SCORES,
-            UUID.randomUUID(),
-            1L,
-            2L,
-            2,
-            10L,
-            null,
-            ByteBufferUtil.bytes(7),
-            new byte[]{ 0x40 },
-            Collections.emptyList(),
-            EncodingStats.NO_STATS,
-            new ByteBuffer[0],
-            new int[0],
-            new ByteBuffer[0],
-            new int[0],
-            new byte[0],
-            0L,
-            TrieReadResponse.DeletionSummary.exact(EncodingStats.NO_STATS, new byte[0], 0L, new byte[0]),
-            new float[]{ 1.0f, 0.5f },
-            new long[]{ 10L, 20L });
+        TrieReadResponse.TrieDataResponse emptyLiveWithScores = TrieReadResponse.TrieDataResponse.builder()
+            .flags(TrieReadResponse.FLAG_SUMMARY_IS_EXACT | TrieReadResponse.FLAG_HAS_ROW_SCORES)
+            .tableSchemaVersion(UUID.randomUUID())
+            .generations(1L, 2L)
+            .rowCount(2)
+            .logicalLiveDataSize(10L)
+            .lastRow(ByteBufferUtil.bytes(7), new byte[]{ 0x40 })
+            .rowScores(new float[]{ 1.0f, 0.5f }, new long[]{ 10L, 20L })
+            .build();
         byte[] oversized;
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
@@ -479,7 +462,7 @@ public class TrieSaiReadTest extends SAITester
         assertRejected(new ResultMessage.TrieRows(metadata, layout, Collections.singletonList(segment(3, new int[]{ 0, 1, 3 }))));
         assertRejected(new ResultMessage.TrieRows(metadata, layout, Arrays.asList(segment(2, new int[]{ 1, 0 }), segment(1, null))));
         assertRejected(new ResultMessage.TrieRows(metadata, layout, Collections.singletonList(
-            new ResultMessage.TrieRows.Segment((byte) 0x10, 1, null, EncodingStats.NO_STATS, new int[0], new int[0], new int[0], new int[0], 1L, new byte[]{ 0 }))));
+            ResultMessage.TrieRows.Segment.builder().flags((byte) 0x10).rowCount(1).liveTrie(new byte[]{ 0 }, 1L).build())));
 
         ByteBuf truncated = Unpooled.buffer();
         try
@@ -587,25 +570,16 @@ public class TrieSaiReadTest extends SAITester
         List<List<Integer>> keys = new ArrayList<>();
         for (ResultMessage.TrieRows.Segment segment : rows.segments)
         {
-            TrieReadResponse.TrieDataResponse response = new TrieReadResponse.TrieDataResponse(
-                segment.isSinglePartition() ? TrieReadResponse.FLAG_SINGLE_PARTITION : 0,
-                UUID.randomUUID(),
-                0L,
-                0L,
-                segment.segmentRowCount,
-                0L,
-                segment.singlePartitionKey,
-                null,
-                null,
-                Collections.emptyList(),
-                segment.encodingStats,
-                names(statics, segment.staticTrieColIds),
-                segment.staticTrieColIds,
-                names(regulars, segment.regularTrieColIds),
-                segment.regularTrieColIds,
-                segment.liveTrieBytesCopy(),
-                segment.liveTrieRootPos,
-                TrieReadResponse.DeletionSummary.exact(EncodingStats.NO_STATS, new byte[0], 0L, new byte[0]));
+            TrieReadResponse.TrieDataResponse response = TrieReadResponse.TrieDataResponse.builder()
+                .flags(segment.isSinglePartition() ? TrieReadResponse.FLAG_SINGLE_PARTITION : 0)
+                .tableSchemaVersion(UUID.randomUUID())
+                .rowCount(segment.segmentRowCount)
+                .singlePartitionKey(segment.singlePartitionKey)
+                .liveEncodingStats(segment.encodingStats)
+                .staticColumns(names(statics, segment.staticTrieColIds), segment.staticTrieColIds)
+                .regularColumns(names(regulars, segment.regularTrieColIds), segment.regularTrieColIds)
+                .liveTrie(segment.liveTrieBytesCopy(), segment.liveTrieRootPos)
+                .build();
             TrieReadResult result = new TrieReadResult(command, table, Collections.singletonList(response), segment.rowOrder);
             try (PartitionIterator partitions = result.toPartitionIterator())
             {
@@ -821,8 +795,12 @@ public class TrieSaiReadTest extends SAITester
     private static ResultMessage.TrieRows.Segment segment(int rowCount, int[] rowOrder)
     {
         byte flags = rowOrder == null ? 0 : ResultMessage.TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER;
-        return new ResultMessage.TrieRows.Segment(flags, rowCount, null, EncodingStats.NO_STATS, new int[0], new int[0],
-                                                  new int[0], new int[0], 1L, new byte[]{ 0 }, rowOrder);
+        return ResultMessage.TrieRows.Segment.builder()
+                                             .flags(flags)
+                                             .rowCount(rowCount)
+                                             .liveTrie(new byte[]{ 0 }, 1L)
+                                             .rowOrder(rowOrder)
+                                             .build();
     }
 
     private static ResultMessage.TrieRows roundTrip(ResultMessage.TrieRows message)
