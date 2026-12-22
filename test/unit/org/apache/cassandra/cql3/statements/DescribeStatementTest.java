@@ -1380,9 +1380,12 @@ public class DescribeStatementTest extends CQLTester
                                 ? "    AND memtable = {}\n"
                                 : "    AND memtable = 'default'\n";
 
-        // allow_auto_snapshot and incremental_backups are not present in pre-5.0 compatibility mode
+        // allow_auto_snapshot, incremental_backups and the Accord options are not present in pre-5.0 compatibility mode
         String autoSnapshot = isCompatibilityMode ? "" : "    AND allow_auto_snapshot = true\n";
         String incrementalBackups = isCompatibilityMode ? "" : "    AND incremental_backups = true\n";
+        String fastPath = isCompatibilityMode ? "" : "    AND fast_path = 'keyspace'\n";
+        String transactionalMode = isCompatibilityMode ? "" : "    AND transactional_mode = 'off'\n" +
+                                                              "    AND transactional_migration_from = 'none'\n";
 
         if (!describesDefaultAutoRepair())
         {
@@ -1396,7 +1399,7 @@ public class DescribeStatementTest extends CQLTester
                    "    AND compression = {'chunk_length_in_kb': '16', 'class': '" + defaultCompressorClassName() + "'}\n" +
                    memtableFormat +
                    "    AND crc_check_chance = 1.0\n" +
-                   "    AND fast_path = 'keyspace'\n" +
+                   fastPath +
                    "    AND default_time_to_live = 0\n" +
                    "    AND extensions = {}\n" +
                    "    AND gc_grace_seconds = 864000\n" +
@@ -1405,8 +1408,7 @@ public class DescribeStatementTest extends CQLTester
                    "    AND memtable_flush_period_in_ms = 0\n" +
                    "    AND min_index_interval = 128\n" +
                    "    AND read_repair = 'BLOCKING'\n" +
-                   "    AND transactional_mode = 'off'\n" +
-                   "    AND transactional_migration_from = 'none'\n" +
+                   transactionalMode +
                    "    AND speculative_retry = '99p';";
         }
         else
@@ -1421,7 +1423,7 @@ public class DescribeStatementTest extends CQLTester
                    "    AND compression = {'chunk_length_in_kb': '16', 'class': '" + defaultCompressorClassName() + "'}\n" +
                    memtableFormat +
                    "    AND crc_check_chance = 1.0\n" +
-                   "    AND fast_path = 'keyspace'\n" +
+                   fastPath +
                    "    AND default_time_to_live = 0\n" +
                    "    AND extensions = {}\n" +
                    "    AND gc_grace_seconds = 864000\n" +
@@ -1430,8 +1432,7 @@ public class DescribeStatementTest extends CQLTester
                    "    AND memtable_flush_period_in_ms = 0\n" +
                    "    AND min_index_interval = 128\n" +
                    "    AND read_repair = 'BLOCKING'\n" +
-                   "    AND transactional_mode = 'off'\n" +
-                   "    AND transactional_migration_from = 'none'\n" +
+                   transactionalMode +
                    "    AND speculative_retry = '99p'\n" +
                    "    AND auto_repair = {'full_enabled': 'true', 'incremental_enabled': 'true', 'preview_repaired_enabled': 'true', 'priority': '0'};";
         }

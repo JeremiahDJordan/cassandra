@@ -834,6 +834,10 @@ Upgrading
       allow_auto_snapshot = false and incremental_backups = false: Cassandra 4.1 and HCD 1 have neither column in
       system_schema.tables and system_schema.views and can't load a schema that has them. Set them once every node
       runs in UPGRADING or NONE after HCD_1, or once the cluster metadata service is initialized after CASSANDRA_4.
+    - In CASSANDRA_4 and HCD_1, DESCRIBE of a table and the schema.cql file of a snapshot leave out the table options
+      fast_path, transactional_mode and transactional_migration_from, which Cassandra 4.1 and HCD 1 don't accept.
+      Before running such a statement on a cluster of this release whose accord.default_transactional_mode isn't off,
+      add transactional_mode = 'off' to it to keep the table as it was.
     - Until the cluster metadata service is initialized, on a coordinator that first ran this release in HCD_1,
       schema changes refuse a non-default memtable configuration whose class is in the org.apache.cassandra.db.memtable
       package or a subpackage and isn't one HCD 1 has (SkipListMemtable, TrieMemtable, TrieMemtableStage1 and

@@ -435,7 +435,9 @@ public final class TableParams
 
         if (!isView)
         {
-            builder.append("AND fast_path = ").append(fastPath.asCQL()).newLine();
+            // Exclude the Accord options in backward compatibility mode (new in 6.0)
+            if (!usePre50Schema)
+                builder.append("AND fast_path = ").append(fastPath.asCQL()).newLine();
             builder.append("AND default_time_to_live = ").append(defaultTimeToLive).newLine();
         }
 
@@ -464,7 +466,7 @@ public final class TableParams
                .append("AND read_repair = ").appendWithSingleQuotes(readRepair.toString())
                .newLine();
 
-        if (!isView)
+        if (!isView && !usePre50Schema)
         {
                builder.append("AND transactional_mode = ").appendWithSingleQuotes(transactionalMode.toString())
                       .newLine()

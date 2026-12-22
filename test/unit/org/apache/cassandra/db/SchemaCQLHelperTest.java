@@ -387,9 +387,12 @@ public class SchemaCQLHelperTest extends CQLTester
                                 ? "    AND memtable = {}\n"
                                 : "    AND memtable = 'default'\n";
 
-        // allow_auto_snapshot and incremental_backups are not present in pre-5.0 compatibility mode
+        // allow_auto_snapshot, incremental_backups and the Accord options are not present in pre-5.0 compatibility mode
         String autoSnapshot = isCompatibilityMode ? "" : "    AND allow_auto_snapshot = true\n";
         String incrementalBackups = isCompatibilityMode ? "" : "    AND incremental_backups = true\n";
+        String fastPath = isCompatibilityMode ? "" : "    AND fast_path = 'simple'\n";
+        String transactionalMode = isCompatibilityMode ? "" : "    AND transactional_mode = 'off'\n" +
+                                                              "    AND transactional_migration_from = 'none'\n";
 
         String cql = SchemaCQLHelper.getTableMetadataAsCQL(cfs.metadata(), cfs.keyspace.getMetadata());
         assertThat(cql,
@@ -405,7 +408,7 @@ public class SchemaCQLHelperTest extends CQLTester
                             "    AND compression = {'chunk_length_in_kb': '64', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor', 'min_compress_ratio': '2.0'}\n" +
                             memtableFormat +
                             "    AND crc_check_chance = 0.3\n" +
-                            "    AND fast_path = 'simple'\n" +
+                            fastPath +
                             "    AND default_time_to_live = 4\n" +
                             "    AND extensions = {'ext1': 0x76616c31}\n" +
                             "    AND gc_grace_seconds = 5\n" +
@@ -414,8 +417,7 @@ public class SchemaCQLHelperTest extends CQLTester
                             "    AND memtable_flush_period_in_ms = 8\n" +
                             "    AND min_index_interval = 6\n" +
                             "    AND read_repair = 'BLOCKING'\n" +
-                            "    AND transactional_mode = 'off'\n" +
-                            "    AND transactional_migration_from = 'none'\n" +
+                            transactionalMode +
                             "    AND speculative_retry = 'ALWAYS'"
                    ));
         Assert.assertEquals(cql, describesDefaultAutoRepair(), cql.contains("AND auto_repair = "));
@@ -832,9 +834,12 @@ public class SchemaCQLHelperTest extends CQLTester
             ColumnFamilyStore cfs = Keyspace.open(keyspace).getColumnFamilyStore(tableName);
             String cql = SchemaCQLHelper.getTableMetadataAsCQL(cfs.metadata(), cfs.keyspace.getMetadata());
 
-            // Should not contain new 5.0 properties
+            // Should not contain new 5.0 and 6.0 properties
             Assertions.assertThat(cql).doesNotContain("allow_auto_snapshot");
             Assertions.assertThat(cql).doesNotContain("incremental_backups");
+            Assertions.assertThat(cql).doesNotContain("fast_path");
+            Assertions.assertThat(cql).doesNotContain("transactional_mode");
+            Assertions.assertThat(cql).doesNotContain("transactional_migration_from");
             // Should contain other properties
             Assertions.assertThat(cql).contains("bloom_filter_fp_chance");
             // Should use empty map for default memtable (CC 4.0 compatible)
