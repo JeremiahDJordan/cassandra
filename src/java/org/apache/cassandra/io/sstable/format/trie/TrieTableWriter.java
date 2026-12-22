@@ -37,7 +37,6 @@ import com.google.common.collect.ImmutableSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
@@ -168,8 +167,6 @@ public class TrieTableWriter extends SSTableWriter
     private final OnDiskDeletionAwareTrieWriter<Object, TrieTombstoneMarker> trieWriter;
     private final TrieTablePartitionWriter partitionWriter;
     private final Supplier<Double> crcCheckChanceSupplier;
-    @Nullable
-    private final ChunkCache chunkCache;
     private final LiveStats liveStats = new LiveStats();
     private IFilter bloomFilter;
 
@@ -239,7 +236,6 @@ public class TrieTableWriter extends SSTableWriter
         this.writeMetadata = TrieMemtable.withDroppedColumns(ref.getLocal(), header.columns());
         this.isInternalKeyspace = SchemaConstants.isInternalKeyspace(writeMetadata.keyspace);
         this.crcCheckChanceSupplier = () -> ref.getLocal().params.crcCheckChance;
-        this.chunkCache = builder.getChunkCache();
 
         OperationType opType = builder.operationType != null
                                ? builder.operationType
@@ -809,27 +805,22 @@ public class TrieTableWriter extends SSTableWriter
         dataFlushedTo = dataWriter.getLastFlushOffset();
         if (dataFlushedTo < dataFlushedBefore)
         {
-            invalidateChunkCache(dataChunkCache(), Components.DATA);
+            invalidateChunkCache(Components.DATA);
             lastEarlyOpenDataLength = 0;
         }
         if (partitionsWriter.getLastFlushOffset() < partitionsFlushedBefore)
         {
-            invalidateChunkCache(chunkCache, Components.PARTITION_INDEX);
+            invalidateChunkCache(Components.PARTITION_INDEX);
             lastEarlyOpenPartitionsLength = 0;
         }
     }
 
-    private ChunkCache dataChunkCache()
+    /// Makes the handles of `component` opened from now on use a fresh id in the chunk cache. The handles already open
+    /// keep theirs.
+    private void invalidateChunkCache(Component component)
     {
-        return chunkCache != null ? chunkCache : ChunkCache.instance;
-    }
-
-    /// Makes the handles of `component` opened from now on use a fresh id in `cache`. The handles already open keep
-    /// theirs.
-    private void invalidateChunkCache(@Nullable ChunkCache cache, Component component)
-    {
-        if (cache != null)
-            cache.invalidateFile(descriptor.fileFor(component));
+        if (chunkCache != null)
+            chunkCache.invalidateFile(descriptor.fileFor(component));
     }
 
     private void clearActive()
@@ -1522,8 +1513,8 @@ public class TrieTableWriter extends SSTableWriter
             partitionsFile = openPartitionsFile();
             if (dataLengthOverride != NO_LENGTH_OVERRIDE)
             {
-                isolateIfLastChunkPartial(dataFile, dataChunkCache(), Components.DATA);
-                isolateIfLastChunkPartial(partitionsFile, chunkCache, Components.PARTITION_INDEX);
+                isolateIfLastChunkPartial(dataFile, Components.DATA);
+                isolateIfLastChunkPartial(partitionsFile, Components.PARTITION_INDEX);
             }
             filterCopy = bloomFilter != null ? bloomFilter.sharedCopy() : FilterFactory.AlwaysPresent;
 
@@ -1545,11 +1536,11 @@ public class TrieTableWriter extends SSTableWriter
     /// Makes the handles opened after `file`, a handle of a reader opened early, use a fresh id in the chunk cache if
     /// the last chunk of `file` is partial: that reader can cache the chunk cut at its length at any time, also after
     /// a handle opened later invalidated it.
-    private void isolateIfLastChunkPartial(FileHandle file, @Nullable ChunkCache cache, Component component)
+    private void isolateIfLastChunkPartial(FileHandle file, Component component)
     {
         int chunkSize = file.rebuffererFactory().chunkSize();
         if (chunkSize > 0 && file.dataLength() % chunkSize != 0)
-            invalidateChunkCache(cache, component);
+            invalidateChunkCache(component);
     }
 
     private FileHandle openPartitionsFile()

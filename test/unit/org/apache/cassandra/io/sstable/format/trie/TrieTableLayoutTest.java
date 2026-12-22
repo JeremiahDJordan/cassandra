@@ -35,6 +35,7 @@ import com.google.common.collect.Lists;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
+import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.cassandra.cache.ChunkCache;
@@ -1392,6 +1393,28 @@ public class TrieTableLayoutTest extends CQLTester
             }
             assertEquals(250, execute("SELECT ck FROM %s WHERE pk = 1").size());
             assertEquals(50, execute("SELECT ck FROM %s WHERE pk = 2").size());
+        }
+        finally
+        {
+            ChunkCache.instance.enable(wasEnabled);
+        }
+    }
+
+    @Test
+    public void testReadsCachePartitionIndex() throws Throwable
+    {
+        Assume.assumeTrue(ChunkCache.instance != null);
+        boolean wasEnabled = ChunkCache.instance.isEnabled();
+        try
+        {
+            ChunkCache.instance.enable(true);
+            // An unencrypted index is not cached when it is mapped.
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie' AND compression = " + ENCRYPTION);
+            execute("INSERT INTO %s (pk, v) VALUES (1, 1)");
+            flush();
+            assertRows(execute("SELECT v FROM %s WHERE pk = 1"), row(1));
+            SSTableReader flushed = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+            assertTrue(ChunkCache.instance.sizeOfFile(flushed.descriptor.fileFor(TrieTableFormat.Components.PARTITION_INDEX)) > 0);
         }
         finally
         {
