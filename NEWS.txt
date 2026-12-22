@@ -96,6 +96,9 @@ Behaviour that differs from HCD 1.2:
       for a new column, ALTER TYPE rejects adding a field with a duration to a user type where a column sorts its
       values, even a column that already has such a duration, and slice restrictions and CREATE INDEX on such a column
       are still rejected.
+    - During the rolling upgrade, a node still on HCD 1.2 can keep showing a restarted node as down: nodetool status
+      lists it as DN on that node and UN on the others, and TRUNCATE fails there. It doesn't recover by itself. Run
+      nodetool disablegossip and then nodetool enablegossip on the node shown as DN, or restart it.
 
 5.0.9
 =====
