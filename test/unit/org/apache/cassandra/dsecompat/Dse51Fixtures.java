@@ -197,6 +197,12 @@ public final class Dse51Fixtures
                                         .resolve(compacted ? "compacted" : "flushed"));
     }
 
+    /** The table directories {@code <keyspace>/<table>-<id>} of a node after its first start. */
+    public List<String> dataDirectories() throws IOException
+    {
+        return Files.readAllLines(existing(DseFixtures.ROOT.resolve("system").resolve(DIR).resolve("data-directories.txt")));
+    }
+
     /** What cqlsh answered on node {@code node} for {@code SELECT * FROM system.local} and {@code system.peers}. */
     public Path systemSelect(int node)
     {
