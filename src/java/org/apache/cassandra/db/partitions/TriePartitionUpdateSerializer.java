@@ -168,7 +168,7 @@ public class TriePartitionUpdateSerializer
             out.writeUnsignedVInt32(columnIndex(metadata, regularIds, column));
     }
 
-    private static long columnIndexesSerializedSize(TableMetadata metadata, RegularAndStaticColumns columns)
+    static long columnIndexesSerializedSize(TableMetadata metadata, RegularAndStaticColumns columns)
     {
         long size = 0;
         Object2IntHashMap<ColumnIdentifier> staticIds = TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().statics);
