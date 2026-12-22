@@ -127,7 +127,7 @@ final class TrieReadRepairDiffBuilder
         {
             for (int r = 0; r < replicaStates.size(); r++)
             {
-                if (rm.replicaHasRealLiveness[r])
+                if (rm.livenessReturnedBy(r) != null)
                     applyDeletionToBuilderClipped(repair.builderFor(replicaStates.get(r).replica, dk), dk, rm.clusteringPath, null, null, rm.maxLivenessDel);
             }
         }
@@ -135,7 +135,7 @@ final class TrieReadRepairDiffBuilder
         {
             for (int r = 0; r < replicaStates.size(); r++)
             {
-                LivenessInfo rInfo = rm.replicaLiveness[r];
+                LivenessInfo rInfo = rm.livenessReturnedBy(r);
                 if (rInfo == null || !rInfo.equals(rm.winningLiveness))
                     repair.builderFor(replicaStates.get(r).replica, dk).addLivenessInfo(rm.clusteringPath, rm.winningLiveness);
             }
@@ -159,20 +159,20 @@ final class TrieReadRepairDiffBuilder
                 }
                 for (int r = 0; r < replicaStates.size(); r++)
                 {
-                    if (cm.replicaHasRealLive[r])
+                    if (cm.returnedBy(r) != null)
                     {
                         applyDeletionToBuilderClipped(repair.builderFor(replicaStates.get(r).replica, dk),
                                                       dk, rm.clusteringPath, fullCellPath, fullComplexColPath, cm.maxDeletion);
                     }
                 }
             }
-            else if (cm.queried && cm.winningCell != null)
+            else if (cm.queried)
             {
                 CellData<?, ?> winner = cm.winningCell;
                 CellData<?, ?> copy = null;
                 for (int r = 0; r < replicaStates.size(); r++)
                 {
-                    CellData<?, ?> rCell = cm.replicaCell[r];
+                    CellData<?, ?> rCell = cm.returnedBy(r);
                     if (rCell == null
                         || rCell.timestamp() != winner.timestamp()
                         || rCell.ttl() != winner.ttl()

@@ -24,6 +24,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -410,46 +411,52 @@ public final class TrieDataResolver
         final byte[] complexColPath;
         final boolean isStatic;
         boolean queried;
+        /// Index of the replica that returned `cell`.
+        final int replica;
+        final CellData<?, ?> cell;
+        /// The same cell as returned by another replica, or in another response of this one.
         @Nullable
+        private CellMerge next;
         CellData<?, ?> winningCell;
-        final boolean[] replicaHasRealLive;
-        final CellData<?, ?>[] replicaCell;
         @Nullable
         DeletionRecord maxDeletion;
 
-        CellMerge(byte[] relCellPath, int dstColIdx, @Nullable byte[] complexColPath, boolean isStatic, int replicaCount)
+        CellMerge(byte[] relCellPath, int dstColIdx, @Nullable byte[] complexColPath, boolean isStatic, int replica, CellData<?, ?> cell)
         {
             this.relCellPath = relCellPath;
             this.dstColIdx = dstColIdx;
             this.complexColPath = complexColPath;
             this.isStatic = isStatic;
-            this.replicaHasRealLive = new boolean[replicaCount];
-            this.replicaCell = new CellData<?, ?>[replicaCount];
+            this.replica = replica;
+            this.cell = cell;
+            this.winningCell = cell;
         }
 
-        void mergeFromReplica(int replicaIdx, CellData<?, ?> cell)
-        {
-            replicaHasRealLive[replicaIdx] = true;
-            replicaCell[replicaIdx] = replicaCell[replicaIdx] == null
-                                      ? cell
-                                      : Cells.<CellData>reconcile(replicaCell[replicaIdx], cell);
-            winningCell = winningCell == null
-                          ? cell
-                          : Cells.<CellData>reconcile(winningCell, cell);
-        }
-
+        /// Adds the same cell from another response.
         void absorb(CellMerge other)
         {
-            for (int r = 0; r < replicaCell.length; r++)
+            assert other.next == null;
+            other.next = next;
+            next = other;
+            winningCell = Cells.<CellData>reconcile(winningCell, other.cell);
+        }
+
+        /// The cell as returned by the given replica, or null if it didn't return it.
+        @Nullable
+        CellData<?, ?> returnedBy(int replicaIdx)
+        {
+            CellData<?, ?> found = null;
+            for (CellMerge cm = this; cm != null; cm = cm.next)
             {
-                if (other.replicaHasRealLive[r])
-                    mergeFromReplica(r, other.replicaCell[r]);
+                if (cm.replica == replicaIdx)
+                    found = found == null ? cm.cell : Cells.<CellData>reconcile(found, cm.cell);
             }
+            return found;
         }
 
         boolean isDeleted()
         {
-            if (winningCell == null || maxDeletion == null)
+            if (maxDeletion == null)
                 return false;
             if (maxDeletion.kind == TrieDeletionCheckResponse.KIND_EXPIRED_CELL)
             {
@@ -465,7 +472,7 @@ public final class TrieDataResolver
 
         boolean isAlive()
         {
-            return winningCell != null && !isDeleted();
+            return !isDeleted();
         }
 
         void applyDeletion(DeletionRecord del)
@@ -481,32 +488,41 @@ public final class TrieDataResolver
         final byte[] clusteringPath;
         final boolean isStatic;
         LivenessInfo winningLiveness = LivenessInfo.EMPTY;
-        final boolean[] replicaHasRealLiveness;
-        final LivenessInfo[] replicaLiveness;
+        /// The non-empty liveness of the row in each response that has one.
+        @Nullable
+        private ReturnedLiveness returnedLiveness;
         @Nullable
         DeletionRecord maxLivenessDel;
         /// Sorted by [CellMerge#relCellPath].
         final ArrayList<CellMerge> cells = new ArrayList<>();
 
-        RowMerge(byte[] clusteringPath, boolean isStatic, int replicaCount)
+        RowMerge(byte[] clusteringPath, boolean isStatic)
         {
             this.clusteringPath = clusteringPath;
             this.isStatic = isStatic;
-            this.replicaHasRealLiveness = new boolean[replicaCount];
-            this.replicaLiveness = new LivenessInfo[replicaCount];
         }
 
         void mergeLivenessFromReplica(int replicaIdx, LivenessInfo info)
         {
             if (info.isEmpty())
                 return;
-            replicaHasRealLiveness[replicaIdx] = true;
-            replicaLiveness[replicaIdx] = replicaLiveness[replicaIdx] == null
-                                          ? info
-                                          : LivenessInfo.merge(replicaLiveness[replicaIdx], info);
+            returnedLiveness = new ReturnedLiveness(replicaIdx, info, returnedLiveness);
             winningLiveness = winningLiveness.isEmpty()
                               ? info
                               : LivenessInfo.merge(winningLiveness, info);
+        }
+
+        /// The non-empty liveness of the row returned by the given replica, or null if it didn't return one.
+        @Nullable
+        LivenessInfo livenessReturnedBy(int replicaIdx)
+        {
+            LivenessInfo found = null;
+            for (ReturnedLiveness l = returnedLiveness; l != null; l = l.next)
+            {
+                if (l.replica == replicaIdx)
+                    found = found == null ? l.info : LivenessInfo.merge(found, l.info);
+            }
+            return found;
         }
 
         /// Adds the row the cursor is on, as returned by replica `replicaIdx`.
@@ -516,15 +532,12 @@ public final class TrieDataResolver
                 mergeLivenessFromReplica(replicaIdx, source.liveness);
             ColumnMetadata[] byIdx = columns.byIdx(isStatic);
             byte[][] columnBytes = isStatic ? columns.staticColumnBytes : columns.regularColumnBytes;
-            int replicaCount = replicaLiveness.length;
             // Adding in ascending order keeps the cells of each replica a sorted run.
             for (int n = 0; n < source.cellCount; n++)
             {
                 int i = reversed ? source.cellCount - 1 - n : n;
                 int col = source.cellColumns[i];
-                CellMerge cm = new CellMerge(source.cellPaths[i], col, byIdx[col].isComplex() ? columnBytes[col] : null, isStatic, replicaCount);
-                cm.mergeFromReplica(replicaIdx, source.cells[i]);
-                cells.add(cm);
+                cells.add(new CellMerge(source.cellPaths[i], col, byIdx[col].isComplex() ? columnBytes[col] : null, isStatic, replicaIdx, source.cells[i]));
             }
         }
 
@@ -599,6 +612,21 @@ public final class TrieDataResolver
         }
     }
 
+    private static final class ReturnedLiveness
+    {
+        final int replica;
+        final LivenessInfo info;
+        @Nullable
+        final ReturnedLiveness next;
+
+        ReturnedLiveness(int replica, LivenessInfo info, @Nullable ReturnedLiveness next)
+        {
+            this.replica = replica;
+            this.info = info;
+            this.next = next;
+        }
+    }
+
     /// One response of a replica, with what the merge needs to read its live trie and deletion summary.
     static final class ReplicaChunk
     {
@@ -659,6 +687,11 @@ public final class TrieDataResolver
         boolean isExact()
         {
             return response.summaryMode() == TrieSummaryMode.EXACT;
+        }
+
+        boolean hasExactDeletions()
+        {
+            return isExact() && (exactDelTrie != null || !omittedLiveness.isEmpty() || !omittedCells.isEmpty());
         }
 
         boolean isSinglePartition()
@@ -872,6 +905,9 @@ public final class TrieDataResolver
         final int[] coordRegularIndexes;
 
         final List<ReplicaState> replicaStates;
+        /// The responses that list what is deleted, and those that only tell where deletions may be.
+        final List<ReplicaChunk> chunksWithExactDeletions = new ArrayList<>();
+        final List<ReplicaChunk> summarizedChunks = new ArrayList<>();
 
         ResolverState(ReadCommand command,
                       TableMetadata metadata,
@@ -985,6 +1021,10 @@ public final class TrieDataResolver
                 throw t;
             }
             rs.chunks.add(chunk);
+            if (!chunk.isExact())
+                summarizedChunks.add(chunk);
+            else if (chunk.hasExactDeletions())
+                chunksWithExactDeletions.add(chunk);
 
             if (updatesGlobalFrontier)
             {
@@ -1022,6 +1062,7 @@ public final class TrieDataResolver
         private void walk(RowVisitor visitor)
         {
             List<TrieReplicaCursor> cursors = new ArrayList<>();
+            PriorityQueue<TrieReplicaCursor> queue = new PriorityQueue<>(this::compareItems);
             try
             {
                 for (int r = 0; r < replicaStates.size(); r++)
@@ -1031,23 +1072,21 @@ public final class TrieDataResolver
                     {
                         TrieReplicaCursor cursor = new TrieReplicaCursor(chunks.get(c), metadata, columns, reversed);
                         cursors.add(cursor);
+                        if (!cursor.isExhausted())
+                            queue.add(cursor);
                     }
                 }
 
-                TrieReplicaCursor[] matches = new TrieReplicaCursor[cursors.size()];
+                List<TrieReplicaCursor> matches = new ArrayList<>();
                 DecoratedKey partitionKey = null;
                 byte[] pkOss50 = null;
-                while (true)
+                while (!queue.isEmpty())
                 {
-                    TrieReplicaCursor min = null;
-                    for (int i = 0; i < cursors.size(); i++)
-                    {
-                        TrieReplicaCursor c = cursors.get(i);
-                        if (!c.isExhausted() && (min == null || compareItems(c, min) < 0))
-                            min = c;
-                    }
-                    if (min == null)
-                        break;
+                    TrieReplicaCursor min = queue.poll();
+                    matches.clear();
+                    matches.add(min);
+                    while (!queue.isEmpty() && compareItems(queue.peek(), min) == 0)
+                        matches.add(queue.poll());
 
                     if (pkOss50 == null || !Arrays.equals(pkOss50, min.pkOss50))
                     {
@@ -1059,27 +1098,22 @@ public final class TrieDataResolver
                             return;
                     }
 
-                    int matched = 0;
-                    for (int i = 0; i < cursors.size(); i++)
-                    {
-                        TrieReplicaCursor c = cursors.get(i);
-                        if (!c.isExhausted() && compareItems(c, min) == 0)
-                            matches[matched++] = c;
-                    }
-
                     RowMerge row = null;
                     if (min.rowKey != null)
                     {
-                        row = new RowMerge(min.rowKey, min.isStatic, replicaStates.size());
-                        for (int i = 0; i < matched; i++)
-                            row.add(matches[i].chunk.owner.index, matches[i], columns, reversed);
+                        row = new RowMerge(min.rowKey, min.isStatic);
+                        for (int i = 0; i < matches.size(); i++)
+                            row.add(matches.get(i).chunk.owner.index, matches.get(i), columns, reversed);
                         row.sortCells();
                         for (int i = 0; i < row.cells.size(); i++)
                             row.cells.get(i).queried = isQueried(row.cells.get(i));
                         applyDeletions(partitionKey, pkOss50, row);
                     }
-                    for (int i = 0; i < matched; i++)
-                        matches[i].advance();
+                    for (int i = 0; i < matches.size(); i++)
+                    {
+                        if (matches.get(i).advance())
+                            queue.add(matches.get(i));
+                    }
 
                     if (row != null && !visitor.row(row))
                     {
@@ -1125,28 +1159,20 @@ public final class TrieDataResolver
 
         private void applyDeletions(DecoratedKey dk, byte[] pkOss50, RowMerge row)
         {
-            for (int r = 0; r < replicaStates.size(); r++)
+            for (int i = 0; i < chunksWithExactDeletions.size(); i++)
             {
-                List<ReplicaChunk> chunks = replicaStates.get(r).chunks;
-                for (int c = 0; c < chunks.size(); c++)
-                {
-                    ReplicaChunk chunk = chunks.get(c);
-                    if (!chunk.isExact() || !chunk.covers(dk))
-                        continue;
-                    if (chunk.exactDelTrie != null)
-                        applyExactDelTrieToRow(chunk, chunk.pkPrefix(pkOss50), row);
-                    chunk.applyOmitted(pkOss50, row);
-                }
+                ReplicaChunk chunk = chunksWithExactDeletions.get(i);
+                if (!chunk.covers(dk))
+                    continue;
+                if (chunk.exactDelTrie != null)
+                    applyExactDelTrieToRow(chunk, chunk.pkPrefix(pkOss50), row);
+                chunk.applyOmitted(pkOss50, row);
             }
-            for (int r = 0; r < replicaStates.size(); r++)
+            for (int i = 0; i < summarizedChunks.size(); i++)
             {
-                List<ReplicaChunk> chunks = replicaStates.get(r).chunks;
-                for (int c = 0; c < chunks.size(); c++)
-                {
-                    ReplicaChunk chunk = chunks.get(c);
-                    if (!chunk.checkedKeys.isEmpty() && chunk.covers(dk))
-                        chunk.applyCheckResults(pkOss50, row);
-                }
+                ReplicaChunk chunk = summarizedChunks.get(i);
+                if (!chunk.checkedKeys.isEmpty() && chunk.covers(dk))
+                    chunk.applyCheckResults(pkOss50, row);
             }
         }
 
@@ -1167,8 +1193,6 @@ public final class TrieDataResolver
             for (int i = 0; i < rm.cells.size(); i++)
             {
                 CellMerge cm = rm.cells.get(i);
-                if (cm.winningCell == null)
-                    continue;
                 // The deletion trie of the response uses the replica's column numbering.
                 byte[] probeRel = remapCoordCellToReplica(chunk, rm.clusteringPath, cm);
                 if (probeRel == null)
@@ -1308,15 +1332,10 @@ public final class TrieDataResolver
 
         private boolean mayNeedDeletionChecks()
         {
-            for (int r = 0; r < replicaStates.size(); r++)
+            for (int i = 0; i < summarizedChunks.size(); i++)
             {
-                List<ReplicaChunk> chunks = replicaStates.get(r).chunks;
-                for (int c = 0; c < chunks.size(); c++)
-                {
-                    ReplicaChunk chunk = chunks.get(c);
-                    if (!chunk.isExact() && !chunk.response.deletionSummary.spans.isEmpty())
-                        return true;
-                }
+                if (!summarizedChunks.get(i).response.deletionSummary.spans.isEmpty())
+                    return true;
             }
             return false;
         }
@@ -1535,12 +1554,13 @@ public final class TrieDataResolver
         {
             if (rm.hasSurvivingLiveness())
             {
-                for (int r = 0; r < replicaStates.size(); r++)
+                for (int c = 0; c < summarizedChunks.size(); c++)
                 {
+                    ReplicaChunk chunk = summarizedChunks.get(c);
                     // Narrow Self-Consistency Pruning: skip replica ONLY if it returned a real non-empty live LivenessInfo at this exact row!
-                    if (rm.replicaHasRealLiveness[r])
+                    if (rm.livenessReturnedBy(chunk.owner.index) != null)
                         continue;
-                    maybeQueueStep2(replicaStates.get(r), dk, pkOss50, rm.clusteringPath, TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS,
+                    maybeQueueStep2(chunk, dk, pkOss50, rm.clusteringPath, TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS,
                                     rm.winningLiveness.timestamp(), rm.isStatic, pendingByChunk);
                 }
             }
@@ -1551,18 +1571,19 @@ public final class TrieDataResolver
                 if (!cm.isAlive())
                     continue;
                 byte[] relCellPath = TrieReadMergeResolver.concat(rm.clusteringPath, cm.relCellPath);
-                for (int r = 0; r < replicaStates.size(); r++)
+                for (int c = 0; c < summarizedChunks.size(); c++)
                 {
+                    ReplicaChunk chunk = summarizedChunks.get(c);
                     // Narrow Self-Consistency Pruning: skip replica ONLY if it returned a real live CellData at this exact normalized cell path!
-                    if (cm.replicaHasRealLive[r])
+                    if (cm.returnedBy(chunk.owner.index) != null)
                         continue;
-                    maybeQueueStep2(replicaStates.get(r), dk, pkOss50, relCellPath, TrieDeletionCheckRequest.ENTRY_KIND_CELL,
+                    maybeQueueStep2(chunk, dk, pkOss50, relCellPath, TrieDeletionCheckRequest.ENTRY_KIND_CELL,
                                     cm.winningCell.timestamp(), rm.isStatic, pendingByChunk);
                 }
             }
         }
 
-        private void maybeQueueStep2(ReplicaState rs,
+        private void maybeQueueStep2(ReplicaChunk chunk,
                                      DecoratedKey dk,
                                      byte[] pkOss50,
                                      byte[] relKey,
@@ -1571,19 +1592,15 @@ public final class TrieDataResolver
                                      boolean isStatic,
                                      Map<ReplicaChunk, List<Step2Target>> pendingByChunk)
         {
-            for (int c = 0; c < rs.chunks.size(); c++)
-            {
-                ReplicaChunk chunk = rs.chunks.get(c);
-                if (chunk.isExact() || !chunk.covers(dk))
-                    continue;
+            if (!chunk.covers(dk))
+                return;
 
-                byte[] probeKey = chunk.isSinglePartition() ? relKey : TrieReadMergeResolver.concat(pkOss50, relKey);
-                if (chunk.checkedKeys.containsKey(new ByteArrayKey(probeKey)))
-                    continue;
+            byte[] probeKey = chunk.isSinglePartition() ? relKey : TrieReadMergeResolver.concat(pkOss50, relKey);
+            if (chunk.checkedKeys.containsKey(new ByteArrayKey(probeKey)))
+                return;
 
-                if (spansMayDelete(chunk.response.deletionSummary.spans, probeKey, isStatic, minTs))
-                    pendingByChunk.computeIfAbsent(chunk, k -> new ArrayList<>()).add(new Step2Target(probeKey, entryKind, minTs));
-            }
+            if (spansMayDelete(chunk.response.deletionSummary.spans, probeKey, isStatic, minTs))
+                pendingByChunk.computeIfAbsent(chunk, k -> new ArrayList<>()).add(new Step2Target(probeKey, entryKind, minTs));
         }
 
         private static boolean spansMayDelete(List<TrieReadResponse.PotentiallyDeletedSpan> spans,
