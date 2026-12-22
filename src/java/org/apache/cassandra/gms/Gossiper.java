@@ -1213,6 +1213,9 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     private void markAlive(final InetAddressAndPort addr, final EndpointState localState)
     {
         localState.markDead();
+        // a peer that hasn't been up since this node started is down until it answers
+        if (!disableEndpointRemoval && !liveEndpoints.contains(addr))
+            unreachableEndpoints.putIfAbsent(addr, nanoTime());
 
         EndpointState prevState = inflightEcho.put(addr, localState);
         boolean sendEcho = !localState.equals(prevState);
