@@ -637,9 +637,10 @@ public class GossipHelper
     /**
      * Which endpoints are nodes, from the endpoint states with a host id, datacenter and rack, without old, removed
      * hibernating peers; without a previous directory, the stored peers are the ring of endpoints without a status. A
-     * ring member without a status keeps the datacenter, rack and tokens it has in the previous directory and tokens,
-     * or without a previous directory in the stored peers, until gossip has them: a restarting DataStax 5.0 node
-     * announces its host id and tokens before its datacenter and rack.
+     * ring member without a status, or hibernating, keeps the datacenter, rack and tokens it has in the previous directory
+     * and tokens, or without a previous directory in the stored peers, until gossip has them: a restarting DataStax 5.0
+     * node, and one that replaces the node at its address, announce their host id and tokens before their datacenter and
+     * rack; a restarting DSE node hibernates without tokens until it has joined.
      */
     public static GossipRingIdentity ringIdentity(Map<InetAddressAndPort, EndpointState> epStates, IPartitioner partitioner, Directory previous, TokenMap previousTokens)
     {
@@ -675,7 +676,7 @@ public class GossipHelper
             VersionedValue hostIdValue = epState.getApplicationState(HOST_ID);
             if (hostIdValue == null
                 || (epState.getApplicationState(DC) != null && epState.getApplicationState(RACK) != null && epState.getApplicationState(TOKENS) != null)
-                || !epState.getStatus().isEmpty())
+                || !(epState.getStatus().isEmpty() || isHibernate(epState)))
                 continue;
 
             UUID hostId = UUID.fromString(hostIdValue.value);
@@ -687,10 +688,10 @@ public class GossipHelper
                     continue;
                 if (storedLocations == null)
                     storedLocations = SystemKeyspace.loadDcRackInfo();
+                // a stored peer can lack its rack
                 Map<String, String> dcRack = storedLocations.get(endpoint);
-                if (dcRack == null || dcRack.get("data_center") == null || dcRack.get("rack") == null)
-                    continue;
-                location = new Location(dcRack.get("data_center"), dcRack.get("rack"));
+                location = dcRack == null || dcRack.get("data_center") == null || dcRack.get("rack") == null
+                           ? null : new Location(dcRack.get("data_center"), dcRack.get("rack"));
                 tokens = storedTokens.get(endpoint);
             }
             else
@@ -706,9 +707,9 @@ public class GossipHelper
 
             VersionedValue.VersionedValueFactory values = new VersionedValue.VersionedValueFactory(partitioner);
             EndpointState completed = new EndpointState(epState);
-            if (epState.getApplicationState(DC) == null)
+            if (epState.getApplicationState(DC) == null && location != null)
                 completed.addApplicationState(DC, values.datacenter(location.datacenter));
-            if (epState.getApplicationState(RACK) == null)
+            if (epState.getApplicationState(RACK) == null && location != null)
                 completed.addApplicationState(RACK, values.rack(location.rack));
             if (epState.getApplicationState(TOKENS) == null && tokens != null && !tokens.isEmpty())
                 completed.addApplicationState(TOKENS, values.tokens(tokens));

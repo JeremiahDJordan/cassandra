@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -151,16 +152,52 @@ public class DseNodesInClusterMetadataTest
     {
         Map<InetAddressAndPort, EndpointState> states = received();
         Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.applyStateLocally(states));
+        assertDseNodes(gossiped());
+    }
+
+    /** DSE announces a restart with STATUS hibernate and no TOKENS until the node has joined: it stays in the ring, down. */
+    @Test
+    public void testRestartingNode() throws Exception
+    {
+        Map<InetAddressAndPort, EndpointState> states = received();
+        InetAddressAndPort restarting = nodes.get(1);
+        byte[] restart;
+        try
+        {
+            // the states are written outside the DSE modes
+            DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
+            restart = dseState(restarting, 1, state -> state.name.equals("TOKENS") ? null : state.name.equals("STATUS") ? "hibernate,true" : state.value);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+        }
+        DistributedSchema schema = new DistributedSchema(Keyspaces.of(KEYSPACE));
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.applyStateLocally(states));
+        ClusterMetadata before = GossipHelper.fromEndpointStates(gossiped(), Murmur3Partitioner.instance, schema);
+        EndpointState next = read(restart);
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.applyStateLocally(Collections.singletonMap(restarting, next)));
+        assertThat(Gossiper.instance.getEndpointStateForEndpoint(restarting).getApplicationState(ApplicationState.TOKENS)).isNull();
+        assertThat(Gossiper.instance.isAlive(restarting)).isFalse();
+        assertDseNodes(GossipHelper.fromEndpointStates(gossiped(), Murmur3Partitioner.instance, schema, before));
+    }
+
+    private static Map<InetAddressAndPort, EndpointState> gossiped()
+    {
         Map<InetAddressAndPort, EndpointState> applied = new HashMap<>();
         for (InetAddressAndPort node : nodes)
             applied.put(node, Gossiper.instance.getEndpointStateForEndpoint(node));
-        assertDseNodes(applied);
+        return applied;
     }
 
     private void assertDseNodes(Map<InetAddressAndPort, EndpointState> states) throws Exception
     {
         DistributedSchema schema = new DistributedSchema(Keyspaces.of(KEYSPACE));
-        ClusterMetadata metadata = GossipHelper.fromEndpointStates(states, Murmur3Partitioner.instance, schema);
+        assertDseNodes(GossipHelper.fromEndpointStates(states, Murmur3Partitioner.instance, schema));
+    }
+
+    private void assertDseNodes(ClusterMetadata metadata) throws Exception
+    {
         for (InetAddressAndPort endpoint : nodes)
         {
             NodeId id = metadata.directory.peerId(endpoint);
@@ -186,17 +223,20 @@ public class DseNodesInClusterMetadataTest
     {
         Map<InetAddressAndPort, byte[]> sent = new HashMap<>();
         for (InetAddressAndPort node : nodes)
-            sent.put(node, dseState(node));
+            sent.put(node, dseState(node, 0, state -> state.value));
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Map<InetAddressAndPort, EndpointState> states = new HashMap<>();
         for (Map.Entry<InetAddressAndPort, byte[]> state : sent.entrySet())
-        {
-            try (DataInputBuffer in = new DataInputBuffer(state.getValue()))
-            {
-                states.put(state.getKey(), EndpointState.serializer.deserialize(in, DseCompat.DSE_DIALECT));
-            }
-        }
+            states.put(state.getKey(), read(state.getValue()));
         return states;
+    }
+
+    private static EndpointState read(byte[] sent) throws IOException
+    {
+        try (DataInputBuffer in = new DataInputBuffer(sent))
+        {
+            return EndpointState.serializer.deserialize(in, DseCompat.DSE_DIALECT);
+        }
     }
 
     private static List<GossipState> captured(InetAddressAndPort node) throws IOException
@@ -204,20 +244,27 @@ public class DseNodesInClusterMetadataTest
         return DseFixtures.dse51().gossipStates(GOSSIP_INFO, '/' + node.getHostAddress(false));
     }
 
-    /** The captured states of the node with its tokens, at DSE's ordinals: written outside the DSE modes. */
-    private byte[] dseState(InetAddressAndPort node) throws IOException
+    /**
+     * The captured states of the node with the given values, those with none left out, and its tokens, at DSE's ordinals:
+     * written outside the DSE modes.
+     */
+    private byte[] dseState(InetAddressAndPort node, int restarts, Function<GossipState, String> values) throws IOException
     {
         Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
         for (GossipState state : captured(node))
         {
             Integer dseOrdinal = DSE_ORDINALS.get(state.name);
             ApplicationState key = dseOrdinal == null ? ApplicationState.valueOf(state.name) : ApplicationState.values()[dseOrdinal];
-            String value = key == ApplicationState.TOKENS ? FACTORY.tokens(tokens.get(hostId(node))).value : state.value;
+            String value = values.apply(state);
+            if (value == null)
+                continue;
+            if (key == ApplicationState.TOKENS)
+                value = FACTORY.tokens(tokens.get(hostId(node))).value;
             states.put(key, VersionedValue.unsafeMakeVersionedValue(value, state.version));
         }
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            EndpointState.serializer.serialize(new EndpointState(new HeartBeatState(1797931046, 242), states), out, DseCompat.DSE_DIALECT);
+            EndpointState.serializer.serialize(new EndpointState(new HeartBeatState(1797931046 + restarts, 242), states), out, DseCompat.DSE_DIALECT);
             return out.toByteArray();
         }
     }

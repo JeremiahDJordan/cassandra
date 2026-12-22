@@ -248,6 +248,78 @@ public class GossipHelperTest
     }
 
     @Test
+    public void hibernatingRestart() throws UnknownHostException
+    {
+        DistributedSchema schema = new DistributedSchema(Keyspaces.NONE.with(KSM));
+        InetAddressAndPort restarted = getByName("127.0.0.2");
+        InetAddressAndPort normal = getByName("127.0.0.3");
+        UUID hostId = new UUID(0, 1);
+        Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
+        epstates.put(restarted, epstate(restarted, restarted, t(1000), hostId, "dc2"));
+        epstates.put(normal, epstate(normal, normal, t(3000), new UUID(0, 3), "dc1"));
+        ClusterMetadata before = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+        epstates.get(restarted).addApplicationState(STATUS_WITH_PORT, vvf.left(Collections.singleton(t(1000)), 1));
+        ClusterMetadata left = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+        ClusterMetadata hibernated = null;
+
+        // an old endpoint in gossip only
+        epstates.put(restarted, hibernating(only(epstate(2, restarted, restarted, t(1000), hostId, "dc2"), HOST_ID, DC, RACK)));
+        assertNull(fromEndpointStates(epstates, Murmur3Partitioner.instance, schema).directory.peerId(restarted));
+
+        Nodes.peers().update(restarted, peer -> peer.setHostId(hostId).setTokens(Collections.singleton(t(1000))).setDataCenter("dc2").setRack("rack1"), true);
+        try
+        {
+            // a node that left owns no tokens
+            assertEquals(Collections.singletonList(t(3000)), fromEndpointStates(epstates, Murmur3Partitioner.instance, schema, left).tokenMap.tokens());
+
+            // a new generation hibernates without tokens, with and without its datacenter and rack, or with tokens only, as a
+            // replacement at the same address
+            for (ApplicationState[] announced : new ApplicationState[][]{ { HOST_ID, DC, RACK }, { HOST_ID }, { HOST_ID, TOKENS } })
+            {
+                epstates.put(restarted, hibernating(only(epstate(2, restarted, restarted, t(1000), hostId, "dc2"), announced)));
+                hibernated = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema, before);
+                assertEquals(NodeState.JOINED, hibernated.directory.peerState(restarted));
+                assertEquals(before.directory.location(before.directory.peerId(restarted)), hibernated.directory.location(hibernated.directory.peerId(restarted)));
+                assertEquals(before.tokenMap, hibernated.tokenMap);
+                assertEquals(before.placements(), hibernated.placements());
+
+                // without a previous directory, from the stored peers
+                ClusterMetadata started = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+                assertEquals(NodeState.JOINED, started.directory.peerState(restarted));
+                assertEquals(Collections.singletonList(t(1000)), started.tokenMap.tokens(started.directory.peerId(restarted)));
+            }
+
+            // the tokens it announces once it is normal are its own
+            epstates.put(restarted, epstate(2, restarted, restarted, t(2000), hostId, "dc2"));
+            ClusterMetadata joined = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema, hibernated);
+            assertEquals(Collections.singletonList(t(2000)), joined.tokenMap.tokens(joined.directory.peerId(restarted)));
+
+            // a stored peer without a rack still has its tokens
+            Nodes.peers().update(restarted, peer -> peer.setRack(null), true);
+            epstates.put(restarted, hibernating(only(epstate(2, restarted, restarted, t(1000), hostId, "dc2"), HOST_ID, DC, RACK)));
+            ClusterMetadata withoutRack = fromEndpointStates(epstates, Murmur3Partitioner.instance, schema);
+            assertEquals(Collections.singletonList(t(1000)), withoutRack.tokenMap.tokens(withoutRack.directory.peerId(restarted)));
+
+            // another node at the address doesn't get them
+            epstates.put(restarted, hibernating(only(epstate(2, restarted, restarted, t(1000), new UUID(0, 2), "dc2"), HOST_ID, DC, RACK)));
+            for (ClusterMetadata replaced : new ClusterMetadata[]{ fromEndpointStates(epstates, Murmur3Partitioner.instance, schema, before),
+                                                                   fromEndpointStates(epstates, Murmur3Partitioner.instance, schema) })
+                assertTrue(replaced.tokenMap.tokens(replaced.directory.peerId(restarted)).isEmpty());
+        }
+        finally
+        {
+            Nodes.peers().remove(restarted, true, true);
+        }
+    }
+
+    private static EndpointState hibernating(EndpointState epstate)
+    {
+        // DSE announces the status without port only
+        epstate.addApplicationState(ApplicationState.STATUS, vvf.hibernate(true));
+        return epstate;
+    }
+
+    @Test
     public void newHostAtStoredAddress() throws UnknownHostException
     {
         // the peers row of a node that had the address before, which left unseen

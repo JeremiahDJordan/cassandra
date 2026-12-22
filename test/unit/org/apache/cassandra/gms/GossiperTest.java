@@ -71,6 +71,7 @@ import org.apache.cassandra.net.RequestCallbacks;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.DistributedSchema;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -135,6 +136,32 @@ public class GossiperTest
     public static void afterClass()
     {
         Gossiper.instance.stop();
+    }
+
+    /** DSE nodes gossip the status without port only, which can come after the first states of a generation. */
+    @Test
+    public void testLivePeerThatHibernatesIsMarkedDown() throws UnknownHostException
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.60");
+        Gossiper.instance.register(StorageService.instance);
+        try
+        {
+            Gossiper.instance.initializeNodeUnsafe(peer, UUID.randomUUID(), 1);
+            EndpointState live = Gossiper.instance.getEndpointStateForEndpoint(peer);
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.realMarkAlive(peer, live));
+            assertTrue(FailureDetector.instance.isAlive(peer));
+
+            VersionedValue status = StorageService.instance.valueFactory.hibernate(true);
+            EndpointState hibernating = new EndpointState(new HeartBeatState(1, status.version));
+            hibernating.addApplicationState(ApplicationState.STATUS, status);
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.applyStateLocally(Collections.singletonMap(peer, hibernating)));
+            assertFalse(FailureDetector.instance.isAlive(peer));
+        }
+        finally
+        {
+            Gossiper.instance.unregister(StorageService.instance);
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.unsafeAnnulEndpoint(peer));
+        }
     }
 
     @Test

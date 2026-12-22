@@ -2480,8 +2480,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         // be marked alive as it doesn't gossip a normal STATUS after a generation bump. Post
         // CEP-21 however, peers already know about this hibernating node and as it gets
         // marked up by virtue of actually being alive and responsive despite not gossiping a
-        // normal STATUS.
-        if (state == ApplicationState.STATUS_WITH_PORT)
+        // normal STATUS. DSE nodes only gossip the STATUS without port.
+        if (state == ApplicationState.STATUS_WITH_PORT
+            || (state == ApplicationState.STATUS && epState != null && !epState.containsApplicationState(ApplicationState.STATUS_WITH_PORT)))
         {
             if (Gossiper.isHibernate(value))
             {
