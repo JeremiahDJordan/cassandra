@@ -23,12 +23,10 @@ import java.util.Collection;
 import java.util.Collections;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.AbstractTableOperation;
 import org.apache.cassandra.db.compaction.OperationType;
-import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
@@ -54,7 +52,6 @@ import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.TimeUUID;
-import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// Verifier for [TrieTableFormat] SSTables.
 ///
@@ -243,8 +240,8 @@ public class TrieTableVerifier implements IVerifier
     }
 
     /// Walks the whole index, whatever the first and last keys of the sstable say, and checks that its partitions are
-    /// framed in `Data.db` in order, each with its key and checksum, that the frames take up the whole file, and that
-    /// the number of partitions, the first and last keys and the Bloom filter agree with the index.
+    /// framed in `Data.db` in order, each with its checksum and found by its key, that the frames take up the whole
+    /// file, and that the number of partitions, the first and last keys and the Bloom filter agree with the index.
     private void verifyIndexAndFrames() throws IOException
     {
         TrieTableFooter footer = TrieTableFooter.read(sstable.partitionsFileHandle());
@@ -252,32 +249,39 @@ public class TrieTableVerifier implements IVerifier
         IFilter filter = sstable.descriptor.fileFor(TrieTableFormat.Components.FILTER).exists() ? FilterComponent.load(sstable.descriptor) : null;
         try
         {
-            long[] end = { 0L };
-            long[] count = { 0L };
-            DecoratedKey[] firstAndLast = new DecoratedKey[2];
-            TrieTablePartitionIndex.walk(sstable.indexTrie(), Direction.FORWARD, (path, length, root) -> {
-                DecoratedKey key = BufferDecoratedKey.fromByteComparable(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path, 0, length),
-                                                                         TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                                         sstable.getPartitioner());
-                long start = sstable.verifyFrame(root, key.getKey());
-                if (start != end[0])
-                    throw corrupt("TrieTable partition frame of " + key + " starts at " + start + ", expected " + end[0]);
-                if (filter != null && !filter.isPresent(key))
-                    throw corrupt("TrieTable partition " + key + " is not in the Bloom filter");
-                end[0] = root + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
-                if (count[0]++ == 0)
-                    firstAndLast[0] = key;
-                firstAndLast[1] = key;
-                return true;
-            });
-            if (end[0] != sstable.uncompressedLength())
-                throw corrupt("TrieTable partition frames end at " + end[0] + ", Data.db at " + sstable.uncompressedLength());
-            if (count[0] != footer.partitionCount)
-                throw corrupt("TrieTable index holds " + count[0] + " partitions, its footer " + footer.partitionCount);
-            checkKey("first", firstAndLast[0], footer.firstKey, "footer");
-            checkKey("last", firstAndLast[1], footer.lastKey, "footer");
-            checkKey("first", firstAndLast[0], stats.firstKey, "Statistics.db");
-            checkKey("last", firstAndLast[1], stats.lastKey, "Statistics.db");
+            long end = 0;
+            long count = 0;
+            DecoratedKey first = null;
+            DecoratedKey last = null;
+            try (TrieTableReader.Scan scan = sstable.openScan())
+            {
+                for (TrieTablePartitionIndex.Entry entry : scan.indexTrie().values(Direction.FORWARD))
+                {
+                    long root = entry.root;
+                    long start = sstable.verifyFrame(root);
+                    DecoratedKey key = sstable.decorateKey(TrieTableReader.partitionKeyAt(scan.data(), root));
+                    if (start != end)
+                        throw corrupt("TrieTable partition frame of " + key + " starts at " + start + ", expected " + end);
+                    if (last != null && last.compareTo(key) >= 0)
+                        throw corrupt("Out-of-order partition key in TrieTable: " + last + " >= " + key);
+                    if (TrieTablePartitionIndex.find(scan.indexTrie(), key) != root)
+                        throw corrupt("TrieTable partition " + key + " is not indexed by its key");
+                    if (filter != null && !filter.isPresent(key))
+                        throw corrupt("TrieTable partition " + key + " is not in the Bloom filter");
+                    end = root + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
+                    if (count++ == 0)
+                        first = key;
+                    last = key;
+                }
+            }
+            if (end != sstable.uncompressedLength())
+                throw corrupt("TrieTable partition frames end at " + end + ", Data.db at " + sstable.uncompressedLength());
+            if (count != footer.partitionCount)
+                throw corrupt("TrieTable index holds " + count + " partitions, its footer " + footer.partitionCount);
+            checkKey("first", first, footer.firstKey, "footer");
+            checkKey("last", last, footer.lastKey, "footer");
+            checkKey("first", first, stats.firstKey, "Statistics.db");
+            checkKey("last", last, stats.lastKey, "Statistics.db");
         }
         finally
         {

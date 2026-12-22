@@ -132,7 +132,7 @@ public class OnDiskCursor<T> implements Cursor<T>
 
     class SharedStream extends RebufferingInputStream
     {
-        final DataDeserializer<T> deserializer;
+        DataDeserializer<T> deserializer;
         /// The total length of the payloads handed to the deserializer.
         long payloadBytes;
 
@@ -217,6 +217,15 @@ public class OnDiskCursor<T> implements Cursor<T>
     public static long position(DataInputPlus rdr)
     {
         return ((OnDiskCursor<?>.SharedStream) rdr).position();
+    }
+
+    /// Makes the cursor that `rdr` belongs to, and the tails taken from it, read content with `deserializer` from now on.
+    /// For a deserializer of content that says how what is below it is encoded, which a cursor reaches first unless the
+    /// trie is an ordered or range one.
+    @SuppressWarnings("unchecked")
+    public static <T> void replaceDeserializer(DataInputPlus rdr, DataDeserializer<T> deserializer)
+    {
+        ((OnDiskCursor<T>.SharedStream) rdr).deserializer = deserializer;
     }
 
     /// Reads `length` bytes from `rdr`, returning a read-only zero-copy view of the cursor's current direct rebufferer
@@ -378,8 +387,20 @@ public class OnDiskCursor<T> implements Cursor<T>
     public long resetAsRawTailInPlace(int maxPayloadLength)
     {
         this.rawPayloadMode = true;
+        // The content of the current node was already read as what it is.
+        this.maxRawPayloadLength = Integer.MAX_VALUE;
+        long position = resetAsTailInPlace();
         this.maxRawPayloadLength = maxPayloadLength;
-        return resetAsTailInPlace();
+        return position;
+    }
+
+    /// Moves this forward cursor to `root`, the root of another trie in the same file. The content of that root must say how
+    /// what is below it is encoded, if that depends on the trie (see [#replaceDeserializer]).
+    long moveToTrie(long root)
+    {
+        assert direction() == Direction.FORWARD;
+        stackLength = 0;
+        return descendInto(Cursor.rootPosition(Direction.FORWARD), root);
     }
 
     @Override

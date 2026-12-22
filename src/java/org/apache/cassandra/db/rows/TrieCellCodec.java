@@ -43,6 +43,8 @@ public final class TrieCellCodec
     public static final int TYPE_TRIE_TOMBSTONE_MARKER = 7;
     public static final int TYPE_EMPTY_LIVENESS = 8;
     public static final int TYPE_CELL = 9;
+    /// The root of a partition whose live content is encoded against [EncodingStats] of its own, which come first in the
+    /// payload. What follows them is only for the reader of the sstable the partition is from.
     public static final int TYPE_PARTITION_DATA = 10;
 
     public static final int CELL_IS_DELETED = 0x01;
@@ -177,8 +179,9 @@ public final class TrieCellCodec
     /// [#deserialize(DataInputPlus, int)] call using zero-copy value slices when backed by a buffer.
     public static final class ReusableDecoder implements OnDiskCursor.DataDeserializer<ReusableDecoder>
     {
-        private final EncodingStats stats;
-        private final boolean skipPartitionData;
+        private final EncodingStats trieStats;
+        /// The stats of the partition last visited if it has its own, or else those of the trie.
+        private EncodingStats stats;
 
         public int type;
         public boolean isTombstone;
@@ -191,13 +194,8 @@ public final class TrieCellCodec
 
         public ReusableDecoder(EncodingStats stats)
         {
-            this(stats, false);
-        }
-
-        public ReusableDecoder(EncodingStats stats, boolean skipPartitionData)
-        {
+            this.trieStats = stats;
             this.stats = stats;
-            this.skipPartitionData = skipPartitionData;
         }
 
         @Override
@@ -208,14 +206,13 @@ public final class TrieCellCodec
             switch (type)
             {
                 case TYPE_PARTITION_MARKER:
+                    stats = trieStats;
+                    break;
                 case TYPE_COMPLEX_MARKER:
                     break;
                 case TYPE_PARTITION_DATA:
-                    if (!skipPartitionData)
-                        throw new IOException("Unexpected TYPE_PARTITION_DATA tag in live trie");
-                    int remainingPd = length - 1;
-                    if (remainingPd > 0)
-                        in.skipBytesFully(remainingPd);
+                    stats = EncodingStats.serializer.deserialize(in);
+                    in.skipBytesFully((int) (length - (OnDiskCursor.position(in) - start)));
                     break;
                 case TYPE_EMPTY_LIVENESS:
                     isEmptyLiveness = true;

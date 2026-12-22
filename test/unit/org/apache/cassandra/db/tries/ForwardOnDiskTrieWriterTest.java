@@ -86,6 +86,7 @@ public class ForwardOnDiskTrieWriterTest
         checkRoundTrip(entries, true);
     }
 
+    /// Every third prefix gets its entries as a branch written separately, between prefixes whose entries are added.
     @Test
     public void testDenseNode() throws Exception
     {
@@ -296,97 +297,64 @@ public class ForwardOnDiskTrieWriterTest
     }
 
     @Test
-    public void testPrewrittenEntries() throws Exception
-    {
-        for (int seed = 0; seed < 20; ++seed)
-        {
-            Random rand = new Random(seed);
-            TreeMap<byte[], TreeMap<byte[], byte[]>> subtries = randomSubtries(rand, 1 + rand.nextInt(seed % 4 == 0 ? 300 : 40));
-            TreeMap<byte[], byte[]> expected = new TreeMap<>(Arrays::compareUnsigned);
-            try (PooledDirectDataOutputBuffer out = new PooledDirectDataOutputBuffer(256);
-                 ForwardOnDiskTrieWriter<byte[]> index = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
-            {
-                for (Map.Entry<byte[], TreeMap<byte[], byte[]>> subtrie : subtries.entrySet())
-                {
-                    long root = writeSubtrie(out, subtrie.getValue());
-                    index.addPrewritten(subtrie.getKey(), subtrie.getKey().length, root);
-                    addPrefixed(expected, subtrie.getKey(), subtrie.getValue());
-                }
-                long root = index.finish();
-                assertEquals(out.getLength(), root);
-                checkEntries(out.copyToByteArray(), root, expected);
-            }
-        }
-    }
-
-    @Test
     public void testPartialRootAndPathMark() throws Exception
     {
         Random rand = new Random(3);
-        TreeMap<byte[], TreeMap<byte[], byte[]>> subtries = randomSubtries(rand, 200);
-        List<Map.Entry<byte[], TreeMap<byte[], byte[]>>> list = new ArrayList<>(subtries.entrySet());
-        TreeMap<byte[], byte[]> expected = new TreeMap<>(Arrays::compareUnsigned);
-        try (PooledDirectDataOutputBuffer out = new PooledDirectDataOutputBuffer(256);
-             ForwardOnDiskTrieWriter<byte[]> index = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
+        TreeMap<byte[], byte[]> entries = new TreeMap<>(Arrays::compareUnsigned);
+        for (int i = 0; i < 200; ++i)
         {
-            for (int i = 0; i < list.size(); ++i)
-            {
-                // Entries added after a mark and dropped with the output they wrote are not in the trie.
-                int length = out.getLength();
-                ForwardOnDiskTrieWriter.PathMark mark = index.markPath();
-                byte[] dropped = Arrays.copyOf(list.get(i).getKey(), list.get(i).getKey().length);
-                index.addPrewritten(dropped, dropped.length, writeSubtrie(out, list.get(i).getValue()));
-                out.truncateTo(length);
-                index.restorePath(mark);
-
-                index.addPrewritten(list.get(i).getKey(), list.get(i).getKey().length, writeSubtrie(out, list.get(i).getValue()));
-                addPrefixed(expected, list.get(i).getKey(), list.get(i).getValue());
-
-                if (i % 37 == 0)
-                {
-                    // The written nodes and the partial root form the trie of the entries so far.
-                    long written = out.getLength();
-                    try (OffsetOutput tail = new OffsetOutput(written))
-                    {
-                        long root = index.finishPartial(tail);
-                        byte[] bytes = Arrays.copyOf(out.copyToByteArray(), (int) written + tail.getLength());
-                        System.arraycopy(tail.toByteArray(), 0, bytes, (int) written, tail.getLength());
-                        assertEquals(bytes.length, root);
-                        checkEntries(bytes, root, expected);
-                    }
-                }
-            }
-            long root = index.finish();
-            checkEntries(out.copyToByteArray(), root, expected);
-        }
-    }
-
-    /// Subtries, each with content at its root, under prefix-free keys.
-    private static TreeMap<byte[], TreeMap<byte[], byte[]>> randomSubtries(Random rand, int count)
-    {
-        TreeMap<byte[], TreeMap<byte[], byte[]>> subtries = new TreeMap<>(Arrays::compareUnsigned);
-        for (int i = 0; i < count; ++i)
-        {
+            // Prefix-free keys.
             byte[] key = new byte[1 + rand.nextInt(6)];
             for (int j = 0; j < key.length - 1; ++j)
                 key[j] = (byte) (1 + rand.nextInt(4));
             key[key.length - 1] = 0;
-            TreeMap<byte[], byte[]> entries = new TreeMap<>(Arrays::compareUnsigned);
-            entries.put(new byte[0], value(rand.nextInt(), 1 + rand.nextInt(10)));
-            for (int j = rand.nextInt(5); j > 0; --j)
-                entries.put(bytes(rand.nextInt(256), rand.nextInt(256)), value(rand.nextInt(), 1 + rand.nextInt(100)));
-            subtries.put(key, entries);
+            entries.put(key, value(i, 1 + rand.nextInt(100)));
         }
-        return subtries;
-    }
-
-    private static long writeSubtrie(DataOutputBuffer out, TreeMap<byte[], byte[]> entries) throws Exception
-    {
-        try (ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
+        TreeMap<byte[], byte[]> expected = new TreeMap<>(Arrays::compareUnsigned);
+        try (PooledDirectDataOutputBuffer out = new PooledDirectDataOutputBuffer(256);
+             ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
         {
             for (Map.Entry<byte[], byte[]> e : entries.entrySet())
-                writer.add(e.getKey(), e.getKey().length, e.getValue());
-            return writer.finish();
+            {
+                // An entry only added to the partial trie.
+                if (expected.size() % 37 == 0)
+                {
+                    TreeMap<byte[], byte[]> withNext = new TreeMap<>(expected);
+                    withNext.put(e.getKey(), e.getValue());
+                    checkPartial(out, writer, partial -> partial.addLeaf(e.getKey(), e.getKey().length, e.getValue()), withNext);
+                }
+
+                // Entries added after a mark and dropped with the output they wrote are not in the trie.
+                int length = out.getLength();
+                ForwardOnDiskTrieWriter.PathMark mark = writer.markPath();
+                writer.addLeaf(e.getKey(), e.getKey().length, value(-1, 50));
+                out.truncateTo(length);
+                writer.restorePath(mark);
+
+                writer.addLeaf(e.getKey(), e.getKey().length, e.getValue());
+                expected.put(e.getKey(), e.getValue());
+                if (expected.size() % 37 == 0)
+                    checkPartial(out, writer, null, expected);
+            }
+            long root = writer.finish();
+            checkEntries(out.copyToByteArray(), root, expected);
+        }
+    }
+
+    /// The written nodes and the partial root form the trie of the entries so far.
+    private static void checkPartial(PooledDirectDataOutputBuffer out,
+                                     ForwardOnDiskTrieWriter<byte[]> writer,
+                                     ForwardOnDiskTrieWriter.EntryAdder<byte[]> lastEntries,
+                                     TreeMap<byte[], byte[]> expected) throws Exception
+    {
+        int written = out.getLength();
+        try (OffsetOutput tail = new OffsetOutput(written))
+        {
+            long root = writer.finishPartial(tail, lastEntries);
+            byte[] bytes = Arrays.copyOf(out.copyToByteArray(), written + tail.getLength());
+            System.arraycopy(tail.toByteArray(), 0, bytes, written, tail.getLength());
+            assertEquals(bytes.length, root);
+            checkEntries(bytes, root, expected);
         }
     }
 

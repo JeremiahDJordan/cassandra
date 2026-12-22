@@ -358,8 +358,7 @@ public final class TrieTableFooter
                                             b.rootPosition, b.partitionCount, b.firstKey != null, b.lastKey != null),
                               partitionsFile);
             if (b.samplesOffset < 0 || b.samplesOffset > metadataOffset || b.samplesLength > metadataOffset - b.samplesOffset
-                || (!empty && (b.rootPosition <= TrieTablePartitionIndex.PARTITIONS_BASE
-                               || b.rootPosition > TrieTablePartitionIndex.PARTITIONS_BASE + b.samplesOffset)))
+                || (!empty && (b.rootPosition < 0 || b.rootPosition > b.samplesOffset)))
                 throw corrupt(String.format("Invalid TrieTable index positions: root=%d samplesOffset=%d samplesLength=%d",
                                             b.rootPosition, b.samplesOffset, b.samplesLength),
                               partitionsFile);

@@ -39,15 +39,17 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
-import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.OnDiskCursor;
+import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionData;
+import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitions;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -172,12 +174,8 @@ final class TrieSourceCollector
                     TrieTableReader ttr = (TrieTableReader) sstable;
                     if (!sstableIntersectsCommand(ttr, requestedSlices, command))
                         continue;
-                    DeletionAwareTrie<Object, TrieTombstoneMarker> sub = !command.isReversed()
-                                                                         ? ttr.subtrieForKeyRangeForStreamingRead(keyRange, currentMeta)
-                                                                         : ttr.subtrieForKeyRange(keyRange);
-                    if (sub == null)
-                        continue;
-                    cursors.add(new TrieTableRangeCursor(ttr, sub, currentMeta));
+                    boolean zeroCopySlices = !command.isReversed() && !ttr.needsSchemaNormalization(currentMeta);
+                    cursors.add(new TrieTableRangeCursor(ttr, ttr.partitions(keyRange, zeroCopySlices)));
                 }
                 else
                 {
@@ -252,11 +250,6 @@ final class TrieSourceCollector
         return wrapTrieTablePartition(ttr, opened.trie, opened.rootContent, opened);
     }
 
-    static PartitionSource wrapTrieTablePartition(TrieTableReader ttr, DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedTail)
-    {
-        return wrapTrieTablePartition(ttr, normalizedTail, normalizedTail.get(ByteComparable.EMPTY), null);
-    }
-
     private static PartitionSource wrapTrieTablePartition(TrieTableReader ttr,
                                                           DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedTail,
                                                           @Nullable Object rootObj,
@@ -276,7 +269,7 @@ final class TrieSourceCollector
                           | TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION)
                        : 0);
 
-        EncodingStats stats = opened != null ? opened.encodingStats : null;
+        EncodingStats stats = tpd != null && OnDiskDeletionAwareTrie.rootOfTail(normalizedTail) >= 0 ? tpd.encodingStats : null;
         PartitionSource ps = new PartitionSource(normalizedTail, null, false, ttr.getMaxTimestamp(), hasDel, maxDelTs, estMarkers, flags, stats);
         ps.openedPartition = opened;
         return ps;
@@ -334,7 +327,7 @@ final class TrieSourceCollector
         final long maxDeletionOrExpiringTs;
         final int estimatedDeletionBranchMarkers;
         final int deletionFlags;
-        /// Non-null when this source is an un-normalized [TrieTableReader] whose raw cell payloads match `sstableEncodingStats`.
+        /// What the live content is encoded against if this source is a partition of a [TrieTableReader] as it is on disk.
         @Nullable
         final EncodingStats sstableEncodingStats;
         @Nullable
@@ -395,7 +388,7 @@ final class TrieSourceCollector
         }
 
         @Nullable
-        Cursor<ByteBuffer> claimRawForwardCursor()
+        OnDiskCursor<ByteBuffer> claimRawForwardCursor()
         {
             TrieTableReader.OpenedPartition op = this.openedPartition;
             if (op == null)
@@ -499,57 +492,39 @@ final class TrieSourceCollector
     private static final class TrieTableRangeCursor implements RangeSourceCursor
     {
         private final TrieTableReader reader;
-        private final TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<Object, TrieTombstoneMarker, TriePartitionEntry> iterator;
-        private TriePartitionEntry current;
+        private final TrieTablePartitions partitions;
 
-        TrieTableRangeCursor(TrieTableReader reader,
-                             DeletionAwareTrie<Object, TrieTombstoneMarker> subTrie,
-                             TableMetadata currentMeta)
+        TrieTableRangeCursor(TrieTableReader reader, TrieTablePartitions partitions)
         {
             this.reader = reader;
-            this.iterator = new TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<>(subTrie, Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY)
-            {
-                @Override
-                protected TriePartitionEntry mapContent(Object content, DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie, byte[] bytes, int byteLength)
-                {
-                    DecoratedKey dk = BufferDecoratedKey.fromByteComparable(
-                        ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, Arrays.copyOf(bytes, byteLength)),
-                        TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                        currentMeta.partitioner);
-                    return new TriePartitionEntry(dk, tailTrie);
-                }
-            };
+            this.partitions = partitions;
         }
 
         @Override
         public boolean advanceToNext()
         {
-            if (!iterator.hasNext())
-            {
-                current = null;
-                return false;
-            }
-            current = iterator.next();
-            return true;
+            return partitions.advance();
         }
 
         @Override
         public DecoratedKey currentKey()
         {
-            return current.key;
+            return partitions.key();
         }
 
         @Override
         public PartitionSource currentPartitionSource(TableMetadata targetMeta)
         {
-            DeletionAwareTrie<Object, TrieTombstoneMarker> norm = reader.normalizePartitionTrie(current.tailTrie, targetMeta);
-            return wrapTrieTablePartition(reader, norm);
+            DeletionAwareTrie<Object, TrieTombstoneMarker> trie = partitions.trie();
+            DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = reader.normalizePartitionTrie(trie, targetMeta);
+            Object rootContent = normalized == trie ? partitions.partitionData() : normalized.get(ByteComparable.EMPTY);
+            return wrapTrieTablePartition(reader, normalized, rootContent, null);
         }
 
         @Override
         public void close()
         {
-            iterator.close();
+            partitions.close();
         }
     }
 

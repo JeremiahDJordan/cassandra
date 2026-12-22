@@ -77,7 +77,8 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
             {
                 pFile = partitionsFileBuilder(partitionsEncryption).complete();
                 TrieTableFooter footer = TrieTableFooter.read(pFile);
-                return TrieTableReader.openStandaloneKeyReader(dFile, pFile, footer, metadata);
+                SerializationHeader header = statsComponent.serializationHeader(descriptor, metadata, false);
+                return TrieTableReader.openStandaloneKeyReader(dFile, pFile, footer, header, metadata, descriptor);
             }
             catch (Throwable t)
             {
@@ -161,7 +162,7 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
 
             if (rebuildFilter)
             {
-                IFilter filter = buildBloomFilter(builder.getDataFile(), builder.getPartitionsFile(), footer, localMeta);
+                IFilter filter = buildBloomFilter(builder.getDataFile(), builder.getPartitionsFile(), footer, header, localMeta);
                 builder.setFilter(filter);
                 FilterComponent.save(filter, descriptor, false);
                 if (validationMetadata.bloomFilterFPChance != localMeta.params.bloomFilterFpChance)
@@ -185,8 +186,8 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
     }
 
     /// The footer of an sstable whose index cannot be read: its partitions are numbered and their columns encoded as
-    /// `footer` gives if it could be read, and otherwise as the table is now. The root it gives is in the index, which
-    /// is not read.
+    /// `footer` gives if it could be read, and otherwise as the table is now. Its root position only says that the
+    /// index is not empty.
     private static TrieTableFooter unreadableIndexFooter(@Nullable TrieTableFooter footer,
                                                          SerializationHeader header,
                                                          TableMetadata metadata,
@@ -194,7 +195,7 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
                                                          long dataLength)
     {
         TrieTableFooter.Builder builder = TrieTableFooter.builder()
-                                                         .rootPosition(TrieTablePartitionIndex.PARTITIONS_BASE)
+                                                         .rootPosition(1)
                                                          .dataLength(dataLength)
                                                          .keys(statsMetadata.firstKey, statsMetadata.lastKey);
         if (footer != null)
@@ -219,17 +220,19 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
         return BtiTableReaderLoadingBuilder.withIndexEncryption(builder, descriptor, partitionsEncryption);
     }
 
-    /// Builds the filter from the keys of the partition index, without reading the data file.
     private IFilter buildBloomFilter(FileHandle dataFile,
                                      FileHandle partitionsFile,
                                      TrieTableFooter footer,
+                                     SerializationHeader header,
                                      TableMetadata metadata) throws IOException
     {
         IFilter bf = null;
         try (KeyReader keyReader = TrieTableReader.openStandaloneKeyReader(dataFile.sharedCopy(),
                                                                            partitionsFile.sharedCopy(),
                                                                            footer,
-                                                                           metadata))
+                                                                           header,
+                                                                           metadata,
+                                                                           descriptor))
         {
             bf = FilterFactory.getFilter(Math.max(1L, footer.partitionCount), metadata.params.bloomFilterFpChance);
             while (!keyReader.isExhausted())

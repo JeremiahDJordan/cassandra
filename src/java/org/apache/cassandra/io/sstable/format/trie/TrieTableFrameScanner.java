@@ -17,6 +17,7 @@
 package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.zip.CRC32C;
@@ -25,6 +26,7 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.utils.Throwables;
 
 /// Finds the partition frames of the `Data.db` of a [TrieTableFormat] sstable without its index (see
@@ -39,7 +41,6 @@ import org.apache.cassandra.utils.Throwables;
 /// for each gap between the valid frames and for each header outside them, but not for each frame.
 final class TrieTableFrameScanner implements AutoCloseable
 {
-    private static final int HEADER_FIXED_SIZE = 6;
     private static final int DEFAULT_BLOCK_SIZE = 1 << 16;
 
     /// A frame of `Data.db`, or a damaged part of the file.
@@ -88,6 +89,7 @@ final class TrieTableFrameScanner implements AutoCloseable
         boolean unreadable(long resumedAt);
     }
 
+    private final RebuffererFactory dataFile;
     private final RandomAccessReader search;
     private final RandomAccessReader frames;
     private final long length;
@@ -104,6 +106,7 @@ final class TrieTableFrameScanner implements AutoCloseable
 
     TrieTableFrameScanner(FileHandle dataFile)
     {
+        this.dataFile = dataFile.rebuffererFactory();
         this.search = dataFile.createReader();
         RandomAccessReader framesReader = null;
         try
@@ -174,7 +177,7 @@ final class TrieTableFrameScanner implements AutoCloseable
                     return false;
                 if (frameStart != start || frameChecksum != checksum || (end != limit && !frameMagicAt(end)))
                     return true;
-                ByteBuffer key = readKey(start, root);
+                ByteBuffer key = readKey(root);
                 if (key == null)
                     return true;
                 found[0] = new Frame(start, end, root, key);
@@ -276,23 +279,15 @@ final class TrieTableFrameScanner implements AutoCloseable
         }
     }
 
-    /// The key in the header at `start`, or null if it does not end before `root`.
+    /// The key of the partition whose root is at `root`, or null if there is none.
     @Nullable
-    private ByteBuffer readKey(long start, long root)
+    private ByteBuffer readKey(long root)
     {
         try
         {
-            if (root - start < HEADER_FIXED_SIZE)
-                return null;
-            frames.seek(start + 4);
-            int keyLength = frames.readUnsignedShort();
-            if (root - start < HEADER_FIXED_SIZE + keyLength)
-                return null;
-            byte[] key = new byte[keyLength];
-            frames.readFully(key);
-            return ByteBuffer.wrap(key);
+            return TrieTableReader.partitionKeyAt(dataFile, root);
         }
-        catch (IOException | CorruptSSTableException e)
+        catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
         {
             return null;
         }
@@ -342,7 +337,7 @@ final class TrieTableFrameScanner implements AutoCloseable
             boolean isFollowed = end == length || frameMagicAt(end);
             if (start >= readableFrom
                 && frameChecksum == Crc32cRange.checksum(headerChecksums[header], checksum, root - start)
-                && readKey(start, root) != null)
+                && readKey(root) != null)
             {
                 damaged.removeEndingAfter(start);
                 valid.truncate(start);

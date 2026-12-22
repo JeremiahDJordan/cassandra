@@ -268,6 +268,20 @@ public class MetadataCollector implements PartitionStatisticsCollector
             updateTombstoneCount();
     }
 
+    /**
+     * Adds the content of a partition, or part of one, that has no deletions, tombstones or expiring data.
+     */
+    public void updateLivePartition(long minTimestamp, long maxTimestamp, long cells, long columnsSet, long rows)
+    {
+        currentPartitionCells += cells;
+        updateTimestamp(minTimestamp);
+        updateTimestamp(maxTimestamp);
+        updateTTL(Cell.NO_TTL);
+        updateLocalDeletionTime(Cell.NO_DELETION_TIME);
+        totalColumnsSet += columnsSet;
+        totalRows += rows;
+    }
+
     public void updatePartitionDeletion(DeletionTime dt)
     {
         if (!dt.isLive())

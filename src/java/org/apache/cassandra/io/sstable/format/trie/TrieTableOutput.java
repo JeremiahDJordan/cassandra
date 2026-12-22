@@ -23,10 +23,9 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.io.util.DataOutputPlus;
 
-/// The output the tries of a [TrieTableFormat] sstable are written through. It gives the positions of the address space
-/// the readers see (see [TrieTablePartitionIndex#PARTITIONS_BASE]), which for `Partitions.db` start at an offset and
-/// leave out what [TrieTablePartitionIndex.PageLayout] does, and for `Data.db` keeps the checksum of the partition frame
-/// being written.
+/// The output the tries of a [TrieTableFormat] sstable are written through. It gives the positions the readers see, which
+/// for `Partitions.db` leave out what [TrieTablePartitionIndex.PageLayout] does and for a part of it kept in memory start
+/// at an offset, and for `Data.db` keeps the checksum of the partition frame being written.
 final class TrieTableOutput implements DataOutputPlus
 {
     private final DataOutputPlus out;

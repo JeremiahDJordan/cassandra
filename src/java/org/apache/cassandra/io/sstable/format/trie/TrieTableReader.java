@@ -20,16 +20,15 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.Supplier;
 import java.util.zip.CRC32C;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
@@ -47,7 +46,6 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
-import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.TrieBackedRow;
@@ -58,20 +56,15 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.transform.Transformation;
-import org.apache.cassandra.db.tries.BasicCursor;
-import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskTrie;
-import org.apache.cassandra.db.tries.Trie;
-import org.apache.cassandra.db.tries.TriePathReconstructor;
-import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.IPartitioner;
-import org.apache.cassandra.dht.IncludingExcludingBounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
@@ -89,6 +82,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.io.util.ChunkWindow;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.RebuffererFactory;
@@ -103,12 +97,11 @@ import org.apache.cassandra.utils.concurrent.Ref;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.cassandra.utils.concurrent.SharedCloseable.sharedCopyOrNull;
 
-/// Reader for [TrieTableFormat] SSTables. The partitions in `Data.db` and their index in `Partitions.db` are read as a
-/// single [OnDiskDeletionAwareTrie] (see [TrieTablePartitionIndex]), and the index alone as the trie of the partition
-/// keys.
+/// Reader for [TrieTableFormat] SSTables. Each partition in `Data.db` is an [OnDiskDeletionAwareTrie], found through the
+/// index in `Partitions.db` (see [TrieTablePartitionIndex]).
 ///
 /// Supports both standard [SSTableReader] / [org.apache.cassandra.db.UnfilteredSource] reads and direct zero-conversion
-/// trie access ([rawTrie], [normalizedPartitionTrie]).
+/// access to the tries of the partitions ([#openPartitionForRead], [#partitions]).
 public class TrieTableReader extends SSTableReaderWithFilter
 {
     private final TrieTableFooter footer;
@@ -120,14 +113,11 @@ public class TrieTableReader extends SSTableReaderWithFilter
     /// Why the index cannot be read, if the sstable was opened without it; see [Builder#setUnreadableIndex].
     @Nullable
     private final Throwable unreadableIndexCause;
-    @Nullable
-    private final OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> rawTrie;
-    private final RebuffererFactory scanCombined;
-    @Nullable
-    private final OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> scanRawTrie;
-    @Nullable
-    private final OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> streamingRawTrie;
-    private final OnDiskTrie<Long> indexTrie;
+    private final OnDiskTrie<TrieTablePartitionIndex.Entry> indexTrie;
+    private final TrieTableSerDe.ContentSerDe contentSerDe;
+    /// Like [#contentSerDe], for reads that can use the values where they are in the buffers of the file.
+    private final TrieTableSerDe.ContentSerDe zeroCopyContentSerDe;
+    private final TrieTableSerDe.MarkerSerDe markerSerDe;
     @Nullable
     private volatile TrieSchemaNormalizer.Remapping lastRemapping;
 
@@ -140,22 +130,19 @@ public class TrieTableReader extends SSTableReaderWithFilter
         this.partitionsCutoff = builder.partitionsCutoff;
         this.samples = builder.samples != null ? builder.samples : TrieTablePartitionIndex.Samples.EMPTY;
         this.unreadableIndexCause = builder.unreadableIndexCause;
-        RebuffererFactory partitions = unreadableIndexCause != null
-                                       ? new TrieTablePartitionIndex.UnreadableRebuffererFactory(partitionsFile.rebuffererFactory(), unreadableIndexCause)
-                                       : partitionsFactory(partitionsFile, partitionsTail, partitionsCutoff);
-        RebuffererFactory combined = new TrieTablePartitionIndex.CombinedRebuffererFactory(dfile.rebuffererFactory(), partitions);
-        this.scanCombined = new TrieTablePartitionIndex.CombinedRebuffererFactory(dfile.rebuffererFactory(), partitions, true);
-        this.rawTrie = openRawTrie(combined, footer, header, metadata(), descriptor.version.correspondingMessagingVersion(), false);
-        this.scanRawTrie = openRawTrie(scanCombined, footer, header, metadata(), descriptor.version.correspondingMessagingVersion(), false);
-        this.streamingRawTrie = openRawTrie(combined, footer, header, metadata(), descriptor.version.correspondingMessagingVersion(), true);
-        this.indexTrie = TrieTablePartitionIndex.indexTrie(partitions, footer.rootPosition);
+        this.indexTrie = TrieTablePartitionIndex.openTrie(partitionsFactory(), footer.rootPosition);
+        this.contentSerDe = contentSerDe(header, metadata(), descriptor, false);
+        this.zeroCopyContentSerDe = contentSerDe(header, metadata(), descriptor, true);
+        this.markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
         this.approximateBloomFilterMemorySize = isBloomFilterLoaded() ? filter.offHeapSize() : computeExpectedBloomFilterMemorySize();
     }
 
-    private static RebuffererFactory partitionsFactory(FileHandle partitionsFile, @Nullable ByteBuffer tail, long cutoff)
+    private RebuffererFactory partitionsFactory()
     {
         RebuffererFactory file = TrieTablePartitionIndex.contentOf(partitionsFile);
-        return tail == null ? file : new TrieTablePartitionIndex.TailRebuffererFactory(file, tail, cutoff);
+        if (unreadableIndexCause != null)
+            return new TrieTablePartitionIndex.UnreadableRebuffererFactory(file, unreadableIndexCause);
+        return partitionsTail == null ? file : new TrieTablePartitionIndex.TailRebuffererFactory(file, partitionsTail, partitionsCutoff);
     }
 
     @Override
@@ -177,40 +164,129 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return new CorruptSSTableException(cause, dfile.path());
     }
 
-    @Nullable
-    private static OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> openRawTrie(RebuffererFactory rebuffererFactory,
-                                                                                    TrieTableFooter footer,
-                                                                                    SerializationHeader header,
-                                                                                    TableMetadata metadata,
-                                                                                    int messagingVersion,
-                                                                                    boolean zeroCopyValueSlices)
+    private static TrieTableSerDe.ContentSerDe contentSerDe(SerializationHeader header, TableMetadata metadata, Descriptor descriptor, boolean zeroCopyValueSlices)
     {
-        if (footer.rootPosition <= 0)
-            return null;
-        return openTrie(rebuffererFactory, footer.rootPosition, header, metadata, messagingVersion, zeroCopyValueSlices);
+        DeserializationHelper helper = new DeserializationHelper(metadata, descriptor.version.correspondingMessagingVersion(), DeserializationHelper.Flag.LOCAL);
+        return new TrieTableSerDe.ContentSerDe(header, helper, metadata.isCounter(), zeroCopyValueSlices);
     }
 
-    static OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> openTrie(RebuffererFactory rebuffererFactory,
-                                                                         long root,
-                                                                         SerializationHeader header,
-                                                                         TableMetadata metadata,
-                                                                         int messagingVersion,
-                                                                         boolean zeroCopyValueSlices)
+    /// The trie of the partition whose root is at `root` in the `Data.db` read through `dataFile`.
+    static OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> openPartitionTrie(RebuffererFactory dataFile,
+                                                                                  long root,
+                                                                                  SerializationHeader header,
+                                                                                  TableMetadata metadata,
+                                                                                  Descriptor descriptor)
     {
-        DeserializationHelper desHelper = new DeserializationHelper(metadata, messagingVersion, DeserializationHelper.Flag.LOCAL);
-        TrieTableSerDe.ContentSerDe contentSerDe = new TrieTableSerDe.ContentSerDe(header, desHelper, metadata.isCounter(), zeroCopyValueSlices);
-        TrieTableSerDe.MarkerSerDe markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
-        return OnDiskDeletionAwareTrie.open(rebuffererFactory,
-                                            contentSerDe,
+        return OnDiskDeletionAwareTrie.open(dataFile,
+                                            contentSerDe(header, metadata, descriptor, false),
+                                            new TrieTableSerDe.MarkerSerDe(header),
+                                            TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                            root);
+    }
+
+    /// The trie of the partition whose root is at `root` in `Data.db`.
+    OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrieAt(long root)
+    {
+        return partitionTrieAt(root, false);
+    }
+
+    private OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrieAt(long root, boolean zeroCopyValueSlices)
+    {
+        return OnDiskDeletionAwareTrie.open(dfile.rebuffererFactory(),
+                                            zeroCopyValueSlices ? zeroCopyContentSerDe : contentSerDe,
                                             markerSerDe,
                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                             root);
     }
 
-    /// The trie of the partition whose root is at `root` in `Data.db`, read from `Data.db` alone.
-    DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrieAt(long root)
+    /// The key of the partition whose root is at `root` in the `Data.db` read through `dataFile`.
+    static ByteBuffer partitionKeyAt(RebuffererFactory dataFile, long root)
     {
-        return openTrie(dfile.rebuffererFactory(), root, header, metadata(), descriptor.version.correspondingMessagingVersion(), false);
+        try (OnDiskCursor<ByteBuffer> cursor = new OnDiskCursor<>(TrieTableSerDe::deserializePartitionKey,
+                                                                  dataFile,
+                                                                  TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                                  Direction.FORWARD,
+                                                                  OnDiskCursor.ContentStyle.ALTERNATE_BRANCH,
+                                                                  root))
+        {
+            ByteBuffer key = cursor.content();
+            if (key == null)
+                throw new UncheckedIOException(new IOException("No TrieTable partition at " + root));
+            return key;
+        }
+    }
+
+    /// Opens the partition `key` at its root, or returns null if this sstable does not have it.
+    @Nullable
+    private OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> openPartition(DecoratedKey key, boolean zeroCopyValueSlices)
+    {
+        if (filterFirst() && getFirst() != null && key.compareTo(getFirst()) < 0)
+            return null;
+        long root = TrieTablePartitionIndex.find(indexTrie, key);
+        if (root < 0)
+            return null;
+        OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> partition = partitionTrieAt(root, zeroCopyValueSlices).openAtRoot();
+        boolean isFound = false;
+        try
+        {
+            isFound = TrieTablePartitions.partitionData(partition.rootContent, root).key.equals(key.getKey());
+            return isFound ? partition : null;
+        }
+        finally
+        {
+            if (!isFound)
+                partition.close();
+        }
+    }
+
+    /// The partitions of this sstable in `bounds`, or all of them if that is null. If `zeroCopyValueSlices` is set, the
+    /// values of their cells can only be used while the cursor that gives them is where they are.
+    public TrieTablePartitions partitions(@Nullable AbstractBounds<PartitionPosition> bounds, boolean zeroCopyValueSlices)
+    {
+        return partitions(indexTrie, dfile.rebuffererFactory(), bounds, zeroCopyValueSlices ? zeroCopyContentSerDe : contentSerDe);
+    }
+
+    private TrieTablePartitions partitions(OnDiskTrie<TrieTablePartitionIndex.Entry> index,
+                                           RebuffererFactory dataFile,
+                                           @Nullable AbstractBounds<PartitionPosition> bounds,
+                                           TrieTableSerDe.ContentSerDe contentSerDe)
+    {
+        if (bounds == null)
+            return partitions(index, dataFile, null, false, null, false, contentSerDe);
+        return partitions(index, dataFile, bounds.left, bounds.inclusiveLeft(), bounds.right, bounds.inclusiveRight(), contentSerDe);
+    }
+
+    private TrieTablePartitions partitions(OnDiskTrie<TrieTablePartitionIndex.Entry> index,
+                                           RebuffererFactory dataFile,
+                                           @Nullable PartitionPosition left,
+                                           boolean inclusiveLeft,
+                                           @Nullable PartitionPosition right,
+                                           boolean inclusiveRight,
+                                           TrieTableSerDe.ContentSerDe contentSerDe)
+    {
+        if (left != null && left.isMinimum())
+            left = null;
+        if (right != null && right.isMinimum())
+            right = null;
+        if (filterFirst() && getFirst() != null && (left == null || left.compareTo(getFirst()) < 0))
+        {
+            left = getFirst();
+            inclusiveLeft = true;
+        }
+        return new TrieTablePartitions(index, rootReader(dataFile, contentSerDe, markerSerDe), getPartitioner(), left, inclusiveLeft, right, inclusiveRight);
+    }
+
+    private static OnDiskDeletionAwareTrie.RootReader<Object, TrieTombstoneMarker> rootReader(RebuffererFactory dataFile,
+                                                                                              TrieTableSerDe.ContentSerDe contentSerDe,
+                                                                                              TrieTableSerDe.MarkerSerDe markerSerDe)
+    {
+        return new OnDiskDeletionAwareTrie.RootReader<>(dataFile, contentSerDe, markerSerDe, TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+    }
+
+    /// The partitions from the first one after `position`, or also at it if `inclusive`.
+    private TrieTablePartitions partitionsFrom(PartitionPosition position, boolean inclusive, ChunkWindow data)
+    {
+        return partitions(indexTrie, data, position, inclusive, null, false, contentSerDe);
     }
 
     /// A reference that keeps the files open while a read consumes what it was given lazily, or null if this instance
@@ -283,7 +359,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
 
     /// Checks the header and checksum of the frame of the partition whose root is at `root`, and returns where the
     /// frame starts.
-    public long verifyFrame(long root, ByteBuffer expectedKey)
+    public long verifyFrame(long root)
     {
         if (root <= 0)
             throw new CorruptSSTableException(new IOException("Invalid TrieTable partition root position " + root), dfile.path());
@@ -293,33 +369,20 @@ public class TrieTableReader extends SSTableReaderWithFilter
             in.seek(start);
             CRC32C crc = new CRC32C();
             byte[] buffer = new byte[(int) Math.min(root - start, 1 << 16)];
-            long remaining = root - start;
-            byte[] header = new byte[(int) Math.min(remaining, TrieTablePartitionIndex.frameHeaderSize(expectedKey.remaining()))];
-            int headerRead = 0;
-            while (remaining > 0)
+            for (long position = start; position < root; )
             {
-                int chunk = (int) Math.min(remaining, buffer.length);
+                int chunk = (int) Math.min(root - position, buffer.length);
                 in.readFully(buffer, 0, chunk);
+                if (position == start)
+                    checkFrameHeader(buffer, chunk, start);
                 crc.update(buffer, 0, chunk);
-                if (headerRead < header.length)
-                {
-                    int length = Math.min(chunk, header.length - headerRead);
-                    System.arraycopy(buffer, 0, header, headerRead, length);
-                    headerRead += length;
-                }
-                remaining -= chunk;
+                position += chunk;
             }
-            long frameLength = in.readLong();
+            in.readLong();
             int storedCrc = in.readInt();
             if ((int) crc.getValue() != storedCrc)
                 throw new IOException(String.format("TrieTable partition frame at %d has checksum 0x%08x, expected 0x%08x",
                                                     start, (int) crc.getValue(), storedCrc));
-            ByteBuffer headerBuffer = ByteBuffer.wrap(header);
-            if (header.length < 6 || headerBuffer.getInt() != TrieTablePartitionIndex.FRAME_MAGIC
-                || (headerBuffer.getShort() & 0xFFFF) != expectedKey.remaining()
-                || !headerBuffer.slice().equals(expectedKey))
-                throw new IOException("TrieTable partition frame at " + start + " does not hold the key it is indexed with");
-            assert frameLength == root - start;
             return start;
         }
         catch (IOException e)
@@ -328,23 +391,60 @@ public class TrieTableReader extends SSTableReaderWithFilter
         }
     }
 
-    /// The trie of the partition keys, whose entries are the positions of the roots of the partitions.
-    public OnDiskTrie<Long> indexTrie()
+    /// Checks the start of the frame at `start` in `Data.db`, of which `frame` has the first `length` bytes.
+    static void checkFrameHeader(byte[] frame, int length, long start) throws IOException
     {
-        return indexTrie;
+        if (length < TrieTablePartitionIndex.FRAME_HEADER_SIZE || ByteBuffer.wrap(frame).getInt() != TrieTablePartitionIndex.FRAME_MAGIC)
+            throw new IOException("No TrieTable partition frame at " + start);
     }
 
-    @Nullable
-    public DeletionAwareTrie<Object, TrieTombstoneMarker> rawTrie()
+    /// A view of this sstable for a sequential scan by one thread, such as a compaction or an index build. It bypasses
+    /// the chunk cache, and the cursors of the scan share the chunks they read. The partitions taken from it can still
+    /// be read after it is closed.
+    public final class Scan implements AutoCloseable
     {
-        return rawTrie;
+        private final ChunkWindow data = new ChunkWindow(dfile.rebuffererFactory());
+        private final ChunkWindow index = new ChunkWindow(partitionsFactory());
+        private final OnDiskTrie<TrieTablePartitionIndex.Entry> indexTrie = TrieTablePartitionIndex.openTrie(index, footer.rootPosition);
+
+        public TrieTableReader reader()
+        {
+            return TrieTableReader.this;
+        }
+
+        /// Like [TrieTableReader#partitions].
+        public TrieTablePartitions partitions(@Nullable AbstractBounds<PartitionPosition> bounds)
+        {
+            return TrieTableReader.this.partitions(indexTrie, data, bounds, contentSerDe);
+        }
+
+        /// All the partitions in the files, including the ones before the start of this sstable.
+        private TrieTablePartitions allPartitions()
+        {
+            return new TrieTablePartitions(indexTrie, rootReader(data, contentSerDe, markerSerDe), getPartitioner(), null, false, null, false);
+        }
+
+        OnDiskTrie<TrieTablePartitionIndex.Entry> indexTrie()
+        {
+            return indexTrie;
+        }
+
+        /// The chunks of `Data.db`.
+        ChunkWindow data()
+        {
+            return data;
+        }
+
+        @Override
+        public void close()
+        {
+            Throwables.maybeFail(Throwables.close(null, data, index));
+        }
     }
 
-    /// Like [#rawTrie()], bypassing the chunk cache for sequential scans such as compaction.
-    @Nullable
-    public DeletionAwareTrie<Object, TrieTombstoneMarker> scanRawTrie()
+    public Scan openScan()
     {
-        return scanRawTrie;
+        return new Scan();
     }
 
     public boolean hasMaxDeletionOrExpiringTimestamp()
@@ -416,18 +516,14 @@ public class TrieTableReader extends SSTableReaderWithFilter
         @Nullable
         public final Object rootContent;
         @Nullable
-        public final EncodingStats encodingStats;
-        @Nullable
         private OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positionedTail;
 
         OpenedPartition(DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
                         @Nullable Object rootContent,
-                        @Nullable EncodingStats encodingStats,
                         @Nullable OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positionedTail)
         {
             this.trie = trie;
             this.rootContent = rootContent;
-            this.encodingStats = encodingStats;
             this.positionedTail = positionedTail;
         }
 
@@ -442,7 +538,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         }
 
         @Nullable
-        public Cursor<ByteBuffer> claimRawForwardCursor()
+        public OnDiskCursor<ByteBuffer> claimRawForwardCursor()
         {
             OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> tail = this.positionedTail;
             if (tail == null)
@@ -463,7 +559,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         }
     }
 
-    /// Descends once to `key`, returning the partition trie, its root content, and an optional reusable forward cursor.
+    /// Looks `key` up, returning the partition trie, its root content, and an optional reusable forward cursor.
     /// Callers must close the returned [OpenedPartition] (unless its cursor was claimed and closed separately).
     @Nullable
     public OpenedPartition openPartitionForRead(DecoratedKey key,
@@ -471,23 +567,16 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                                 boolean zeroCopyValueSlices)
     {
         boolean needsNorm = needsSchemaNormalization(targetMetadata);
-        boolean useZeroCopy = zeroCopyValueSlices && !needsNorm;
-        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> base = useZeroCopy ? streamingRawTrie : rawTrie;
-        if (base == null)
-            return null;
-        if (filterFirst() && getFirst() != null && key.compareTo(getFirst()) < 0)
-            return null;
-
-        OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positioned = base.openTailForRead(key);
+        OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positioned = openPartition(key, zeroCopyValueSlices && !needsNorm);
         if (positioned == null)
             return null;
         if (!needsNorm)
-            return new OpenedPartition(positioned.tailTrie, positioned.rootContent, header.stats(), positioned);
+            return new OpenedPartition(positioned.tailTrie, positioned.rootContent, positioned);
 
         try
         {
             DeletionAwareTrie<Object, TrieTombstoneMarker> norm = normalizePartitionTrie(positioned.tailTrie, targetMetadata);
-            return new OpenedPartition(norm, norm.get(ByteComparable.EMPTY), null, null);
+            return new OpenedPartition(norm, norm.get(ByteComparable.EMPTY), null);
         }
         finally
         {
@@ -501,72 +590,23 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                                                                    boolean zeroCopyValueSlices)
     {
         boolean needsNorm = needsSchemaNormalization(targetMetadata);
-        boolean useZeroCopy = zeroCopyValueSlices && !needsNorm;
-        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> base = useZeroCopy ? streamingRawTrie : rawTrie;
-        if (base == null)
-            return null;
-        if (filterFirst() && getFirst() != null && key.compareTo(getFirst()) < 0)
-            return null;
-        DeletionAwareTrie<Object, TrieTombstoneMarker> partTrie = base.tailTrie(key);
-        if (partTrie == null)
-            return null;
-        return needsNorm ? normalizePartitionTrie(partTrie, targetMetadata) : partTrie;
+        try (OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> partition = openPartition(key, zeroCopyValueSlices && !needsNorm))
+        {
+            if (partition == null)
+                return null;
+            return needsNorm ? normalizePartitionTrie(partition.tailTrie, targetMetadata) : partition.tailTrie;
+        }
     }
 
     public boolean mayContain(DecoratedKey key)
     {
-        if (rawTrie == null)
+        if (footer.partitionCount == 0)
             return false;
         if (getFirst() != null && key.compareTo(getFirst()) < 0)
             return false;
         if (getLast() != null && key.compareTo(getLast()) > 0)
             return false;
         return inBloomFilter(key);
-    }
-
-    @Nullable
-    public DeletionAwareTrie<Object, TrieTombstoneMarker> subtrieForKeyRange(AbstractBounds<PartitionPosition> keyRange)
-    {
-        return subtrieForKeyRange(keyRange, rawTrie);
-    }
-
-    /// Variant of [#subtrieForKeyRange] whose cell values are zero-copy off-heap slices when no schema normalization
-    /// is needed. Safe only for single-pass streaming readers.
-    @Nullable
-    public DeletionAwareTrie<Object, TrieTombstoneMarker> subtrieForKeyRangeForStreamingRead(AbstractBounds<PartitionPosition> keyRange,
-                                                                                             TableMetadata targetMetadata)
-    {
-        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> base =
-            !needsSchemaNormalization(targetMetadata) ? streamingRawTrie : rawTrie;
-        return subtrieForKeyRange(keyRange, base);
-    }
-
-    @Nullable
-    private DeletionAwareTrie<Object, TrieTombstoneMarker> subtrieForKeyRange(AbstractBounds<PartitionPosition> keyRange,
-                                                                              @Nullable OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> base)
-    {
-        if (base == null)
-            return null;
-        PartitionPosition left = keyRange.left;
-        PartitionPosition right = keyRange.right;
-        boolean inclusiveLeft = keyRange instanceof Bounds || keyRange instanceof IncludingExcludingBounds;
-        boolean inclusiveRight = keyRange instanceof Bounds || keyRange instanceof Range;
-        if (filterFirst() && getFirst() != null)
-        {
-            int cmp = left.compareTo(getFirst());
-            if (cmp < 0)
-            {
-                left = getFirst();
-                inclusiveLeft = true;
-            }
-        }
-        if (right != null && !right.isMinimum() && left.compareTo(right) > 0)
-            return null;
-        if (right != null && !right.isMinimum() && left.compareTo(right) == 0 && !(inclusiveLeft && inclusiveRight))
-            return null;
-        ByteComparable leftBound = left.isMinimum() ? null : left.asComparableBound(inclusiveLeft);
-        ByteComparable rightBound = (right == null || right.isMinimum()) ? null : right.asComparableBound(!inclusiveRight);
-        return base.subtrie(leftBound, rightBound);
     }
 
     public boolean filterFirst()
@@ -773,7 +813,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return false;
     }
 
-    /// Looks the key up in the index alone; the position of an entry is where the frame of its partition starts.
+    /// The position of an entry is where the frame of its partition starts. The data read to compare keys is not cached.
     @Override
     protected AbstractRowIndexEntry getRowIndexEntry(PartitionPosition key,
                                                      Operator operator,
@@ -785,7 +825,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, operator, updateStats);
             return null;
         }
-        try
+        try (ChunkWindow data = new ChunkWindow(dfile.rebuffererFactory()))
         {
             if (operator == Operator.EQ)
             {
@@ -806,8 +846,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
                     return null;
                 }
                 listener.onSSTablePartitionIndexAccessed(this);
-                Long root = indexTrie.get(dk);
-                if (root != null)
+                long root = TrieTablePartitionIndex.find(indexTrie, dk);
+                if (root > 0 && partitionKeyAt(data, root).equals(dk.getKey()))
                 {
                     TrieRowIndexEntry entry = new TrieRowIndexEntry(frameStart(root));
                     notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, operator, updateStats, entry);
@@ -818,30 +858,20 @@ public class TrieTableReader extends SSTableReaderWithFilter
             }
             if (operator == Operator.GE || operator == Operator.GT)
             {
-                PartitionPosition searchKey = key;
-                boolean inclusive = operator == Operator.GE;
-                if (filterFirst() && getFirst() != null && searchKey.compareTo(getFirst()) < 0)
+                try (TrieTablePartitions partitions = partitionsFrom(key, operator == Operator.GE, data))
                 {
-                    searchKey = getFirst();
-                    inclusive = true;
-                }
-                ByteComparable left = searchKey.isMinimum() ? null : searchKey.asComparableBound(inclusive);
-                long[] found = { -1L };
-                TrieTablePartitionIndex.walk(indexTrie.subtrie(left, null), Direction.FORWARD, (path, length, root) -> {
-                    found[0] = root;
-                    return false;
-                });
-                if (found[0] > 0)
-                {
-                    TrieRowIndexEntry entry = new TrieRowIndexEntry(frameStart(found[0]));
-                    notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, operator, updateStats, entry);
-                    return entry;
+                    if (partitions.advance())
+                    {
+                        TrieRowIndexEntry entry = new TrieRowIndexEntry(frameStart(partitions.root()));
+                        notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, operator, updateStats, entry);
+                        return entry;
+                    }
                 }
                 notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, operator, updateStats);
                 return null;
             }
         }
-        catch (IOException | UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError | CorruptSSTableException e)
+        catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError | CorruptSSTableException e)
         {
             throw corrupt(e);
         }
@@ -889,7 +919,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                              boolean reversed,
                                              SSTableReadsListener listener)
     {
-        if (rawTrie == null)
+        if (footer.partitionCount == 0)
         {
             notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, Operator.EQ, true);
             return UnfilteredRowIterators.noRowsIterator(metadata(), key, Rows.EMPTY_STATIC_ROW, DeletionTime.LIVE, reversed);
@@ -914,8 +944,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
         Ref<SSTableReader> ref = refForRead();
         try
         {
-            DeletionAwareTrie<Object, TrieTombstoneMarker> tail = rawTrie.tailTrie(key);
-            if (tail == null)
+            OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> found = openPartition(key, false);
+            if (found == null)
             {
                 Ref<SSTableReader> toRelease = ref;
                 ref = null;
@@ -924,9 +954,9 @@ public class TrieTableReader extends SSTableReaderWithFilter
                 notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, Operator.EQ, true);
                 return UnfilteredRowIterators.noRowsIterator(metadata(), key, Rows.EMPTY_STATIC_ROW, DeletionTime.LIVE, reversed);
             }
-            notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, Operator.EQ, true, new TrieRowIndexEntry(OnDiskDeletionAwareTrie.tailRootNodePosition(tail)));
-            Object rootContent = tail.get(ByteComparable.EMPTY);
-            TrieBackedPartition partition = wrapPartitionTrie(key, rootContent, tail, metadata());
+            found.close();
+            notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, Operator.EQ, true, new TrieRowIndexEntry(OnDiskDeletionAwareTrie.rootOfTail(found.tailTrie)));
+            TrieBackedPartition partition = wrapPartitionTrie(key, found.rootContent, found.tailTrie, metadata());
             UnfilteredRowIterator delegate = partition.unfilteredIterator(selectedColumns, slices, reversed);
             return new RefHoldingRowIterator(this, delegate, ref);
         }
@@ -1022,17 +1052,27 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Override
     public KeyReader keyReader() throws IOException
     {
-        Trie<Long> view = indexTrie;
-        if (filterFirst() && getFirst() != null)
-            view = view.subtrie(getFirst().asComparableBound(true), null);
-        return new TrieKeyReader(view, dfile, metadata(), refForRead(), null);
+        Scan scan = openScan();
+        return new TrieKeyReader(() -> scan.partitions(null), dfile, refForRead(), scan);
     }
 
-    /// A key reader that reads the index alone, and the data file only for [KeyReader#dataPosition].
-    static KeyReader openStandaloneKeyReader(FileHandle ownedDataFile, FileHandle ownedPartitionsFile, TrieTableFooter footer, TableMetadata metadata)
+    /// A key reader of an sstable that is not open, which closes the given files.
+    static KeyReader openStandaloneKeyReader(FileHandle ownedDataFile,
+                                             FileHandle ownedPartitionsFile,
+                                             TrieTableFooter footer,
+                                             SerializationHeader header,
+                                             TableMetadata metadata,
+                                             Descriptor descriptor)
     {
-        OnDiskTrie<Long> index = TrieTablePartitionIndex.indexTrie(TrieTablePartitionIndex.contentOf(ownedPartitionsFile), footer.rootPosition);
-        return new TrieKeyReader(index, ownedDataFile, metadata, null, new FileHandle[]{ ownedDataFile, ownedPartitionsFile });
+        ChunkWindow data = new ChunkWindow(ownedDataFile.rebuffererFactory());
+        ChunkWindow partitions = new ChunkWindow(TrieTablePartitionIndex.contentOf(ownedPartitionsFile));
+        OnDiskTrie<TrieTablePartitionIndex.Entry> index = TrieTablePartitionIndex.openTrie(partitions, footer.rootPosition);
+        TrieTableSerDe.ContentSerDe contentSerDe = contentSerDe(header, metadata, descriptor, false);
+        TrieTableSerDe.MarkerSerDe markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
+        return new TrieKeyReader(() -> new TrieTablePartitions(index, rootReader(data, contentSerDe, markerSerDe), metadata.partitioner, null, false, null, false),
+                                 ownedDataFile,
+                                 null,
+                                 data, partitions, ownedDataFile, ownedPartitionsFile);
     }
 
     @Override
@@ -1040,34 +1080,15 @@ public class TrieTableReader extends SSTableReaderWithFilter
     {
         if (footer.partitionCount == 0)
             return null;
-        PartitionPosition searchKey = token;
-        boolean inclusive = false;
-        if (filterFirst() && getFirst() != null && searchKey.compareTo(getFirst()) < 0)
+        try (ChunkWindow data = new ChunkWindow(dfile.rebuffererFactory());
+             TrieTablePartitions partitions = partitionsFrom(token, false, data))
         {
-            searchKey = getFirst();
-            inclusive = true;
+            return partitions.advance() ? partitions.key() : null;
         }
-        try
-        {
-            ByteComparable left = searchKey.isMinimum() ? null : searchKey.asComparableBound(inclusive);
-            DecoratedKey[] found = { null };
-            TrieTablePartitionIndex.walk(indexTrie.subtrie(left, null), Direction.FORWARD, (path, length, root) -> {
-                found[0] = decorate(path, length, metadata());
-                return false;
-            });
-            return found[0];
-        }
-        catch (IOException | UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+        catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
         {
             throw corrupt(e);
         }
-    }
-
-    private static DecoratedKey decorate(byte[] path, int length, TableMetadata metadata)
-    {
-        return BufferDecoratedKey.fromByteComparable(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path, 0, length),
-                                                     TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                     metadata.partitioner);
     }
 
     @Override
@@ -1092,128 +1113,39 @@ public class TrieTableReader extends SSTableReaderWithFilter
     /// Callers must hold a [Ref] to this reader.
     public void scanRowsForIndexBuild(TableMetadata targetMetadata, IndexBuildConsumer consumer)
     {
-        // Always walk the full rawTrie (ignoring MOVED_START) so row IDs match shared per-SSTable components.
-        try (ScanTrieSession scan = openScanRawTrie())
+        // Includes the partitions before a moved start, so that row IDs match shared per-SSTable components.
+        try (Scan scan = openScan();
+             TrieTablePartitions partitions = scan.allPartitions())
         {
-            DeletionAwareTrie<Object, TrieTombstoneMarker> view = scan.trie();
-            if (view == null)
-                return;
-
-            try (TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<Object, TrieTombstoneMarker, PartitionTail> partitions =
-                     new TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<>(view, Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY)
-                     {
-                         @Override
-                         protected PartitionTail mapContent(Object content,
-                                                            DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie,
-                                                            byte[] bytes,
-                                                            int byteLength)
-                         {
-                             DecoratedKey key = BufferDecoratedKey.fromByteComparable(
-                                 ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, bytes, 0, byteLength),
-                                 TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                 metadata().partitioner);
-                             return new PartitionTail(key, tailTrie);
-                         }
-                     })
+            long length = uncompressedLength();
+            long estimatedKeys = estimatedKeys();
+            long partitionsGiven = 0;
+            while (partitions.advance())
             {
-                long length = uncompressedLength();
-                long estimatedKeys = estimatedKeys();
-                long partitionsGiven = 0;
-                while (partitions.hasNext())
+                DeletionAwareTrie<Object, TrieTombstoneMarker> partition = partitions.trie();
+                long position = (long) ((double) length * partitionsGiven / Math.max(estimatedKeys, partitionsGiven + 1));
+                consumer.startPartition(partitions.key(), position);
+                ++partitionsGiven;
+                DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = normalizePartitionTrie(partition, targetMetadata);
+                new TrieBackedPartition.RowWalker()
                 {
-                    PartitionTail partition = partitions.next();
-                    long position = (long) ((double) length * partitionsGiven / Math.max(estimatedKeys, partitionsGiven + 1));
-                    consumer.startPartition(partition.key, position);
-                    ++partitionsGiven;
-                    DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = normalizePartitionTrie(partition.trie, targetMetadata);
-                    new TrieBackedPartition.RowWalker()
+                    @Override
+                    protected void onPartition(byte[] path, int keyLength)
                     {
-                        @Override
-                        protected void onPartition(byte[] path, int keyLength)
-                        {
-                        }
+                    }
 
-                        @Override
-                        protected void onRow(byte[] path, int rowStart, int rowEnd)
-                        {
-                            Clustering<?> clustering = TrieBackedPartition.clusteringFromPath(targetMetadata.comparator, path, rowStart, rowEnd);
-                            DeletionAwareTrie<Object, TrieTombstoneMarker> rowTrie =
-                                normalized == partition.trie
-                                ? rowTrie()
-                                : normalized.tailTrie(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                                                path, rowStart, rowEnd - rowStart),
-                                                      false);
-                            consumer.row(rowTrie != null ? TrieBackedRow.create(targetMetadata, clustering, rowTrie) : BTreeRow.emptyRow(clustering));
-                        }
-                    }.walk(partition.trie);
-                }
+                    @Override
+                    protected void onRow(byte[] path, int rowStart, int rowEnd)
+                    {
+                        Clustering<?> clustering = TrieBackedPartition.clusteringFromPath(targetMetadata.comparator, path, rowStart, rowEnd);
+                        DeletionAwareTrie<Object, TrieTombstoneMarker> rowTrie =
+                            normalized == partition
+                            ? rowTrie()
+                            : normalized.tailTrie(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path, rowStart, rowEnd - rowStart), false);
+                        consumer.row(rowTrie != null ? TrieBackedRow.create(targetMetadata, clustering, rowTrie) : BTreeRow.emptyRow(clustering));
+                    }
+                }.walk(partition);
             }
-        }
-    }
-
-    ScanTrieSession openScanRawTrie()
-    {
-        if (scanRawTrie == null)
-            return ScanTrieSession.EMPTY;
-        if (scanCombined.supportsConcurrentHolders(true))
-            return new ScanTrieSession(scanRawTrie, null);
-        TrieTablePartitionIndex.ScanChunkCache cache = new TrieTablePartitionIndex.ScanChunkCache(scanCombined);
-        try
-        {
-            DeletionAwareTrie<Object, TrieTombstoneMarker> trie = openRawTrie(cache,
-                                                                              footer,
-                                                                              header,
-                                                                              metadata(),
-                                                                              descriptor.version.correspondingMessagingVersion(),
-                                                                              false);
-            return new ScanTrieSession(trie, cache);
-        }
-        catch (Throwable t)
-        {
-            Throwables.perform(t, cache::close);
-            throw t;
-        }
-    }
-
-    static final class ScanTrieSession implements AutoCloseable
-    {
-        static final ScanTrieSession EMPTY = new ScanTrieSession(null, null);
-
-        @Nullable
-        private final DeletionAwareTrie<Object, TrieTombstoneMarker> trie;
-        @Nullable
-        private final TrieTablePartitionIndex.ScanChunkCache cache;
-
-        ScanTrieSession(@Nullable DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
-                        @Nullable TrieTablePartitionIndex.ScanChunkCache cache)
-        {
-            this.trie = trie;
-            this.cache = cache;
-        }
-
-        @Nullable
-        DeletionAwareTrie<Object, TrieTombstoneMarker> trie()
-        {
-            return trie;
-        }
-
-        @Override
-        public void close()
-        {
-            if (cache != null)
-                cache.close();
-        }
-    }
-
-    private static final class PartitionTail
-    {
-        final DecoratedKey key;
-        final DeletionAwareTrie<Object, TrieTombstoneMarker> trie;
-
-        PartitionTail(DecoratedKey key, DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
-        {
-            this.key = key;
-            this.trie = trie;
         }
     }
 
@@ -1307,33 +1239,24 @@ public class TrieTableReader extends SSTableReaderWithFilter
 
     private static final class TrieKeyReader implements KeyReader
     {
-        private final Trie<Long> index;
+        private final Supplier<TrieTablePartitions> source;
         private final FileHandle dataFile;
-        private final TableMetadata metadata;
         @Nullable
         private final Ref<SSTableReader> ref;
-        @Nullable
-        private final FileHandle[] ownedFiles;
+        private final AutoCloseable[] resources;
 
         @Nullable
-        private Cursor<Long> cursor;
-        private final TriePathReconstructor path = new TriePathReconstructor();
-        private DecoratedKey current;
-        private long currentRoot;
-        private long currentDataPosition = -1;
+        private TrieTablePartitions partitions;
+        private long currentDataPosition;
         private boolean closed;
 
-        TrieKeyReader(Trie<Long> index,
-                      FileHandle dataFile,
-                      TableMetadata metadata,
-                      @Nullable Ref<SSTableReader> ref,
-                      @Nullable FileHandle[] ownedFiles)
+        /// Closes `resources` when this is closed.
+        TrieKeyReader(Supplier<TrieTablePartitions> source, FileHandle dataFile, @Nullable Ref<SSTableReader> ref, AutoCloseable... resources)
         {
-            this.index = index;
+            this.source = source;
             this.dataFile = dataFile;
-            this.metadata = metadata;
             this.ref = ref;
-            this.ownedFiles = ownedFiles;
+            this.resources = resources;
             try
             {
                 reset();
@@ -1348,7 +1271,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         @Override
         public ByteBuffer key()
         {
-            return current != null ? current.getKey() : null;
+            return isExhausted() ? null : partitions.key().getKey();
         }
 
         @Override
@@ -1360,59 +1283,40 @@ public class TrieTableReader extends SSTableReaderWithFilter
         @Override
         public long dataPosition()
         {
-            if (current == null)
+            if (isExhausted())
                 return -1;
             if (currentDataPosition < 0)
-                currentDataPosition = frameStart(dataFile, currentRoot);
+                currentDataPosition = frameStart(dataFile, partitions.root());
             return currentDataPosition;
         }
 
         @Override
         public boolean advance()
         {
-            Long root = cursor != null ? cursor.advanceToContent(path) : null;
-            return setCurrent(root);
-        }
-
-        private boolean setCurrent(@Nullable Long root)
-        {
             currentDataPosition = -1;
-            if (root == null)
-            {
-                current = null;
-                closeCursor();
-                return false;
-            }
-            current = decorate(path.keyBytes, path.keyPos, metadata);
-            currentRoot = root;
-            return true;
+            return partitions != null && partitions.advance();
         }
 
         @Override
         public boolean isExhausted()
         {
-            return current == null;
+            return partitions == null || partitions.key() == null;
         }
 
         @Override
         public void reset()
         {
-            closeCursor();
-            path.resetPathLength(0);
-            cursor = index.cursor(Direction.FORWARD);
-            Long root = BasicCursor.content(cursor, cursor.getPositionAndAssertFresh());
-            if (root == null)
-                advance();
-            else
-                setCurrent(root);
+            closePartitions();
+            partitions = source.get();
+            advance();
         }
 
-        private void closeCursor()
+        private void closePartitions()
         {
-            if (cursor != null)
+            if (partitions != null)
             {
-                cursor.close();
-                cursor = null;
+                partitions.close();
+                partitions = null;
             }
         }
 
@@ -1422,13 +1326,10 @@ public class TrieTableReader extends SSTableReaderWithFilter
             if (!closed)
             {
                 closed = true;
-                current = null;
-                Throwable err = Throwables.perform((Throwable) null, this::closeCursor);
+                Throwable err = Throwables.perform((Throwable) null, this::closePartitions);
                 if (ref != null)
                     err = Throwables.perform(err, ref::release);
-                if (ownedFiles != null)
-                    err = Throwables.close(err, Arrays.asList(ownedFiles));
-                Throwables.maybeFail(err);
+                Throwables.maybeFail(Throwables.close(err, resources));
             }
         }
     }

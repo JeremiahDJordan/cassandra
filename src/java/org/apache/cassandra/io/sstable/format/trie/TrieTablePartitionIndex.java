@@ -30,54 +30,53 @@ import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
-import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.Trie;
-import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.compress.EncryptedSequentialWriter;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.DataPosition;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.io.util.SequentialWriter;
+import org.apache.cassandra.io.util.SizedInts;
 import org.apache.cassandra.io.util.TailOverridingRebufferer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 /// The partition index of a [TrieTableFormat] sstable, `Partitions.db`, and the layout of the partitions it indexes in
 /// `Data.db`.
 ///
 /// `Data.db` holds the partitions in ascending key order, each a contiguous frame:
 /// ```
-/// int FRAME_MAGIC, unsigned short keyLength, key bytes          (header)
+/// int FRAME_MAGIC                                                (header)
 /// the partition's deletion-aware trie, its root last
 /// long frameLength, int crc32c, int FRAME_END_MAGIC              (trailer, at the position of the root)
 /// ```
 /// where `frameLength` is the distance from the start of the frame to the position of the root, and the checksum covers
-/// the header and the trie. All pointers of the trie are distances back from a node, so a frame stays valid wherever
-/// it is placed.
+/// the header and the trie. The root's content has the partition key and what the cells are encoded against (see
+/// [TrieTablePartitionData]), and all pointers of the trie are distances back from a node, so a frame stays valid
+/// wherever it is placed.
 ///
-/// `Partitions.db` starts with the trie of the partition keys, written as the partitions are finished. The entry of
-/// each key stands for the root of its partition's trie in `Data.db`: the readers see the two files as a single address
-/// space, in which `Data.db` takes the positions below [#PARTITIONS_BASE] and `Partitions.db` the ones from it, so the
-/// index and the partitions form one deletion-aware trie of the whole sstable. Its nodes are followed by a table of
-/// sampled keys (see [Samples]) and the [TrieTableFooter].
+/// `Partitions.db` starts with a trie that leads to the root of each partition, written as the partitions are finished.
+/// As in the index of [org.apache.cassandra.io.sstable.format.bti.BtiFormat], the entry of a partition is at the shortest
+/// prefix of its key's byte-comparable form that no other key has, with some bits of the key's hash. Whoever uses an
+/// entry must compare the key it needs with the one of the partition. The trie is followed by a table of sampled keys
+/// (see [Samples]) and the [TrieTableFooter].
 ///
 /// As it holds the partition keys, `Partitions.db` is encrypted if `Data.db` is, page by page like the indexes of
 /// [org.apache.cassandra.io.sstable.format.bti.BtiFormat] (see [PageLayout]).
 public final class TrieTablePartitionIndex
 {
-    /// The position `Partitions.db` starts at in the address space the readers see. `Data.db` must be shorter.
-    public static final long PARTITIONS_BASE = 1L << 47;
-
     public static final int FRAME_MAGIC = 0x54525046;       // "TRPF"
     public static final int FRAME_END_MAGIC = 0x54525045;   // "TRPE"
     public static final int FRAME_TRAILER_SIZE = 16;
@@ -110,10 +109,7 @@ public final class TrieTablePartitionIndex
     {
     }
 
-    static int frameHeaderSize(int keyLength)
-    {
-        return 4 + 2 + keyLength;
-    }
+    static final int FRAME_HEADER_SIZE = 4;
 
     /// Where the content of `Partitions.db` is in the file. Each page of an encrypted file ends with bytes used for the
     /// encryption. All positions in the index are content positions, which leave those out.
@@ -173,46 +169,64 @@ public final class TrieTablePartitionIndex
         return layout.isPlain() ? file : new ContentRebuffererFactory(file, layout);
     }
 
-    /// The trie of the partition keys alone, read from `Partitions.db` without touching `Data.db`: each entry gives the
-    /// position of the root of its partition.
-    static OnDiskTrie<Long> indexTrie(RebuffererFactory partitions, long root)
+    /// What the index has for a partition.
+    static final class Entry
     {
-        return OnDiskTrie.open(new CombinedRebuffererFactory(null, partitions),
-                               INDEX_ENTRY_DESERIALIZER,
-                               TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                               false,
-                               root);
-    }
+        /// The position of the root of the partition in `Data.db`.
+        final long root;
+        private final byte hashBits;
 
-    /// The entries of the index trie are the roots of the partitions in `Data.db`, which [#indexTrie] reads as empty
-    /// leaves. The payload of an empty leaf ends where the leaf's code byte starts, one byte before the leaf's position.
-    private static final OnDiskCursor.DataDeserializer<Long> INDEX_ENTRY_DESERIALIZER = (in, length) -> {
-        if (length != 0)
-            throw new IOException("Unexpected content of length " + length + " in a TrieTable partition index");
-        return OnDiskCursor.position(in) + 1;
-    };
-
-    /// Receives the entries of the index trie.
-    interface EntryConsumer
-    {
-        /// Returns false to stop the walk.
-        boolean accept(byte[] keyPath, int keyPathLength, long rootPosition) throws IOException;
-    }
-
-    /// Gives `consumer` the entries of `index` in the given direction, with their keys.
-    static void walk(Trie<Long> index, Direction direction, EntryConsumer consumer) throws IOException
-    {
-        try (Cursor<Long> cursor = index.cursor(direction))
+        private Entry(long root, byte hashBits)
         {
-            TriePathReconstructor path = new TriePathReconstructor();
-            Long rootPosition = BasicCursor.content(cursor, cursor.getPositionAndAssertFresh());
+            this.root = root;
+            this.hashBits = hashBits;
+        }
+
+        /// The payload of an entry is a byte of the key's hash and the position in as few bytes as it needs.
+        private static void write(DataOutputPlus out, Entry entry) throws IOException
+        {
+            out.writeByte(entry.hashBits);
+            SizedInts.write(out, entry.root, SizedInts.nonZeroSize(entry.root));
+        }
+
+        private static Entry read(DataInputPlus in, int length) throws IOException
+        {
+            if (length < 2 || length > 1 + Long.BYTES)
+                throw new IOException("Invalid entry of " + length + " bytes in a TrieTable partition index");
+            byte hashBits = in.readByte();
+            long root = in.readByte();
+            for (int i = 2; i < length; ++i)
+                root = (root << 8) | in.readUnsignedByte();
+            if (root <= 0)
+                throw new IOException("Invalid position " + root + " in a TrieTable partition index");
+            return new Entry(root, hashBits);
+        }
+    }
+
+    static OnDiskTrie<Entry> openTrie(RebuffererFactory partitions, long root)
+    {
+        return OnDiskTrie.open(partitions, Entry::read, TrieBackedPartition.BYTE_COMPARABLE_VERSION, false, root);
+    }
+
+    /// The position of the root of the only partition that can have the given key, or -1 if none can.
+    static long find(Trie<Entry> index, DecoratedKey key)
+    {
+        try (Cursor<Entry> cursor = index.cursor(Direction.FORWARD))
+        {
+            ByteSource path = key.asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+            long position = cursor.getPositionAndAssertFresh();
             while (true)
             {
-                if (rootPosition != null && !consumer.accept(path.keyBytes, path.keyPos, rootPosition))
-                    return;
-                rootPosition = cursor.advanceToContent(path);
-                if (rootPosition == null)
-                    return;
+                Entry entry = BasicCursor.content(cursor, position);
+                if (entry != null)
+                    return entry.hashBits == (byte) key.filterHashLowerBits() ? entry.root : -1;
+                int next = path.next();
+                if (next == ByteSource.END_OF_STREAM)
+                    return -1;
+                long target = Cursor.positionForDescentWithByte(position, next);
+                position = cursor.skipTo(target);
+                if (Cursor.compare(position, target) != 0)
+                    return -1;
             }
         }
     }
@@ -223,24 +237,59 @@ public final class TrieTablePartitionIndex
         private final SequentialWriter file;
         private final PageLayout layout;
         private final TrieTableOutput out;
-        private final ForwardOnDiskTrieWriter<Void> trie;
+        private final ForwardOnDiskTrieWriter<Entry> trie;
         private final SamplesBuilder samples;
         private long count;
+
+        /// The last entry added, which is written once the next key shows how much of its key it needs.
+        @Nullable
+        private Entry lastEntry;
+        /// The byte-comparable form of the key of the last entry.
+        private byte[] lastPath = new byte[64];
+        private int lastPathLength;
+        /// The number of bytes the last key has in common with the one before it.
+        private int commonWithPrevious;
+        private byte[] nextPath = new byte[64];
 
         Writer(SequentialWriter file, int sampleInterval)
         {
             this.file = file;
             this.layout = PageLayout.of(file);
-            this.out = new TrieTableOutput(file, layout, PARTITIONS_BASE, false);
-            this.trie = new ForwardOnDiskTrieWriter<>(out, (o, v) -> { throw new AssertionError(); });
+            this.out = new TrieTableOutput(file, layout, 0, false);
+            this.trie = new ForwardOnDiskTrieWriter<>(out, Entry::write);
             this.samples = new SamplesBuilder(Math.max(1, sampleInterval), maxSampleKeyBytes());
         }
 
-        void add(byte[] keyPath, int keyPathLength, long rootPosition, ByteBuffer key, long dataStart) throws IOException
+        void add(DecoratedKey key, long rootPosition, long dataStart) throws IOException
         {
-            samples.maybeAdd(count, key, dataStart);
-            trie.addPrewritten(keyPath, keyPathLength, rootPosition);
+            samples.maybeAdd(count, key.getKey(), dataStart);
+            int length = 0;
+            ByteSource source = key.asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+            for (int next = source.next(); next != ByteSource.END_OF_STREAM; next = source.next())
+            {
+                if (length == nextPath.length)
+                    nextPath = Arrays.copyOf(nextPath, length * 2);
+                nextPath[length++] = (byte) next;
+            }
+            int common = 0;
+            if (lastEntry != null)
+            {
+                common = Arrays.mismatch(lastPath, 0, lastPathLength, nextPath, 0, length);
+                addLast(trie, common);
+            }
+            byte[] path = lastPath;
+            lastPath = nextPath;
+            lastPathLength = length;
+            nextPath = path;
+            lastEntry = new Entry(rootPosition, (byte) key.filterHashLowerBits());
+            commonWithPrevious = common;
             ++count;
+        }
+
+        /// Adds the last entry to `trie` at as much of its key as differs from the ones before and after it.
+        private void addLast(ForwardOnDiskTrieWriter<Entry> trie, int commonWithNext) throws IOException
+        {
+            trie.addLeaf(lastPath, Math.max(commonWithPrevious, commonWithNext) + 1, lastEntry);
         }
 
         long count()
@@ -259,7 +308,8 @@ public final class TrieTablePartitionIndex
         long writeTail(DataOutputBuffer tail) throws IOException
         {
             tail.write(file.unflushedContent());
-            return trie.finishPartial(new TrieTableOutput(tail, PageLayout.PLAIN, PARTITIONS_BASE + flushedPosition(), false));
+            return trie.finishPartial(new TrieTableOutput(tail, PageLayout.PLAIN, flushedPosition(), false),
+                                      lastEntry != null ? partial -> addLast(partial, 0) : null);
         }
 
         Samples samplesSoFar()
@@ -269,7 +319,7 @@ public final class TrieTablePartitionIndex
 
         Mark mark()
         {
-            return new Mark(file.mark(), trie.markPath(), count);
+            return new Mark(file.mark(), trie.markPath(), count, lastEntry, Arrays.copyOf(lastPath, lastPathLength), commonWithPrevious);
         }
 
         /// Drops the entries added after `mark`.
@@ -279,11 +329,17 @@ public final class TrieTablePartitionIndex
             trie.restorePath(mark.path);
             samples.truncate(mark.count);
             count = mark.count;
+            lastEntry = mark.lastEntry;
+            lastPath = Arrays.copyOf(mark.lastPath, mark.lastPath.length);
+            lastPathLength = mark.lastPath.length;
+            commonWithPrevious = mark.commonWithPrevious;
         }
 
         /// Writes the rest of the index, the sample table and the footer, and returns the footer.
         TrieTableFooter complete(TrieTableFooter.Builder footer) throws IOException
         {
+            if (lastEntry != null)
+                addLast(trie, 0);
             long root = trie.finish();
             long samplesOffset = layout.contentPosition(file.position());
             byte[] sampleBytes = samples.serialize();
@@ -308,9 +364,17 @@ public final class TrieTablePartitionIndex
         final DataPosition filePosition;
         final ForwardOnDiskTrieWriter.PathMark path;
         final long count;
+        @Nullable
+        private final Entry lastEntry;
+        private final byte[] lastPath;
+        private final int commonWithPrevious;
 
-        Mark(DataPosition filePosition, ForwardOnDiskTrieWriter.PathMark path, long count)
+        private Mark(DataPosition filePosition, ForwardOnDiskTrieWriter.PathMark path, long count,
+                     @Nullable Entry lastEntry, byte[] lastPath, int commonWithPrevious)
         {
+            this.lastEntry = lastEntry;
+            this.lastPath = lastPath;
+            this.commonWithPrevious = commonWithPrevious;
             this.filePosition = filePosition;
             this.path = path;
             this.count = count;
@@ -524,121 +588,6 @@ public final class TrieTablePartitionIndex
         }
     }
 
-    /// The address space of a [TrieTableFormat] sstable: `Data.db` below [#PARTITIONS_BASE] and `Partitions.db` from it.
-    /// Without a data file, the positions below the base read as zeros, i.e. as empty leaf nodes, which is how
-    /// [#indexTrie] reads the index without the partitions.
-    static final class CombinedRebuffererFactory implements RebuffererFactory
-    {
-        @Nullable
-        private final RebuffererFactory data;
-        private final RebuffererFactory partitions;
-        private final boolean bypassCache;
-
-        CombinedRebuffererFactory(@Nullable RebuffererFactory data, RebuffererFactory partitions)
-        {
-            this(data, partitions, false);
-        }
-
-        CombinedRebuffererFactory(@Nullable RebuffererFactory data, RebuffererFactory partitions, boolean bypassCache)
-        {
-            this.data = data;
-            this.partitions = partitions;
-            this.bypassCache = bypassCache;
-        }
-
-        @Override
-        public Rebufferer instantiateRebufferer(boolean isScan)
-        {
-            return new CombinedRebufferer(this, isScan, bypassCache);
-        }
-
-        @Override
-        public Rebufferer instantiateUncachedRebufferer()
-        {
-            return new CombinedRebufferer(this, false, true);
-        }
-
-        @Override
-        public boolean supportsConcurrentHolders(boolean isScan)
-        {
-            boolean uncached = bypassCache || isScan;
-            return (data == null || data.supportsConcurrentHolders(uncached))
-                   && partitions.supportsConcurrentHolders(uncached);
-        }
-
-        Rebufferer instantiateData(boolean isScan, boolean uncached)
-        {
-            return uncached ? data.instantiateUncachedRebufferer() : data.instantiateRebufferer(isScan);
-        }
-
-        Rebufferer instantiatePartitions(boolean isScan, boolean uncached)
-        {
-            return uncached ? partitions.instantiateUncachedRebufferer() : partitions.instantiateRebufferer(isScan);
-        }
-
-        long partitionsLength()
-        {
-            return partitions.fileLength();
-        }
-
-        @Override
-        public int chunkSize()
-        {
-            return data != null ? data.chunkSize() : partitions.chunkSize();
-        }
-
-        @Override
-        public void invalidateIfCached(long position)
-        {
-            if (position >= PARTITIONS_BASE)
-                partitions.invalidateIfCached(position - PARTITIONS_BASE);
-            else if (data != null)
-                data.invalidateIfCached(position);
-        }
-
-        @Override
-        public void close()
-        {
-            // The files belong to the reader.
-        }
-
-        @Override
-        public ChannelProxy channel()
-        {
-            throw new UnsupportedOperationException("A TrieTable sstable is read from two files");
-        }
-
-        @Override
-        public long fileLength()
-        {
-            return PARTITIONS_BASE + partitionsLength();
-        }
-
-        @Override
-        public double getCrcCheckChance()
-        {
-            return data != null ? data.getCrcCheckChance() : partitions.getCrcCheckChance();
-        }
-
-        @Override
-        public long adjustPosition(long position)
-        {
-            return position;
-        }
-
-        @Override
-        public long positionForSkip(long currentPosition, int bytesToSkip)
-        {
-            return currentPosition + bytesToSkip;
-        }
-
-        @Override
-        public long remainingBytes(long position)
-        {
-            return Math.max(0, fileLength() - position);
-        }
-    }
-
     /// A view of `Partitions.db` that changes what or where is read. The file belongs to the reader.
     private abstract static class PartitionsView implements RebuffererFactory
     {
@@ -812,6 +761,36 @@ public final class TrieTablePartitionIndex
         }
     }
 
+    private static final class OffsetBufferHolder implements Rebufferer.BufferHolder
+    {
+        private final Rebufferer.BufferHolder delegate;
+        private final long baseOffset;
+
+        OffsetBufferHolder(Rebufferer.BufferHolder delegate, long baseOffset)
+        {
+            this.delegate = delegate;
+            this.baseOffset = baseOffset;
+        }
+
+        @Override
+        public ByteBuffer buffer()
+        {
+            return delegate.buffer();
+        }
+
+        @Override
+        public long offset()
+        {
+            return delegate.offset() + baseOffset;
+        }
+
+        @Override
+        public void release()
+        {
+            delegate.release();
+        }
+    }
+
     /// The part of `Partitions.db` that is written up to `cutoff`, followed by `tail`, what an sstable opened early
     /// needs that is not written yet.
     static final class TailRebuffererFactory extends PartitionsView
@@ -872,541 +851,6 @@ public final class TrieTablePartitionIndex
         public long fileLength()
         {
             return 0;
-        }
-    }
-
-    private static final ByteBuffer ZEROS = ByteBuffer.allocateDirect(64);
-
-    /// Reads from the rebufferer of the file a position is in, taking each only when first needed.
-    private static final class CombinedRebufferer implements Rebufferer
-    {
-        private final CombinedRebuffererFactory factory;
-        private final boolean isScan;
-        private final boolean uncached;
-        private Rebufferer data;
-        private Rebufferer partitions;
-
-        CombinedRebufferer(CombinedRebuffererFactory factory, boolean isScan, boolean uncached)
-        {
-            this.factory = factory;
-            this.isScan = isScan;
-            this.uncached = uncached;
-        }
-
-        @Override
-        public BufferHolder rebuffer(long position)
-        {
-            if (position >= PARTITIONS_BASE)
-            {
-                if (partitions == null)
-                    partitions = factory.instantiatePartitions(isScan, uncached);
-                return new OffsetBufferHolder(partitions.rebuffer(position - PARTITIONS_BASE), PARTITIONS_BASE);
-            }
-            if (factory.data != null)
-            {
-                if (data == null)
-                    data = factory.instantiateData(isScan, uncached);
-                return data.rebuffer(position);
-            }
-            return new ZeroBufferHolder(Math.max(0, position - ZEROS.capacity() + 1));
-        }
-
-        @Override
-        public boolean supportsConcurrentHolders()
-        {
-            return factory.supportsConcurrentHolders(uncached || isScan);
-        }
-
-        @Override
-        public void closeReader()
-        {
-            Rebufferer d = data;
-            Rebufferer p = partitions;
-            data = null;
-            partitions = null;
-            Throwable err = null;
-            if (d != null)
-                err = Throwables.perform(err, d::closeReader);
-            if (p != null)
-                err = Throwables.perform(err, p::closeReader);
-            Throwables.maybeFail(err);
-        }
-
-        @Override
-        public void close()
-        {
-            closeReader();
-        }
-
-        @Override
-        public ChannelProxy channel()
-        {
-            return factory.channel();
-        }
-
-        @Override
-        public long fileLength()
-        {
-            return factory.fileLength();
-        }
-
-        @Override
-        public double getCrcCheckChance()
-        {
-            return factory.getCrcCheckChance();
-        }
-
-        @Override
-        public long adjustPosition(long position)
-        {
-            return position;
-        }
-
-        @Override
-        public long positionForSkip(long currentPosition, int bytesToSkip)
-        {
-            return currentPosition + bytesToSkip;
-        }
-
-        @Override
-        public long remainingBytes(long position)
-        {
-            return factory.remainingBytes(position);
-        }
-    }
-
-    private static final class OffsetBufferHolder implements Rebufferer.BufferHolder
-    {
-        private final Rebufferer.BufferHolder delegate;
-        private final long baseOffset;
-
-        OffsetBufferHolder(Rebufferer.BufferHolder delegate, long baseOffset)
-        {
-            this.delegate = delegate;
-            this.baseOffset = baseOffset;
-        }
-
-        @Override
-        public ByteBuffer buffer()
-        {
-            return delegate.buffer();
-        }
-
-        @Override
-        public long offset()
-        {
-            return delegate.offset() + baseOffset;
-        }
-
-        @Override
-        public void release()
-        {
-            delegate.release();
-        }
-    }
-
-    private static final class ZeroBufferHolder implements Rebufferer.BufferHolder
-    {
-        private final long offset;
-
-        ZeroBufferHolder(long offset)
-        {
-            this.offset = offset;
-        }
-
-        @Override
-        public ByteBuffer buffer()
-        {
-            return ZEROS.duplicate();
-        }
-
-        @Override
-        public long offset()
-        {
-            return offset;
-        }
-
-        @Override
-        public void release()
-        {
-        }
-    }
-
-    /// Small ref-counted MRU chunk cache private to a single uncached scan so short-lived child cursors
-    /// (e.g. per-row readers on [TrieTableScanner]) reuse already-read chunks without polluting [ChunkCache].
-    static final class ScanChunkCache implements RebuffererFactory, AutoCloseable
-    {
-        private static final int CAPACITY = 8;
-
-        private final RebuffererFactory delegate;
-        private final Slot[] slots = new Slot[CAPACITY];
-        private int size;
-        private boolean closed;
-
-        private final Rebufferer view = new Rebufferer()
-        {
-            @Override
-            public BufferHolder rebuffer(long position)
-            {
-                return ScanChunkCache.this.rebuffer(position);
-            }
-
-            @Override
-            public boolean supportsConcurrentHolders()
-            {
-                return true;
-            }
-
-            @Override
-            public void closeReader()
-            {
-            }
-
-            @Override
-            public void close()
-            {
-            }
-
-            @Override
-            public ChannelProxy channel()
-            {
-                return delegate.channel();
-            }
-
-            @Override
-            public long fileLength()
-            {
-                return delegate.fileLength();
-            }
-
-            @Override
-            public double getCrcCheckChance()
-            {
-                return delegate.getCrcCheckChance();
-            }
-
-            @Override
-            public long adjustPosition(long position)
-            {
-                return delegate.adjustPosition(position);
-            }
-
-            @Override
-            public long positionForSkip(long currentPosition, int bytesToSkip)
-            {
-                return delegate.positionForSkip(currentPosition, bytesToSkip);
-            }
-
-            @Override
-            public long remainingBytes(long position)
-            {
-                return delegate.remainingBytes(position);
-            }
-        };
-
-        ScanChunkCache(RebuffererFactory delegate)
-        {
-            this.delegate = delegate;
-        }
-
-        @Override
-        public Rebufferer instantiateRebufferer(boolean isScan)
-        {
-            return view;
-        }
-
-        @Override
-        public Rebufferer instantiateUncachedRebufferer()
-        {
-            return view;
-        }
-
-        @Override
-        public boolean supportsConcurrentHolders(boolean isScan)
-        {
-            return true;
-        }
-
-        @Override
-        public int chunkSize()
-        {
-            return delegate.chunkSize();
-        }
-
-        @Override
-        public void invalidateIfCached(long position)
-        {
-            delegate.invalidateIfCached(position);
-        }
-
-        @Override
-        public ChannelProxy channel()
-        {
-            return delegate.channel();
-        }
-
-        @Override
-        public long fileLength()
-        {
-            return delegate.fileLength();
-        }
-
-        @Override
-        public double getCrcCheckChance()
-        {
-            return delegate.getCrcCheckChance();
-        }
-
-        @Override
-        public long adjustPosition(long position)
-        {
-            return delegate.adjustPosition(position);
-        }
-
-        @Override
-        public long positionForSkip(long currentPosition, int bytesToSkip)
-        {
-            return delegate.positionForSkip(currentPosition, bytesToSkip);
-        }
-
-        @Override
-        public long remainingBytes(long position)
-        {
-            return delegate.remainingBytes(position);
-        }
-
-        Rebufferer.BufferHolder rebuffer(long position)
-        {
-            synchronized (this)
-            {
-                if (!closed)
-                {
-                    Slot hit = findAndPromote(position);
-                    if (hit != null)
-                    {
-                        hit.refs++;
-                        return new SlotHolder(hit);
-                    }
-                }
-            }
-
-            Rebufferer reb = delegate.instantiateUncachedRebufferer();
-            Rebufferer.BufferHolder bh = null;
-            int remaining;
-            long offset;
-            try
-            {
-                bh = reb.rebuffer(position);
-                remaining = bh.buffer().remaining();
-                offset = bh.offset();
-            }
-            catch (Throwable t)
-            {
-                if (bh != null)
-                    Throwables.perform(t, bh::release);
-                Throwables.perform(t, reb::closeReader);
-                throw t;
-            }
-
-            if (remaining == 0)
-                return new DirectHolder(reb, bh);
-
-            long limit = offset + remaining;
-            Slot toRelease = null;
-            Rebufferer.BufferHolder result;
-            synchronized (this)
-            {
-                if (closed)
-                    return new DirectHolder(reb, bh);
-
-                Slot existing = findAndPromote(position);
-                if (existing != null)
-                {
-                    existing.refs++;
-                    result = new SlotHolder(existing);
-                    toRelease = new Slot(reb, bh, offset, limit, 0);
-                }
-                else
-                {
-                    Slot added = new Slot(reb, bh, offset, limit, 2);
-                    if (size == CAPACITY)
-                    {
-                        Slot evicted = slots[CAPACITY - 1];
-                        if (--evicted.refs == 0)
-                            toRelease = evicted;
-                        System.arraycopy(slots, 0, slots, 1, CAPACITY - 1);
-                    }
-                    else
-                    {
-                        if (size > 0)
-                            System.arraycopy(slots, 0, slots, 1, size);
-                        size++;
-                    }
-                    slots[0] = added;
-                    result = new SlotHolder(added);
-                }
-            }
-            if (toRelease != null)
-            {
-                try
-                {
-                    releaseSlot(toRelease);
-                }
-                catch (Throwable t)
-                {
-                    Throwables.perform(t, result::release);
-                    throw t;
-                }
-            }
-            return result;
-        }
-
-        private Slot findAndPromote(long position)
-        {
-            for (int i = 0; i < size; i++)
-            {
-                Slot s = slots[i];
-                if (position >= s.offset && position < s.limit)
-                {
-                    if (i > 0)
-                    {
-                        System.arraycopy(slots, 0, slots, 1, i);
-                        slots[0] = s;
-                    }
-                    return s;
-                }
-            }
-            return null;
-        }
-
-        @Override
-        public void close()
-        {
-            Slot[] toRelease;
-            int count = 0;
-            synchronized (this)
-            {
-                if (closed)
-                    return;
-                closed = true;
-                toRelease = new Slot[size];
-                for (int i = 0; i < size; i++)
-                {
-                    Slot s = slots[i];
-                    slots[i] = null;
-                    if (--s.refs == 0)
-                        toRelease[count++] = s;
-                }
-                size = 0;
-            }
-            Throwable err = null;
-            for (int i = 0; i < count; i++)
-            {
-                Slot s = toRelease[i];
-                err = Throwables.perform(err, s.holder::release);
-                err = Throwables.perform(err, s.rebufferer::closeReader);
-            }
-            Throwables.maybeFail(err);
-        }
-
-        private static void releaseSlot(Slot s)
-        {
-            Throwable err = null;
-            err = Throwables.perform(err, s.holder::release, s.rebufferer::closeReader);
-            Throwables.maybeFail(err);
-        }
-
-        private static final class Slot
-        {
-            final Rebufferer rebufferer;
-            final Rebufferer.BufferHolder holder;
-            final long offset;
-            final long limit;
-            int refs;
-
-            Slot(Rebufferer rebufferer, Rebufferer.BufferHolder holder, long offset, long limit, int refs)
-            {
-                this.rebufferer = rebufferer;
-                this.holder = holder;
-                this.offset = offset;
-                this.limit = limit;
-                this.refs = refs;
-            }
-        }
-
-        private final class SlotHolder implements Rebufferer.BufferHolder
-        {
-            private final Slot slot;
-            private boolean released;
-
-            SlotHolder(Slot slot)
-            {
-                this.slot = slot;
-            }
-
-            @Override
-            public ByteBuffer buffer()
-            {
-                return slot.holder.buffer().duplicate();
-            }
-
-            @Override
-            public long offset()
-            {
-                return slot.offset;
-            }
-
-            @Override
-            public void release()
-            {
-                boolean doRelease = false;
-                synchronized (ScanChunkCache.this)
-                {
-                    if (released)
-                        return;
-                    released = true;
-                    if (--slot.refs == 0)
-                        doRelease = true;
-                }
-                if (doRelease)
-                    releaseSlot(slot);
-            }
-        }
-
-        private static final class DirectHolder implements Rebufferer.BufferHolder
-        {
-            private final Rebufferer rebufferer;
-            private final Rebufferer.BufferHolder delegate;
-            private boolean released;
-
-            DirectHolder(Rebufferer rebufferer, Rebufferer.BufferHolder delegate)
-            {
-                this.rebufferer = rebufferer;
-                this.delegate = delegate;
-            }
-
-            @Override
-            public ByteBuffer buffer()
-            {
-                return delegate.buffer();
-            }
-
-            @Override
-            public long offset()
-            {
-                return delegate.offset();
-            }
-
-            @Override
-            public void release()
-            {
-                if (released)
-                    return;
-                released = true;
-                Throwable err = null;
-                err = Throwables.perform(err, delegate::release, rebufferer::closeReader);
-                Throwables.maybeFail(err);
-            }
         }
     }
 }

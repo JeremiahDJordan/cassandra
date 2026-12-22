@@ -47,8 +47,10 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 final class TrieTablePartitionWriter implements AutoCloseable
 {
     private final DataOutputPlus out;
-    private final TrieTableSerDe.ContentSerDe contentSerDe;
+    private final OnDiskTrieWriter.DataSerializer<Object> contentSerializer;
     private final TrieTableSerDe.MarkerSerDe markerSerDe;
+    /// Given the live content as it is added.
+    private final LiveSummary.Collector liveSummary;
 
     private ForwardOnDiskTrieWriter<Object> live;
     @Nullable
@@ -58,17 +60,22 @@ final class TrieTablePartitionWriter implements AutoCloseable
 
     private byte[] pathBuffer = new byte[64];
 
-    TrieTablePartitionWriter(DataOutputPlus out, TrieTableSerDe.ContentSerDe contentSerDe, TrieTableSerDe.MarkerSerDe markerSerDe)
+    TrieTablePartitionWriter(DataOutputPlus out,
+                             OnDiskTrieWriter.DataSerializer<Object> contentSerializer,
+                             TrieTableSerDe.MarkerSerDe markerSerDe,
+                             LiveSummary.Collector liveSummary)
     {
+        this.liveSummary = liveSummary;
         this.out = out;
-        this.contentSerDe = contentSerDe;
+        this.contentSerializer = contentSerializer;
         this.markerSerDe = markerSerDe;
-        this.live = new ForwardOnDiskTrieWriter<>(out, contentSerDe);
+        this.live = new ForwardOnDiskTrieWriter<>(out, contentSerializer);
     }
 
     /// Adds live content at `path[0, length)`, which must come after the paths given so far.
     void addLive(byte[] path, int length, Object content) throws IOException
     {
+        liveSummary.add(path, length, content);
         live.add(path, length, content);
     }
 
@@ -90,6 +97,7 @@ final class TrieTablePartitionWriter implements AutoCloseable
                     if (pathBuffer.length < length)
                         pathBuffer = Arrays.copyOf(pathBuffer, Math.max(length, pathBuffer.length * 2));
                     System.arraycopy(path.keyBytes, 0, pathBuffer, prefixLength, path.keyPos);
+                    liveSummary.add(pathBuffer, length, content);
                     live.add(pathBuffer, length, content);
                 }
                 content = cursor.advanceToContent(path);
@@ -163,7 +171,7 @@ final class TrieTablePartitionWriter implements AutoCloseable
     void abort()
     {
         live.close();
-        live = new ForwardOnDiskTrieWriter<>(out, contentSerDe);
+        live = new ForwardOnDiskTrieWriter<>(out, contentSerializer);
         deletions = null;
         deletionMutator = null;
     }

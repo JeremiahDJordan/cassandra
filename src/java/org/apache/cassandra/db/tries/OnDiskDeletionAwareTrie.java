@@ -26,7 +26,6 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.io.util.ByteBufferRebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
-import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 /// Reads a [DeletionAwareTrie] written by [OnDiskDeletionAwareTrieWriter].
 ///
@@ -224,16 +223,6 @@ implements DeletionAwareTrie<T, D>
         return key;
     }
 
-    /// Returns the on-disk root node position of a tail trie returned by an on-disk cursor, or `-1` if unavailable.
-    public static long tailRootNodePosition(DeletionAwareTrie<?, ?> trie)
-    {
-        if (trie instanceof OnDiskDeletionAwareCursor.OnDiskTailTrie)
-            return ((OnDiskDeletionAwareCursor.OnDiskTailTrie<?, ?>) trie).rootNodePosition();
-        if (trie instanceof OnDiskDeletionAwareTrie)
-            return ((OnDiskDeletionAwareTrie<?, ?>) trie).root;
-        return -1L;
-    }
-
     /// Open a trie that is already fully in memory — a commit-log record or a message payload —
     /// rather than a file. The buffer must outlive every cursor taken from the result.
     ///
@@ -250,10 +239,9 @@ implements DeletionAwareTrie<T, D>
                                              version, root);
     }
 
-    /// Result of [#openTailForRead(ByteComparable)]: carries the tail trie snapshot, the root content read during the
-    /// same descent, and the still-open cursor positioned at the tail root so a forward walk can reuse its active
-    /// rebufferer buffer without re-reading the chunk. Callers must close this object if [#claimForwardCursor()] is
-    /// not called.
+    /// Result of [#openAtRoot()]: carries the trie, the content of its root, and the still-open cursor positioned there so a
+    /// forward walk can reuse its active rebufferer buffer without re-reading the chunk. Callers must close this object if
+    /// [#claimForwardCursor()] is not called.
     public static final class PositionedTail<T, D extends RangeState<D>> implements AutoCloseable
     {
         public final DeletionAwareTrie<T, D> tailTrie;
@@ -296,7 +284,7 @@ implements DeletionAwareTrie<T, D>
         /// must not be longer than `maxPayloadLength`.
         @Nullable
         @SuppressWarnings("unchecked")
-        public Cursor<ByteBuffer> claimRawForwardCursor(int maxPayloadLength)
+        public OnDiskCursor<ByteBuffer> claimRawForwardCursor(int maxPayloadLength)
         {
             OnDiskDeletionAwareCursor<T, D> c = this.cursor;
             if (c == null)
@@ -305,7 +293,7 @@ implements DeletionAwareTrie<T, D>
             try
             {
                 c.resetAsRawTailInPlace(maxPayloadLength);
-                return (Cursor<java.nio.ByteBuffer>) (Cursor<?>) c;
+                return (OnDiskCursor<ByteBuffer>) (OnDiskCursor<?>) c;
             }
             catch (Throwable t)
             {
@@ -326,58 +314,74 @@ implements DeletionAwareTrie<T, D>
         }
     }
 
-    /// Descends once to `prefix`, returning both the tail trie snapshot, its root content, and the positioned cursor
-    /// (unless a covering deletion branch exists above `prefix`, in which case it falls back to [#tailTrie]).
-    @Nullable
-    public PositionedTail<T, D> openTailForRead(ByteComparable prefix)
+    /// The position of the root of `tail` if it is a branch of an on-disk trie as it was written, as a walk of that trie
+    /// gives for the branches that are fully inside its bounds, or -1.
+    public static long rootOfTail(DeletionAwareTrie<?, ?> tail)
     {
-        if (root == 0)
-            return null;
-        OnDiskDeletionAwareCursor<T, D> c = new OnDiskDeletionAwareCursor<>(deserializer,
-                                                                            deletionDeserializer,
-                                                                            rebuffererFactory,
-                                                                            byteComparableVersion,
-                                                                            Direction.FORWARD,
-                                                                            root);
-        boolean transfer = false;
-        try
+        return tail instanceof OnDiskDeletionAwareCursor.OnDiskTailTrie
+               ? ((OnDiskDeletionAwareCursor.OnDiskTailTrie<?, ?>) tail).rootNodePosition()
+               : -1;
+    }
+
+    /// Opens a cursor at the root of this trie, which cannot be empty.
+    public PositionedTail<T, D> openAtRoot()
+    {
+        OnDiskDeletionAwareCursor<T, D> cursor = (OnDiskDeletionAwareCursor<T, D>) makeCursor(Direction.FORWARD);
+        return new PositionedTail<>(cursor.snapshotTailTrie(), cursor.content(), cursor);
+    }
+
+    /// Goes through tries that are in the same file, by the positions of their roots.
+    public static final class RootReader<T, D extends RangeState<D>> implements AutoCloseable
+    {
+        private final RebuffererFactory rebuffererFactory;
+        private final OnDiskCursor.DataDeserializer<T> contentDeserializer;
+        private final OnDiskCursor.DataDeserializer<D> deletionDeserializer;
+        private final ByteComparable.Version byteComparableVersion;
+        @Nullable
+        private OnDiskDeletionAwareCursor<T, D> cursor;
+
+        public RootReader(RebuffererFactory rebuffererFactory,
+                          OnDiskCursor.DataDeserializer<T> contentDeserializer,
+                          OnDiskCursor.DataDeserializer<D> deletionDeserializer,
+                          ByteComparable.Version byteComparableVersion)
         {
-            ByteSource bytes = prefix.asComparableBytes(byteComparableVersion);
-            long currPosition = c.encodedPosition();
-            while (true)
-            {
-                int next = bytes.next();
-                if (next == ByteSource.END_OF_STREAM)
-                {
-                    T rootContent = BasicCursor.content(c, currPosition);
-                    DeletionAwareTrie<T, D> tail = c.snapshotTailTrie();
-                    transfer = true;
-                    return new PositionedTail<>(tail, rootContent, c);
-                }
-
-                if ((currPosition & Cursor.MAY_HAVE_DELETION_BRANCH_BIT) != 0)
-                {
-                    try (RangeCursor<D> deletionBranch = DeletionAwareCursor.deletionBranchCursor(c, currPosition))
-                    {
-                        if (deletionBranch != null)
-                        {
-                            c.close();
-                            DeletionAwareTrie<T, D> fallback = tailTrie(prefix);
-                            return fallback == null ? null : new PositionedTail<>(fallback, fallback.get(ByteComparable.EMPTY), null);
-                        }
-                    }
-                }
-
-                long nextPosition = Cursor.positionForDescentWithByte(currPosition, next);
-                currPosition = c.skipTo(nextPosition);
-                if (Cursor.compare(currPosition, nextPosition) != 0)
-                    return null;
-            }
+            this.rebuffererFactory = rebuffererFactory;
+            this.contentDeserializer = contentDeserializer;
+            this.deletionDeserializer = deletionDeserializer;
+            this.byteComparableVersion = byteComparableVersion;
         }
-        finally
+
+        /// Moves to the trie whose root is at `root`.
+        public void moveTo(long root)
         {
-            if (!transfer)
-                c.close();
+            if (cursor == null)
+                cursor = new OnDiskDeletionAwareCursor<>(contentDeserializer, deletionDeserializer, rebuffererFactory,
+                                                         byteComparableVersion, Direction.FORWARD, root);
+            else
+                cursor.moveToTrie(root);
+        }
+
+        /// The content of the root of the current trie.
+        @Nullable
+        public T rootContent()
+        {
+            return cursor.content();
+        }
+
+        /// The current trie, which can be read after this reader has moved on or is closed.
+        public DeletionAwareTrie<T, D> trie()
+        {
+            return cursor.snapshotTailTrie();
+        }
+
+        @Override
+        public void close()
+        {
+            if (cursor != null)
+            {
+                cursor.close();
+                cursor = null;
+            }
         }
     }
 }

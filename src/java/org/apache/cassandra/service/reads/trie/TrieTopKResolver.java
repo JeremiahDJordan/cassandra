@@ -456,7 +456,7 @@ public final class TrieTopKResolver
         if (rsp.liveTrieLength() == 0 || rsp.liveTrieRootPos <= 0)
             return rows;
         boolean selectsFullPartition = command.selectsFullPartition();
-        TrieCellCodec.ReusableDecoder decoder = new TrieCellCodec.ReusableDecoder(rsp.liveEncodingStats, true);
+        TrieCellCodec.ReusableDecoder decoder = new TrieCellCodec.ReusableDecoder(rsp.liveEncodingStats);
         Trie<TrieCellCodec.ReusableDecoder> trie = OnDiskTrie.open(rsp.liveTrieBuffer(),
                                                                    decoder,
                                                                    TrieBackedPartition.BYTE_COMPARABLE_VERSION,

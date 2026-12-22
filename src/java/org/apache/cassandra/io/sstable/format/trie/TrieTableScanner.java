@@ -23,9 +23,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.DataRange;
-import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.RegularAndStaticColumns;
@@ -37,24 +35,15 @@ import org.apache.cassandra.db.partitions.AbstractUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
-import org.apache.cassandra.db.tries.DeletionAwareTrie;
-import org.apache.cassandra.db.tries.Direction;
-import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.AbstractBounds;
-import org.apache.cassandra.dht.Bounds;
-import org.apache.cassandra.dht.ExcludingBounds;
-import org.apache.cassandra.dht.IncludingExcludingBounds;
-import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Throwables;
-import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.concurrent.Ref;
 
 /// Partition scanner over a [TrieTableReader], retaining a [Ref] to the SSTable until closed so the backing
@@ -75,9 +64,9 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
     private final long compressedLength;
     private final boolean isSimpleScanner;
 
-    private PartitionTailsIterator currentPartitionIterator;
     @Nullable
-    private TrieTableReader.ScanTrieSession scanSession;
+    private TrieTableReader.Scan scan;
+    private TrieTablePartitions currentPartitions;
     private TrieBackedPartition nextPartition;
     private ScannerRowIterator activeRowIterator;
     private long partitionsScanned;
@@ -183,15 +172,15 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
         {
             while (true)
             {
-                if (currentPartitionIterator != null && currentPartitionIterator.hasNext())
+                if (currentPartitions != null && currentPartitions.advance())
                 {
-                    nextPartition = currentPartitionIterator.next();
+                    nextPartition = sstable.wrapPartitionTrie(currentPartitions.key(), currentPartitions.partitionData(), currentPartitions.trie(), metadata);
                     return true;
                 }
-                if (currentPartitionIterator != null)
+                if (currentPartitions != null)
                 {
-                    currentPartitionIterator.close();
-                    currentPartitionIterator = null;
+                    currentPartitions.close();
+                    currentPartitions = null;
                 }
                 if (!rangeIterator.hasNext())
                 {
@@ -199,7 +188,7 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
                     return false;
                 }
                 AbstractBounds<PartitionPosition> bounds = rangeIterator.next();
-                currentPartitionIterator = openBoundsIterator(bounds);
+                currentPartitions = openPartitions(bounds);
             }
         }
         catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
@@ -360,78 +349,11 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
         }
     }
 
-    private PartitionTailsIterator openBoundsIterator(AbstractBounds<PartitionPosition> bounds)
+    private TrieTablePartitions openPartitions(AbstractBounds<PartitionPosition> bounds)
     {
-        DeletionAwareTrie<Object, TrieTombstoneMarker> trie;
-        if (isSimpleScanner)
-        {
-            if (scanSession == null)
-                scanSession = sstable.openScanRawTrie();
-            trie = scanSession.trie();
-        }
-        else
-        {
-            trie = sstable.rawTrie();
-        }
-        if (trie == null)
-            return null;
-
-        PartitionPosition left = bounds.left;
-        PartitionPosition right = bounds.right;
-        boolean includeLeft = bounds instanceof Bounds || bounds instanceof IncludingExcludingBounds;
-        boolean includeRight = bounds instanceof Bounds || bounds instanceof Range;
-        if (bounds instanceof ExcludingBounds)
-        {
-            includeLeft = false;
-            includeRight = false;
-        }
-        if (sstable.filterFirst() && sstable.getFirst() != null)
-        {
-            int cmp = left.compareTo(sstable.getFirst());
-            if (cmp < 0)
-            {
-                left = sstable.getFirst();
-                includeLeft = true;
-            }
-        }
-        if (left != null && !left.isMinimum() && right != null && !right.isMinimum())
-        {
-            int cmp = left.compareTo(right);
-            if (cmp > 0 || (cmp == 0 && !(includeLeft && includeRight)))
-                return null;
-        }
-
-        ByteComparable leftBound = toComparableBound(left, includeLeft);
-        ByteComparable rightBound = toComparableBound(right, !includeRight);
-
-        DeletionAwareTrie<Object, TrieTombstoneMarker> sub = trie.subtrie(leftBound, rightBound);
-        return new PartitionTailsIterator(sub);
-    }
-
-    private static ByteComparable toComparableBound(@Nullable PartitionPosition pos, boolean before)
-    {
-        return pos == null || pos.isMinimum() ? null : pos.asComparableBound(before);
-    }
-
-    private final class PartitionTailsIterator extends TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<Object, TrieTombstoneMarker, TrieBackedPartition>
-    {
-        PartitionTailsIterator(DeletionAwareTrie<Object, TrieTombstoneMarker> source)
-        {
-            super(source, Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY);
-        }
-
-        @Override
-        protected TrieBackedPartition mapContent(Object content,
-                                                 DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie,
-                                                 byte[] bytes,
-                                                 int byteLength)
-        {
-            DecoratedKey key = BufferDecoratedKey.fromByteComparable(
-                ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, bytes, 0, byteLength),
-                TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                metadata.partitioner);
-            return sstable.wrapPartitionTrie(key, content, tailTrie, metadata);
-        }
+        if (isSimpleScanner && scan == null)
+            scan = sstable.openScan();
+        return isSimpleScanner ? scan.partitions(bounds) : sstable.partitions(bounds, false);
     }
 
     @Override
@@ -482,19 +404,17 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
         {
             closed = true;
             ScannerRowIterator rowIterator = activeRowIterator;
-            PartitionTailsIterator partitionIterator = currentPartitionIterator;
-            TrieTableReader.ScanTrieSession session = scanSession;
+            TrieTablePartitions partitions = currentPartitions;
             activeRowIterator = null;
-            currentPartitionIterator = null;
-            scanSession = null;
+            currentPartitions = null;
             nextPartition = null;
             Throwable err = null;
             if (rowIterator != null)
                 err = Throwables.close(err, rowIterator);
-            if (partitionIterator != null)
-                err = Throwables.close(err, partitionIterator);
-            if (session != null)
-                err = Throwables.perform(err, session::close);
+            if (partitions != null)
+                err = Throwables.close(err, partitions);
+            if (scan != null)
+                err = Throwables.close(err, scan);
             if (sstableRef != null)
                 err = Throwables.perform(err, sstableRef::release);
             Throwables.maybeFail(err);

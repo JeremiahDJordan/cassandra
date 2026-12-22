@@ -754,7 +754,7 @@ public class TrieTableFormatTest extends CQLTester
             File emptyKeyFile = writeFooter(new File(dir, "empty-key-Partitions.db"),
                                             16,
                                             TrieTableFooter.builder()
-                                                           .rootPosition(TrieTablePartitionIndex.PARTITIONS_BASE + 16)
+                                                           .rootPosition(16)
                                                            .columnIndexes(new int[0], new int[]{ 0 })
                                                            .partitionCount(1)
                                                            .samples(16, 0, 1, 128, 0)
@@ -766,7 +766,7 @@ public class TrieTableFormatTest extends CQLTester
                 assertNotNull("Empty partition key should not deserialize as null", footer.lastKey);
                 assertEquals(0, footer.firstKey.remaining());
                 assertEquals(0, footer.lastKey.remaining());
-                assertEquals(TrieTablePartitionIndex.PARTITIONS_BASE + 16, footer.rootPosition);
+                assertEquals(16L, footer.rootPosition);
                 assertEquals(1L, footer.partitionCount);
             }
 
@@ -806,7 +806,7 @@ public class TrieTableFormatTest extends CQLTester
 
             File noSamples = writeFooter(new File(dir, "count-Partitions.db"), 16,
                                          TrieTableFooter.builder()
-                                                        .rootPosition(TrieTablePartitionIndex.PARTITIONS_BASE + 16)
+                                                        .rootPosition(16)
                                                         .samples(16, 0, 0, 128, 0)
                                                         .partitionCount(1)
                                                         .keys(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(1)));
@@ -814,7 +814,7 @@ public class TrieTableFormatTest extends CQLTester
 
             File rootOutsideIndex = writeFooter(new File(dir, "root-Partitions.db"), 16,
                                                 TrieTableFooter.builder()
-                                                               .rootPosition(16)
+                                                               .rootPosition(17)
                                                                .partitionCount(1)
                                                                .samples(16, 0, 1, 128, 0)
                                                                .keys(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(1)));
@@ -1165,7 +1165,7 @@ public class TrieTableFormatTest extends CQLTester
 
             // 4. Corrupting an early partition in Data.db: resilient scrub with skipCorrupted must recover later intact
             //    partitions instead of throwing on scanner construction.
-            long p0 = OnDiskDeletionAwareTrie.tailRootNodePosition(reader.rawTrie().tailTrie(reader.getFirst()));
+            long p0 = OnDiskDeletionAwareTrie.rootOfTail(reader.normalizedPartitionTrie(reader.getFirst(), reader.metadata()));
             assertTrue(p0 > 16);
             // The root node of the first partition and the nodes before it.
             byte[] garbage = new byte[16];

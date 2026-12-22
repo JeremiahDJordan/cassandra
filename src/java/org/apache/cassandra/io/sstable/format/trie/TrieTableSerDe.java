@@ -17,7 +17,9 @@
 package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Objects;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
@@ -33,12 +35,17 @@ import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 /// On-disk payload serializers and deserializers for [TrieTableFormat] SSTables.
 ///
 /// Tags 4..9 match [TrieCellCodec] byte-for-byte.
-/// Tag 10 (`TYPE_PARTITION_DATA`) encodes [TrieTablePartitionData] at every partition root.
+/// Tag 10 (`TYPE_PARTITION_DATA`) encodes [TrieTablePartitionData] at every partition root. It starts with the
+/// [EncodingStats] the live content of the partition is encoded against, so that a partition can be copied to another
+/// sstable, or to a read response, as it is. The partition key follows.
 /// The deletion branch [MarkerSerDe] additionally supports on-disk-only [TrieTombstoneMarker.Kind#CELL] markers.
 public final class TrieTableSerDe
 {
@@ -50,11 +57,51 @@ public final class TrieTableSerDe
     public static final int TYPE_CELL = TrieCellCodec.TYPE_CELL;
     public static final int TYPE_PARTITION_DATA = TrieCellCodec.TYPE_PARTITION_DATA;
 
+    // Flags of the partition data besides the ones of TrieMemtable.PartitionData, which take the lowest four bits.
+    private static final int PARTITION_HAS_LIVE_SUMMARY = 1 << 4;
+    private static final int PARTITION_HAS_LIVE_STATIC_ROW = 1 << 5;
+    private static final int PARTITION_HAS_LIVE_EXPIRING = 1 << 6;
+    private static final int PARTITION_DELETION_FLAGS = (1 << 4) - 1;
+
     public static final int CELL_IS_DELETED = TrieCellCodec.CELL_IS_DELETED;
     public static final int CELL_IS_EXPIRING = TrieCellCodec.CELL_IS_EXPIRING;
 
     private TrieTableSerDe()
     {
+    }
+
+    /// The payload of the root of a partition in a read response, whose cells are copied from an sstable partition that is
+    /// encoded against `stats`: only those, without the key and what else an sstable has there.
+    public static ByteBuffer rawPartitionRoot(EncodingStats stats)
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer(16))
+        {
+            out.writeByte(TYPE_PARTITION_DATA);
+            EncodingStats.serializer.serialize(stats, out);
+            return out.asNewBuffer();
+        }
+        catch (IOException e)
+        {
+            throw new AssertionError(e);
+        }
+    }
+
+    /// Reads the key of a partition from the payload of its root in an sstable.
+    static ByteBuffer deserializePartitionKey(DataInputPlus in, int length) throws IOException
+    {
+        int type = in.readByte();
+        if (type != TYPE_PARTITION_DATA)
+            throw new IOException("Unexpected content type tag " + type + " at the root of a TrieTable partition");
+        EncodingStats.serializer.deserialize(in);
+        return readPartitionKey(in);
+    }
+
+    private static ByteBuffer readPartitionKey(DataInputPlus in) throws IOException
+    {
+        int length = in.readUnsignedVInt32();
+        if (length > FBUtilities.MAX_UNSIGNED_SHORT)
+            throw new IOException("Invalid length " + length + " of a TrieTable partition key");
+        return ByteBufferUtil.read(in, length);
     }
 
     private static void checkReadToEnd(DataInputPlus in, long start, int length) throws IOException
@@ -68,6 +115,11 @@ public final class TrieTableSerDe
         private final DeserializationHelper desHelper;
         private final boolean isCounterTable;
         private final boolean zeroCopyValueSlices;
+        /// The one to use outside of the partitions that have their own stats.
+        private final ContentSerDe outer;
+        /// The key of the partition to write, whose root has it.
+        @Nullable
+        private final ByteBuffer partitionKey;
 
         public ContentSerDe(SerializationHeader header)
         {
@@ -85,6 +137,24 @@ public final class TrieTableSerDe
             this.desHelper = desHelper;
             this.isCounterTable = isCounterTable;
             this.zeroCopyValueSlices = zeroCopyValueSlices && !isCounterTable;
+            this.outer = this;
+            this.partitionKey = null;
+        }
+
+        private ContentSerDe(ContentSerDe outer, EncodingStats stats, @Nullable ByteBuffer partitionKey)
+        {
+            this.header = outer.header.withStats(stats);
+            this.desHelper = outer.desHelper;
+            this.isCounterTable = outer.isCounterTable;
+            this.zeroCopyValueSlices = outer.zeroCopyValueSlices;
+            this.outer = outer;
+            this.partitionKey = partitionKey;
+        }
+
+        /// The one to write the live content of the partition `key` with, encoded against `stats`.
+        ContentSerDe forPartition(ByteBuffer key, EncodingStats stats)
+        {
+            return new ContentSerDe(outer, stats, key);
         }
 
         @Override
@@ -144,32 +214,94 @@ public final class TrieTableSerDe
                 case TYPE_LIVENESS:         return deserializeLiveness(in);
                 case TYPE_EMPTY_LIVENESS:   return LivenessInfo.EMPTY;
                 case TYPE_COMPLEX_MARKER:   return TrieBackedRow.COMPLEX_COLUMN_MARKER;
-                case TYPE_PARTITION_MARKER: return TrieBackedPartition.PARTITION_MARKER;
-                case TYPE_PARTITION_DATA:   return deserializePartitionData(in);
+                case TYPE_PARTITION_MARKER:
+                    OnDiskCursor.replaceDeserializer(in, outer);
+                    return TrieBackedPartition.PARTITION_MARKER;
+                case TYPE_PARTITION_DATA:
+                    TrieTablePartitionData partitionData = deserializePartitionData(in, end);
+                    OnDiskCursor.replaceDeserializer(in, new ContentSerDe(outer, partitionData.encodingStats, null));
+                    return partitionData;
                 default:                    throw new IOException("Unknown TrieTable content type tag: " + type);
             }
         }
 
         private void serializePartitionData(TrieTablePartitionData pd, DataOutputPlus out) throws IOException
         {
-            out.writeByte(pd.flags);
+            EncodingStats.serializer.serialize(header.stats(), out);
+            ByteBufferUtil.writeWithVIntLength(partitionKey != null ? partitionKey : ByteBufferUtil.EMPTY_BYTE_BUFFER, out);
+            LiveSummary live = pd.liveSummary;
+            int flags = pd.flags;
+            if (live != null)
+            {
+                flags |= PARTITION_HAS_LIVE_SUMMARY;
+                if (live.hasStaticRow)
+                    flags |= PARTITION_HAS_LIVE_STATIC_ROW;
+                if (live.hasExpiring())
+                    flags |= PARTITION_HAS_LIVE_EXPIRING;
+            }
+            out.writeByte(flags);
             out.writeUnsignedVInt32(pd.rowCountIncludingStatic);
-            out.writeUnsignedVInt32(pd.tombstoneCount);
-            out.writeUnsignedVInt32(pd.totalDeletionBranchMarkers);
+            if (live != null)
+            {
+                out.writeUnsignedVInt(live.dataSize);
+                out.writeUnsignedVInt(live.cellCount);
+                out.writeUnsignedVInt(live.columnCount);
+                out.writeUnsignedVInt(live.maxTimestamp - header.stats().minTimestamp);
+                if (live.hasStaticRow)
+                    out.writeUnsignedVInt(live.staticDataSize);
+                if (live.hasExpiring())
+                    header.writeLocalDeletionTime(live.minLocalExpirationTime, out);
+            }
+            else
+            {
+                out.writeUnsignedVInt32(pd.tombstoneCount);
+                out.writeUnsignedVInt32(pd.totalDeletionBranchMarkers);
+            }
             if (pd.hasMaxDeletionOrExpiringTimestamp())
                 out.writeLong(pd.maxDeletionOrExpiringTimestamp);
         }
 
-        private TrieTablePartitionData deserializePartitionData(DataInputPlus in) throws IOException
+        private TrieTablePartitionData deserializePartitionData(DataInputPlus in, long end) throws IOException
         {
-            int flags = in.readUnsignedByte();
+            EncodingStats stats = EncodingStats.serializer.deserialize(in);
+            if (OnDiskCursor.position(in) == end)
+                return new TrieTablePartitionData(null, 0, 0, 0, 0, Long.MIN_VALUE, null, stats);
+            ByteBuffer key = readPartitionKey(in);
+            int allFlags = in.readUnsignedByte();
+            int flags = allFlags & PARTITION_DELETION_FLAGS;
             int rowCount = in.readUnsignedVInt32();
-            int tombstoneCount = in.readUnsignedVInt32();
-            int delMarkerCount = in.readUnsignedVInt32();
+            int tombstoneCount = 0;
+            int delMarkerCount = 0;
+            LiveSummary live = null;
+            if ((allFlags & PARTITION_HAS_LIVE_SUMMARY) != 0)
+            {
+                boolean hasStaticRow = (allFlags & PARTITION_HAS_LIVE_STATIC_ROW) != 0;
+                long dataSize = in.readUnsignedVInt();
+                long cellCount = in.readUnsignedVInt();
+                long columnCount = in.readUnsignedVInt();
+                long maxTimestamp = in.readUnsignedVInt() + stats.minTimestamp;
+                long staticDataSize = hasStaticRow ? in.readUnsignedVInt() : 0;
+                long minLocalExpirationTime = (allFlags & PARTITION_HAS_LIVE_EXPIRING) != 0
+                                              ? readLocalDeletionTime(in, stats)
+                                              : CellData.NO_DELETION_TIME;
+                live = new LiveSummary(hasStaticRow ? rowCount - 1 : rowCount, hasStaticRow, cellCount, columnCount,
+                                       dataSize, staticDataSize, maxTimestamp, minLocalExpirationTime);
+            }
+            else
+            {
+                tombstoneCount = in.readUnsignedVInt32();
+                delMarkerCount = in.readUnsignedVInt32();
+            }
             long maxDelTs = (flags & TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS) != 0
                             ? in.readLong()
                             : Long.MIN_VALUE;
-            return new TrieTablePartitionData(flags, rowCount, tombstoneCount, delMarkerCount, maxDelTs);
+            return new TrieTablePartitionData(key, flags, rowCount, tombstoneCount, delMarkerCount, maxDelTs, live, stats);
+        }
+
+        private long readLocalDeletionTime(DataInputPlus in, EncodingStats stats) throws IOException
+        {
+            long localDeletionTime = in.readUnsignedVInt32() + stats.minLocalDeletionTime;
+            return localDeletionTime < 0 ? CellData.deletionTimeUnsignedIntegerToLong((int) localDeletionTime) : localDeletionTime;
         }
 
         private <V> void serializeCell(CellData<V, ?> cell, DataOutputPlus out) throws IOException

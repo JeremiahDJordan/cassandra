@@ -642,6 +642,12 @@ public class SerializationHeader
         return new Component(keyType, clusteringTypes, staticColumns, regularColumns, stats);
     }
 
+    /** This header with other stats, for content that is encoded against stats of its own. */
+    public SerializationHeader withStats(EncodingStats newStats)
+    {
+        return new SerializationHeader(isForSSTable, keyType, clusteringTypes, columns, newStats, typeMap, udtColumnsAsWritten, signedLiveDeletionTime);
+    }
+
     @Override
     public String toString()
     {

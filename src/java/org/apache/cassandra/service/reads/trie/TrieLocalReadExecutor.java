@@ -67,6 +67,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
@@ -83,7 +84,6 @@ public final class TrieLocalReadExecutor
 {
     private static final byte[] EMPTY_BYTES = new byte[0];
     private static final byte[] STATIC_CLUSTERING_BYTES = new byte[]{ (byte) TrieBackedPartition.STATIC_CLUSTERING_BYTE };
-    private static final ByteBuffer RAW_PARTITION_MARKER = ByteBuffer.wrap(new byte[]{ (byte) TrieCellCodec.TYPE_PARTITION_MARKER });
     private static final ByteBuffer RAW_EMPTY_LIVENESS = ByteBuffer.wrap(new byte[]{ (byte) TrieCellCodec.TYPE_EMPTY_LIVENESS });
     private static final ByteBuffer RAW_COMPLEX_MARKER = ByteBuffer.wrap(new byte[]{ (byte) TrieCellCodec.TYPE_COMPLEX_MARKER });
 
@@ -908,7 +908,7 @@ public final class TrieLocalReadExecutor
                                             {
                                                 if (!emittedPartitionMarker)
                                                 {
-                                                    sink.putRaw(null, pkPrefix, pkPrefix.length, RAW_PARTITION_MARKER, false);
+                                                    sink.putRaw(null, pkPrefix, pkPrefix.length, TrieTableSerDe.rawPartitionRoot(sole.sstableEncodingStats), false);
                                                     emittedPartitionMarker = true;
                                                 }
                                                 sink.putRaw(prefix, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length, RAW_EMPTY_LIVENESS, false);
@@ -969,7 +969,7 @@ public final class TrieLocalReadExecutor
                                 }
                                 if (!emittedPartitionMarker)
                                 {
-                                    sink.putRaw(null, pkPrefix, pkPrefix.length, RAW_PARTITION_MARKER, false);
+                                    sink.putRaw(null, pkPrefix, pkPrefix.length, TrieTableSerDe.rawPartitionRoot(sole.sstableEncodingStats), false);
                                     emittedPartitionMarker = true;
                                 }
                                 sink.putRaw(prefix, path.keyBytes, path.keyPos, raw, false);
@@ -994,7 +994,7 @@ public final class TrieLocalReadExecutor
                                     }
                                     if (!emittedPartitionMarker)
                                     {
-                                        sink.putRaw(null, pkPrefix, pkPrefix.length, RAW_PARTITION_MARKER, false);
+                                        sink.putRaw(null, pkPrefix, pkPrefix.length, TrieTableSerDe.rawPartitionRoot(sole.sstableEncodingStats), false);
                                         emittedPartitionMarker = true;
                                     }
                                     sink.putRaw(prefix, curRowCkBuf, curRowCkLen, RAW_EMPTY_LIVENESS, false);

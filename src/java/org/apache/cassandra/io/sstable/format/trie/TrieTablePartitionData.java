@@ -16,22 +16,34 @@
 
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.nio.ByteBuffer;
 import java.util.Objects;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.EncodingStats;
 
-/// On-disk partition root payload stored at each partition key path in a [TrieTableFormat] SSTable (`TYPE_PARTITION_DATA`).
+/// On-disk payload of the root of each partition in a [TrieTableFormat] SSTable (`TYPE_PARTITION_DATA`).
 ///
 /// Carries the exact row, tombstone, and deletion-branch metadata needed by both legacy [TrieBackedPartition] reads
 /// and tombstone-independent reads without walking the partition's deletion branch.
 public final class TrieTablePartitionData implements TrieBackedPartition.PartitionMarker
 {
+    /// The partition key, if this was read from an sstable.
+    @Nullable
+    public final ByteBuffer key;
     public final int flags;
     public final int rowCountIncludingStatic;
     public final int tombstoneCount;
     public final int totalDeletionBranchMarkers;
     public final long maxDeletionOrExpiringTimestamp;
+    /// Set if the partition has no deletions and no tombstone cells, see [LiveSummary].
+    @Nullable
+    public final LiveSummary liveSummary;
+    /// What the live content of the partition is encoded against, if this was read from an sstable.
+    @Nullable
+    public final EncodingStats encodingStats;
 
     public TrieTablePartitionData(int flags,
                                   int rowCountIncludingStatic,
@@ -39,6 +51,19 @@ public final class TrieTablePartitionData implements TrieBackedPartition.Partiti
                                   int totalDeletionBranchMarkers,
                                   long maxDeletionOrExpiringTimestamp)
     {
+        this(null, flags, rowCountIncludingStatic, tombstoneCount, totalDeletionBranchMarkers, maxDeletionOrExpiringTimestamp, null, null);
+    }
+
+    TrieTablePartitionData(@Nullable ByteBuffer key,
+                           int flags,
+                           int rowCountIncludingStatic,
+                           int tombstoneCount,
+                           int totalDeletionBranchMarkers,
+                           long maxDeletionOrExpiringTimestamp,
+                           @Nullable LiveSummary liveSummary,
+                           @Nullable EncodingStats encodingStats)
+    {
+        this.key = key;
         this.flags = flags;
         this.rowCountIncludingStatic = rowCountIncludingStatic;
         this.tombstoneCount = tombstoneCount;
@@ -46,6 +71,20 @@ public final class TrieTablePartitionData implements TrieBackedPartition.Partiti
         this.maxDeletionOrExpiringTimestamp = (flags & TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS) != 0
                                               ? maxDeletionOrExpiringTimestamp
                                               : Long.MIN_VALUE;
+        this.liveSummary = liveSummary;
+        this.encodingStats = encodingStats;
+    }
+
+    TrieTablePartitionData withLiveSummary(@Nullable LiveSummary summary)
+    {
+        return new TrieTablePartitionData(key,
+                                          flags,
+                                          summary != null ? summary.rowCountIncludingStatic() : rowCountIncludingStatic,
+                                          tombstoneCount,
+                                          totalDeletionBranchMarkers,
+                                          maxDeletionOrExpiringTimestamp,
+                                          summary,
+                                          encodingStats);
     }
 
     public static TrieTablePartitionData fromMemtable(TrieMemtable.PartitionData pd)
@@ -103,13 +142,14 @@ public final class TrieTablePartitionData implements TrieBackedPartition.Partiti
                && rowCountIncludingStatic == that.rowCountIncludingStatic
                && tombstoneCount == that.tombstoneCount
                && totalDeletionBranchMarkers == that.totalDeletionBranchMarkers
-               && maxDeletionOrExpiringTimestamp == that.maxDeletionOrExpiringTimestamp;
+               && maxDeletionOrExpiringTimestamp == that.maxDeletionOrExpiringTimestamp
+               && Objects.equals(liveSummary, that.liveSummary);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(flags, rowCountIncludingStatic, tombstoneCount, totalDeletionBranchMarkers, maxDeletionOrExpiringTimestamp);
+        return Objects.hash(flags, rowCountIncludingStatic, tombstoneCount, totalDeletionBranchMarkers, maxDeletionOrExpiringTimestamp, liveSummary);
     }
 
     @Override

@@ -718,6 +718,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             switch (decoder.type)
             {
                 case TrieCellCodec.TYPE_PARTITION_MARKER:
+                case TrieCellCodec.TYPE_PARTITION_DATA:
                     h.putByte(KIND_PARTITION_MARKER);
                     break;
                 case TrieCellCodec.TYPE_COMPLEX_MARKER:

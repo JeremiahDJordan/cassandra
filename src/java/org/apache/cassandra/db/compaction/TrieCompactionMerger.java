@@ -30,10 +30,8 @@ import com.google.common.base.Predicates;
 
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.LivenessInfo;
-import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.UnfilteredValidation;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.memtable.TrieMemtable;
@@ -55,13 +53,13 @@ import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
-import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionData;
+import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitions;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.schema.TableMetadata;
@@ -164,7 +162,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                 TrieTableReader trieReader = (TrieTableReader) reader;
                 uncompressed += trieReader.uncompressedLength();
                 compressed += trieReader.onDiskLength();
-                SourceReader src = new SourceReader(trieReader, tokenRange, metadata);
+                SourceReader src = new SourceReader(trieReader, tokenRange);
                 sources.add(src);
                 if (src.hasCurrent())
                     heap.add(src);
@@ -209,12 +207,13 @@ public final class TrieCompactionMerger implements AutoCloseable
 
         SourceReader first = heap.poll();
         DecoratedKey key = first.currentKey;
-        byte[] pkPath = first.currentPkPath;
-        Object firstContent = first.currentContent;
+        TrieTablePartitionData firstData = first.currentData;
+        long firstRoot = first.currentRoot;
         DeletionAwareTrie<Object, TrieTombstoneMarker> firstTail = first.currentTailTrie;
 
         List<TrieTableReader> inputReaders = new ArrayList<>(2);
         List<DeletionAwareTrie<Object, TrieTombstoneMarker>> inputs = new ArrayList<>(2);
+        EncodingStats encodingStats = first.currentEncodingStats();
         inputReaders.add(first.sstable);
         inputs.add(first.currentNormalizedTrie(target));
         advanceAndReheap(first);
@@ -223,6 +222,7 @@ public final class TrieCompactionMerger implements AutoCloseable
         while (!heap.isEmpty() && heap.peek().currentKey.equals(key))
         {
             SourceReader same = heap.poll();
+            encodingStats = encodingStats.mergeWith(same.currentEncodingStats());
             inputReaders.add(same.sstable);
             inputs.add(same.currentNormalizedTrie(target));
             advanceAndReheap(same);
@@ -237,7 +237,7 @@ public final class TrieCompactionMerger implements AutoCloseable
             estimatedBytesRead = Math.min(totalUncompressedBytes,
                                           (long) (((double) totalUncompressedBytes * partitionsRead) / Math.max(totalEstKeys, partitionsRead)));
 
-        if (inputs.size() == 1 && copyAsIs(key, pkPath, inputReaders.get(0), firstContent, firstTail, trieWriter))
+        if (inputs.size() == 1 && copyAsIs(key, first.scan, firstRoot, firstData, firstTail, trieWriter))
         {
             ++partitionsWritten;
             return true;
@@ -249,7 +249,7 @@ public final class TrieCompactionMerger implements AutoCloseable
         boolean written;
         try
         {
-            written = mergeAndPurge(key, pkPath, inputReaders, inputs, mergedView, trieWriter);
+            written = mergeAndPurge(key, inputReaders, inputs, mergedView, encodingStats, trieWriter);
         }
         catch (TrieSpaceExhaustedException e)
         {
@@ -275,24 +275,20 @@ public final class TrieCompactionMerger implements AutoCloseable
         return true;
     }
 
-    /// Copies the partition of a single input as it is when it has nothing that compaction could change: no
-    /// deletions, no tombstone or expiring cells, and the same encoding as the output.
-    private static boolean copyAsIs(DecoratedKey key,
-                                    byte[] pkPath,
-                                    TrieTableReader source,
-                                    Object rootContent,
-                                    DeletionAwareTrie<Object, TrieTombstoneMarker> partition,
-                                    TrieTableWriter writer)
+    /// Copies the partition of a single input as it is when it has nothing that compaction could change: no deletions or
+    /// tombstone cells, and nothing that has expired.
+    private boolean copyAsIs(DecoratedKey key,
+                             TrieTableReader.Scan source,
+                             long root,
+                             TrieTablePartitionData partitionData,
+                             DeletionAwareTrie<Object, TrieTombstoneMarker> partition,
+                             TrieTableWriter writer)
     {
-        if (!(rootContent instanceof TrieTablePartitionData))
+        if (partitionData.liveSummary == null
+            || !partitionData.liveSummary.isAllLiveAt(nowInSec)
+            || !writer.canCopyPartitionsOf(source.reader()))
             return false;
-        TrieTablePartitionData partitionData = (TrieTablePartitionData) rootContent;
-        if (partitionData.hasDeletionBranch() || partitionData.hasCellOrExpiring() || !writer.canCopyPartitionsOf(source))
-            return false;
-        Long root = source.indexTrie().get(key);
-        if (root == null)
-            return false;
-        writer.copyPartition(key, pkPath, source, root, partition, partitionData);
+        writer.copyPartition(key, source, root, partition, partitionData);
         return true;
     }
 
@@ -407,14 +403,14 @@ public final class TrieCompactionMerger implements AutoCloseable
     {
         final TrieTableWriter writer;
         final DecoratedKey key;
-        final byte[] keyPath;
+        final EncodingStats encodingStats;
         boolean started;
 
-        PartitionEmitter(TrieTableWriter writer, DecoratedKey key, byte[] keyPath)
+        PartitionEmitter(TrieTableWriter writer, DecoratedKey key, EncodingStats encodingStats)
         {
+            this.encodingStats = encodingStats;
             this.writer = writer;
             this.key = key;
-            this.keyPath = keyPath;
         }
 
         void emit(byte[] path, Object content)
@@ -427,7 +423,7 @@ public final class TrieCompactionMerger implements AutoCloseable
         {
             if (!started)
             {
-                writer.startCompactedPartition(key, keyPath);
+                writer.startCompactedPartition(key, encodingStats);
                 started = true;
             }
         }
@@ -448,10 +444,10 @@ public final class TrieCompactionMerger implements AutoCloseable
     /// Merges and purges the partition `key`, streaming its live content to `writer`. Returns false if nothing is left
     /// of it, in which case nothing is written.
     private boolean mergeAndPurge(DecoratedKey key,
-                                  byte[] pkPath,
                                   List<TrieTableReader> inputReaders,
                                   List<DeletionAwareTrie<Object, TrieTombstoneMarker>> inputs,
                                   DeletionAwareTrie<Object, TrieTombstoneMarker> mergedView,
+                                  EncodingStats encodingStats,
                                   TrieTableWriter writer)
     throws TrieSpaceExhaustedException
     {
@@ -459,7 +455,7 @@ public final class TrieCompactionMerger implements AutoCloseable
         boolean validateDeletions = DatabaseDescriptor.getCorruptedTombstoneStrategy() != Config.CorruptedTombstoneStrategy.disabled;
         LazyPurger purger = new LazyPurger(key, ignoreGcGrace);
 
-        PartitionEmitter out = new PartitionEmitter(writer, key, pkPath);
+        PartitionEmitter out = new PartitionEmitter(writer, key, encodingStats);
         InMemoryRangeTrie<TrieTombstoneMarker> purgedDelBranch = InMemoryRangeTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
         InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> delMutator =
             purgedDelBranch.mutator(TrieBackedPartition.mergeTombstoneRanges(), Predicates.alwaysFalse());
@@ -1114,99 +1110,41 @@ public final class TrieCompactionMerger implements AutoCloseable
     private static final class SourceReader implements Comparable<SourceReader>, AutoCloseable
     {
         final TrieTableReader sstable;
-        final TableMetadata metadata;
+        final TrieTableReader.Scan scan;
         @Nullable
-        private TrieTailsIterator<Object, PartitionEntry, ?> iter;
+        private TrieTablePartitions partitions;
         DecoratedKey currentKey;
-        byte[] currentPkPath;
-        Object currentContent;
+        long currentRoot;
+        TrieTablePartitionData currentData;
         DeletionAwareTrie<Object, TrieTombstoneMarker> currentTailTrie;
 
-        SourceReader(TrieTableReader sstable, @Nullable Range<Token> tokenRange, TableMetadata metadata)
+        SourceReader(TrieTableReader sstable, @Nullable Range<Token> tokenRange)
         {
             this.sstable = sstable;
-            this.metadata = metadata;
+            this.scan = sstable.openScan();
             try
             {
-                DeletionAwareTrie<Object, TrieTombstoneMarker> raw = sstable.scanRawTrie();
-                if (raw != null)
-                {
-                    DeletionAwareTrie<Object, TrieTombstoneMarker> sub = raw;
-                    if (tokenRange != null)
-                    {
-                        Range<PartitionPosition> pr = Range.makeRowRange(tokenRange);
-                        PartitionPosition leftPos = pr.left;
-                        boolean includeLeft = false;
-                        if (sstable.filterFirst() && sstable.getFirst() != null
-                            && (leftPos.isMinimum() || leftPos.compareTo(sstable.getFirst()) < 0))
-                        {
-                            leftPos = sstable.getFirst();
-                            includeLeft = true;
-                        }
-                        PartitionPosition rightPos = pr.right;
-                        if (!rightPos.isMinimum() && !leftPos.isMinimum()
-                            && (leftPos.compareTo(rightPos) > 0 || (leftPos.compareTo(rightPos) == 0 && !includeLeft)))
-                        {
-                            sub = null;
-                        }
-                        else
-                        {
-                            ByteComparable left = leftPos.isMinimum() ? null : leftPos.asComparableBound(includeLeft);
-                            ByteComparable right = rightPos.isMinimum() ? null : rightPos.asComparableBound(false);
-                            sub = raw.subtrie(left, right);
-                        }
-                    }
-                    else if (sstable.filterFirst() && sstable.getFirst() != null)
-                    {
-                        sub = raw.subtrie(sstable.getFirst().asComparableBound(true), null);
-                    }
-                    if (sub != null)
-                        this.iter = new TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<>(sub, Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY)
-                    {
-                        @Override
-                        protected PartitionEntry mapContent(Object content,
-                                                            DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie,
-                                                            byte[] bytes,
-                                                            int byteLength)
-                        {
-                            byte[] pkCopy = Arrays.copyOf(bytes, byteLength);
-                            DecoratedKey dk = BufferDecoratedKey.fromByteComparable(
-                                ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkCopy),
-                                TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                metadata.partitioner);
-                            return new PartitionEntry(dk, pkCopy, content, tailTrie);
-                        }
-                    };
-                }
-                advance();
+                this.partitions = scan.partitions(tokenRange != null ? Range.makeRowRange(tokenRange) : null);
             }
             catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
             {
                 close();
                 throw sstable.corrupt(e);
             }
+            advance();
         }
 
         void advance()
         {
             try
             {
-                if (iter != null && iter.hasNext())
-                {
-                    PartitionEntry e = iter.next();
-                    currentKey = e.key;
-                    currentPkPath = e.pkPath;
-                    currentContent = e.content;
-                    currentTailTrie = e.tailTrie;
-                }
-                else
-                {
-                    currentKey = null;
-                    currentPkPath = null;
-                    currentContent = null;
-                    currentTailTrie = null;
+                boolean hasNext = partitions.advance();
+                currentKey = partitions.key();
+                currentRoot = partitions.root();
+                currentData = partitions.partitionData();
+                currentTailTrie = hasNext ? partitions.trie() : null;
+                if (!hasNext)
                     close();
-                }
             }
             catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
             {
@@ -1220,6 +1158,11 @@ public final class TrieCompactionMerger implements AutoCloseable
             return currentKey != null;
         }
 
+        EncodingStats currentEncodingStats()
+        {
+            return currentData.encodingStats;
+        }
+
         DeletionAwareTrie<Object, TrieTombstoneMarker> currentNormalizedTrie(TableMetadata target)
         {
             return sstable.normalizePartitionTrie(currentTailTrie, target);
@@ -1228,33 +1171,18 @@ public final class TrieCompactionMerger implements AutoCloseable
         @Override
         public void close()
         {
-            if (iter != null)
+            if (partitions != null)
             {
-                iter.close();
-                iter = null;
+                partitions.close();
+                partitions = null;
             }
+            scan.close();
         }
 
         @Override
         public int compareTo(SourceReader o)
         {
             return currentKey.compareTo(o.currentKey);
-        }
-    }
-
-    private static final class PartitionEntry
-    {
-        final DecoratedKey key;
-        final byte[] pkPath;
-        final Object content;
-        final DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie;
-
-        PartitionEntry(DecoratedKey key, byte[] pkPath, Object content, DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie)
-        {
-            this.key = key;
-            this.pkPath = pkPath;
-            this.content = content;
-            this.tailTrie = tailTrie;
         }
     }
 }

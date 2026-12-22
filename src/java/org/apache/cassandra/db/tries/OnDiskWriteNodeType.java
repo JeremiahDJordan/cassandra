@@ -40,8 +40,6 @@ abstract class OnDiskWriteNodeType
 
     static final int PREFIX_BITS = 0b11110 << 3;
 
-    static final int RELAY_BITS = 0b11111 << 3;
-
     static class Chain extends OnDiskWriteNodeType
     {
         Chain()
@@ -234,7 +232,7 @@ abstract class OnDiskWriteNodeType
 
         WithRelay(int bytesPerPointer, OnDiskWriteNodeType parent)
         {
-            super(RELAY_BITS, bytesPerPointer);
+            super(0b11111 << 3, bytesPerPointer);
             this.parent = parent;
         }
 
@@ -504,16 +502,6 @@ abstract class OnDiskWriteNodeType
             assert delta >= 0 && OnDiskBaseTrieWriter.bytesFor(delta) <= bytesPerPointer;
             OnDiskBaseTrieWriter.writeReversedSized(out, delta, bytesPerPointer);
         }
-    }
-
-    /// Write a relay node that stands for the node at `target`, which must not itself be a relay.
-    static void writeRelay(DataOutputPlus out, long target) throws IOException
-    {
-        long delta = out.position() - target;
-        assert delta >= 0 : "Relay target " + target + " is after the relay at " + out.position();
-        int bytes = OnDiskBaseTrieWriter.bytesFor(delta);
-        OnDiskBaseTrieWriter.writeReversedSized(out, delta, bytes);
-        out.writeByte(RELAY_BITS | (bytes - 1));
     }
 
     /// The size of the chain nodes [#writeChain] writes for the given number of transitions.

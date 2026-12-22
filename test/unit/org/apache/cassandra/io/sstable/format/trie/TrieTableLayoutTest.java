@@ -64,6 +64,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.tries.Cursor;
+import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.compress.EncryptorTest;
@@ -252,6 +253,82 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
+    public void testCompactionCopiesPartitionsOfSeveralSstables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s text static, v text, m map<text, int>, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        for (int half = 0; half < 2; half++)
+        {
+            insertPartitions(half);
+            flush();
+        }
+        long flushedLength = 0;
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+            flushedLength += sstable.uncompressedLength();
+        Object[][] rows = getRows(execute("SELECT * FROM %s"));
+        compact();
+        TrieTableReader compacted = (TrieTableReader) Iterables.getOnlyElement(cfs.getLiveSSTables());
+        assertEquals(flushedLength, compacted.uncompressedLength());
+        assertRows(execute("SELECT * FROM %s"), rows);
+        try (IVerifier verifier = compacted.getVerifier(cfs, new OutputHandler.LogOutput(), true, IVerifier.options().extendedVerification(true).build()))
+        {
+            verifier.verify();
+        }
+        StatsMetadata compactedStats = compacted.getSSTableMetadata();
+        List<String> compactedContents = contents(compacted);
+
+        cfs.truncateBlocking();
+        insertPartitions(0);
+        insertPartitions(1);
+        flush();
+        TrieTableReader flushedTogether = (TrieTableReader) Iterables.getOnlyElement(cfs.getLiveSSTables());
+        assertEquals(contents(flushedTogether), compactedContents);
+        assertSameStats(flushedTogether.getSSTableMetadata(), compactedStats);
+    }
+
+    @Test
+    public void testCompactionCopiesExpiringPartitions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND default_time_to_live = 100000 AND compression = {'enabled': false}");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        for (int half = 0; half < 2; half++)
+        {
+            for (int pk = half; pk < 20; pk += 2)
+                for (int ck = 0; ck < 3; ck++)
+                    execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?) USING TTL ?", pk, ck, "v" + pk + ck, 100000 + pk);
+            flush();
+        }
+        long flushedLength = 0;
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+            flushedLength += sstable.uncompressedLength();
+        Object[][] rows = getRows(execute("SELECT pk, ck, v, writetime(v) FROM %s"));
+        compact();
+        SSTableReader compacted = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        assertEquals(flushedLength, compacted.uncompressedLength());
+        assertRows(execute("SELECT pk, ck, v, writetime(v) FROM %s"), rows);
+        assertEquals(100000, compacted.getSSTableMetadata().minTTL);
+        assertEquals(100019, compacted.getSSTableMetadata().maxTTL);
+    }
+
+    private void insertPartitions(int half) throws Throwable
+    {
+        for (int pk = half; pk < 40; pk += 2)
+        {
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?) USING TIMESTAMP ?", pk, "s" + pk, 1000L * pk);
+            for (int ck = 0; ck <= pk % 5; ck++)
+            {
+                // Without the deletion that setting all of a map has.
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?) USING TIMESTAMP ?", pk, ck - pk, "v" + pk + ck, 1000L * pk + 10 + ck);
+                execute("UPDATE %s USING TIMESTAMP ? SET m = m + {'a': 1, 'b': 2} WHERE pk = ? AND ck = ?", 1000L * pk + 20 + ck, pk, ck - pk);
+            }
+        }
+    }
+
+    @Test
     public void testWidePartitionWithDeletionsThroughAppendAndCompaction() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
@@ -431,7 +508,7 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
-    public void testFilterRebuiltFromPartitionIndex() throws Throwable
+    public void testFilterRebuilt() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie' AND compression = {'enabled': false}");
         disableCompaction();
@@ -442,16 +519,8 @@ public class TrieTableLayoutTest extends CQLTester
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         SSTableReader reader = cfs.getLiveSSTables().iterator().next();
         Descriptor desc = reader.descriptor;
-        File dataFile = desc.fileFor(TrieTableFormat.Components.DATA);
-        long dataLength = dataFile.length();
-        byte[] dataCopy = Files.readAllBytes(dataFile.toPath());
         cfs.clearUnsafe();
         assertTrue(desc.fileFor(TrieTableFormat.Components.FILTER).tryDelete());
-        // The partitions cannot be read; the filter is built from the index.
-        try (RandomAccessFile file = new RandomAccessFile(dataFile.toJavaIOFile(), "rw"))
-        {
-            file.write(new byte[(int) dataLength]);
-        }
 
         Set<Component> components = desc.discoverComponents();
         SSTableReader reopened = SSTableReader.open(cfs, desc, components, cfs.metadata);
@@ -464,7 +533,6 @@ public class TrieTableLayoutTest extends CQLTester
         finally
         {
             reopened.selfRef().release();
-            Files.write(dataFile.toPath(), dataCopy);
         }
     }
 
@@ -484,8 +552,8 @@ public class TrieTableLayoutTest extends CQLTester
         try (KeyReader keyReader = reader.keyReader())
         {
             DecoratedKey first = cfs.decorateKey(keyReader.key());
-            firstRoot = reader.indexTrie().get(first);
-            assertEquals(0L, reader.verifyFrame(firstRoot, first.getKey()));
+            firstRoot = OnDiskDeletionAwareTrie.rootOfTail(reader.normalizedPartitionTrie(first, reader.metadata()));
+            assertEquals(0L, reader.verifyFrame(firstRoot));
         }
         File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
         if (ChunkCache.instance != null)
@@ -789,8 +857,7 @@ public class TrieTableLayoutTest extends CQLTester
 
                 // Start a compacted partition and flush multiple compressed chunks while activeKey != null.
                 DecoratedKey abortedKey = keys.get(10);
-                byte[] abortedPath = ByteSourceInverse.readBytes(abortedKey.asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION));
-                writer.startCompactedPartition(abortedKey, abortedPath);
+                writer.startCompactedPartition(abortedKey, EncodingStats.NO_STATS);
                 byte[] payload = filledValue((byte) 9);
                 for (int r = 0; r < 60; r++)
                 {
@@ -1050,7 +1117,7 @@ public class TrieTableLayoutTest extends CQLTester
             dir.deleteRecursive();
         }
 
-        // A second sstable makes the compaction merge rather than copy.
+        // The partitions have deletions, so the compaction does not copy them.
         execute("INSERT INTO %s (pk, ck, v) VALUES (100, 0, 0) USING TIMESTAMP 10");
         flush();
         compact();
@@ -1098,8 +1165,11 @@ public class TrieTableLayoutTest extends CQLTester
 
     private static void assertSameStats(SSTableReader expected, SSTableReader actual)
     {
-        StatsMetadata e = expected.getSSTableMetadata();
-        StatsMetadata a = actual.getSSTableMetadata();
+        assertSameStats(expected.getSSTableMetadata(), actual.getSSTableMetadata());
+    }
+
+    private static void assertSameStats(StatsMetadata e, StatsMetadata a)
+    {
         assertEquals(e.minTimestamp, a.minTimestamp);
         assertEquals(e.maxTimestamp, a.maxTimestamp);
         assertEquals(e.minLocalDeletionTime, a.minLocalDeletionTime);
@@ -1107,6 +1177,7 @@ public class TrieTableLayoutTest extends CQLTester
         assertEquals(e.minTTL, a.minTTL);
         assertEquals(e.maxTTL, a.maxTTL);
         assertEquals(e.totalRows, a.totalRows);
+        assertEquals(e.totalColumnsSet, a.totalColumnsSet);
         assertEquals(e.estimatedCellPerPartitionCount, a.estimatedCellPerPartitionCount);
         assertEquals(e.coveredClustering, a.coveredClustering);
         assertEquals(e.hasPartitionLevelDeletions, a.hasPartitionLevelDeletions);

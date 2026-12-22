@@ -45,6 +45,9 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
+import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -58,6 +61,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.jboss.byteman.contrib.bmunit.BMRule;
@@ -150,7 +154,7 @@ public class TrieTableScrubberTest extends CQLTester
     {
         TrieTableReader reader = writePartitions();
         DecoratedKey last = reader.getLast();
-        long lastRoot = reader.indexTrie().get(last);
+        long lastRoot = rootOf(reader, last);
         IScrubber.ScrubResult result = scrubOffline(reader, descriptor -> {
             try (RandomAccessFile file = new RandomAccessFile(descriptor.fileFor(TrieTableFormat.Components.DATA).toJavaIOFile(), "rw"))
             {
@@ -229,7 +233,7 @@ public class TrieTableScrubberTest extends CQLTester
         TrieTableReader reader = writePartitions();
         int damaged = 7;
         DecoratedKey key = getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(damaged));
-        long root = reader.indexTrie().get(key);
+        long root = rootOf(reader, key);
         long start = reader.frameStart(root);
         File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
         byte[] data = Files.readAllBytes(dataFile.toPath());
@@ -255,18 +259,18 @@ public class TrieTableScrubberTest extends CQLTester
     {
         TrieTableReader reader = writePartitions();
         File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
-        if (ChunkCache.instance != null)
-            ChunkCache.instance.invalidateFileNow(dataFile);
         int[] damaged = { 3, 4, 11 };
         try (RandomAccessFile file = new RandomAccessFile(dataFile.toJavaIOFile(), "rw"))
         {
             for (int pk : damaged)
             {
                 DecoratedKey key = getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(pk));
-                file.seek(reader.indexTrie().get(key));
+                file.seek(rootOf(reader, key));
                 file.write(new byte[TrieTablePartitionIndex.FRAME_TRAILER_SIZE]);
             }
         }
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFileNow(dataFile);
 
         IScrubber.ScrubResult result = scrub(reader);
         assertEquals(PARTITIONS - damaged.length, result.goodPartitions);
@@ -300,7 +304,7 @@ public class TrieTableScrubberTest extends CQLTester
         byte[] first = frame(1, new byte[50]);
         byte[] last = frame(9, new byte[70]);
         byte[] inner = frame(5, new byte[20]);
-        byte[] header = Arrays.copyOf(inner, 10);
+        byte[] header = Arrays.copyOf(inner, TrieTablePartitionIndex.FRAME_HEADER_SIZE);
         byte[] trailer = Arrays.copyOfRange(inner, inner.length - TrieTablePartitionIndex.FRAME_TRAILER_SIZE, inner.length);
         byte[] damagedBody = frame(2, concat(new byte[30], inner, inner, new byte[30]));
         damagedBody[12] ^= 1;
@@ -320,13 +324,13 @@ public class TrieTableScrubberTest extends CQLTester
 
         // A valid trailer for the data before it, in a frame that goes on after it.
         byte[] prefix = frame(3, new byte[40]);
-        byte[] longer = frame(3, concat(Arrays.copyOfRange(prefix, 10, prefix.length), new byte[40]));
+        byte[] longer = frame(3, concat(Arrays.copyOfRange(prefix, TrieTablePartitionIndex.FRAME_HEADER_SIZE, prefix.length), new byte[40]));
         assertScan(concat(first, longer, last), first, longer, last);
         assertScan(concat(withDamagedTrailer(first), longer, last), longer, last);
 
         // A trailer that names the header of an earlier, damaged frame.
         byte[] damaged = withDamagedTrailer(first);
-        int bodyStart = damaged.length + prefix.length + 10;
+        int bodyStart = damaged.length + prefix.length + TrieTablePartitionIndex.FRAME_HEADER_SIZE;
         byte[] naming = frame(4, concat(longs(bodyStart), new byte[4], ints(TrieTablePartitionIndex.FRAME_END_MAGIC), header));
         assertScan(concat(damaged, prefix, naming, last), prefix, naming, last);
     }
@@ -368,15 +372,26 @@ public class TrieTableScrubberTest extends CQLTester
         }
     }
 
-    /// A partition frame with a four-byte key and `body` in place of the trie.
+    private static long rootOf(TrieTableReader reader, DecoratedKey key)
+    {
+        return OnDiskDeletionAwareTrie.rootOfTail(reader.normalizedPartitionTrie(key, reader.metadata()));
+    }
+
+    /// A partition frame with a four-byte key and `body` in place of the trie below the root.
     private static byte[] frame(int key, byte[] body) throws IOException
     {
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             out.writeInt(TrieTablePartitionIndex.FRAME_MAGIC);
-            out.writeShort(4);
-            out.writeInt(key);
             out.write(body);
+            try (DataOutputBuffer content = new DataOutputBuffer();
+                 ForwardOnDiskTrieWriter<ByteBuffer> root = new ForwardOnDiskTrieWriter<>(out, (o, v) -> o.write(v)))
+            {
+                content.write(TrieTableSerDe.rawPartitionRoot(EncodingStats.NO_STATS));
+                ByteBufferUtil.writeWithVIntLength(ByteBufferUtil.bytes(key), content);
+                root.addLeaf(new byte[0], 0, content.asNewBuffer());
+                root.finish();
+            }
             CRC32C crc = new CRC32C();
             crc.update(out.getData(), 0, out.getLength());
             out.writeLong(out.getLength());
