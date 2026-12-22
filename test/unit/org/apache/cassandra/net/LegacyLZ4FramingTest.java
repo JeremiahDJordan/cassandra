@@ -48,7 +48,6 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.compress.BufferType;
@@ -534,28 +533,24 @@ public class LegacyLZ4FramingTest
     @Test
     public void ourEncoderThroughTheLegacyPipeline() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         throughTheLegacyPipeline("FrameEncoderLegacyLZ4", VERSION_40, OUR_ENCODER);
     }
 
     @Test
     public void ourEncoderThroughTheLegacyPipelineAtTheDialect() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         throughTheLegacyPipeline("FrameEncoderLegacyLZ4", VERSION_3014, OUR_ENCODER);
     }
 
     @Test
     public void lz4JavaBlockStreamThroughTheLegacyPipeline() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         throughTheLegacyPipeline("LZ4BlockOutputStream", VERSION_40, LZ4_JAVA);
     }
 
     @Test
     public void lz4JavaBlockStreamThroughTheLegacyPipelineAtTheDialect() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         throughTheLegacyPipeline("LZ4BlockOutputStream", VERSION_3014, LZ4_JAVA);
     }
 
@@ -567,7 +562,6 @@ public class LegacyLZ4FramingTest
     @Test
     public void nettyLz4FrameEncoderThroughTheLegacyPipeline() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         throughTheLegacyPipeline("Lz4FrameEncoder", VERSION_40, NETTY);
         throughTheLegacyPipeline("Lz4FrameEncoder(xxhash32)", VERSION_40, NETTY_XXHASH32);
     }
@@ -575,7 +569,6 @@ public class LegacyLZ4FramingTest
     @Test
     public void nettyLz4FrameEncoderThroughTheLegacyPipelineAtTheDialect() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         throughTheLegacyPipeline("Lz4FrameEncoder", VERSION_3014, NETTY);
         throughTheLegacyPipeline("Lz4FrameEncoder(xxhash32)", VERSION_3014, NETTY_XXHASH32);
     }
@@ -584,7 +577,6 @@ public class LegacyLZ4FramingTest
     @Test
     public void emptyBlocksDeliverNothing() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         for (int i = 0; i < 3; i++)
             lz4JavaStream(out, xxhash32()).close();
@@ -608,7 +600,6 @@ public class LegacyLZ4FramingTest
     @Test
     public void blocksEndingAtTheHeaderOfALargeMessage() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         for (int version : new int[]{ VERSION_3014, VERSION_40 })
         {
             Random random = new Random(2);
@@ -649,7 +640,6 @@ public class LegacyLZ4FramingTest
     @Test
     public void blocksAfterAFatalErrorAreDroppedAndTheCloseReachesTheHandler() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // one message per LZ4 block, so that each block after the failure would decode into a whole frame
         long seed = new SecureRandom().nextLong();
         Random random = new Random(seed);
@@ -733,8 +723,6 @@ public class LegacyLZ4FramingTest
     {
         for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ modeBefore, DSE_6_8 })
         {
-            if (!mode.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             BufferPoolAllocator allocator = GlobalBufferPoolAllocator.instance;
             for (FrameDecoder decoder : new FrameDecoder[]{ FrameDecoderCrc.create(allocator), FrameDecoderLZ4.fast(allocator),
@@ -768,7 +756,6 @@ public class LegacyLZ4FramingTest
     @Test
     public void corruptBlocksAreRefused() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         long seed = new SecureRandom().nextLong();
         Random random = new Random(seed);
         byte[] data = new byte[1 << 12];
@@ -845,7 +832,6 @@ public class LegacyLZ4FramingTest
     @Test
     public void streamsWithoutTheXxHash32ChecksumAreRefused() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         long seed = new SecureRandom().nextLong();
         Random random = new Random(seed);
         byte[] data = FramingTest.randomishBytes(random, 1 << 10, 1 << 12);
@@ -886,7 +872,6 @@ public class LegacyLZ4FramingTest
     @Test
     public void ourEncoderIsReadByLz4Java() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         SecureRandom seeds = new SecureRandom();
         for (int i = 0; i < ITERATIONS; i++)
         {
@@ -912,7 +897,6 @@ public class LegacyLZ4FramingTest
     @Test
     public void ourEncoderIsReadByNetty()
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         SecureRandom seeds = new SecureRandom();
         for (int i = 0; i < ITERATIONS; i++)
         {

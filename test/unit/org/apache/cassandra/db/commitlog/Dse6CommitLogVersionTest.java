@@ -32,7 +32,6 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.CellData;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadata;
@@ -81,8 +80,6 @@ public class Dse6CommitLogVersionTest extends CQLTester
         assertThat(expected).hasSize(StorageCompatibilityMode.values().length);
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (!mode.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             assertThat(List.of(mode.commitLogMessagingVersion(), CommitLogDescriptor.currentStorageVersion()))
                 .as(mode.name())
@@ -93,7 +90,6 @@ public class Dse6CommitLogVersionTest extends CQLTester
     @Test
     public void segmentsWrittenInTheModeAreOfVersion6AndReplay() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         CommitLog.instance.resetUnsafe(true);
@@ -130,7 +126,6 @@ public class Dse6CommitLogVersionTest extends CQLTester
     @Test
     public void segmentsOfTheModeAreReadAfterTheSwitch() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
         CommitLog.instance.resetUnsafe(true);
@@ -163,7 +158,6 @@ public class Dse6CommitLogVersionTest extends CQLTester
     @Test
     public void aDeletionTimePast2038FailsTheWriteInTheMode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
         TableMetadata table = currentTableMetadata();
         Mutation past2038 = RowUpdateBuilder.deleteRowAt(table, FBUtilities.timestampMicros(),

@@ -40,7 +40,6 @@ import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -589,7 +588,6 @@ public class ColumnFilterTest
     @Test
     public void pre40Layouts() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         try

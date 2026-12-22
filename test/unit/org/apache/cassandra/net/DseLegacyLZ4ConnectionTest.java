@@ -147,7 +147,6 @@ public class DseLegacyLZ4ConnectionTest
     @Test
     public void dseNodeSendsUsCompressedMessages() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         List<Message<?>> received = new CopyOnWriteArrayList<>();
         Predicate<Message<?>> sink = message -> {
             if (message.verb() != LEGACY_VERB)
@@ -250,7 +249,6 @@ public class DseLegacyLZ4ConnectionTest
     @Test
     public void weSendCompressedMessagesToADseNode() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setInternodeCompression(Config.InternodeCompression.all);
         long seed = new SecureRandom().nextLong();
         Random random = new Random(seed);

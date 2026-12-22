@@ -23,7 +23,6 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -179,8 +178,6 @@ public class DseCompatTest
                                                                              StorageCompatibilityMode.DSE_5_1,
                                                                              StorageCompatibilityMode.DSE_6_8 })
         {
-            if (!mode.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             for (int version : new int[]{ MessagingService.VERSION_30, MessagingService.VERSION_3014 })
                 assertThat(DseCompat.storedDecodingVersion(version)).as("%s at %d", mode, version)
@@ -201,8 +198,6 @@ public class DseCompatTest
         for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8,
                                                                              StorageCompatibilityMode.DSE_5_1 })
         {
-            if (!mode.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             assertThat(DseCompat.enabled()).isTrue();
             assertThat(DseCompat.isDse6()).isEqualTo(mode.isDse6());
@@ -241,7 +236,6 @@ public class DseCompatTest
     @Test
     public void gossipedDseVersionInDse51Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         try (WithProperties unset = new WithProperties().clear(STORAGE_COMPATIBILITY_MODE_DSE_VERSION))
         {

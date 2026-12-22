@@ -25,10 +25,8 @@ import org.junit.experimental.categories.Category;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableCallable;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.service.DseUpgradeMarker;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -49,7 +47,6 @@ public class Dse51ModeToUpgradingTest extends DseModeToUpgradingTestBase
     @Test
     public void dse51ToUpgradingThenNone() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION);
              Cluster cluster = Cluster.build(NODES)
                                       .withDynamicPortAllocation(true)

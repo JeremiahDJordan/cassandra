@@ -81,7 +81,6 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JsonUtils;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
@@ -1292,7 +1291,6 @@ public class DsePreflightTest
     @Test
     public void hintsFilesOfHcdThatDseDeliversInPartWarn() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         DseNodeFixture node = node();
         Path file = Dse6HintsFiles.write(node.hints, UUID.randomUUID(), 3);
         String name = file.getFileName().toString();

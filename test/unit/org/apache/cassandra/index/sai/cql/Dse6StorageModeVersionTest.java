@@ -26,7 +26,6 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -75,7 +74,6 @@ public class Dse6StorageModeVersionTest extends SAITester
     @Test
     public void defaultSelectorWritesTheVersionsOfTheDseModes()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         SAIUtil.resetCurrentVersion();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         assertThat(Version.current(KEYSPACE)).isEqualTo(Version.AA);
@@ -92,7 +90,6 @@ public class Dse6StorageModeVersionTest extends SAITester
     @Test
     public void nonDefaultSelectorWins()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         SAIUtil.setCurrentVersion(Version.DB);
         assertThat(Version.current(KEYSPACE)).isEqualTo(Version.DB);
@@ -101,7 +98,6 @@ public class Dse6StorageModeVersionTest extends SAITester
     @Test
     public void configuredSelectorClassWins()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties selector = new WithProperties().set(SAI_VERSION_SELECTOR_CLASS, DbSelector.class.getName()))
         {
             // installed as at startup, when Version reads the property
@@ -130,14 +126,12 @@ public class Dse6StorageModeVersionTest extends SAITester
     @Test
     public void flushWritesTheVersionOfTheDse68Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         assertFlushedIndexVersion(StorageCompatibilityMode.DSE_6_8, Version.AA);
     }
 
     @Test
     public void flushWritesTheVersionOfTheDse69Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         assertFlushedIndexVersion(StorageCompatibilityMode.DSE_6_9, Version.CA);
     }
 

@@ -23,7 +23,6 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ReadCommand;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -54,7 +53,6 @@ public class Dse6EndpointGroupingTest extends CQLTester
     @Test
     public void noEndpointGroupingInDse6Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         createIndex("CREATE INDEX ON %s(v) USING 'sai'");
         ReadCommand command = parseReadCommand("SELECT * FROM %s WHERE v = 1");
@@ -71,7 +69,6 @@ public class Dse6EndpointGroupingTest extends CQLTester
     @Test
     public void noEndpointGroupingInDse51Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         createIndex("CREATE INDEX ON %s(v) USING 'sai'");
         ReadCommand command = parseReadCommand("SELECT * FROM %s WHERE v = 1");

@@ -20,7 +20,6 @@ import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.net.DseCompat;
@@ -47,7 +46,6 @@ public class DseCompatibilityConfigClientTest
     @Test
     public void clientsInheritTheOnDiskHalfOfDse6ThroughTheProperty()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
                                                              .set(CLIENT_STORAGE_COMPATIBILITY_MODE, "DSE_6_8"))
         {

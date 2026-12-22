@@ -29,7 +29,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ConsistencyLevel;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.net.DseCompatRefusals;
 import org.apache.cassandra.schema.PartitionDenylist;
@@ -147,7 +146,6 @@ public class PartitionDenylistTest
     @Test
     public void testDenylistOffInDse6Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         String unavailable = "storage_compatibility_mode DSE_6_8 refuses partition denylist: it is not available " +
                              "while the upgrade from DSE is in progress";
         StorageCompatibilityMode modeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
@@ -181,7 +179,6 @@ public class PartitionDenylistTest
     @Test
     public void testDenylistOffInDse51Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         String unavailable = "storage_compatibility_mode DSE_5_1 refuses partition denylist: it is not available " +
                              "while the upgrade from DSE is in progress";
         StorageCompatibilityMode modeBefore = DatabaseDescriptor.getStorageCompatibilityMode();

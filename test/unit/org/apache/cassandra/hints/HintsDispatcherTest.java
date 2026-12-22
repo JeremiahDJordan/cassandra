@@ -843,7 +843,6 @@ public class HintsDispatcherTest
     @Test
     public void inTheDse51ModeAFileOfVersion1IsSentAsStoredAt11AndDecodedFor12() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         StorageCompatibilityMode storageBefore = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         File directory = new File(Files.createTempDirectory(null));

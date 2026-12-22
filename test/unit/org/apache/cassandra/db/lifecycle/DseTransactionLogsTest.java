@@ -127,7 +127,6 @@ public class DseTransactionLogsTest
     @Test
     public void theNameHasNoFormatAndTheTypeCompactionInDse6Mode()
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         TimeUUID id = TimeUUID.Generator.nextTimeUUID();
         assertThat(LogFile.fileName(BTI_BB, OperationType.MAJOR_COMPACTION, id))
         .isEqualTo("bti-bb_txn_majorcompaction_" + id + ".log");
@@ -147,7 +146,6 @@ public class DseTransactionLogsTest
     @Test
     public void theNameHasNoFormatAndTheTypeCompactionInDse51Mode()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         TimeUUID id = TimeUUID.Generator.nextTimeUUID();
         DatabaseDescriptor.setStorageCompatibilityMode(DSE_5_1);
         for (OperationType type : OperationType.values())
@@ -157,7 +155,6 @@ public class DseTransactionLogsTest
     @Test
     public void aCommittedTransactionWrittenInDse51ModeIsCompletedAtTheNextStart() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         List<ILoggingEvent> logged = startOnACommittedMajorCompactionWrittenInDse51(DSE_5_1, 0, true);
         assertThat(logged).anyMatch(e -> e.getLevel() == Level.DEBUG &&
                                          e.getFormattedMessage().contains(AS_DSE_MODE_WRITES_IT));
@@ -167,7 +164,6 @@ public class DseTransactionLogsTest
     @Test
     public void aStatsFileWrittenAgainAfterTheRecordDoesNotStopTheStartInDse51Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         List<ILoggingEvent> logged = startOnACommittedMajorCompactionWrittenInDse51(DSE_5_1, STATS_WRITTEN_AGAIN, true);
         assertThat(logged).anyMatch(e -> e.getLevel() == Level.DEBUG &&
                                          e.getFormattedMessage().contains(WRITTEN_AGAIN_SINCE));
@@ -176,7 +172,6 @@ public class DseTransactionLogsTest
     @Test
     public void filesRestoredAfterTheRecordStillStopTheStartInDse51Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         startOnACommittedMajorCompactionWrittenInDse51(DSE_5_1, OTHER_FILES_RESTORED, false);
     }
 
@@ -234,7 +229,6 @@ public class DseTransactionLogsTest
     @Test
     public void theRemoveRecordsTheModeWritesCarryTheCapturedTimes() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         setDse51Mode();
         ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
         int generation = 1;
@@ -294,7 +288,6 @@ public class DseTransactionLogsTest
     @Test
     public void aCommittedLogDse51WroteIsCompletedInDse51Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         List<ILoggingEvent> logged = startOnTheLogDse51Wrote(true, 0, DSE_5_1, true);
         // read as a record of the mode, not through the legacy branch, which takes it too with a WARN
         assertThat(logged).filteredOn(e -> e.getLevel() == Level.DEBUG &&
@@ -310,7 +303,6 @@ public class DseTransactionLogsTest
     @Test
     public void aLogDse51WroteWhoseFilesChangedStopsTheStartInDse51Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         List<ILoggingEvent> logged = startOnTheLogDse51Wrote(true, OTHER_FILES_RESTORED, DSE_5_1, false);
         // refused for the update time of its first remove record, not for a checksum or a line that does not parse
         assertThat(logged).anyMatch(e -> e.getLevel() == Level.ERROR &&
@@ -327,7 +319,6 @@ public class DseTransactionLogsTest
     @Test
     public void aCommittedLogDse51WroteWhoseDataFileIsTheNewestIsCompletedInDse51Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         List<ILoggingEvent> logged = startOnTheLogDse51Wrote(true, DATA_NEWEST, DSE_5_1, true);
         assertThat(logged).noneMatch(e -> e.getFormattedMessage().contains("updateTime"));
         assertThat(logged).noneMatch(e -> e.getLevel() == Level.WARN);
@@ -340,7 +331,6 @@ public class DseTransactionLogsTest
     @Test
     public void aCommittedLogDse51WroteWhoseDataFileIsNewerThanTheRecordStopsTheStartInDse51Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         List<ILoggingEvent> logged = startOnTheLogDse51Wrote(true, DATA_NEWER, DSE_5_1, false);
         assertThat(logged).anyMatch(e -> e.getLevel() == Level.ERROR &&
                                          e.getFormattedMessage().contains("Unexpected files detected for sstable " +
@@ -358,7 +348,7 @@ public class DseTransactionLogsTest
     {
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (mode.isDse51() || !mode.isSupported())
+            if (mode.isDse51())
                 continue;
             startOnTheLogDse51Wrote(true, 0, mode, true);
             List<ILoggingEvent> logged = startOnTheLogDse51Wrote(true, OTHER_FILES_RESTORED, mode, false);
@@ -378,8 +368,6 @@ public class DseTransactionLogsTest
     {
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (!mode.isSupported())
-                continue;
             assertThat(startOnTheLogDse51Wrote(false, 0, mode, true)).as("%s", mode)
                                                                        .noneMatch(e -> e.getLevel() == Level.WARN);
         }
@@ -398,8 +386,6 @@ public class DseTransactionLogsTest
         assertThat(uri).startsWith("file:");
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (!mode.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             String path = sstable.descriptor.baseFile().absolutePath();
             String expected = mode.isDse51() ? path : mode.isDse6() ? path + Component.SEPARATOR : uri;
@@ -415,7 +401,6 @@ public class DseTransactionLogsTest
     @Test
     public void aCommittedTransactionWrittenInDse51ModeIsCompletedAtTheNextStartAfterTheFlagDrop() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         StorageCompatibilityMode none = StorageCompatibilityMode.NONE;
         List<ILoggingEvent> logged = startOnACommittedMajorCompactionWrittenInDse51(none, 0, true);
         assertThat(logged).anyMatch(e -> e.getLevel() == Level.WARN &&
@@ -426,7 +411,6 @@ public class DseTransactionLogsTest
     @Test
     public void filesRestoredAfterTheRecordStopTheStartAfterTheDse51FlagDrop() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         StorageCompatibilityMode none = StorageCompatibilityMode.NONE;
         List<ILoggingEvent> logged = startOnACommittedMajorCompactionWrittenInDse51(none, OTHER_FILES_RESTORED, false);
         assertThat(logged).anyMatch(e -> e.getLevel() == Level.ERROR &&
@@ -452,7 +436,6 @@ public class DseTransactionLogsTest
     @Test
     public void aLogLeftWhileItsCompactionRanInTheDse6ModesNamesPathsAndIsRolledBack() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         List<StorageCompatibilityMode[]> runs = new ArrayList<>();
         for (StorageCompatibilityMode mode : List.of(DSE_6_8, StorageCompatibilityMode.DSE_6_9))
             for (StorageCompatibilityMode startMode : List.of(mode, StorageCompatibilityMode.UPGRADING,
@@ -783,7 +766,6 @@ public class DseTransactionLogsTest
     @Test
     public void aLogIsShownWithItsNameOnDiskInDse6Mode()
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // a log written without the mode (or by a build before this one), read in DSE_6 mode: its lines name the file
         ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
         SSTableReader output = MockSchema.sstable(1, 128, cfs);
@@ -806,7 +788,6 @@ public class DseTransactionLogsTest
     @Test
     public void theRemoveRecordTakesTheStatsFileButNoTemporaryFileOnlyInDse6Mode()
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
         SSTableReader input = MockSchema.sstable(1, 128, cfs);
         long others = latestModificationOfAllButTheStatsFile(input);
@@ -834,7 +815,6 @@ public class DseTransactionLogsTest
     @Test
     public void aCommittedTransactionWrittenInDse6ModeIsCompletedAtTheNextStart() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // the input's stats file written again after its other files, before the transaction (as a level change does)
         List<ILoggingEvent> logged = startOnACommittedMajorCompaction(DSE_6_8, DSE_6_8, 0, true);
         assertThat(logged).anyMatch(e -> e.getLevel() == Level.DEBUG &&
@@ -845,7 +825,6 @@ public class DseTransactionLogsTest
     @Test
     public void aCommittedTransactionWrittenInDse6ModeIsCompletedAtTheNextStartAfterTheFlagDrop() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         List<ILoggingEvent> logged = startOnACommittedMajorCompaction(DSE_6_8, modeBefore, 0, true);
         // the warning this software has always given for a record with the stats file's time, and no DSE 6 line
         assertThat(logged).anyMatch(e -> e.getLevel() == Level.WARN &&
@@ -860,7 +839,6 @@ public class DseTransactionLogsTest
     @Test
     public void aCommittedTransactionWrittenWithoutTheModeIsCompletedInDse6Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // written without the stats file's time (NONE, or a build before DSE 6 compatibility mode wrote it)
         List<ILoggingEvent> logged = startOnACommittedMajorCompaction(modeBefore, DSE_6_8, 0, true);
         assertThat(logged).noneMatch(e -> e.getFormattedMessage().contains("with updateTime based on the stats file"));
@@ -870,7 +848,6 @@ public class DseTransactionLogsTest
     @Test
     public void aCommittedTransactionWrittenWithoutTheModeIsCompletedInDse51Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         List<ILoggingEvent> logged = startOnACommittedMajorCompaction(modeBefore, DSE_5_1, 0, true);
         assertThat(logged).noneMatch(e -> e.getFormattedMessage().contains("with updateTime based on the stats file"));
     }
@@ -878,7 +855,6 @@ public class DseTransactionLogsTest
     @Test
     public void aStatsFileWrittenAgainAfterTheRecordDoesNotStopTheStartInDse6Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // the stats file was the newest file when the record took its time, and is written again before the start
         List<ILoggingEvent> logged = startOnACommittedMajorCompaction(DSE_6_8, DSE_6_8,
                                                                       STATS_WRITTEN_AGAIN, true);
@@ -890,7 +866,6 @@ public class DseTransactionLogsTest
     @Test
     public void aStatsFileWrittenAgainAfterTheRecordStopsTheStartAfterTheFlagDrop() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // the trade-off of the stats file's time: this software's check without the mode is unchanged, and refuses the
         // record, as DSE 6 does; started again in DSE_6, the node accepts and completes it
         startOnACommittedMajorCompaction(DSE_6_8, modeBefore, STATS_WRITTEN_AGAIN, false);
@@ -899,7 +874,6 @@ public class DseTransactionLogsTest
     @Test
     public void filesRestoredAfterTheRecordStillStopTheStartInDse6Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // the check against files restored from a backup holds: the input's other files are newer than the record
         startOnACommittedMajorCompaction(DSE_6_8, DSE_6_8, OTHER_FILES_RESTORED, false);
     }
@@ -907,7 +881,6 @@ public class DseTransactionLogsTest
     @Test
     public void aStatsFileOlderThanTheRecordStopsTheStartInDse6Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // a record newer than every file of the sstable, the stats file included (an older copy of it put back)
         startOnACommittedMajorCompaction(DSE_6_8, DSE_6_8, STATS_OLDER, false);
     }
@@ -915,7 +888,6 @@ public class DseTransactionLogsTest
     @Test
     public void aTemporaryFileNewerThanTheRecordDoesNotStopTheStartInDse6Mode() throws IOException
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // a temporary stats file left by a crash, newer than the record: left out, as when the record was written
         List<ILoggingEvent> logged = startOnACommittedMajorCompaction(DSE_6_8, DSE_6_8,
                                                                       TEMPORARY_FILE_NEWER, true);

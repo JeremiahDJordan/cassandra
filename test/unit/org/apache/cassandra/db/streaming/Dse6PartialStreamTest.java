@@ -36,7 +36,6 @@ import org.apache.cassandra.config.StartupChecksConfiguration;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
@@ -67,7 +66,6 @@ public class Dse6PartialStreamTest extends CQLTester
     {
         // the schema is frozen in the mode
         allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true);
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         Config config = DatabaseDescriptor.loadConfig();
         config.storage_compatibility_mode = StorageCompatibilityMode.DSE_6_8;
         config.paxos_variant = Config.PaxosVariant.v1;

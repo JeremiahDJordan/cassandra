@@ -32,7 +32,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -99,7 +98,6 @@ public class DseAccessControlCheckTest extends CQLTester
     @Test
     public void nothingToFindOnAPlainNode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         execute(RESTRICT, "analyst", "data/ks1/t1", Set.of("SELECT"), Set.of());
         // a rows/ row without permissions grants nothing
         execute(GRANT, "auditor", ROWS, Set.of());
@@ -111,7 +109,6 @@ public class DseAccessControlCheckTest extends CQLTester
     @Test
     public void restrictRefusesTheStart() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         execute(RESTRICT, "analyst", "data/ks1/t1", Set.of(), Set.of("SELECT", "MODIFY"));
         dse6();
         assertThatThrownBy(DseAccessControlCheck::verifyAtStartup)
@@ -122,7 +119,6 @@ public class DseAccessControlCheckTest extends CQLTester
     @Test
     public void rowLevelGrantRefusesTheStart() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         execute(GRANT, "analyst", ROWS, Set.of("SELECT"));
         dse6();
         assertThatThrownBy(DseAccessControlCheck::verifyAtStartup)
@@ -134,7 +130,6 @@ public class DseAccessControlCheckTest extends CQLTester
     @Test
     public void tableRestrictedToRowsRefusesTheStart() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (tenant text PRIMARY KEY, v int) " +
                                                     "WITH extensions = {'DSE_RLACA': 0x74656e616e74, 'other': 0x02}");
         dse6();
@@ -146,7 +141,6 @@ public class DseAccessControlCheckTest extends CQLTester
     @Test
     public void everyControlIsListedInOneRefusal() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         execute(GRANT, "analyst", ROWS, Set.of("SELECT"));
         execute(RESTRICT, "auditor", "data/ks1", Set.of("SELECT"), Set.of("MODIFY"));
         String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (tenant text PRIMARY KEY) " +
@@ -163,7 +157,6 @@ public class DseAccessControlCheckTest extends CQLTester
     @Test
     public void delegationsOnlyWarn() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         execute("INSERT INTO system_auth.role_permissions (role, resource, permissions, grantables) " +
                 "VALUES ('delegate', 'data/ks1', {'SELECT'}, {'SELECT'})");
         dse6();
@@ -175,7 +168,6 @@ public class DseAccessControlCheckTest extends CQLTester
     @Test
     public void theOverrideDropsTheControlsWithAWarning() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         execute(GRANT, "analyst", ROWS, Set.of("SELECT"));
         dse6();
         CassandraRelevantProperties override =
@@ -194,7 +186,6 @@ public class DseAccessControlCheckTest extends CQLTester
     @Test
     public void aControlPastTheFirstPageRefusesTheStart() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         for (int i = 0; i < 1001; i++)
             execute(GRANT, "analyst", "data/ks" + i, Set.of("SELECT"));
         execute(GRANT, "auditor", ROWS, Set.of("SELECT"));

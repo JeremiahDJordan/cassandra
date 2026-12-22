@@ -29,7 +29,6 @@ import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
@@ -102,7 +101,6 @@ public class Dse51ModeConfigTest
     @Test
     public void dse51WithMatchingSettings()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         Config config = dse51Config();
         DseCompatibilityConfig.apply(config);
         assertThat(DSE_5_1.isDse()).isTrue();
@@ -123,7 +121,6 @@ public class Dse51ModeConfigTest
     @Test
     public void aBigFormatLoadedBeforeTheModeIsRefused()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         SSTableFormat<?, ?> formatBefore = DatabaseDescriptor.getSelectedSSTableFormat();
         SSTableFormat<?, ?> big = DatabaseDescriptor.getSSTableFormats().get(BigFormat.NAME);
         String loaded = big.getLatestVersion().version;
@@ -154,7 +151,6 @@ public class Dse51ModeConfigTest
     @Test
     public void dse51RequiresTheChecksumTypeCrc32()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         for (String type : new String[]{ "CRC32C", "ADLER32" })
         {
             try (WithProperties properties = new WithProperties().set(SSTABLE_CHECKSUM_TYPE, type))
@@ -182,7 +178,6 @@ public class Dse51ModeConfigTest
     @Test
     public void dse51RefusesTransientReplication()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         Config config = dse51Config();
         config.transient_replication_enabled = true;
         assertThatThrownBy(() -> DseCompatibilityConfig.apply(config))
@@ -194,7 +189,6 @@ public class Dse51ModeConfigTest
     @Test
     public void dse51RequiresTheBigFormat()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         // bti, also when it is the default of an sstable section that does not name a format
         for (String format : new String[]{ "bti", null, "" })
         {
@@ -218,7 +212,6 @@ public class Dse51ModeConfigTest
     @Test
     public void dse51RequiresPaxosV1AtStartupAndAtRuntime()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         Paxos.setPaxosVariant(Config.PaxosVariant.v1);
         for (Config.PaxosVariant variant : Config.PaxosVariant.values())
         {
@@ -257,7 +250,6 @@ public class Dse51ModeConfigTest
     @Test
     public void dse51RefusesACustomCompressionSelector()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         String custom = "org.example.CustomSelector";
         try (WithProperties properties = new WithProperties().set(SSTABLE_COMPRESSION_SELECTOR_CLASS, custom))
         {
@@ -297,7 +289,6 @@ public class Dse51ModeConfigTest
     @Test
     public void dse51RefusesAdaptiveAndNoFlushCompression()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         Map<Config.FlushCompression, String> refused = Map.of(Config.FlushCompression.adaptive, "AdaptiveCompressor",
                                                               Config.FlushCompression.none, "NoopCompressor");
         for (Map.Entry<Config.FlushCompression, String> flushCompression : refused.entrySet())
@@ -320,7 +311,6 @@ public class Dse51ModeConfigTest
     @Test
     public void dse51ForcesNumericGenerations()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         Config config = dse51Config();
         config.uuid_sstable_identifiers_enabled = true;
         assertThat(logs(() -> DseCompatibilityConfig.apply(config)))
@@ -403,7 +393,6 @@ public class Dse51ModeConfigTest
     @Test
     public void dse51RefusesAHintsCompressionDse51CannotBuild()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         DseCompatibilityConfig.apply(dse51Config());
         DseCompatibilityConfig.apply(dse51ConfigWithHintsCompression("LZ4Compressor", null));
         DseCompatibilityConfig.apply(dse51ConfigWithHintsCompression("LZ4Compressor", Map.of()));

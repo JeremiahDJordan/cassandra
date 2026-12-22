@@ -190,12 +190,6 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
         INSTANCE_CLASS_LOADERS.clear();
     }
 
-    @BeforeClass
-    public static void assumeDse6Supported()
-    {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
-    }
-
     private static Path hcd12DtestJar()
     {
         return Paths.get(HCD12_DTEST_JAR_DIRECTORY, "dtest-" + HCD12_DTEST_JAR_VERSION + ".jar");

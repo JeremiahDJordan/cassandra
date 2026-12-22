@@ -37,7 +37,6 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.ApplicationState;
@@ -65,7 +64,6 @@ import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.migration.UpgradeFeatures;
 import org.apache.cassandra.tracing.TraceKeyspace;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
@@ -95,7 +93,6 @@ public class Dse6ModeToMetadataServiceTest extends TestBaseImpl
     @Test
     public void testUpgrade() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         // the DSE 6 mode sets the trie version as a system property, which the instances share; no peer answers the shadow
         // round of a node that starts alone
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION).set(TCM_SHADOW_ROUND_MAX_ATTEMPTS, 1);

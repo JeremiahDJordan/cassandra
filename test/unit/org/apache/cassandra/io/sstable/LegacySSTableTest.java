@@ -79,7 +79,6 @@ import org.apache.cassandra.db.streaming.CassandraOutgoingFile;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -266,7 +265,6 @@ public class LegacySSTableTest
     @Test
     public void testMeRoundTripThroughTheWriter() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Version me = BigFormat.getInstance().getVersion("me");
         createMeTablesIfMissing();
         StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();

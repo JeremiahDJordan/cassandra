@@ -126,7 +126,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     @Test
     public void aRecordReachesDseFileAndOnlyItsMapChanges() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Path nodes = importedNodesDirectory();
         Path local = nodes.resolve("local");
         JsonNode before = tree(local);
@@ -160,7 +159,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     @Test
     public void anEntryKeepsTheLaterTimeAndTheLaterPosition() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = Files.createDirectories(tempDir.resolve("nodes"));
         Path local = nodes.resolve("local");
@@ -193,7 +191,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     @Test
     public void saveTruncationRecordWritesDseFileInTheDse6ModeOnly() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Path nodes = importedNodesDirectory();
         Path local = nodes.resolve("local");
         byte[] dseBytes = Files.readAllBytes(local);
@@ -222,7 +219,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     @Test
     public void aDseWriteInterruptedLeavesTheFileToDse() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Path nodes = importedNodesDirectory();
         Path local = nodes.resolve("local");
         Files.copy(local, nodes.resolve("local.old"));
@@ -235,7 +231,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     @Test
     public void anUnexpectedLayoutFailsTheCopyAndKeepsTheRecordOfTheTables() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Path nodes = importedNodesDirectory();
         Path local = nodes.resolve("local");
         Files.write(local, CC4NodesFileReader.createCC4ObjectMapper().writeValueAsBytes(Map.of(TRUNCATED_AT_KEY, 7)));
@@ -252,7 +247,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     @Test
     public void theFileKeepsItsOwnerAndPermissions() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Path local = importedNodesDirectory().resolve("local");
         Set<PosixFilePermission> mode = PosixFilePermissions.fromString("rw-r-----");
         Files.setPosixFilePermissions(local, mode);
@@ -271,7 +265,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     @Test
     public void theDrainCopiesTheRecordsBeforeDrained() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Path local = importedNodesDirectory().resolve("local");
         UUID table = UUID.randomUUID();
         TruncationRecord record = new TruncationRecord(new CommitLogPosition(1790300000000L, 42), 1790300000123L);
@@ -297,7 +290,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     @Test
     public void aFailedCopyLeavesTheDrainShortOfDrained() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Path local = importedNodesDirectory().resolve("local");
         Files.write(local, CC4NodesFileReader.createCC4ObjectMapper().writeValueAsBytes(Map.of(TRUNCATED_AT_KEY, 7)));
         ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -332,7 +324,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
             action = "org.apache.cassandra.nodes.Dse6TruncationRecordsTest.replaceByADirectory($2)")
     public void aFailedWriteLeavesNoTemporaryFileAndTheRecordOfTheTables() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Path nodes = importedNodesDirectory();
         TableId table = TableId.generate();
         CommitLogPosition position = new CommitLogPosition(1790300000003L, 4);
@@ -355,7 +346,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
             action = "throw new org.apache.cassandra.io.FSWriteError(new java.io.IOException(\"fsync failed\"))")
     public void aFailedDirectorySyncFailsEveryRetry() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Path nodes = importedNodesDirectory();
         UUID table = UUID.randomUUID();
         TruncationRecord record = new TruncationRecord(new CommitLogPosition(1790300000000L, 42), 1790300000123L);
@@ -370,7 +360,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     @Test
     public void concurrentTruncationsAllReachDseFile() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Path nodes = importedNodesDirectory();
         List<TableId> tables = new ArrayList<>();
         for (int i = 0; i < 16; i++)
@@ -402,7 +391,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     @Test
     public void aFailedImportIsReportedAndLeftForTheNextLoad() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         importedNodesDirectory();
         Field pending = Dse6UpgradeNodesPersistence.class.getDeclaredField("pendingCompletion");
         pending.setAccessible(true);
@@ -422,7 +410,6 @@ public class Dse6TruncationRecordsTest extends CQLTester
     @Test
     public void withoutDseFileInTheModeNothingIsWritten() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
         TruncationRecord record = new TruncationRecord(new CommitLogPosition(1790300000000L, 42), 1790300000123L);
         assertThat(Dse6TruncationRecords.mirror(Collections.singletonMap(UUID.randomUUID(), record))).isFalse();

@@ -21,12 +21,10 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.net.DseCompat;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -49,7 +47,6 @@ public class Dse51ModeClientTest
     @Test
     public void clientsGetTheBigFormatAndNumericGenerations()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
                                                              .set(CLIENT_STORAGE_COMPATIBILITY_MODE, "DSE_5_1"))
         {

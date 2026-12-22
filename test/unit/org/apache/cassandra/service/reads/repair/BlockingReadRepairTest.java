@@ -35,7 +35,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.ReadCommand;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
@@ -188,7 +187,6 @@ public class BlockingReadRepairTest extends AbstractReadRepairTest
     @Test
     public void additionalMutationToDse6Replica() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         additionalMutationToReplicaAtVersion(MessagingService.VERSION_3014);
     }
 
@@ -199,7 +197,6 @@ public class BlockingReadRepairTest extends AbstractReadRepairTest
     @Test
     public void additionalMutationToOldestPre40Replica() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         additionalMutationToReplicaAtVersion(MessagingService.VERSION_30);
     }
 
@@ -210,7 +207,6 @@ public class BlockingReadRepairTest extends AbstractReadRepairTest
     @Test
     public void additionalMutationToDse51Replica() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         additionalMutationToReplicaAtVersion(StorageCompatibilityMode.DSE_5_1, MessagingService.VERSION_3014);
     }
 
@@ -218,7 +214,6 @@ public class BlockingReadRepairTest extends AbstractReadRepairTest
     @Test
     public void additionalMutationToCurrentReplicaInDse6Mode() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         additionalMutationToReplicaAtVersion(MessagingService.current_version);
     }
 

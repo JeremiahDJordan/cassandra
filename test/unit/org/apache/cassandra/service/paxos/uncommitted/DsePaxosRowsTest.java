@@ -242,7 +242,6 @@ public class DsePaxosRowsTest extends CQLTester
     @Test
     public void savesPaxosStateAsDseDoes() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         PaxosRow lwt = firstRow(r -> r.cfId.equals(DseFixtures.PAXOS_LWT_TABLE_ID));
         PaxosRow open = firstRow(r -> r.cfId.equals(DseFixtures.PAXOS_LWT_TABLE_ID) && r.key() != lwt.key());
         PaxosRow emptyRound = firstRow(r -> r.proposalBallot != null);
@@ -326,7 +325,6 @@ public class DsePaxosRowsTest extends CQLTester
     @Test
     public void loadsDse68PaxosStateInDse6() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         loadsDsePaxosState(StorageCompatibilityMode.DSE_6_8, DseCompat.DSE_681_VERSION, false);
     }
 
@@ -369,7 +367,6 @@ public class DsePaxosRowsTest extends CQLTester
     @Test
     public void loadsDse6926PaxosSSTableInDse6() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         loadsDse6926PaxosSSTable(StorageCompatibilityMode.DSE_6_8);
     }
 
@@ -530,7 +527,6 @@ public class DsePaxosRowsTest extends CQLTester
     @Test
     public void loadsDse5151PaxosSSTableInDse51() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         loadsDse5151PaxosSSTable(StorageCompatibilityMode.DSE_5_1);
     }
 
@@ -738,7 +734,6 @@ public class DsePaxosRowsTest extends CQLTester
     @Test
     public void lwtOnDsePaxosStatePaxosV1InDse6() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         lwtOnDsePaxosState(StorageCompatibilityMode.DSE_6_8, Config.PaxosVariant.v1);
     }
 
@@ -787,7 +782,6 @@ public class DsePaxosRowsTest extends CQLTester
     @Test
     public void inProgressDseProposalPaxosV1InDse6() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         inProgressDseProposal(StorageCompatibilityMode.DSE_6_8, Config.PaxosVariant.v1);
     }
 

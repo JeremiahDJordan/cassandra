@@ -161,7 +161,6 @@ public class Dse51StartupChecksTest
     @Test
     public void dse51AcceptsWhatItWritesAndWritesTheMarker() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         // big me as DSE 5.1 wrote it, nb as the node writes it, oa as tools write it; segments of DSE 5.1 and the node
         touch(sstableDir, "me-1-big-Data.db", "me-1-big-TOC.txt", "mc-2-big-Data.db", "nb-4-big-Data.db",
               "oa-5-big-Data.db");
@@ -182,7 +181,6 @@ public class Dse51StartupChecksTest
     @Test
     public void dse51RefusesWhatItDoesNotWrite() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         String ulid = ULIDBasedSSTableId.Builder.instance.generator(Stream.empty()).get().toString();
         touch(sstableDir, "me-1-big-Data.db", "nb-2-big-Data.db", "pa-3-big-Data.db", "aa-4-bti-Data.db",
               "bb-5-bti-Data.db", "me-6-xyz-Data.db", "me-" + ulid + "-big-Data.db");
@@ -211,7 +209,6 @@ public class Dse51StartupChecksTest
     @Test
     public void theDse6ModeOwesNoIndexFill() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(DSE_6_8);
         DseStartupChecks.checkDseArtefacts.execute(OPTIONS);
         assertThat(CassandraAuthorizer.resourceIndexFillOwed()).doesNotExist();
@@ -268,7 +265,6 @@ public class Dse51StartupChecksTest
     @Test
     public void theMarkerOfTheOtherReleaseRefusesTheStart() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         String refusal = "The DSE upgrade marker " + DseUpgradeMarker.path() + " is not of %s: set the " +
                          "storage_compatibility_mode of the release it names";
         assertThat(DseUpgradeMarker.writeIfAbsent("DSE 6")).isTrue();
@@ -306,7 +302,6 @@ public class Dse51StartupChecksTest
     @Test
     public void aMarkerThatCannotBeReadIsLoggedInTheDseModes() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         assertThat(markerWarnings()).isEmpty();
         Files.createDirectories(DseUpgradeMarker.path());
         for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_5_1,
@@ -334,7 +329,6 @@ public class Dse51StartupChecksTest
     @Test
     public void anUnwritableMetadataDirectoryRefusesTheStart() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         Path notADirectory = Files.createFile(root.resolve("not-a-directory"));
         DatabaseDescriptor.setMetadataDirectory(new File(notADirectory));
         assertThatThrownBy(VERIFY_ARTEFACTS::run)
@@ -348,7 +342,6 @@ public class Dse51StartupChecksTest
     @Test
     public void dse51InspectsDirectoriesConfiguredAsSymlinks() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         // a data directory in a directory named system and linked to a directory named backups, a keyspace directory
         // and table directories linked to another disk, under other names: system tables are known or not by their
         // configured names
@@ -390,7 +383,6 @@ public class Dse51StartupChecksTest
     @Test
     public void aSymlinkCycleInADataDirectoryIsSkipped() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         Path loop = Files.createSymbolicLink(sstableDir.resolve("loop"), root.resolve("data"));
         try
         {
@@ -425,7 +417,6 @@ public class Dse51StartupChecksTest
     @Test
     public void upgradingIsRefusedWhileTheMarkerExists() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         assertThat(verifyArtefacts()).hasSize(1);
         DseStartupChecks.checkDsePeersWithoutFlag.execute(OPTIONS);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
@@ -439,7 +430,6 @@ public class Dse51StartupChecksTest
     @Test
     public void theDseVersionPropertyRefusesTheStart() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         DatabaseDescriptor.setStorageCompatibilityMode(DSE_5_1);
         assertThat(new StartupChecks().withDefaultTests().getPreFlightChecks())
         .contains(DseStartupChecks.checkGossipedDseVersion);

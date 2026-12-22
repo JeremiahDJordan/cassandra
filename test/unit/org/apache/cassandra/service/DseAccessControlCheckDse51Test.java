@@ -27,7 +27,6 @@ import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -74,7 +73,6 @@ public class DseAccessControlCheckDse51Test extends CQLTester
     @Test
     public void theControlsOfDse51RefuseTheStart() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         execute("INSERT INTO system_auth.role_permissions (role, resource, permissions) VALUES (?, ?, ?)",
                 "reader", "rows/EU/data/test_ks/rlac", Set.of("SELECT"));
         String table = createTable("CREATE TABLE %s (region text PRIMARY KEY) " +

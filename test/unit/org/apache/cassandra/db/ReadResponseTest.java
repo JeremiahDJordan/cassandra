@@ -61,7 +61,6 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.metrics.ReadResponseMetrics;
@@ -143,7 +142,6 @@ public class ReadResponseTest
     @Test
     public void pre40DataIsSerializedOncePerVersion() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         TableMetadata lists = TableMetadata.builder("ks", "lists")
                                            .addPartitionKeyColumn("p", Int32Type.instance)
                                            .addRegularColumn("l1", ListType.getInstance(Int32Type.instance, true))

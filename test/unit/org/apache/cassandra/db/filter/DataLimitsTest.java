@@ -57,7 +57,6 @@ import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Murmur3Partitioner;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
@@ -151,7 +150,6 @@ public class DataLimitsTest
     @Test
     public void kindOrdinalsBelow40AreDseOnes() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         try
@@ -213,7 +211,6 @@ public class DataLimitsTest
     @Test
     public void unknownKindOrdinalIsRefused()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         TableMetadata metadata = SchemaLoader.standardCFMD("ks", "cf", 1, IntegerType.instance, IntegerType.instance, IntegerType.instance).build();
         StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
@@ -246,7 +243,6 @@ public class DataLimitsTest
     @Test
     public void kindOrdinalsBelow40AreApacheOnesInDse51Mode() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         TableMetadata metadata = SchemaLoader.standardCFMD("ks", "cf", 1, IntegerType.instance, IntegerType.instance,
                                                            IntegerType.instance).build();
         DataLimits[] every = { cqlLimits, cqlLimitsForPagingInRows, cqlLimitsForPagingInRowsWithLastRow, groupByLimits,
@@ -290,7 +286,6 @@ public class DataLimitsTest
     @Test
     public void anUnknownKindIsRefusedInDse51Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         TableMetadata metadata = SchemaLoader.standardCFMD("ks", "cf", 1, IntegerType.instance, IntegerType.instance,
                                                            IntegerType.instance).build();
         StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();

@@ -27,7 +27,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -64,7 +63,6 @@ public class Dse6PartitionDigestTest extends CQLTester
     @Test
     public void testEmptyPartitionsInDseData() throws Throwable
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         createTable("CREATE TABLE %s (k int, c int, s int static, v int, PRIMARY KEY (k, c))");
         // the data DSE 6.8 (the first three) and 6.9 sent at version 11 for a partition never written, one with a
         // purged partition deletion, and one with only a static row, read without the static column; then the digest
@@ -102,7 +100,6 @@ public class Dse6PartitionDigestTest extends CQLTester
     @Test
     public void testPartitionDeletion() throws Throwable
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // deletions of a fixed time stay unpurged
         createTable("CREATE TABLE %s (k int, c int, s int static, v int, PRIMARY KEY (k, c)) " +
                     "WITH gc_grace_seconds = 2000000000");

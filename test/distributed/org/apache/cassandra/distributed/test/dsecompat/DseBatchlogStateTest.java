@@ -38,7 +38,6 @@ import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -70,7 +69,6 @@ public class DseBatchlogStateTest extends TestBaseImpl
     @Test
     public void replayInDse6() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         // the nodes enter the mode on a restart, as on an upgrade
         replayDseBatches(true, c -> c.set("storage_compatibility_mode", "HCD_1").set("uuid_sstable_identifiers_enabled", false));
     }

@@ -77,8 +77,6 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
-                if (!mode.isSupported())
-                    continue;
                 boolean threeValued = mode == StorageCompatibilityMode.UPGRADING || mode == StorageCompatibilityMode.NONE
                                       || mode.major == 6;
                 for (String restriction : new String[]{ "s NOT CONTAINS 1", "m NOT CONTAINS KEY 'a'", "m['a'] != 1" })

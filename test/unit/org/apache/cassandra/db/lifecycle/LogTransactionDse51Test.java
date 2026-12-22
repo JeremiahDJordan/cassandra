@@ -28,7 +28,6 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.OperationType;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
@@ -78,7 +77,6 @@ public class LogTransactionDse51Test extends LogTransactionTest
     @Test
     public void theRecordsOfTheLogsNameTheSSTablesAsDse51Does() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE_DSE51);
         SSTableReader sstableOld = MockSchema.sstable(1, 128, cfs);
         SSTableReader sstableNew = MockSchema.sstable(2, 128, cfs);

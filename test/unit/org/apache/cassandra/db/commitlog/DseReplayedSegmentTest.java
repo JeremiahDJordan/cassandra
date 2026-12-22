@@ -22,7 +22,6 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -64,7 +63,6 @@ public class DseReplayedSegmentTest
     @Test
     public void dse6ModeSelectsADseSegment()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         assertThat(CommitLog.isReplayedDseSegmentToDelete(DSE_SEGMENT, false)).isTrue();
     }
@@ -79,7 +77,6 @@ public class DseReplayedSegmentTest
     @Test
     public void dse6ModeDoesNotSelectItsOwnSegments()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         assertThat(CommitLog.isReplayedDseSegmentToDelete(OWN_SEGMENT, false)).isFalse();
     }
@@ -87,7 +84,6 @@ public class DseReplayedSegmentTest
     @Test
     public void dse6ModeDoesNotSelectADseSegmentWithFailedMutations()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         assertThat(CommitLog.isReplayedDseSegmentToDelete(DSE_SEGMENT, true)).isFalse();
     }
@@ -95,7 +91,6 @@ public class DseReplayedSegmentTest
     @Test
     public void dse51ModeSelectsADse51Segment()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         assertThat(CommitLog.isReplayedDseSegmentToDelete(DSE_51_SEGMENT, false)).isTrue();
     }
@@ -103,7 +98,6 @@ public class DseReplayedSegmentTest
     @Test
     public void dse51ModeDoesNotSelectItsOwnSegmentsNorThoseOfDse6()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         assertThat(CommitLog.isReplayedDseSegmentToDelete(OWN_SEGMENT, false)).isFalse();
         assertThat(CommitLog.isReplayedDseSegmentToDelete(DSE_SEGMENT, false)).isFalse();
@@ -112,7 +106,6 @@ public class DseReplayedSegmentTest
     @Test
     public void dse51ModeDoesNotSelectADse51SegmentWithFailedMutations()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         assertThat(CommitLog.isReplayedDseSegmentToDelete(DSE_51_SEGMENT, true)).isFalse();
     }
@@ -123,7 +116,7 @@ public class DseReplayedSegmentTest
     {
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (mode.isDse51() || !mode.isSupported())
+            if (mode.isDse51())
                 continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             assertThat(CommitLog.isReplayedDseSegmentToDelete(DSE_51_SEGMENT, false)).as("%s", mode).isFalse();

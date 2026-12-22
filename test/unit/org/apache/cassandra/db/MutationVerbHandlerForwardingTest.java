@@ -43,7 +43,6 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -152,7 +151,6 @@ public class MutationVerbHandlerForwardingTest
     @Test
     public void idPerTargetFromDseCoordinator()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         forward(new long[]{ 101, 102 });
         assertForwarded(target1, 101);
@@ -163,7 +161,6 @@ public class MutationVerbHandlerForwardingTest
     @Test
     public void negativeIdsPerTarget()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         forward(new long[]{ -2, Integer.MIN_VALUE });
         assertForwarded(target1, -2);
@@ -178,7 +175,6 @@ public class MutationVerbHandlerForwardingTest
     @Test
     public void negativeIdSurvivesTheHopToAnUpgradedTargetAndTheAnswerToDse() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         forward(new long[]{ Integer.MIN_VALUE, -2 });
         Message<?> received = roundTrip(forwarded.get(target1), MessagingService.current_version);
@@ -192,7 +188,6 @@ public class MutationVerbHandlerForwardingTest
     @Test
     public void idPerTargetWhenOnlySomeIdsDiffer()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         forward(new long[]{ FORWARDER_ID, 102 });
         assertForwarded(target1, FORWARDER_ID);
@@ -204,7 +199,6 @@ public class MutationVerbHandlerForwardingTest
     @Test
     public void forwarderIdFromCoordinatorOfThisSoftwareInDse6Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         forward(new long[]{ FORWARDER_ID, FORWARDER_ID });
         assertForwarded(target1, FORWARDER_ID);
@@ -231,7 +225,6 @@ public class MutationVerbHandlerForwardingTest
     @Test
     public void idPerTargetFromCapturedDseMessage() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         InetAddressAndPort dse = InetAddressAndPort.getByName("192.168.57.11");
         InetAddressAndPort first = InetAddressAndPort.getByName("192.168.57.14");
@@ -266,7 +259,6 @@ public class MutationVerbHandlerForwardingTest
     @Test
     public void forwardedCopyOfCapturedDseMessageAtVersion11() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         InetAddressAndPort dse = InetAddressAndPort.getByName("192.168.57.11");
         InetAddressAndPort target = InetAddressAndPort.getByName("192.168.57.14");
@@ -319,7 +311,6 @@ public class MutationVerbHandlerForwardingTest
     @Test
     public void answersTheCoordinatorOfCapturedDseForwardedMessage() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         InetAddressAndPort forwarder = InetAddressAndPort.getByName("192.168.57.14");
         InetAddressAndPort dse = InetAddressAndPort.getByName("192.168.57.11");

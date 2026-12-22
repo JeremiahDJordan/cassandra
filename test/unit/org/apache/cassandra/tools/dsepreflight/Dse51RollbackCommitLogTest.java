@@ -25,7 +25,6 @@ import java.util.Set;
 
 import javax.annotation.Nullable;
 
-import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -37,7 +36,6 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.commitlog.CommitLogDescriptor;
 import org.apache.cassandra.db.compaction.CompactionManager;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.compress.LZ4Compressor;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -53,12 +51,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 public class Dse51RollbackCommitLogTest extends CQLTester
 {
-    @BeforeClass
-    public static void assumeSupported()
-    {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
-    }
-
     /** The entries of every segment of the commit log directory, and the errors of their reads. */
     private static int entries(List<String> errors)
     {

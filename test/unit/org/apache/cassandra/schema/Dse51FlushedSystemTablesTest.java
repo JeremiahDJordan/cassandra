@@ -81,7 +81,6 @@ public class Dse51FlushedSystemTablesTest extends DseFlushedSystemTablesTestBase
     {
         // the schema is frozen in the mode: the table of the test and its TRUNCATE need the property
         allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true);
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Config config = DatabaseDescriptor.loadConfig();
         config.storage_compatibility_mode = StorageCompatibilityMode.DSE_5_1;
         config.paxos_variant = Config.PaxosVariant.v1;

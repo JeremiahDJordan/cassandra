@@ -214,7 +214,6 @@ public class DseHandshakeTest
     @Test
     public void dseFirstMessageIsDecodedOnlyInDse6Mode() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         for (DseVersion version : DseVersion.values())
         {
             for (Handshake captured : DseFixtures.handshakes(version))
@@ -244,7 +243,6 @@ public class DseHandshakeTest
     @Test
     public void ourPre40FirstMessageRoundTrips() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         Initiate sent = new Initiate(DseCompat.DSE_DIALECT, null, SMALL_MESSAGES, Framing.UNPROTECTED, null);
         byte[] encoded = bytes(sent.encode());
@@ -266,7 +264,6 @@ public class DseHandshakeTest
     @Test
     public void dseFlaggedFirstMessageFlags() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         byte[] firstMessage = { (byte) 0xCA, 0x55, 0x2D, (byte) 0xFA, 6, 0, (byte) 0xFF, 4 };
         Initiate compressed = Initiate.maybeDecode(Unpooled.wrappedBuffer(firstMessage));
@@ -285,7 +282,6 @@ public class DseHandshakeTest
     @Test
     public void plainFirstMessagesUpTo12AreDecodedOnlyInDse6Mode() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         for (int version = VERSION_30; version <= VERSION_40; version++)
         {
             byte[] encoded = plainFirstMessage(version);
@@ -320,7 +316,6 @@ public class DseHandshakeTest
     @Test
     public void unencryptedPre40ConnectionsAreRefusedWhereEncryptionIsRequired() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InetAddressAndPort namedPeer = withDefaultPort("127.0.0.13");
         byte[] third = bytes(new ConfirmOutboundPre40(DseCompat.DSE_DIALECT, namedPeer).encode());
@@ -368,7 +363,6 @@ public class DseHandshakeTest
     @Test
     public void thirdMessageWithAnAddressOfAnotherSizeIsRefused() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         for (int size : new int[]{ 0, 6, 7, 18, 255 })
         {
@@ -455,7 +449,6 @@ public class DseHandshakeTest
     @Test
     public void our40StyleFirstMessageCarriesTheRequestedVersionOnlyInDse6Mode() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         InetAddressAndPort from = InetAddressAndPort.getByName("127.0.0.1:7012");
         AcceptVersions accept = new AcceptVersions(VERSION_40, current_version);
 
@@ -485,7 +478,6 @@ public class DseHandshakeTest
     @Test
     public void thirdMessageOfDseIsDecodedAsVersionAndAddress() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6(); // the pre-4.0 address layout is read in DSE 6 compatibility mode only
         for (DseVersion version : DseVersion.values())
         {
@@ -516,7 +508,6 @@ public class DseHandshakeTest
     @Test
     public void dseSecondMessageToOur40StyleFirstMessageMeansReconnectAtTheDialect() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         byte[] hcdReply = { 0, 0, 0, 11 };  // a peer already at the dialect
 
         dse6();
@@ -559,8 +550,6 @@ public class DseHandshakeTest
             assertThat(encoded).hasSize(12);
             for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ modeBefore, DSE_6_8 })
             {
-                if (!mode.isSupported())
-                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 // only 4 bytes so far: a 4.0 reply is not complete yet in either mode
                 assertThat(Accept.maybeDecode(Unpooled.wrappedBuffer(encoded, 0, 4), current_version))
@@ -578,7 +567,6 @@ public class DseHandshakeTest
     @Test
     public void pre40AddressLayoutOnlyInDse6Mode() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         byte[] pre40 = { 4, 10, 0, 0, 7 };
         dse6();
         try (DataInputBuffer in = new DataInputBuffer(pre40))
@@ -627,7 +615,6 @@ public class DseHandshakeTest
     @Test
     public void dseNodeConnectsToUs() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InboundSockets inbound = openInbound();
         // the third message carries the address only: the peer is recorded with the default storage port
@@ -738,7 +725,6 @@ public class DseHandshakeTest
     @Test
     public void inboundPre40FirstMessagesRecordTheDialect() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InboundSockets inbound = openInbound();
         InetAddressAndPort flagged = withDefaultPort("127.0.0.81");
@@ -770,7 +756,6 @@ public class DseHandshakeTest
     @Test
     public void dseNodeReconnectingAt11IsRecordedAtTheDialect() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InboundSockets inbound = openInbound();
         InetAddressAndPort dseNode = withDefaultPort("127.0.0.84");
@@ -820,7 +805,6 @@ public class DseHandshakeTest
     public void dseNodeReconnectingAt11FromAnotherAddressKeepsItsAnnouncementUnderItsBroadcastAddress()
     throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InboundSockets inbound = openInbound();
         InetAddressAndPort source = withDefaultPort("127.0.0.87");
@@ -854,7 +838,6 @@ public class DseHandshakeTest
     @Test
     public void announcementIsRecordedBeforeItIsAnswered() throws Throwable
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InboundSockets inbound = openInbound();
         InetAddressAndPort dseNode = withDefaultPort("127.0.0.86");
@@ -908,7 +891,6 @@ public class DseHandshakeTest
     @Test
     public void plainFirstMessagesUpTo12AreAnsweredWithTheDialect() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         for (int version = VERSION_30; version <= VERSION_40; version++)
         {
             dse6();
@@ -959,7 +941,6 @@ public class DseHandshakeTest
     @Test
     public void noDsePeerTakesTheDialectOnceADrainSendsADseVersion() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         byte[] dseFirstMessage = DseFixtures.handshakes(DseVersion.DSE_6_9_26).get(0).msg1;
         InboundSockets inbound = openInbound();
@@ -1050,7 +1031,6 @@ public class DseHandshakeTest
     @Test
     public void thirdMessageAtAnotherVersionIsRefused() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InetAddressAndPort dsePeer = withDefaultPort("127.0.0.78");
         Handshake captured = DseFixtures.handshakes(DseVersion.DSE_6_9_26).get(0);
@@ -1085,7 +1065,6 @@ public class DseHandshakeTest
     @Test
     public void obsoleteVersionIsClosedWithoutAnAnswer() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InboundSockets inbound = openInbound();
         try
@@ -1149,7 +1128,6 @@ public class DseHandshakeTest
     @Test
     public void weConnectToADseNodeAtTheDialect() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InboundSockets inbound = openInbound();
         try
@@ -1170,7 +1148,6 @@ public class DseHandshakeTest
     @Test
     public void fortyStyleHandshakeUnchangedInDse6Mode() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InboundSockets inbound = openInbound();
         try
@@ -1190,7 +1167,6 @@ public class DseHandshakeTest
     @Test
     public void streamingFromADsePeerIsRefused() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InboundSockets inbound = openInbound();
         try
@@ -1457,7 +1433,6 @@ public class DseHandshakeTest
     @Test
     public void dseAnswerToOur40StyleMessageMakesUsRetryThenConnectAtTheDialect() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         try (FakeDse dse = new FakeDse(2))
         {
@@ -1496,7 +1471,6 @@ public class DseHandshakeTest
     @Test
     public void pre40AnswerWithoutADseVersionIsRetriedAtTheDialect() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         for (int answer : new int[]{ DseCompat.DSE_DIALECT, 300, 1025 })
         {
@@ -1515,7 +1489,6 @@ public class DseHandshakeTest
     @Test
     public void legacyByteIsNever12InDse6Mode() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         try (FakeDse dse = new FakeDse(1))
         {
@@ -1540,7 +1513,6 @@ public class DseHandshakeTest
     @Test
     public void pre40RequestAnsweredWithAnotherVersionIsIncompatible() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         int[][] requestedAndAnswer = { { DseCompat.DSE_DIALECT, VERSION_30 },
                                        { DseCompat.DSE_DIALECT, VERSION_40 },
@@ -1576,7 +1548,6 @@ public class DseHandshakeTest
     @Test
     public void dseVersionAnsweringOurPre40MessageIsAccepted() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         for (int answer : new int[]{ DseCompat.DSE_681_VERSION, DSE_697_HANDSHAKE_VERSION, DseCompat.DSE_60_VERSION,
                                     0xFF00 })
@@ -1661,7 +1632,6 @@ public class DseHandshakeTest
     @Test
     public void knownDsePeerIsFirstSentThePre40MessageNeverTheProbe() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         for (DseVersion version : DseVersion.values())
         {
@@ -1723,7 +1693,6 @@ public class DseHandshakeTest
     @Test
     public void unknownOrStalePeerIsProbedOnceThenRecordedAtTheDialect() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         for (boolean stale : new boolean[]{ false, true })
         {
@@ -1767,7 +1736,6 @@ public class DseHandshakeTest
     @Test
     public void aConnectionMadeInTheDialectAfterTheVersionRoseIsMadeAgain() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         try (FakeDse dse = new FakeDse(3))
         {
@@ -1810,7 +1778,6 @@ public class DseHandshakeTest
     @Test
     public void aConnectionSupersededTwiceIsMadeAgainOnlyAfterADelay() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         try (FakeDse dse = new FakeDse(3))
         {
@@ -1854,7 +1821,6 @@ public class DseHandshakeTest
     @Test
     public void upgradedPeerIsConnectedToWithThe40StyleHandshake() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         InboundSockets inbound = openInbound();
         InetAddressAndPort endpoint = bindAddress(inbound);
@@ -1890,7 +1856,6 @@ public class DseHandshakeTest
     @Test
     public void onlyOneConnectionTypeProbesADseNode() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         try (FakeDse dse = new FakeDse(3))
         {
@@ -2111,7 +2076,6 @@ public class DseHandshakeTest
     @Test
     public void socketAbandonedByDseAfterOurDowngradeIsClosedQuietly()
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         assertQuietAbandonedSocket(timeOutAfter(PLAIN_PRE40_AT_12), DseCompat.NET_VERSION_PUBLISHED);
     }
@@ -2120,7 +2084,6 @@ public class DseHandshakeTest
     @Test
     public void socketClosedByDseAfterOurDowngradeIsQuietToo()
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         assertQuietAbandonedSocket(timeOutAfter(true, PLAIN_PRE40_AT_12), DseCompat.NET_VERSION_PUBLISHED);
     }
@@ -2134,7 +2097,6 @@ public class DseHandshakeTest
     @Test
     public void socketAbandonedByDseAfterItsFlaggedRequestIsClosedQuietly() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         for (DseVersion version : DseVersion.values())
             assertQuietAbandonedSocket(timeOutAfter(flaggedMsg1(version)), DseCompat.DSE_VERSION_BYTE);
@@ -2144,7 +2106,6 @@ public class DseHandshakeTest
     @Test
     public void socketClosedByDseAfterItsFlaggedRequestIsQuiet() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         for (DseVersion version : DseVersion.values())
             assertQuietAbandonedSocket(timeOutAfter(true, flaggedMsg1(version)), DseCompat.DSE_VERSION_BYTE);
@@ -2154,7 +2115,6 @@ public class DseHandshakeTest
     @Test
     public void partialThirdMessageAfterOurDowngradeIsQuiet()
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         byte[] partial = { 0, 0 };
         byte[] together = new byte[PLAIN_PRE40_AT_12.length + partial.length];
@@ -2185,7 +2145,6 @@ public class DseHandshakeTest
     @Test
     public void missingThirdMessageAfterARequestAt10Or11IsAnError()
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         for (boolean peerCloses : new boolean[]{ false, true })
         {
@@ -2207,7 +2166,6 @@ public class DseHandshakeTest
     @Test
     public void timeoutWithoutAFirstMessageIsQuiet() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         byte[] partial = Arrays.copyOf(flaggedMsg1(DseVersion.DSE_6_8_65), 4);
         for (byte[][] received : new byte[][][]{ {}, { partial } })
@@ -2249,7 +2207,6 @@ public class DseHandshakeTest
     @Test
     public void theCapturedDse51HandshakesCompleteAt11() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         InboundSockets inbound = openInbound();
         try
@@ -2306,7 +2263,6 @@ public class DseHandshakeTest
     @Test
     public void weConnectToADse51NodeAsDse51NodesDo() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         Dse51Fixtures.Handshake captured = DseFixtures.dse51().handshakes().get(0);
         try (FakeDse dse51 = new FakeDse(1, DseCompat.DSE_DIALECT))
@@ -2336,7 +2292,6 @@ public class DseHandshakeTest
     @Test
     public void aDse51NodeAt10IsRefused() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         try (FakeDse dse51 = new FakeDse(1, VERSION_30))
         {

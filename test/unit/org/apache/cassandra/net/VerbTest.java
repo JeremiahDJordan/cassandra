@@ -45,8 +45,6 @@ public class VerbTest
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
-                if (!mode.isSupported())
-                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 for (Verb v : Verb.getValues())
                 {

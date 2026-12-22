@@ -22,7 +22,6 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLIENT_STORAGE_COMPATIBILITY_MODE;
-import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DSE_MODES_ENABLED;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -36,13 +35,13 @@ public class CQLSSTableWriterBadModeClientTest
     @Test
     public void testRefusedMode()
     {
-        try (WithProperties properties = new WithProperties().set(CLIENT_STORAGE_COMPATIBILITY_MODE, "dse6").clear(TEST_DSE_MODES_ENABLED))
+        try (WithProperties properties = new WithProperties().set(CLIENT_STORAGE_COMPATIBILITY_MODE, "dse6"))
         {
             assertThatThrownBy(CQLSSTableWriter::builder)
             .isInstanceOf(ExceptionInInitializerError.class)
             .hasCauseInstanceOf(ConfigurationException.class)
             .hasRootCauseMessage("cassandra.client.storage_compatibility_mode: dse6 is not accepted, expected one " +
-                                 "of [CASSANDRA_4, HCD_1, CASSANDRA_5, HCD_2, CASSANDRA_6, UPGRADING, NONE]");
+                                 "of [CASSANDRA_4, HCD_1, DSE_6_8, DSE_6_9, DSE_5_1, CASSANDRA_5, HCD_2, CASSANDRA_6, UPGRADING, NONE]");
         }
     }
 }

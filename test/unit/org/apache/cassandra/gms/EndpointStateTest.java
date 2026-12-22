@@ -231,8 +231,6 @@ public class EndpointStateTest
             for (StorageCompatibilityMode dseMode : List.of(StorageCompatibilityMode.DSE_6_8,
                                                             StorageCompatibilityMode.DSE_5_1))
             {
-                if (!dseMode.isSupported())
-                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
                 buffer = new DataOutputBuffer();
                 EndpointState.serializer.serialize(state, buffer, MessagingService.VERSION_3014);

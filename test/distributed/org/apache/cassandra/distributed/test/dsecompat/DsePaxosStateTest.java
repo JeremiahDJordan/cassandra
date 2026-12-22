@@ -76,7 +76,6 @@ public class DsePaxosStateTest extends TestBaseImpl
     @Test
     public void paxosV1InDse6() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         // the nodes enter the mode on a restart, as on an upgrade
         repairAndLwtOnDsePaxosState(false, true, c -> c.set("storage_compatibility_mode", "HCD_1")
                                                        .set("uuid_sstable_identifiers_enabled", false)

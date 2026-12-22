@@ -42,7 +42,6 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -53,7 +52,6 @@ import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.service.DseUpgradeMarker;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.config.DseCompatibilityConfig.DSE_6_TRIE_INDEX_FORMAT_VERSION;
@@ -78,7 +76,6 @@ public class Dse6ResourceIndexFillTest extends TestBaseImpl
     @Test
     public void indexIsCreatedAndFilledAtTheFirstStartWithoutTheMode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         // the DSE 6 mode sets the trie version as a system property, which the instances share
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION);
              Cluster cluster = Cluster.build(2)

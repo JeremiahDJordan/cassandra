@@ -19,7 +19,6 @@ package org.apache.cassandra.config;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
@@ -35,7 +34,6 @@ public class Dse6TrieVersionInitialisedEarlyTest
     @Test
     public void daemonWritesTheTrieVersionOfTheModeAfterAnEarlyClassLoad() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION))
         {
             // loaded before the mode applies

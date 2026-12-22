@@ -44,7 +44,6 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.schema.DseFlushedSystemTablesTestBase;
@@ -86,7 +85,6 @@ public class Dse51RollbackInPlaceOfAFlushedNodeTest extends DseFlushedSystemTabl
     {
         // the schema is frozen in the mode: the table of the writers and its TRUNCATE need the property
         allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true);
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Config config = DatabaseDescriptor.loadConfig();
         config.storage_compatibility_mode = StorageCompatibilityMode.DSE_5_1;
         config.paxos_variant = Config.PaxosVariant.v1;

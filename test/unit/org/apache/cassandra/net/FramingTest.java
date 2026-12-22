@@ -47,7 +47,6 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.compress.BufferType;
@@ -473,7 +472,6 @@ public class FramingTest
     @Test
     public void burnRandomLegacy()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         inDse6Mode(() -> burnRandomLegacy(200));
     }
 
@@ -496,7 +494,6 @@ public class FramingTest
     @Test
     public void testRandomLegacy()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         inDse6Mode(() -> testRandomLegacy(100));
     }
 
@@ -705,7 +702,6 @@ public class FramingTest
     @Test
     public void malformedLegacyStreamsAreRefused()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         inDse6Mode(() -> {
             // magic, id, creation time; the address size and address; the verb; the param count; the payload size
             assertRefused(Message.InvalidPre40MessageException.class, legacyHeader(7, 0, 0));
@@ -723,7 +719,6 @@ public class FramingTest
     @Test
     public void testLegacyLargeMessageHeaderSplitAtPayload()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         inDse6Mode(() -> {
             Random random = new Random(0);
             byte[] payload = randomishBytes(random, LARGE_MESSAGE_THRESHOLD + 1, LARGE_MESSAGE_THRESHOLD + 1024);
@@ -780,7 +775,6 @@ public class FramingTest
     @Test
     public void testLegacyLargeMessageSplitAtEveryBoundary()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         inDse6Mode(() -> {
             Random random = new Random(1);
             byte[][] payloads = { randomishBytes(random, 1, 64),

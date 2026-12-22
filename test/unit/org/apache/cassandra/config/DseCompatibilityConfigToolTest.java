@@ -27,7 +27,6 @@ import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -69,7 +68,6 @@ public class DseCompatibilityConfigToolTest
     @Test
     public void toolsInheritTheOnDiskHalfOfDse6()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties properties = new WithProperties()
                                          .clear(TRIE_INDEX_FORMAT_VERSION)
                                          .clear(SAI_CURRENT_VERSION)

@@ -28,10 +28,8 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.net.DseCompat;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
 import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDseMode;
@@ -50,7 +48,6 @@ public class Dse51CompressorsStartupTest extends TestBaseImpl
     @Test
     public void aTableCompressedWithZstdRefusesTheStartInTheMode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         try (Cluster cluster = dse51ReadyCluster())
         {
             init(cluster);
@@ -70,7 +67,6 @@ public class Dse51CompressorsStartupTest extends TestBaseImpl
     @Test
     public void aCreateTableWithZstdIsRefusedInTheModeWithAllowDdl() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         try (Cluster cluster = dse51ReadyCluster())
         {
             init(cluster);
@@ -101,7 +97,6 @@ public class Dse51CompressorsStartupTest extends TestBaseImpl
     @Test
     public void tablesCompressedAsDse51ReadsStartInTheMode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         try (Cluster cluster = dse51ReadyCluster())
         {
             init(cluster);

@@ -178,7 +178,6 @@ public class Dse6StartupRefusalTest
     @Test
     public void aStartOnDse6DataOutsideTheModeLeavesTheDirectoriesAsTheyWere() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         File[] dataDirectories = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations();
         File second = new File(Files.createTempDirectory("second"));
         try
@@ -321,7 +320,6 @@ public class Dse6StartupRefusalTest
     @Test
     public void aStartInDse6IsNotRefusedByWhatTheRefusedStartLeft() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         emptyDirectories();
         assertThat(DseUpgradeMarker.writeIfAbsent("DSE 6")).isTrue();
 

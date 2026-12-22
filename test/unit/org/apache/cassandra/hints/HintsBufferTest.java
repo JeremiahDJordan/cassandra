@@ -43,7 +43,6 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.marshal.ValueAccessors;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -179,7 +178,6 @@ public class HintsBufferTest
     @Test
     public void inTheDse51ModeAHintIsSizedAndWrittenAtVersion11() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         StorageCompatibilityMode storageBefore = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         HintsBufferPool pool = new HintsBufferPool(1 << 20, (buffer, p) -> {});

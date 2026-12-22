@@ -404,7 +404,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void aDirectoryUnderTheMarkerNameIsNoMarkerAndFailsTheReload() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         Path marker = nodes.resolve(Dse6UpgradeNodesPersistence.IMPORT_MARKER_NAME);
@@ -424,7 +423,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void aDamagedMarkerImportsAgain() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -478,7 +476,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void dse6ModeKeepsTheFilesAndImportsOnce() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         Map<String, FileTime> modified = new HashMap<>();
@@ -519,7 +516,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void dseRunningAfterTheImportMakesItRunAgain() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -555,7 +551,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void validMarkerWithLostSystemTablesImportsAgain() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -585,7 +580,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void staleImportWithoutPeersFileKeepsThePeers() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -607,7 +601,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void anImportAfterARollbackInPlaceRemovesThePeersDseNoLongerLists() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -630,7 +623,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void anImportWithoutThePeersFileRemovesNoPeer() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -648,7 +640,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void staleImportKeepsTheLaterTimeAndPositionOfTheTruncationRecords() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -689,7 +680,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void markerOfAnotherNodeIsNotTrusted() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -715,7 +705,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void crashBeforeTheMarkerMeansAnIdempotentReimport() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         // the first start dies after the local import, before the peers and the marker
@@ -734,7 +723,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void theLoadsNeverFlushAndTheMarkerFollowsTheFlush() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         Path marker = nodes.resolve(Dse6UpgradeNodesPersistence.IMPORT_MARKER_NAME);
@@ -762,7 +750,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void aFailedFlushWritesNoMarkerAndFailsTheReload() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         Dse6UpgradeNodesPersistence failing = new Dse6UpgradeNodesPersistence()
@@ -788,7 +775,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void aFailedMarkerWriteFailsTheReload() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         // a directory where the temporary marker goes: opening it for writing fails whoever runs the test
@@ -810,7 +796,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void markerWithoutLocalFileRecordsItAbsent() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         Files.delete(nodes.resolve("local"));
@@ -873,7 +858,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void droppingTheFlagArchivesAnImportedDirectory() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -899,7 +883,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void droppingTheFlagAfterARollbackImportsAgainThenArchives() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -928,7 +911,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void aDseWriteInterruptedBeforeItsRenameImportsTheRestoredFileAgain() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -964,7 +946,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void aStaleImportOfAnEmptyPeersMapRemovesEveryPeer() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -987,7 +968,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void aDseWriteInterruptedAfterItsRenameImportsTheRestoredPeersAgain() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -1006,7 +986,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void aDamagedLocalFileWithAMarkerFailsTheLoad() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -1022,7 +1001,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void aRewriteOfTheSameSizeAndTimeIsSeenByTheChecksum() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         importBoth();
@@ -1045,7 +1023,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void dse6ModeImportsTheMixedPhaseFilesOfOneDataCenter() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         UUID hostId = UUID.fromString("9833dda0-6508-4036-aec2-2813215da12f");
         importIntoEmptyTables(tempDir.resolve("mixed"), DseFixtures.nodesDirectoryMixed(), hostId);
@@ -1120,7 +1097,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void dse6ModeImportsTheDataCenterAndRackOfTwoDataCenters() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         for (int node = 1; node <= DseFixtures.TWO_DC_NODES; node++)
         {
@@ -1149,7 +1125,6 @@ public class CC4NodesFileReaderDseTest extends CQLTester
     @Test
     public void dse6ModeImportsTheMixedPhaseFilesOfTwoDataCenters() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Map<Integer, List<Integer>> dsePeers = Map.of(1, List.of(2, 3), 4, List.of(1, 2, 3));
         Map<Integer, List<Integer>> upgradedPeers = Map.of(1, List.of(4, 5, 6), 4, List.of(5, 6));

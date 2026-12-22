@@ -800,7 +800,6 @@ public class SerializationHeaderTest
     @Test
     public void testLiveDeletionTimeForPre40Peers() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         long minLocalDeletionTime = System.currentTimeMillis() / 1000;
         EncodingStats stats = new EncodingStats(System.currentTimeMillis() * 1000, minLocalDeletionTime, 0);
         TableMetadata metadata = TableMetadata.builder("ks", "tab")
@@ -1077,7 +1076,6 @@ public class SerializationHeaderTest
     @Test
     public void theTypeNamesOfMeAreThoseDse51Reads()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         TupleType tuple = new TupleType(Arrays.asList(Int32Type.instance, UTF8Type.instance));
         TableMetadata metadata = TableMetadata.builder("ks", "tuples")
                                               .addPartitionKeyColumn("k", tuple)
@@ -1116,7 +1114,6 @@ public class SerializationHeaderTest
     @Test
     public void aTypeDse51CannotReadIsRefusedInMe()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         TableMetadata metadata = TableMetadata.builder("ks", "vectors")
                                               .addPartitionKeyColumn("k", Int32Type.instance)
                                               .addRegularColumn("v", VectorType.getInstance(FloatType.instance, 2))

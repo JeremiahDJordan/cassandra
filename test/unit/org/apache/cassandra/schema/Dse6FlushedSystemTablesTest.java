@@ -69,7 +69,6 @@ public class Dse6FlushedSystemTablesTest extends DseFlushedSystemTablesTestBase
     {
         // the schema is frozen in the mode: the keyspaces and tables of the test need the property
         allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true);
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Config config = DatabaseDescriptor.loadConfig();
         config.storage_compatibility_mode = StorageCompatibilityMode.DSE_6_9;
         config.paxos_variant = Config.PaxosVariant.v1;

@@ -31,7 +31,6 @@ import org.junit.Test;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
@@ -100,7 +99,6 @@ public class Dse6RefusedVerbTest
     @Test
     public void refusedWhenSerializedOnAConnectionAtVersion11() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         for (ConnectionType type : new ConnectionType[]{ SMALL_MESSAGES, LARGE_MESSAGES })
             refusedWhenSerialized(type);
     }
@@ -109,7 +107,6 @@ public class Dse6RefusedVerbTest
     @Test
     public void refusedOnTheWayFromSendWithCallback() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         InboundSockets inbound = new InboundSockets(new InboundConnectionSettings().withAcceptMessaging(null));
         inbound.open().sync();
         InetAddressAndPort endpoint = inbound.sockets().stream().map(s -> s.settings.bindAddress).findFirst().get();
@@ -170,7 +167,6 @@ public class Dse6RefusedVerbTest
     @Test
     public void aFailedPre40SerializationCountsItsCanonicalSize() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         Object failing = new Object();
         IVersionedSerializer<Object> serializer = new IVersionedSerializer<Object>()
         {

@@ -327,8 +327,6 @@ public class HintsDescriptorTest
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
-                if (!mode.isSupported())
-                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 UUID hostId = UUID.randomUUID();
                 HintsDescriptor descriptor = new HintsDescriptor(hostId, System.currentTimeMillis());

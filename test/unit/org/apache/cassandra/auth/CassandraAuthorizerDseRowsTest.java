@@ -238,8 +238,6 @@ public class CassandraAuthorizerDseRowsTest extends CQLTester
                                              StorageCompatibilityMode.DSE_6_8 };
         for (StorageCompatibilityMode mode : modes)
         {
-            if (!mode.isSupported())
-                continue;
             String role = "dse_writer_" + mode.name().toLowerCase();
             useSuperUser();
             String table = createRoleAndTable(role);
@@ -433,7 +431,6 @@ public class CassandraAuthorizerDseRowsTest extends CQLTester
     @Test
     public void grantAndRevokeModifyInTheMode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         String role = "dse_granted_in_mode";
         useSuperUser();
         String table = createRoleAndTable(role);
@@ -497,7 +494,6 @@ public class CassandraAuthorizerDseRowsTest extends CQLTester
     @Test
     public void grantAndRevokeModifyStatementsInTheMode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         String role = "dse_statements";
         useSuperUser();
         String table = createRoleAndTable(role);
@@ -823,7 +819,6 @@ public class CassandraAuthorizerDseRowsTest extends CQLTester
     @Test
     public void rowsWrittenByDse5151() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         useSuperUser();
         // DSE 5.1's definition of role_permissions, without restricted and grantables, under another name
         createTable("CREATE TABLE %s (role text, resource text, permissions set<text>, PRIMARY KEY (role, resource))");

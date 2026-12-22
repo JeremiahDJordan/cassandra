@@ -25,7 +25,6 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -93,7 +92,6 @@ public class DseCompatRefusalsTest
     @Test
     public void refuseCountsAndNamesTheModeWhatAndReason()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         StorageCompatibilityMode modeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         try

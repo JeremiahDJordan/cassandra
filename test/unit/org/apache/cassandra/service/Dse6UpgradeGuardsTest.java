@@ -32,7 +32,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -125,7 +124,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void upgradeIsInProgressWithTheModeOrADsePeer()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         withoutTheMode();
         assertThat(DseUpgradeGuards.upgradeInProgress()).isFalse();
         assertThat(DsePeers.knownDsePeers()).isEmpty();
@@ -158,7 +156,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void refusalTextsAndCounters()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         dse6();
         assertThatThrownBy(() -> DseUpgradeGuards.refuseWhileUpgrading("decommission"))
         .isInstanceOf(UnsupportedOperationException.class)
@@ -174,7 +171,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void aBulkLoadIsRefusedWhileUpgrading()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         dse6();
         assertThat(DseUpgradeGuards.refusalWhileUpgrading(DseUpgradeGuards.BULK_LOAD))
         .isEqualTo(REFUSED + "bulk load" + REASON);
@@ -208,7 +204,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void storageServiceOperationsAreRefusedInDse6Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         dse6();
         StorageService ss = StorageService.instance;
         assertRefused("decommission", () -> ss.decommission(false));
@@ -233,7 +228,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void operationsAreRefusedInDse51Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         StorageService ss = StorageService.instance;
         String refused = "storage_compatibility_mode DSE_5_1 refuses ";
@@ -273,7 +267,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void paxosVariantCannotChangeDuringTheUpgrade()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         dse6();
         Paxos.setPaxosVariant(Config.PaxosVariant.v1);
         // DSE_6 accepts exactly v1 at startup, and so at run time: setting it again is not a change of the variant
@@ -330,7 +323,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void schemaChangesAreFrozenInDse6ModeUnlessAllowed()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         dse6();
         assertThat(DseUpgradeGuards.schemaChangesFrozen()).isTrue();
         assertThatThrownBy(DseUpgradeGuards::refuseSchemaChange)
@@ -363,8 +355,6 @@ public class Dse6UpgradeGuardsTest
                                                                                  StorageCompatibilityMode.UPGRADING,
                                                                                  StorageCompatibilityMode.DSE_6_8 })
             {
-                if (!mode.isSupported())
-                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 EndpointState ours = stateWithNetVersion(1536);
                 ours.addApplicationState(ApplicationState.RELEASE_VERSION,
@@ -426,7 +416,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void onlyADseNodeThatLeftTheRingIsNoLongerAPeer() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         VersionedValue.VersionedValueFactory factory =
             new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
         InetAddressAndPort removed = InetAddressAndPort.getByName("127.0.0.53:7000");
@@ -462,7 +451,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void aDseNodeKnownOnlyFromItsGossipStateIsKnown() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         // a DSE node whose version the storage service does not record (not a ring member yet, or hibernating) is a
         // DSE peer in every mode, and nodetool compatstatus lists it
         InetAddressAndPort inGossip = InetAddressAndPort.getByName("127.0.0.56:7000");
@@ -498,7 +486,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void assassinateAndForcedRemovalAreAllowedWithAWarning()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         String warning = "assassinate of " + dsePeer + " during the DSE upgrade: nothing is streamed, so their " +
                          "ranges keep fewer replicas until a repair after the upgrade";
         withoutTheMode();
@@ -531,7 +518,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void resetLocalSchemaIsRefusedInDse6Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         dse6();
         assertRefused("resetlocalschema", StorageService.instance::resetLocalSchema);
         assertThat(DseCompatRefusals.count("resetlocalschema")).isEqualTo(1);
@@ -569,7 +555,6 @@ public class Dse6UpgradeGuardsTest
     @Test
     public void aDsePeerSeededFromItsStoredReleaseIsKnown() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         dse6();
         InetAddressAndPort down = InetAddressAndPort.getByName("127.0.0.48:7000");
         MessagingService.instance().versions.assume(down, MessagingService.VERSION_3014);

@@ -109,7 +109,6 @@ public class DseNodesInClusterMetadataTest
     @Before
     public void setUp() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         modeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
         // another one than DSE's, 9042
         nativePortBefore = DatabaseDescriptor.getNativeTransportPort();

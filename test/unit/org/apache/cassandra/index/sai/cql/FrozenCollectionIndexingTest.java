@@ -81,7 +81,7 @@ public class FrozenCollectionIndexingTest extends SAITester
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
-                if (!mode.isBefore(6) || !mode.isSupported())
+                if (!mode.isBefore(6) || mode.isDse()) // the DSE modes refuse every schema change
                     continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 for (String[] target : targets)

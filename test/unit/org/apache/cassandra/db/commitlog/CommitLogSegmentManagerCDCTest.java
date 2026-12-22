@@ -53,7 +53,6 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.commitlog.CommitLogSegment.CDCState;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.CDCWriteException;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.File;
@@ -248,7 +247,6 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
     @Test
     public void testStartupReplayInDse6ModeDeletesTheDseSegmentAndItsCdcLink() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         StorageCompatibilityMode previous = DatabaseDescriptor.getStorageCompatibilityMode();
         Path directory = folder.newFolder("dse-segment").toPath();
         CommitLogDescriptor descriptor = new CommitLogDescriptor(CommitLogDescriptor.VERSION_DSE_68, 1790248906233L,

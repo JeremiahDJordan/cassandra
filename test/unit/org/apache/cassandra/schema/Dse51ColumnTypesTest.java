@@ -46,7 +46,6 @@ import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.net.DseCompatRefusals;
@@ -176,7 +175,6 @@ public class Dse51ColumnTypesTest extends CQLTester
     @Test
     public void aStatementGivingATableAVectorIsRefusedInDse51Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         try (WithProperties properties = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
@@ -212,7 +210,6 @@ public class Dse51ColumnTypesTest extends CQLTester
     @Test
     public void anUnreadableColumnAlreadyThereRefusesEveryOtherChangeInDse51Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, e vector<float, 2>)");
         String column = KEYSPACE + '.' + table + ".e (" + VectorType.getInstance(FloatType.instance, 2) + ')';
         String what = "column types DSE 5.1 does not read";
@@ -237,7 +234,6 @@ public class Dse51ColumnTypesTest extends CQLTester
     @Test
     public void aVectorFieldAddedToAUserTypeIsRefusedInDse51Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         String type = createType("CREATE TYPE %s (a int)");
         String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, u frozen<" + type + ">)");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
@@ -257,7 +253,6 @@ public class Dse51ColumnTypesTest extends CQLTester
     @Test
     public void aVectorColumnRefusesTheStartInDse51ModeOnly() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, e vector<float, 2>)");
         String column = KEYSPACE + '.' + table + ".e (" + VectorType.getInstance(FloatType.instance, 2) + ')';
         assertThat(Dse51ColumnTypes.unreadableColumns(List.of(Schema.instance.getKeyspaceMetadata(KEYSPACE))))

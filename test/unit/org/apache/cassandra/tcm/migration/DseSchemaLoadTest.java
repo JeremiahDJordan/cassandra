@@ -133,8 +133,7 @@ public class DseSchemaLoadTest
         ServerTestUtils.daemonInitialization();
         DatabaseDescriptor.getMetadataDirectory().tryCreateDirectories();
         // the source mode decides the layout of the schema tables
-        if (StorageCompatibilityMode.DSE_6_9.isSupported())
-            UpgradeSourceRecord.record(StorageCompatibilityMode.DSE_6_9);
+        UpgradeSourceRecord.record(StorageCompatibilityMode.DSE_6_9);
         UpgradeSourceRecord.resetForTesting();
         UpgradeSourceRecord.atStartup();
         StorageService.instance.setPartitionerUnsafe(Murmur3Partitioner.instance);
@@ -144,7 +143,6 @@ public class DseSchemaLoadTest
     @Before
     public void setUp()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         modeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
     }
 

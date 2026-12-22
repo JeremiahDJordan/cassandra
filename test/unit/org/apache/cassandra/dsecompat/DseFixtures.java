@@ -37,7 +37,6 @@ import java.util.stream.Stream;
 import java.util.zip.CRC32;
 import java.util.zip.GZIPInputStream;
 
-import org.junit.Assume;
 
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.gms.ApplicationState;
@@ -50,7 +49,6 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Hex;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.junit.Assert.assertEquals;
@@ -71,14 +69,6 @@ import static org.junit.Assert.assertTrue;
 public final class DseFixtures
 {
     public static final Path ROOT = Paths.get("test", "data", "dse-compat");
-
-    /** Skips the test when this release refuses {@code mode} ({@link StorageCompatibilityMode#isSupported()}). */
-    public static void assumeSupported(StorageCompatibilityMode mode)
-    {
-        Assume.assumeTrue(String.format("storage_compatibility_mode %s is refused by this release: DSE clusters " +
-                                        "upgrade through HCD 2.0 (DataStax 5.0)", mode),
-                          mode.isSupported());
-    }
 
     /** The size of DSE's hints file header without parameters: version, timestamp, host id, length, two CRC32s. */
     private static final int HINTS_HEADER_SIZE = 4 + 8 + 16 + 4 + 4 + 4;

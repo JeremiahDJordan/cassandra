@@ -18,7 +18,6 @@
 
 package org.apache.cassandra.utils;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -180,29 +179,6 @@ public enum StorageCompatibilityMode
     public boolean isDse()
     {
         return isDse6() || isDse51();
-    }
-
-    /**
-     * Whether this release runs in this DSE mode ({@link #isDse()}) and with DSE peers: not yet, a DSE cluster upgrades
-     * to HCD 2.0 (DataStax 5.0) first, and from there to this release in {@link #HCD_2}; tests run the DSE modes with
-     * {@link CassandraRelevantProperties#TEST_DSE_MODES_ENABLED}.
-     */
-    public boolean dseSupported()
-    {
-        return CassandraRelevantProperties.TEST_DSE_MODES_ENABLED.getBoolean();
-    }
-
-    /** Whether this release runs in the mode: every mode but the DSE ones, see {@link #dseSupported()}. */
-    public boolean isSupported()
-    {
-        return !isDse() || dseSupported();
-    }
-
-    /** Why a node refuses to start in the mode, which {@link #isSupported()} refuses. */
-    public String unsupportedReason()
-    {
-        return String.format("storage_compatibility_mode %s is not supported by this release: DSE clusters upgrade to HCD 2.0 " +
-                             "(DataStax 5.0) first, and from there to this release in storage_compatibility_mode %s", this, HCD_2);
     }
 
     /**

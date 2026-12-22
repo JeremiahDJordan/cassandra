@@ -90,8 +90,6 @@ public class Dse6EntireSSTableStreamTest extends CQLTester
                                                          StorageCompatibilityMode.UPGRADING,
                                                          StorageCompatibilityMode.NONE))
             {
-                if (!mode.isSupported())
-                    continue;
                 for (Version version : List.of(trie, big, dse6))
                 {
                     // each stream goes to a table of one flushed sstable

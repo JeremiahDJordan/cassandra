@@ -31,7 +31,6 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusFormat;
 import org.apache.cassandra.index.IndexStatusManager;
@@ -225,7 +224,6 @@ public class EndpointStateIndexStatusTest
     @Test
     public void testIndexStatusDroppedForPre40Peers() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         try

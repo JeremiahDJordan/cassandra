@@ -53,7 +53,6 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.dht.RandomPartitioner;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.compress.Encryptor;
 import org.apache.cassandra.io.compress.EncryptorTest;
@@ -361,7 +360,6 @@ public class MetadataSerializerTest
     @Test
     public void theMetadataOfMeHasTheFieldsOfDse51() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Version me = BigFormat.getInstance().getVersion("me");
         assertFalse(me.hasPendingRepair());
         assertFalse(me.hasIsTransient());

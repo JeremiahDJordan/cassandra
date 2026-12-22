@@ -26,7 +26,6 @@ import org.junit.experimental.categories.Category;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.gms.ApplicationState;
@@ -37,7 +36,6 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.UNSAFE_SYSTEM;
@@ -72,7 +70,6 @@ public class Dse6DrainNetVersionTest extends TestBaseImpl
     @Test
     public void aDrainSendsTheDseVersionToEachDsePeerBeforeTheShutdown() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (Cluster cluster = formerDseNodes(2, builder -> {}))
         {
             drainWithNode2AsADsePeer(cluster);
@@ -86,7 +83,6 @@ public class Dse6DrainNetVersionTest extends TestBaseImpl
     @Test
     public void aDsePeerThatDoesNotAnswerIsReported() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (Cluster cluster = formerDseNodes(2, builder -> {}))
         {
             cluster.filters().verbs(Verb.ECHO_REQ.id).from(1).to(2).drop();

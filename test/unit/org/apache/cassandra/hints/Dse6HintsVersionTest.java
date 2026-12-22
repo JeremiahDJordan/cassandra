@@ -94,8 +94,6 @@ public class Dse6HintsVersionTest extends CQLTester
         assertThat(expected).hasSize(StorageCompatibilityMode.values().length);
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (!mode.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             assertThat(List.of(HintsDescriptor.currentWriteMessagingVersion(), HintsDescriptor.currentStorageVersion()))
                 .as(mode.name())
@@ -106,7 +104,6 @@ public class Dse6HintsVersionTest extends CQLTester
     @Test
     public void aFileWrittenInTheModeIsOfVersion1AtEleven() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
         host = UUID.randomUUID();
@@ -154,7 +151,6 @@ public class Dse6HintsVersionTest extends CQLTester
     @Test
     public void aFileOfTheModeIsLoadedAndReadAfterTheSwitch() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         host = UUID.randomUUID();

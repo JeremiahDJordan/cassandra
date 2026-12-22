@@ -33,7 +33,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -193,7 +192,6 @@ public class DsePeerGossipTest
     @Test
     public void statesAreWrittenWithDseOrdinalsBelow40Only() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         // 10 as 11: every version below 4.0
         assertThat(byOrdinal(below40(ourState(), MessagingService.VERSION_30, true, false)))
         .isEqualTo(byOrdinal(atTheDialect(ourState(), true, false)));
@@ -218,7 +216,6 @@ public class DsePeerGossipTest
     @Test
     public void statesAreReadFromDseOrdinalsBelow40Only() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         EndpointState fromDse = raw(ApplicationState.NET_VERSION.ordinal(), "1536",
                                     ApplicationState.RPC_ADDRESS.ordinal(), "10.0.0.8",
                                     DSE_NATIVE_TRANSPORT_PORT, "9042",
@@ -245,7 +242,6 @@ public class DsePeerGossipTest
     @Test
     public void ourStatesSurviveARoundTripAtTheDialect() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         EndpointState sent = ourState();
         for (EndpointState received : exchanged(sent, DIALECT))
         {
@@ -298,7 +294,6 @@ public class DsePeerGossipTest
     @Test
     public void onlyAnUpgradedPeerIsSentMoreThanTheStatesOfThisNodeItAsksFor() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         InetAddressAndPort dsePeer = InetAddressAndPort.getByName("127.0.0.248");
         InetAddressAndPort upgradedPeer = InetAddressAndPort.getByName("127.0.0.249");
         InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
@@ -357,7 +352,6 @@ public class DsePeerGossipTest
     @Test
     public void thisNodeGossipsADseStateThatDseReadsAtItsOwnOrdinal() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         String json = new VersionedValue.VersionedValueFactory(Murmur3Partitioner.instance).dseState("6.8.1").value;
         Map<String, Object> state = JsonUtils.fromJsonMap(json);
         // the keys and types DSE gossips (test/data/dse-compat/gossip/dse-6.9.26/gossipinfo.txt)

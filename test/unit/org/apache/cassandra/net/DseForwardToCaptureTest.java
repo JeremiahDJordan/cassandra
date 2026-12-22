@@ -29,7 +29,6 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -132,7 +131,6 @@ public class DseForwardToCaptureTest
     @Test
     public void dsePaddedValue() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         byte[] packet = Hex.hexToBytes(DSE_COORDINATOR_MUTATION);
         assertThat(ByteBuffer.wrap(packet).getInt(FWD_TO_VALUE_OFFSET - 4)).as("FWD_TO value length").isEqualTo(DSE_FWD_TO_LENGTH);
         byte[] value = Arrays.copyOfRange(packet, FWD_TO_VALUE_OFFSET, FWD_TO_VALUE_OFFSET + DSE_FWD_TO_LENGTH);
@@ -157,7 +155,6 @@ public class DseForwardToCaptureTest
     @Test
     public void dseMessageWithPaddedValue() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         byte[] packet = Hex.hexToBytes(DSE_COORDINATOR_MUTATION);
         Message.Header header = assertHeader(packet, 228716, 228717, 228718);
         assertThat(header.forwardTo().targets).as("targets").containsExactly(InetAddressAndPort.getByName("192.168.57.14"), InetAddressAndPort.getByName("192.168.57.16"));
@@ -167,7 +164,6 @@ public class DseForwardToCaptureTest
     @Test
     public void upgradedCoordinatorMessage() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         byte[] packet = Hex.hexToBytes(UPGRADED_COORDINATOR_MUTATION);
         Message.Header header = assertHeader(packet, 10664, 10664, 10664);
         assertThat(header.forwardTo().targets).as("targets").containsExactly(InetAddressAndPort.getByName("192.168.57.12"), InetAddressAndPort.getByName("192.168.57.13"));
@@ -178,7 +174,6 @@ public class DseForwardToCaptureTest
     @Test
     public void upgradedCoordinatorValueBytes() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         byte[] packet = Hex.hexToBytes(UPGRADED_COORDINATOR_MUTATION);
         assertThat(ByteBuffer.wrap(packet).getInt(FWD_TO_VALUE_OFFSET - 4)).as("FWD_TO value length").isEqualTo(USED_FWD_TO_LENGTH);
         byte[] captured = Arrays.copyOfRange(packet, FWD_TO_VALUE_OFFSET, FWD_TO_VALUE_OFFSET + USED_FWD_TO_LENGTH);
@@ -202,7 +197,6 @@ public class DseForwardToCaptureTest
     @Test
     public void upgradedCoordinatorHeaderBytes() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         byte[] packet = Hex.hexToBytes(UPGRADED_COORDINATOR_MUTATION);
         ForwardingInfo forwardTo = new ForwardingInfo(ImmutableList.of(InetAddressAndPort.getByName("192.168.57.12"),
                                                                        InetAddressAndPort.getByName("192.168.57.13")),
@@ -232,7 +226,6 @@ public class DseForwardToCaptureTest
     @Test
     public void paddedValueFollowedByUnknownParam() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         TimeUUID session = TimeUUID.Generator.nextTimeUUID();
         byte[] message = pre40Message(3, out -> {
             out.writeUTF("TraceSession");
@@ -255,7 +248,6 @@ public class DseForwardToCaptureTest
     @Test
     public void paddedForwardToFollowedByForwardFrom() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         InetAddressAndPort target = InetAddressAndPort.getByName("127.0.0.43");
         InetAddressAndPort respondTo = InetAddressAndPort.getByName("127.0.0.44");
         byte[] message = pre40Message(2, out -> {
@@ -280,7 +272,6 @@ public class DseForwardToCaptureTest
     @Test
     public void negativeDeclaredLength() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         char[] longName = new char[1000];
         Arrays.fill(longName, 'x');
         byte[] withLongName = pre40Message(1, out -> {
@@ -310,7 +301,6 @@ public class DseForwardToCaptureTest
     @Test
     public void forwardToCountLargerThanItsValue() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         InetAddressAndPort target = InetAddressAndPort.getByName("127.0.0.43");
         byte[] message = pre40Message(1, out -> {
             out.writeUTF("FWD_TO");
@@ -329,7 +319,6 @@ public class DseForwardToCaptureTest
     @Test
     public void negativeForwardToCount() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         byte[] message = pre40Message(1, out -> {
             out.writeUTF("FWD_TO");
             out.writeInt(4);
@@ -350,7 +339,6 @@ public class DseForwardToCaptureTest
     @Test
     public void verbsOutsideTheDialectAreRefused() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         int[] ids = { Verb.MULTI_RANGE_REQ.id, 32, Verb.PING_REQ.id, Verb.PAXOS2_PREPARE_REQ.id, Verb.READ_RSP.id,
                       Verb.FAILURE_RSP.id, Integer.MAX_VALUE };
         for (int id : ids)
@@ -397,8 +385,6 @@ public class DseForwardToCaptureTest
         {
             for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ modeBefore, DSE_6_8 })
             {
-                if (!mode.isSupported())
-                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.current_version })
                 {
@@ -431,7 +417,6 @@ public class DseForwardToCaptureTest
     @Test
     public void valueShorterThanItsDeclaredLength() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         TimeUUID session = TimeUUID.Generator.nextTimeUUID();
         byte[] message = pre40Message(2, out -> {
             out.writeUTF("TraceSession");
@@ -461,7 +446,6 @@ public class DseForwardToCaptureTest
     @Test
     public void valueLongerThanItsDeclaredLength() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         byte[] message = pre40Message(2, out -> {
             out.writeUTF("TraceSession");
             out.writeInt(8);
@@ -479,7 +463,6 @@ public class DseForwardToCaptureTest
     @Test
     public void valueLongerThanItsDeclaredLengthAtTheEndOfTheInput() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // the 16-byte session reads its first long from the 8 bytes of the value; its second finds only the 4 bytes of the payload size
         byte[] atTheLength = pre40Message(1, out -> {
             out.writeUTF("TraceSession");
@@ -506,7 +489,6 @@ public class DseForwardToCaptureTest
     @Test
     public void valueCutShortByTheEndOfTheInput() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         // the 16-byte session finds only the 8 bytes of the value and the 4 of the payload size
         byte[] inTheValue = pre40Message(1, out -> {
             out.writeUTF("TraceSession");
@@ -535,7 +517,6 @@ public class DseForwardToCaptureTest
     @Test
     public void longNameOfAnUnknownParam() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         char[] name = new char[40000];
         Arrays.fill(name, 'x');
         byte[] message = pre40Message(2, out -> {

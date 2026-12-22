@@ -150,7 +150,6 @@ public class DseBatchlogReplayTest extends CQLTester
     @Test
     public void replaysDseBatchesInDse6Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         replaysDseBatches(StorageCompatibilityMode.DSE_6_8);
     }
 
@@ -190,7 +189,6 @@ public class DseBatchlogReplayTest extends CQLTester
     @Test
     public void theBatchDse69StoredIsReplayedAndTheDse6ModeStoresItAtVersion12() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         schemaChange("DROP KEYSPACE IF EXISTS rl");
         schemaChange("CREATE KEYSPACE rl WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
         schemaChange("CREATE TABLE rl.bt (k int PRIMARY KEY, v text) WITH ID = d37f3ed0-f659-11f1-9890-e15409b3256b");
@@ -277,8 +275,6 @@ public class DseBatchlogReplayTest extends CQLTester
         int n = 0;
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (!mode.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             int storage = mode.storageMessagingVersion();
             String expected = MessagingService.isVersion60OrLater(storage) ? null
@@ -336,8 +332,6 @@ public class DseBatchlogReplayTest extends CQLTester
             List<Integer> keys = new ArrayList<>();
             for (StorageCompatibilityMode mode : stored)
             {
-                if (!mode.isSupported())
-                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 TimeUUID id = batchId(n++);
                 Mutation mutation = receivedBatchMutation(metadata, k);
@@ -491,7 +485,6 @@ public class DseBatchlogReplayTest extends CQLTester
     @Test
     public void replaysDse5151BatchesInDse51Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         replaysDse5151Batches(StorageCompatibilityMode.DSE_5_1);
     }
 
@@ -504,7 +497,6 @@ public class DseBatchlogReplayTest extends CQLTester
     @Test
     public void replaysDse5151BatchesInDse6Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         replaysDse5151Batches(StorageCompatibilityMode.DSE_6_8);
     }
 
@@ -516,8 +508,6 @@ public class DseBatchlogReplayTest extends CQLTester
                                                                             StorageCompatibilityMode.DSE_5_1,
                                                                             StorageCompatibilityMode.DSE_6_8 })
         {
-            if (!mode.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             assertTrue(mode.toString(), BatchlogManager.isSupportedVersion(MessagingService.VERSION_30));
             assertTrue(mode.toString(), BatchlogManager.isSupportedVersion(MessagingService.VERSION_3014));

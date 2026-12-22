@@ -107,7 +107,6 @@ public class Dse51PeersTest
     @Test
     public void aPeerGossipingTheNetVersionOfDse51IsAKnownDsePeer() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         EndpointState state = capturedState(node1);
         String netVersion = state.getApplicationState(ApplicationState.NET_VERSION).value;
         assertThat(netVersion).isEqualTo("11");
@@ -128,7 +127,6 @@ public class Dse51PeersTest
     @Test
     public void theGossipOfDse51GivesJoinedNodesThatAreNotUpgraded() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Map<InetAddressAndPort, EndpointState> states = new HashMap<>();
         Map<InetAddressAndPort, Token> tokens = new HashMap<>();
         for (InetAddressAndPort node : List.of(node1, node2))
@@ -158,7 +156,6 @@ public class Dse51PeersTest
     @Test
     public void noDsePeerKnownAtStartupIsWarned()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         DsePeers.warnIfNoneKnownAtStartup();
         assertThat(warnings())
         .containsExactly("No DSE peers found: once every node runs this software, delete the DSE upgrade marker " +

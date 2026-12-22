@@ -35,7 +35,6 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.gms.EndpointState;
@@ -47,7 +46,6 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
@@ -115,7 +113,6 @@ public class Dse6GossipTest extends TestBaseImpl
     @Test
     public void peersTakenForDseNodesByAStaleReleaseAreBackAtTheCurrentVersion() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         // the DSE 6 mode sets the trie sstable version as a JVM-wide system property: restored at the end
         // a subnet of its own: in-JVM clusters of other suites on 127.0.0.x must not reach these nodes
         try (WithProperties trieVersion = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION);
@@ -216,7 +213,6 @@ public class Dse6GossipTest extends TestBaseImpl
     @Test
     public void twoNodesWithAStaleDseReleaseOfEachOtherStillExchangeTheirStates() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         // the DSE 6 mode sets the trie sstable version as a JVM-wide system property: restored at the end
         // a subnet of its own: in-JVM clusters of other suites on 127.0.0.x must not reach these nodes
         try (WithProperties trieVersion = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION);

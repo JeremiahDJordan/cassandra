@@ -25,7 +25,6 @@ import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.net.DseCompat;
@@ -43,7 +42,6 @@ import ch.qos.logback.core.read.ListAppender;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLIENT_STORAGE_COMPATIBILITY_MODE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
-import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DSE_MODES_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.config.DseCompatibilityConfig.DSE_6_TRIE_INDEX_FORMAT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -123,8 +121,6 @@ public class DseCompatibilityConfigTest
     {
         for (StorageCompatibilityMode storage : StorageCompatibilityMode.values())
         {
-            if (!storage.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(storage);
             Config config = dse6Config();
             config.storage_compatibility_mode = storage;
@@ -141,7 +137,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dse6RequiresBtiFormat()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Config config = dse6Config();
         config.sstable.selected_format = "big";
@@ -159,7 +154,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dse6RefusesACompressionDse6CannotBuild()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8,
                                                                              StorageCompatibilityMode.DSE_6_9 })
         {
@@ -189,35 +183,6 @@ public class DseCompatibilityConfigTest
         }
     }
 
-    /** Without -Dcassandra.test.dse_modes_enabled, which the tests set, the DSE modes are refused. */
-    @Test
-    public void dseModesAreRefused()
-    {
-        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_5_1,
-                                                                             StorageCompatibilityMode.DSE_6_8,
-                                                                             StorageCompatibilityMode.DSE_6_9 })
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(mode);
-            Config config = dse6Config();
-            config.storage_compatibility_mode = mode;
-            if (mode.isDse51())
-                config.sstable.selected_format = "big";
-            try (WithProperties properties = new WithProperties().clear(TEST_DSE_MODES_ENABLED))
-            {
-                assertThatThrownBy(() -> DseCompatibilityConfig.apply(config))
-                .as(mode.name())
-                .isInstanceOf(ConfigurationException.class)
-                .hasMessage("storage_compatibility_mode " + mode + " is not supported by this release: DSE clusters " +
-                            "upgrade to HCD 2.0 (DataStax 5.0) first, and from there to this release in " +
-                            "storage_compatibility_mode HCD_2");
-            }
-            try (WithProperties properties = new WithProperties().set(TEST_DSE_MODES_ENABLED, true))
-            {
-                DseCompatibilityConfig.apply(config);
-            }
-        }
-    }
-
     /** Outside the DSE modes, and in DSE 5.1's for the commit log, which a rollback to DSE 5.1 does not replay. */
     @Test
     public void theOtherModesKeepAnyCommitLogCompression()
@@ -227,8 +192,6 @@ public class DseCompatibilityConfigTest
                                                                              StorageCompatibilityMode.NONE,
                                                                              StorageCompatibilityMode.DSE_5_1 })
         {
-            if (!mode.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             ParameterizedClass zstd = new ParameterizedClass("ZstdCompressor", Map.of());
             Config config = dse6ConfigWith(mode, "commitlog_compression", zstd);
@@ -276,7 +239,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dseRequiresLegacyPaxosStatePurging()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         Config.PaxosStatePurging purgingBefore = DatabaseDescriptor.paxosStatePurging();
         try
         {
@@ -336,7 +298,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dseRefusesAutoRepairScheduling()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties autoRepair = new WithProperties().set(CassandraRelevantProperties.AUTOREPAIR_ENABLE, true))
         {
             for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8,
@@ -375,8 +336,6 @@ public class DseCompatibilityConfigTest
                                                                              StorageCompatibilityMode.DSE_6_9,
                                                                              StorageCompatibilityMode.DSE_5_1 })
         {
-            if (!mode.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             Config config = dse6Config();
             config.storage_compatibility_mode = mode;
@@ -396,7 +355,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dse6RequiresPaxosV1()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         int refused = 0;
         for (Config.PaxosVariant variant : Config.PaxosVariant.values())
@@ -426,7 +384,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dse6AcceptsPaxosV1()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         Paxos.setPaxosVariant(Config.PaxosVariant.v2);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Config config = dse6Config();
@@ -459,7 +416,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dse6RefusesAnotherTrieVersionProperty()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties properties = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, "cc"))
         {
@@ -499,7 +455,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dse6RefusesACustomCompressionSelector()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties properties = new WithProperties().set(SSTABLE_COMPRESSION_SELECTOR_CLASS, "org.example.CustomSelector"))
         {
@@ -522,7 +477,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dse6AcceptsTheDefaultCompressionSelector()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         for (String selector : new String[]{ "", DefaultCompressionSelector.class.getName() })
         {
@@ -537,7 +491,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dse6RefusesAdaptiveAndNoFlushCompression()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         Map<Config.FlushCompression, String> refused = Map.of(Config.FlushCompression.adaptive, "AdaptiveCompressor",
                                                               Config.FlushCompression.none, "NoopCompressor");
         for (Map.Entry<Config.FlushCompression, String> flushCompression : refused.entrySet())
@@ -564,7 +517,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dse6AcceptsFastAndTableFlushCompression()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Config.FlushCompression[] accepted = { null, Config.FlushCompression.fast, Config.FlushCompression.table };
         for (Config.FlushCompression flushCompression : accepted)
@@ -579,7 +531,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dse6WithMatchingSettings()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Config config = dse6Config();
         config.uuid_sstable_identifiers_enabled = true;
@@ -630,20 +581,18 @@ public class DseCompatibilityConfigTest
                 assertThat(DseCompatibilityConfig.clientStorageCompatibilityMode()).isEqualTo(mode);
             }
         }
-        try (WithProperties properties = new WithProperties().set(CLIENT_STORAGE_COMPATIBILITY_MODE, "dse6")
-                                                             .clear(TEST_DSE_MODES_ENABLED))
+        try (WithProperties properties = new WithProperties().set(CLIENT_STORAGE_COMPATIBILITY_MODE, "dse6"))
         {
             assertThatThrownBy(DseCompatibilityConfig::clientStorageCompatibilityMode)
             .isInstanceOf(ConfigurationException.class)
             .hasMessage("cassandra.client.storage_compatibility_mode: dse6 is not accepted, expected one of " +
-                        "[CASSANDRA_4, HCD_1, CASSANDRA_5, HCD_2, CASSANDRA_6, UPGRADING, NONE]");
+                        "[CASSANDRA_4, HCD_1, DSE_6_8, DSE_6_9, DSE_5_1, CASSANDRA_5, HCD_2, CASSANDRA_6, UPGRADING, NONE]");
         }
     }
 
     @Test
     public void dse6SetsTheTrieVersionPropertyWhenAbsent()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         // the property is absent (cleared before every test)
         assertThat(TRIE_INDEX_FORMAT_VERSION.isPresent()).isFalse();
@@ -682,7 +631,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void dse6WarnsWhenForcingNumericGenerations()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         Logger logger = (Logger) LoggerFactory.getLogger(DseCompatibilityConfig.class);
         ListAppender<ILoggingEvent> appender = new ListAppender<>();
@@ -715,7 +663,6 @@ public class DseCompatibilityConfigTest
     @Test
     public void runtimePaxosVariantChangeIsRefusedInDse6()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         Paxos.setPaxosVariant(Config.PaxosVariant.v1);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         for (Config.PaxosVariant variant : Config.PaxosVariant.values())

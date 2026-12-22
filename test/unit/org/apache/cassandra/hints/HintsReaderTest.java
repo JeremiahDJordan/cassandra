@@ -270,8 +270,6 @@ public class HintsReaderTest
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
-                if (!mode.isSupported())
-                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 descriptor = new HintsDescriptor(new UUID(0, 100), System.currentTimeMillis());
                 // the DSE modes write the hints files of DSE 5.1

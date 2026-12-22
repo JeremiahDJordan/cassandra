@@ -154,7 +154,6 @@ public class BigMeWriterTest extends CQLTester
     @BeforeClass
     public static void setUpClass()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         // the schema is frozen in the mode
         allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true);
         Config config = DatabaseDescriptor.loadConfig();

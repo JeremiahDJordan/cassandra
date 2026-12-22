@@ -29,7 +29,6 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
@@ -64,7 +63,6 @@ public class Dse6StaticColumnFetchTest extends CQLTester
     @Test
     public void testFlushedStaticRowReadForSomeStaticColumns() throws Throwable
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         createTable("CREATE TABLE %s (k int, c int, s1 int static, s2 int static, v int, PRIMARY KEY (k, c))");
         execute("INSERT INTO %s (k, c, s1, s2, v) VALUES (0, 0, 1, 2, 3)");
         flush();
@@ -95,7 +93,6 @@ public class Dse6StaticColumnFetchTest extends CQLTester
     @Test
     public void testFlushedStaticCollectionReadForSomeElements() throws Throwable
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         createTable("CREATE TABLE %s (k int, c int, s map<int, int> static, v int, PRIMARY KEY (k, c))");
         execute("INSERT INTO %s (k, c, s, v) VALUES (0, 0, {1: 10, 2: 20}, 3)");
         flush();

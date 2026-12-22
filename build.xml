@@ -1750,8 +1750,6 @@
         <jvmarg value="-XX:ActiveProcessorCount=${cassandra.test.processorCount}" />
         <jvmarg value="-XX:HeapDumpPath=${build.test.dir}" />
         <jvmarg value="-Dcassandra.test.accord.allow_test_modes=true"/>
-        <!-- runs the DSE storage_compatibility_modes, which this release doesn't run yet -->
-        <jvmarg value="-Dcassandra.test.dse_modes_enabled=true"/>
         <jvmarg value="-XX:ErrorFile=${build.test.dir}/hs_err_pid%p.log" />
         <jvmarg value="-Dcassandra.logdir=${build.test.dir}/logs"/>
         <jvmarg value="-Dcassandra.test.driver.connection_timeout_ms=${test.driver.connection_timeout_ms}"/>

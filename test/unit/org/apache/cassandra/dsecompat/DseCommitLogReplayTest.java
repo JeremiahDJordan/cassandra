@@ -254,7 +254,6 @@ public class DseCommitLogReplayTest extends CQLTester
     @Test
     public void replaysTheSegmentOfDse6865InDse6Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         withMode(StorageCompatibilityMode.DSE_6_8,
                   () -> replayAndVerify(DseVersion.DSE_6_8_65));
     }
@@ -268,7 +267,6 @@ public class DseCommitLogReplayTest extends CQLTester
     @Test
     public void replaysTheSegmentOfDse6926InDse6Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         withMode(StorageCompatibilityMode.DSE_6_9,
                   () -> replayAndVerify(DseVersion.DSE_6_9_26));
     }
@@ -282,7 +280,6 @@ public class DseCommitLogReplayTest extends CQLTester
     @Test
     public void dse6ModeDeletesTheReplayedDse6865Segment() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         withMode(StorageCompatibilityMode.DSE_6_8,
                   () -> assertDeleted(replayAsAtStartup()));
     }
@@ -290,7 +287,6 @@ public class DseCommitLogReplayTest extends CQLTester
     @Test
     public void dse6ModeDeletesTheReplayedDse6926Segment() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         withMode(StorageCompatibilityMode.DSE_6_9,
                   () -> assertDeleted(replay(DseVersion.DSE_6_9_26, ColumnFamilyStore.FlushReason.STARTUP)));
     }
@@ -323,7 +319,6 @@ public class DseCommitLogReplayTest extends CQLTester
     @Test
     public void dse6ModeDeletesEveryDseSegmentOfTheStartupReplay() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         withMode(StorageCompatibilityMode.DSE_6_8, () -> {
             createFixtureSchema(DseVersion.DSE_6_8_65);
             Path segment = DseFixtures.unpackCommitLogSegment(DseVersion.DSE_6_8_65, folder.newFolder().toPath());
@@ -353,7 +348,6 @@ public class DseCommitLogReplayTest extends CQLTester
     @Test
     public void dse6ModeKeepsItsOwnSegmentWithUnknownTableMutations() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         TableMetadata unknown = TableMetadata.builder(KEYSPACE, "unknown")
                                              .id(TableId.generate())
                                              .addPartitionKeyColumn("k", Int32Type.instance)
@@ -405,7 +399,6 @@ public class DseCommitLogReplayTest extends CQLTester
     @Test
     public void dse6ModeDeletesTheSegmentOnlyAtTheStartupReplay() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         withMode(StorageCompatibilityMode.DSE_6_8,
                   () -> assertKept(replay(DseVersion.DSE_6_8_65, ColumnFamilyStore.FlushReason.REMOTE_REPLAY)));
     }
@@ -529,7 +522,6 @@ public class DseCommitLogReplayTest extends CQLTester
     @Test
     public void dse51ModeReplaysADse51SegmentAndDeletesIt() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Path segment = dse51Segment();
         withMode(StorageCompatibilityMode.DSE_5_1, () -> {
             List<String> lines = segmentLines(() -> assertDse51RowsReplayed(segment));
@@ -565,8 +557,6 @@ public class DseCommitLogReplayTest extends CQLTester
         UntypedResultSet.Row before = execute(local).one();
         for (StorageCompatibilityMode mode : List.of(StorageCompatibilityMode.DSE_5_1, StorageCompatibilityMode.NONE))
         {
-            if (!mode.isSupported())
-                continue;
             execute("DROP KEYSPACE IF EXISTS " + FIXTURE_KEYSPACE);
             for (String statement : DseFixtures.dse51().fixtureSchema())
                 execute(statement);

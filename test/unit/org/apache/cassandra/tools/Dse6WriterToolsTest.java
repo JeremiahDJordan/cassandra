@@ -20,11 +20,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.DefaultCompressionSelector;
 import org.apache.cassandra.tools.ToolRunner.ToolResult;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONFIG_ALLOW_SYSTEM_PROPERTIES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
@@ -53,7 +51,6 @@ public class Dse6WriterToolsTest extends OfflineToolUtils
     @Test
     public void writerToolsRefuseBeforeWriting()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties properties = new WithProperties()
                                          .set(TRIE_INDEX_FORMAT_VERSION, "cc")
                                          .set(SSTABLE_COMPRESSION_SELECTOR_CLASS, CustomSelector.class.getName())

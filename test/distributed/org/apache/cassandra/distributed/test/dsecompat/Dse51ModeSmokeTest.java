@@ -68,7 +68,6 @@ import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
@@ -101,7 +100,6 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
     @Test
     public void aClusterInTheModeStartsWritesFlushesAndRestarts() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         try (Cluster cluster = upgradedNodes(NODES, "CREATE TABLE %s.t (id int PRIMARY KEY, v text)"))
         {
             for (int i = 0; i < ROWS; i++)
@@ -167,7 +165,6 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
     @Test
     public void theNodesInTheModeServeGroupByBatchesAndLightweightTransactions() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         try (Cluster cluster = upgradedNodes(NODES, "CREATE TABLE %s.g (pk int, ck int, v int, PRIMARY KEY (pk, ck))",
                                              "CREATE TABLE %s.lwt (id int PRIMARY KEY, v int)"))
         {
@@ -224,7 +221,6 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
     @Test
     public void aNodeInTheModeWritesNoSchemaRowAndOnlyMeSSTables() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Map<String, List<String>> schemaRows = new HashMap<>();
         Set<String> before = new HashSet<>();
         long[] modeStartMicros = new long[1];
@@ -396,7 +392,6 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
     @Test
     public void aNodeInTheModeStartsOnTheSystemSSTablesDse51Wrote() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         // no peer answers: one short attempt is enough
         try (WithProperties alone = new WithProperties().set(TCM_SHADOW_ROUND_MAX_ATTEMPTS, 1).set(TCM_SHADOW_ROUND_TIMEOUT, 2000);
              Cluster cluster = upgradedNodes(1))
@@ -489,7 +484,6 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
     @Test
     public void theHintsOfTheModeAreOfVersion1AndDeliveredInTheModeAndAfterTheSwitchToUpgrading() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         try (Cluster cluster = upgradedNodes(NODES, "CREATE TABLE %s.h (id int PRIMARY KEY, v text)"))
         {
             IInvokableInstance coordinator = cluster.get(1);

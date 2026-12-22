@@ -43,7 +43,6 @@ import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -88,7 +87,6 @@ public class Dse6FrozenUdtDigestTest extends CQLTester
     @Test
     public void testCellDigestsInDse6Modes()
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         ColumnMetadata v = udtColumn();
         for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ DSE_6_8, DSE_6_9 })
         {
@@ -115,7 +113,7 @@ public class Dse6FrozenUdtDigestTest extends CQLTester
         ColumnMetadata v = udtColumn();
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (mode.isDse6() || !mode.isSupported())
+            if (mode.isDse6())
                 continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             assertCellDigest("4e8da791b4030fc06bceebc7715a3768", BufferCell.live(v, 1000, twoFields()));
@@ -129,7 +127,6 @@ public class Dse6FrozenUdtDigestTest extends CQLTester
     @Test
     public void testWrittenBeforeAlterType() throws Throwable
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         ByteBuffer padded = paddedDigest();
         String type = createType("CREATE TYPE %s (a int, b int)");
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v frozen<" + type + ">)");
@@ -168,7 +165,6 @@ public class Dse6FrozenUdtDigestTest extends CQLTester
     @Test
     public void testWrittenAfterAlterType() throws Throwable
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         ByteBuffer padded = paddedDigest();
         String type = createType("CREATE TYPE %s (a int, b int)");
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v frozen<" + type + ">)");
@@ -195,7 +191,6 @@ public class Dse6FrozenUdtDigestTest extends CQLTester
     @Test
     public void testOwnDataDigestMatchesReplicaDigest() throws Throwable
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         String type = createType("CREATE TYPE %s (a int, b int)");
         createTable("CREATE TABLE %s (k int, c int, s frozen<" + type + "> static, v frozen<" + type + ">, " +
                     "PRIMARY KEY (k, c))");

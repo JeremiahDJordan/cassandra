@@ -28,7 +28,6 @@ import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.net.DseCompatRefusals;
 import org.apache.cassandra.net.DseCompatRefusalsCounters;
 import org.apache.cassandra.net.MessagingService;
@@ -92,7 +91,6 @@ public class StreamDeserializingTaskBulkLoadTest
     @Test
     public void aBulkLoadIsRefusedInDse6Mode() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         TimeUUID planId = nextTimeUUID();
         // the prepare message the sender writes right after the init one is never read
         channel.writeInbound(serialize(init(planId, StreamOperation.BULK_LOAD)), serialize(new PrepareSynMessage()));
@@ -137,7 +135,6 @@ public class StreamDeserializingTaskBulkLoadTest
     @Test
     public void otherStreamsAndABulkLoadOutsideTheUpgradeAreNotRefused() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         StreamDeserializingTask task = new StreamDeserializingTask(null, streamingChannel, VERSION);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         assertThat(task.refusedBulkLoad(init(nextTimeUUID(), StreamOperation.REPAIR))).isFalse();

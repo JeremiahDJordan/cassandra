@@ -87,7 +87,6 @@ public class DseHintsFileTest
     @Test
     public void dseHintsFileIsLoadedInDse6Mode() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         assertDseFileLoaded(DseVersion.DSE_6_8_65);
     }
 
@@ -100,7 +99,6 @@ public class DseHintsFileTest
     @Test
     public void dse6926HintsFileIsLoadedInDse6Mode() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         assertDseFileLoaded(DseVersion.DSE_6_9_26);
     }
 
@@ -112,7 +110,6 @@ public class DseHintsFileTest
     @Test
     public void compressedDseFileIsLeftInPlace() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         assertCompressedLeftInPlace("{\"compression\":{\"class_name\":\"LZ4Compressor\"}}");
         assertCompressedLeftInPlace("{\"compression\":{" +
                                     "\"class_name\":\"org.apache.cassandra.io.compress.EncryptingLZ4Compressor\"," +
@@ -135,7 +132,6 @@ public class DseHintsFileTest
     @Test
     public void dseFileWithADamagedHeaderIsLeftInPlace() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         File directory = new File(folder.newFolder());
         Path dseFile = install(directory, DseVersion.DSE_6_8_65);
         byte[] bytes = Files.readAllBytes(dseFile);
@@ -148,7 +144,6 @@ public class DseHintsFileTest
     @Test
     public void dseFileCutInItsHeaderIsLeftInPlace() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         File directory = new File(folder.newFolder());
         Path dseFile = install(directory, DseVersion.DSE_6_8_65);
         Files.write(dseFile, Arrays.copyOf(Files.readAllBytes(dseFile), 20));
@@ -171,7 +166,6 @@ public class DseHintsFileTest
     @Test
     public void dseHintsFileIsNeitherLoadedNorTouchedInDse51Mode() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         assertDseFileUntouched(StorageCompatibilityMode.DSE_5_1, DseVersion.DSE_6_8_65);
     }
 
@@ -186,8 +180,6 @@ public class DseHintsFileTest
     {
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (!mode.isSupported())
-                continue;
             File directory = new File(folder.newFolder());
             UUID hostId = UUID.randomUUID();
             long timestamp = Clock.Global.currentTimeMillis();
@@ -240,8 +232,6 @@ public class DseHintsFileTest
 
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (!mode.isSupported())
-                continue;
             File directory = new File(folder.newFolder());
             Path file = Files.copy(captured, directory.toPath().resolve(name));
             byte[] before = Files.readAllBytes(file);
@@ -349,8 +339,6 @@ public class DseHintsFileTest
         StorageCompatibilityMode modeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
         for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ modeBefore, StorageCompatibilityMode.DSE_6_8 })
         {
-            if (!mode.isSupported())
-                continue;
             File directory = new File(folder.newFolder());
             Path dseFile = install(directory, DseVersion.DSE_6_8_65);
             Path second = install(directory, DseVersion.DSE_6_9_26, false);
@@ -367,7 +355,6 @@ public class DseHintsFileTest
     @Test
     public void dse6ModeIgnoresDseCompanionFilesAndLoadsItsOwnHints() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         File directory = new File(folder.newFolder());
         // DSE's companion files of a hints file are not hints files
         String dseBase = UUID.randomUUID() + "-1790335633208-v1";

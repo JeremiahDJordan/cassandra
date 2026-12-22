@@ -54,7 +54,6 @@ import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Murmur3Partitioner;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.OverloadedException;
@@ -255,7 +254,6 @@ public class GossipSchemaCoordinatorTest
 
     private void assertNoSchemaExchangedWithDseNodes(StorageCompatibilityMode dseMode) throws Exception
     {
-        DseFixtures.assumeSupported(dseMode);
         InetAddressAndPort dse = InetAddressAndPort.getByName("127.0.0.31");
         InetAddressAndPort notNegotiated = InetAddressAndPort.getByName("127.0.0.32");
         InetAddressAndPort unknown = InetAddressAndPort.getByName("127.0.0.33");

@@ -34,7 +34,6 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.HeartBeatState;
@@ -196,7 +195,6 @@ public class StartupClusterConnectivityCheckerTest
     @Test
     public void execute_dseModeCountsAlivePeersWithoutPing() throws UnknownHostException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Assert.assertTrue(checkWithDsePeers(StorageCompatibilityMode.DSE_5_1, MessagingService.VERSION_3014, true));
         Assert.assertTrue(checkWithDsePeers(StorageCompatibilityMode.DSE_6_8, MessagingService.VERSION_DSE_68, true));
         Assert.assertFalse(checkWithDsePeers(StorageCompatibilityMode.DSE_5_1, MessagingService.VERSION_3014, false));

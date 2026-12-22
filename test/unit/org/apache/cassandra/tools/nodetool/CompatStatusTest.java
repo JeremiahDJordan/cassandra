@@ -24,7 +24,6 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.net.DseCompatRefusals;
 import org.apache.cassandra.net.DseCompatRefusalsCounters;
 import org.apache.cassandra.tools.ToolRunner;
@@ -91,7 +90,6 @@ public class CompatStatusTest extends CQLTester
     @Test
     public void printsTheRefusalsInDse6Mode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         StorageCompatibilityMode storageModeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         DseCompatRefusalsCounters.clear();

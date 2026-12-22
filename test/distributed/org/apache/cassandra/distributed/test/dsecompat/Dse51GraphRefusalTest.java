@@ -24,10 +24,8 @@ import org.junit.experimental.categories.Category;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.locator.LocalStrategy;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartStoppedInDseMode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -43,7 +41,6 @@ public class Dse51GraphRefusalTest extends TestBaseImpl
     @Test
     public void aNodeWithADse51GraphDoesNotStartInTheMode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         // the node first runs without the mode on the storage settings the mode requires
         try (Cluster cluster = Cluster.build(1)
                                       .withDynamicPortAllocation(true)

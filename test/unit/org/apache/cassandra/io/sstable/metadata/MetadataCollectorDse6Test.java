@@ -76,7 +76,6 @@ public class MetadataCollectorDse6Test extends CQLTester
     @Test
     public void theCellCountHistogramHasDsesBucketsInDse6ModeOnly() throws IOException
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         List<StatsMetadata> dseStats = dseWrittenStats();
         assertThat(dseStats).hasSize(DseVersion.values().length + 4);
 
@@ -104,7 +103,6 @@ public class MetadataCollectorDse6Test extends CQLTester
     @Test
     public void aFlushInDse6ModeWritesDsesCellCountHistogramAndWithNoneItsOwn() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         // the tables are created with NONE: only the flushes are under test
         DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
         String dse6Table = createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck))");
@@ -132,7 +130,6 @@ public class MetadataCollectorDse6Test extends CQLTester
     @Test
     public void theCellCountHistogramHasDsesBucketsInDse51Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         String table = createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck))");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         EstimatedHistogram dse51 = MetadataCollector.defaultCellPerPartitionCountHistogram();
@@ -164,7 +161,6 @@ public class MetadataCollectorDse6Test extends CQLTester
     @Test
     public void aCompactionInDse6ModeRewritesTheHistogramOfAnEarlierSSTableWithDsesBuckets() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         // an sstable written with NONE, or in DSE_6 by a build before DSE's bucket count, has 119 entries; a compaction
         // in DSE_6 writes its output with DSE's 115
         DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);

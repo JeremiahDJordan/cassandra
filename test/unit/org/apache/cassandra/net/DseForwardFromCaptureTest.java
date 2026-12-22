@@ -34,7 +34,6 @@ import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -232,7 +231,6 @@ public class DseForwardFromCaptureTest
     @Test
     public void dseForwarderLayout() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         for (Captured captured : DSE_FORWARDER)
         {
             byte[] packet = captured.bytes();
@@ -259,7 +257,6 @@ public class DseForwardFromCaptureTest
     @Test
     public void dseForwarderMessages() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         for (Captured captured : DSE_FORWARDER)
         {
             Message<Mutation> message = assertMessage(captured);
@@ -274,7 +271,6 @@ public class DseForwardFromCaptureTest
     @Test
     public void forwardFromCarriesNoPort() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         byte[] packet = Hex.hexToBytes(DSE_FORWARDER_MUTATION);
         Message.Header header = Message.serializer.extractHeader(ByteBuffer.wrap(packet), InetAddressAndPort.getByName(DSE_FORWARDER_ADDRESS),
                                                                  approxTime.now(), VERSION_3014);
@@ -290,7 +286,6 @@ public class DseForwardFromCaptureTest
     @Test
     public void dseForwarderMessagesWrittenByThisSoftware() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         for (Captured captured : DSE_FORWARDER)
         {
             byte[] packet = captured.bytes();
@@ -314,7 +309,6 @@ public class DseForwardFromCaptureTest
     @Test
     public void forwardFromValueBytes() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         byte[] packet = Hex.hexToBytes(DSE_FORWARDER_MUTATION);
         InetAddressAndPort coordinator = InetAddressAndPort.getByName("192.168.57.11");
         assertThat(InetAddressAndPort.FwdFrmSerializer.fwdFrmSerializer.serializedSize(coordinator, VERSION_3014)).as("serialized size").isEqualTo(4);
@@ -332,7 +326,6 @@ public class DseForwardFromCaptureTest
     @Test
     public void upgradedForwarderMessages() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         for (Captured captured : UPGRADED_FORWARDER)
         {
             byte[] packet = captured.bytes();

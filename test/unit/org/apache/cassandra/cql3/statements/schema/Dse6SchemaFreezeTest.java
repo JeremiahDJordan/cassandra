@@ -38,7 +38,6 @@ import org.apache.cassandra.db.virtual.VirtualKeyspace;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompatRefusals;
@@ -96,7 +95,6 @@ public class Dse6SchemaFreezeTest extends CQLTester
     @Test
     public void everySchemaStatementIsRefusedInDse6Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, x int)");
         execute("INSERT INTO %s (k, v) VALUES (1, 1)");
         String index = createIndex("CREATE INDEX ON %s (x)");
@@ -144,7 +142,6 @@ public class Dse6SchemaFreezeTest extends CQLTester
     @Test
     public void theClientPathIsFrozenToo() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         assertThatThrownBy(() -> executeNet("ALTER TABLE " + KEYSPACE + '.' + currentTable() + " ADD w int"))
@@ -158,7 +155,6 @@ public class Dse6SchemaFreezeTest extends CQLTester
     @Test
     public void statementsThatChangeNothingRun() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT k, v FROM %s " +
                                  "WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
@@ -210,7 +206,6 @@ public class Dse6SchemaFreezeTest extends CQLTester
     @Test
     public void statementsThatFailToApplyFailWithTheirOwnError() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         // as without the freeze: not a refusal of the freeze, not counted
@@ -242,7 +237,6 @@ public class Dse6SchemaFreezeTest extends CQLTester
     @Test
     public void thePropertyLiftsTheFreeze() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties properties = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
@@ -260,7 +254,6 @@ public class Dse6SchemaFreezeTest extends CQLTester
     @Test
     public void dropCompactStorageIsRefusedNextToDseNodes() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH COMPACT STORAGE");
         InetAddressAndPort dse = InetAddressAndPort.getByName("127.0.0.250");
         boolean enabled = DatabaseDescriptor.enableDropCompactStorage();
@@ -300,7 +293,6 @@ public class Dse6SchemaFreezeTest extends CQLTester
     @Test
     public void theSchemaIsFrozenInDse51ModeToo() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         String frozen = FROZEN.replace("DSE_6_8", "DSE_5_1");
@@ -336,7 +328,6 @@ public class Dse6SchemaFreezeTest extends CQLTester
     @Test
     public void createMaterializedViewIsRefusedEvenWithThePropertyThatLiftsTheFreeze() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         String refusal = "storage_compatibility_mode DSE_6_8 refuses CREATE MATERIALIZED VIEW: it is not available " +
                          "while the upgrade from DSE is in progress";
@@ -367,7 +358,6 @@ public class Dse6SchemaFreezeTest extends CQLTester
     @Test
     public void truncateRunsWithTheFreezeInTheDse6Modes() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8,
                                                                              StorageCompatibilityMode.DSE_6_9 })
@@ -394,7 +384,6 @@ public class Dse6SchemaFreezeTest extends CQLTester
     @Test
     public void truncateIsRefusedWithTheFreezeInTheDse51Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         execute("INSERT INTO %s (k, v) VALUES (1, 1)");
         String refusal = "storage_compatibility_mode DSE_5_1 refuses TRUNCATE: it is not available while the upgrade " +
@@ -435,7 +424,6 @@ public class Dse6SchemaFreezeTest extends CQLTester
     @Test
     public void truncateInDse51ModeOfAViewAndOfAVirtualTable() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT k, v FROM %s " +
                                  "WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");

@@ -217,7 +217,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6AcceptsWhatDseReadsAndWritesTheMarker() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         // trie bb and big me with numeric generations, DSE's own commit log version and the 4.0 one HCD_1 writes
         touch(sstableDir, "bb-1-bti-Data.db", "bb-1-bti-TOC.txt", "aa-2-bti-Data.db", "me-3-big-Data.db");
@@ -241,7 +240,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6RefusesNewerTrieVersion() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         touch(sstableDir, "bb-1-bti-Data.db", "cc-2-bti-Data.db", "cc-2-bti-TOC.txt");
         assertThatThrownBy(() -> DseStartupChecks.checkDseArtefacts.execute(OPTIONS))
@@ -257,7 +255,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6RefusalComesBeforeTheSSTableFormatCheck() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         touch(sstableDir, "cc-2-bti-Data.db");
         // in this JVM, as in DSE_6 mode, trie cc is unreadable by the node itself
@@ -281,7 +278,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6RefusesNewerBigVersionOtherFormatsAndUuidIds() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         touch(sstableDir, "me-1-big-Data.db", "nb-2-big-Data.db", "oa-3-big-Data.db", "bb-4-xyz-Data.db",
               "bb-3h43_18di_43ocw25niiw1m23p1r-bti-Data.db");
@@ -298,7 +294,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6RefusesUlidIds() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         String ulid = ULIDBasedSSTableId.Builder.instance.generator(Stream.empty()).get().toString();
         touch(sstableDir, "bb-1-bti-Data.db", "bb-" + ulid + "-bti-Data.db");
@@ -312,7 +307,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6SkipsUnknownSystemTableDirectories() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         // a system table this software does not know holds what DSE wrote; checkSSTablesFormat logs it
         Path unknownSystemTable = Files.createDirectories(
@@ -325,7 +319,6 @@ public class Dse6StartupChecksTest
     @Test
     public void aMarkerThatCannotBeWrittenIsLoggedAndDoesNotStopTheStart() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         // the metadata "directory" is a regular file, so the marker cannot be created under it
         Path notADirectory = Files.write(root.resolve("metadata-file"), new byte[0]);
@@ -433,7 +426,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6RefusesNewerCommitLogSegments() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         touch(commitLogDir, "CommitLog-8-1.log", "CommitLog-7-2.log");
         assertThatThrownBy(() -> DseStartupChecks.checkDseArtefacts.execute(OPTIONS))
@@ -446,7 +438,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6LeavesUnparsableCommitLogNamesToTheReplay() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         // a legacy segment without a version, and a version out of the int range
         touch(commitLogDir, "CommitLog-1234567890123.log", "CommitLog-99999999999-1.log", "CommitLog-7-1.log");
@@ -459,7 +450,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6FailsOnACommitLogDirectoryItCannotList() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         Path notADirectory = Files.write(root.resolve("commitlog-file"), new byte[0]);
         DatabaseDescriptor.setCommitLogLocation(new File(notADirectory));
@@ -471,7 +461,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6IgnoresSnapshotsAndBackups() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         Path snapshots = Files.createDirectories(sstableDir.resolve("snapshots").resolve("pre-upgrade"));
         Path backups = Files.createDirectories(sstableDir.resolve("backups"));
@@ -484,7 +473,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6InspectsEveryDataDirectory() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         Path otherTable = Files.createDirectories(dataDir2.resolve("ks").resolve("u-369b3740b8d411f1acb39d12a1a4d70a"));
         touch(sstableDir, "bb-1-bti-Data.db");
@@ -499,7 +487,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6SkipsACommitLogDirectoryNestedInADataDirectory() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         Path nested = Files.createDirectories(dataDir1.resolve("commitlog"));
         DatabaseDescriptor.setCommitLogLocation(new File(nested));
@@ -526,7 +513,6 @@ public class Dse6StartupChecksTest
     @Test
     public void theDse6ModesAreNotRefusedByTheMarker() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         assertThat(DseUpgradeMarker.writeIfAbsent("DSE 6")).isTrue();
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
@@ -578,7 +564,6 @@ public class Dse6StartupChecksTest
             action = "throw new java.io.IOException(\"disk full\")")
     public void aMarkerKeptAfterAFailedWriteIsAWarning() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         List<ILoggingEvent> events = eventsOf(Dse6StartupChecksTest::verifyDse6Artefacts);
         assertThat(events).filteredOn(e -> e.getLevel() == Level.ERROR).isEmpty();
@@ -623,7 +608,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6IsNotRefusedByTheMarker() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         assertThat(DseUpgradeMarker.writeIfAbsent("DSE 6")).isTrue();
         String content = Files.readString(DseUpgradeMarker.path());
@@ -635,7 +619,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6RefusesADseVersionItMayNotGossip() throws Exception
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         assertThat(new StartupChecks().withDefaultTests().getPreFlightChecks())
         .contains(DseStartupChecks.checkGossipedDseVersion);
@@ -694,7 +677,6 @@ public class Dse6StartupChecksTest
     @Test
     public void dse6StartsGossipingADseStateUnlessNone()
     {
-        DseFixtures.assumeSupported(DSE_6_8);
         dse6();
         VersionedValue.VersionedValueFactory factory =
             new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());

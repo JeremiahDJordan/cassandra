@@ -265,7 +265,6 @@ public class Dse51HintsWriterTest extends CQLTester
     @Test
     public void aFileWrittenInTheModeIsTheFileDse51Reads() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
         dse51Mode();
         UUID host = newHost();
@@ -319,7 +318,6 @@ public class Dse51HintsWriterTest extends CQLTester
     @Test
     public void theHintsDse51WroteAtElevenEncodeAtTenAndViceVersaByteForByte() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Dse51Fixtures dse51 = DseFixtures.dse51();
         for (String statement : dse51.fixtureSchema())
             execute(statement);
@@ -346,7 +344,6 @@ public class Dse51HintsWriterTest extends CQLTester
     @Test
     public void hintsOfEveryKindRoundTripThroughAFileOfTheMode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int, c int, v text, s set<text>, l list<int>, " +
                     "m map<text, int>, st text static, PRIMARY KEY (k, c))");
         TableMetadata metadata = currentTableMetadata();
@@ -405,7 +402,6 @@ public class Dse51HintsWriterTest extends CQLTester
     @Test
     public void compressedFilesWithEachCompressionDse51Builds() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
         dse51Mode();
         String level = "lz4_high_compressor_level";
@@ -497,7 +493,6 @@ public class Dse51HintsWriterTest extends CQLTester
     @Test
     public void aHintWithATimePast2038IsRefusedAndCountedAndTheOthersAreWritten() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int, c int, v text, s set<text>, st text static, PRIMARY KEY (k, c))");
         Map<String, Mutation> refused = past2038Mutations();
         for (StorageCompatibilityMode mode : List.of(StorageCompatibilityMode.DSE_5_1,
@@ -536,7 +531,6 @@ public class Dse51HintsWriterTest extends CQLTester
     @Test
     public void aLargeHintWithATimePast2038IsRefused() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
         TableMetadata metadata = currentTableMetadata();
         PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, 1).timestamp(1000);
@@ -565,7 +559,6 @@ public class Dse51HintsWriterTest extends CQLTester
     @Test
     public void aHintAboveTheLargestTheBufferTakesIsRefused() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
         dse51Mode();
         Hint hint = Hint.create(simpleMutation(1), FBUtilities.now().toEpochMilli());
@@ -594,7 +587,6 @@ public class Dse51HintsWriterTest extends CQLTester
     @Test
     public void aHintLargerThanTheBufferTakesIsRefusedByTheWrite() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
         PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(currentTableMetadata(), 1)
                                                                .timestamp(1000);
@@ -618,7 +610,6 @@ public class Dse51HintsWriterTest extends CQLTester
     @Test
     public void theRefusalIsLoggedAtMostOnceAMinute() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int, c int, v text, s set<text>, st text static, PRIMARY KEY (k, c))");
         Mutation mutation = past2038Mutations().get("cell tombstone");
         String table = currentTableMetadata().toString();
@@ -693,7 +684,6 @@ public class Dse51HintsWriterTest extends CQLTester
     @Test
     public void aLiveComplexDeletionIsLiveForDse51AndAfterTheFlagDrop() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTable("CREATE TABLE %s (k int, c int, s set<text>, l list<int>, PRIMARY KEY (k, c))");
         TableMetadata metadata = currentTableMetadata();
         ColumnMetadata set = metadata.getColumn(ByteBuffer.wrap("s".getBytes(StandardCharsets.UTF_8)));

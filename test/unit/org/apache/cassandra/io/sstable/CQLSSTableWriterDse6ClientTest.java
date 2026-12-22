@@ -22,13 +22,11 @@ import org.junit.rules.TemporaryFolder;
 
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.schema.DefaultCompressionSelector;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLIENT_STORAGE_COMPATIBILITY_MODE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
@@ -49,7 +47,6 @@ public class CQLSSTableWriterDse6ClientTest
     @Test
     public void testTtlPast2038() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
                                                              .set(CLIENT_STORAGE_COMPATIBILITY_MODE, "DSE_6_8");
              CQLSSTableWriter writer = CQLSSTableWriter.builder()
@@ -70,7 +67,6 @@ public class CQLSSTableWriterDse6ClientTest
     @Test
     public void testCustomCompressionSelector() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
                                                              .set(CLIENT_STORAGE_COMPATIBILITY_MODE, "DSE_6_8")
                                                              .set(SSTABLE_COMPRESSION_SELECTOR_CLASS,
@@ -92,7 +88,6 @@ public class CQLSSTableWriterDse6ClientTest
     @Test
     public void testBigFormatRefused() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
                                                              .set(CLIENT_STORAGE_COMPATIBILITY_MODE, "DSE_6_8"))
         {
@@ -112,7 +107,6 @@ public class CQLSSTableWriterDse6ClientTest
     @Test
     public void testDictionaryCompressionRefused() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
                                                              .set(CLIENT_STORAGE_COMPATIBILITY_MODE, "DSE_6_8"))
         {

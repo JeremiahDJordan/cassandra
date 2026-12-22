@@ -74,7 +74,6 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -1844,7 +1843,6 @@ public class ReadCommandTest
     @Test
     public void thriftReadsOfADse51CoordinatorAreRefusedAndCounted() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF2);
         StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
@@ -1877,7 +1875,6 @@ public class ReadCommandTest
     @Test
     public void likeIsSentToAPre40Peer() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF2);
         StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
@@ -1913,7 +1910,6 @@ public class ReadCommandTest
     @Test
     public void flagsOfTheReadOfALightweightTransactionSentToAPre40Peer() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         TableMetadata metadata = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF2).metadata();
         SinglePartitionReadCommand data = SinglePartitionReadCommand.create(metadata,
                                                                             FBUtilities.nowInSeconds(),

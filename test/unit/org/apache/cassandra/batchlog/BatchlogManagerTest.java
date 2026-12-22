@@ -62,7 +62,6 @@ import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.gms.Gossiper;
@@ -1161,7 +1160,6 @@ public class BatchlogManagerTest extends CassandraTestBase
     @Test
     public void testReplayWithARefusedHintInTheDse51Mode() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.3");
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE_RF2).getColumnFamilyStore(CF_STANDARD1);
         Mutation mutation = deletionPast2038(cfs.metadata(), "refused");
@@ -1227,8 +1225,6 @@ public class BatchlogManagerTest extends CassandraTestBase
     @Test
     public void testReplayWithARefusedHintInTheDse6Modes() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         InetAddressAndPort[] peers = { InetAddressAndPort.getByName("127.0.0.8"), InetAddressAndPort.getByName("127.0.0.10") };
         StorageCompatibilityMode[] modes = { StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 };
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1);
@@ -1305,7 +1301,6 @@ public class BatchlogManagerTest extends CassandraTestBase
     @Test
     public void testKeptBatchExpiresInTheDse51Mode() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.6");
         TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE_RF2, CF_STANDARD1);
         Mutation mutation = deletionPast2038(table, "expired");
@@ -1352,7 +1347,6 @@ public class BatchlogManagerTest extends CassandraTestBase
     @Test
     public void testKeptBatchSurvivesADecodeFailureInTheDse51Mode() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.7");
         TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE_RF2, CF_STANDARD1);
         Mutation mutation = deletionPast2038(table, "kept");
@@ -1475,7 +1469,6 @@ public class BatchlogManagerTest extends CassandraTestBase
     @Test
     public void testReplayToASilentReplicaWithARefusedHintInTheDse51Mode() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.4");
         TableMetadata cfm = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1).metadata();
         Mutation mutation = deletionPast2038(cfm, "silent");
@@ -1522,7 +1515,6 @@ public class BatchlogManagerTest extends CassandraTestBase
     @Test
     public void testKeptBatchWhoseReplicaStaysSilentUntilItsGcGraceEndsInTheDse51Mode() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.9");
         TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD3);
         Mutation mutation = deletionPast2038(table, "silent until expiry");

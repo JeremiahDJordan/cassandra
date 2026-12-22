@@ -43,7 +43,6 @@ import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.SinglePartitionReadQuery;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -506,7 +505,6 @@ public class ExpiredRowMarkerTest extends CQLTester
     @Test
     public void testDseModesReadRowAsDseReplicas() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         long writeNowInSec = FBUtilities.nowInSeconds();
         String olderWrite = "INSERT INTO %s (k, c, r) VALUES (1, 1, 7) USING TIMESTAMP 1";
         String withoutOlderCells = createTable(TABLE);

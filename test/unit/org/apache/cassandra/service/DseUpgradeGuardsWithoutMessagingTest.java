@@ -20,7 +20,6 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.MBeanWrapper;
@@ -44,7 +43,6 @@ public class DseUpgradeGuardsWithoutMessagingTest
     @Test
     public void theGuardsDoNotCreateTheMessagingServiceInATool()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         StorageCompatibilityMode modeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
         try
         {

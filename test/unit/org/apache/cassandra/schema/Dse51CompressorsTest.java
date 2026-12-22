@@ -28,7 +28,6 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.io.compress.BufferType;
@@ -79,7 +78,6 @@ public class Dse51CompressorsTest extends CQLTester
     @Test
     public void theCompressorsDse51ReadsAreAccepted()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         createTableCompressedWith("{'class': 'LZ4Compressor'}");
         createTableCompressedWith("{'class': 'SnappyCompressor'}");
         createTableCompressedWith("{'class': 'DeflateCompressor'}");
@@ -98,7 +96,6 @@ public class Dse51CompressorsTest extends CQLTester
     @Test
     public void anotherCompressorRefusesTheStartInDse51ModeOnly() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         String zstd = createTableCompressedWith("{'class': 'ZstdCompressor'}");
         String noop = createTableCompressedWith("{'class': 'NoopCompressor'}");
         createTableCompressedWith("{'class': 'LZ4Compressor'}");
@@ -135,7 +132,6 @@ public class Dse51CompressorsTest extends CQLTester
     @Test
     public void aSchemaChangeToACompressorDse51DoesNotReadIsRefused() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         String table = createTableCompressedWith("{'class': 'LZ4Compressor'}");
         String refused = "storage_compatibility_mode DSE_5_1 refuses compressors DSE 5.1 does not read: DSE could " +
                          "not read what it writes after a rollback; found: ";

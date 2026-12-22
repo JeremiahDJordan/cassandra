@@ -22,7 +22,6 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.net.DseCompat;
@@ -56,7 +55,6 @@ public class Dse51ModeToolTest
     @Test
     public void toolsInheritTheOnDiskChecksOfDse51()
     {
-        DseFixtures.assumeSupported(DSE_5_1);
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
                                                              .set(CONFIG_ALLOW_SYSTEM_PROPERTIES, true)
                                                              .with(SETTINGS + "storage_compatibility_mode", "DSE_5_1",

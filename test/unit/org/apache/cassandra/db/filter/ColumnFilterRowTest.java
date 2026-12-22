@@ -1086,8 +1086,6 @@ public class ColumnFilterRowTest
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
-                if (!mode.isSupported())
-                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 ColumnFilter queriedStatic = ColumnFilter.allRegularColumnsBuilder(metadata, false).add(s1).build();
                 Row filtered = row.filter(queriedStatic, metadata);

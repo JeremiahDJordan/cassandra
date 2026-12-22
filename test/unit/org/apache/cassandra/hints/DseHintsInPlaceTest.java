@@ -124,7 +124,6 @@ public class DseHintsInPlaceTest extends CQLTester
     @BeforeClass
     public static void createAuthKeyspace()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         allowDdl = new WithProperties().set(CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true);
         SchemaTestUtil.addOrUpdateKeyspace(AuthKeyspace.metadata(), true);
     }

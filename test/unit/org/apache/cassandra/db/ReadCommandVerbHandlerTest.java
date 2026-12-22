@@ -50,7 +50,6 @@ import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.Range;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -302,7 +301,6 @@ public class ReadCommandVerbHandlerTest
     @Test
     public void buildsDataResponseAtCurrentVersionWithoutTheMode()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         new RowUpdateBuilder(metadata, 0, 1).add("v1", "x").build().applyUnsafe();
         MessagingService messaging = MessagingService.instance();
         InetAddressAndPort peer = peer();
@@ -341,7 +339,6 @@ public class ReadCommandVerbHandlerTest
     @Test
     public void buildsLiveCollectionDeletionAtPre40PeerVersion()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         SetType<Integer> type = SetType.getInstance(Int32Type.instance, true);
         ColumnMetadata deleted = metadata_with_sets.getColumn(ByteBufferUtil.bytes("deleted"));
         ColumnMetadata live = metadata_with_sets.getColumn(ByteBufferUtil.bytes("live"));

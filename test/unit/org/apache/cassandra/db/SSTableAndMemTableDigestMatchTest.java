@@ -41,7 +41,6 @@ import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -151,7 +150,6 @@ public class SSTableAndMemTableDigestMatchTest extends CQLTester
     @Test
     public void testSelectColumnOfRowWithOlderComplexCellsInDse6Modes() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         for (String memtable : writableMemtables("skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3"))
         {
             createTable("CREATE TABLE %s (k int, c int, v1 int, m map<int, int>, PRIMARY KEY (k, c)) " +

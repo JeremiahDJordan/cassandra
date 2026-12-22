@@ -16,9 +16,8 @@
 
 package org.apache.cassandra.config;
 
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -85,14 +84,9 @@ public final class DseCompatibilityConfig
         }
         if (mode == null)
         {
-            List<StorageCompatibilityMode> supported = new ArrayList<>();
-            for (StorageCompatibilityMode candidate : StorageCompatibilityMode.values())
-            {
-                if (candidate.isSupported())
-                    supported.add(candidate);
-            }
             String message = String.format("%s: %s is not accepted, expected one of %s",
-                                           CLIENT_STORAGE_COMPATIBILITY_MODE.getKey(), value, supported);
+                                           CLIENT_STORAGE_COMPATIBILITY_MODE.getKey(), value,
+                                           Arrays.toString(StorageCompatibilityMode.values()));
             throw new ConfigurationException(message, false);
         }
         return mode;
@@ -131,8 +125,6 @@ public final class DseCompatibilityConfig
         }
         if (!storageMode.isDse())
             return;
-        if (!storageMode.isSupported())
-            throw new ConfigurationException(storageMode.unsupportedReason(), false);
 
         if (!isClientOrToolInitialized())
         {

@@ -40,7 +40,6 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DurationSpec;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
@@ -206,7 +205,6 @@ public class DseHintsAcknowledgementTest
     @Test
     public void acknowledgedHintsAreDeliveredAndTheFileRemoved() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         HintsStore store = writeAndFlushHints(metadata, targetHostId, HINTS);
         assertTrue(store.hasFiles());
         long succeeded = HintsServiceMetrics.hintsSucceeded.getCount();
@@ -233,7 +231,6 @@ public class DseHintsAcknowledgementTest
     @Test
     public void unacknowledgedHintsStayInTheFileAndAreSentAgain() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         hintsTimeout("2s");
         HintsStore store = writeAndFlushHints(metadata, targetHostId, HINTS);
         String file = onlyHintsFile();
@@ -283,7 +280,6 @@ public class DseHintsAcknowledgementTest
     @Test
     public void failureResponsesKeepTheFile() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         failureResponsesKeepTheFile(DSE_INTERNAL_RESPONSE);
     }
 
@@ -291,7 +287,6 @@ public class DseHintsAcknowledgementTest
     @Test
     public void failureResponsesInRequestResponseKeepTheFile() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         failureResponsesKeepTheFile(DSE_REQUEST_RESPONSE);
     }
 
@@ -322,7 +317,6 @@ public class DseHintsAcknowledgementTest
     @Test
     public void partlyAcknowledgedPageIsSentAgainWhole() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         hintsTimeout("5s");
         HintsStore store = writeAndFlushHints(metadata, targetHostId, HINTS);
         String file = onlyHintsFile();
@@ -380,7 +374,6 @@ public class DseHintsAcknowledgementTest
     @Test
     public void unmatchedAndLateAcknowledgementsDeliverNothing() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         hintsTimeout("5s");
         HintsStore store = writeAndFlushHints(metadata, targetHostId, HINTS);
         long succeeded = HintsServiceMetrics.hintsSucceeded.getCount();
@@ -493,7 +486,6 @@ public class DseHintsAcknowledgementTest
     @Test
     public void noDseWarningWithTheModeOff() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         hintsTimeout("2s");
         HintsStore store = writeAndFlushHints(metadata, targetHostId, HINTS);
         long notDelivered = notDelivered();
@@ -518,7 +510,6 @@ public class DseHintsAcknowledgementTest
     @Test
     public void warningForADse51Node() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         hintsTimeout("2s");
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
         try
@@ -545,7 +536,6 @@ public class DseHintsAcknowledgementTest
     @Test
     public void noDseWarningForAPeerAt40OrLater() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         MessagingService.instance().versions.set(target, MessagingService.current_version);
         HintsStore store = writeAndFlushHints(metadata, targetHostId, HINTS);
         long failed = HintsServiceMetrics.hintsFailed.getCount();

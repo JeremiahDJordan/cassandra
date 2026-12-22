@@ -49,7 +49,6 @@ import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.exceptions.StartupException;
@@ -69,7 +68,6 @@ import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamPlan;
 import org.apache.cassandra.streaming.StreamResultFuture;
 import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_ADDRESS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
@@ -205,7 +203,6 @@ public class Dse6GuardsTest extends TestBaseImpl
     @Test
     public void operationsAndSchemaChangesAreRefusedInDse6Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (Cluster cluster = formerDseNodes(2, builder -> {}))
         {
             // the schema is frozen: the property is needed to get a table at all
@@ -309,7 +306,6 @@ public class Dse6GuardsTest extends TestBaseImpl
     @Test
     public void noNodeCanBootstrapOrReplaceInDse6Mode() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (Cluster cluster = formerDseNodes(1, Dse6GuardsTest::fourNodeTopology))
         {
             // a new node that would stream (auto_bootstrap) and one that would just take tokens (a seed-like node with
@@ -347,7 +343,6 @@ public class Dse6GuardsTest extends TestBaseImpl
     @Test
     public void aNodeWithoutTheModeCannotJoinWhileDseNodesAreInGossip() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (Cluster cluster = formerDseNodes(1, Dse6GuardsTest::fourNodeTopology))
         {
             String dseRelease = DseVersion.DSE_6_9_26.releaseVersion;
@@ -433,7 +428,6 @@ public class Dse6GuardsTest extends TestBaseImpl
     @Test
     public void dseAccessControlsRefuseTheStart() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (Cluster cluster = formerDseNodes(2, builder -> {}))
         {
             // a DSE row-level grant, as DSE leaves it in system_auth (on one node: the default RF of system_auth)
@@ -482,7 +476,6 @@ public class Dse6GuardsTest extends TestBaseImpl
     @Test
     public void tablesRestrictedToRowsRefuseTheStart() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (Cluster cluster = formerDseNodes(1, builder -> {}))
         {
             // a table as DSE's RESTRICT ROWS ON <table> USING tenant leaves it; the schema is frozen in the mode, the
@@ -527,7 +520,6 @@ public class Dse6GuardsTest extends TestBaseImpl
     @Test
     public void aKeyspaceOfAnUnsupportedDseFeatureRefusesTheStart() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (Cluster cluster = formerDseNodes(1, builder -> {}))
         {
             IInvokableInstance node = cluster.get(1);
@@ -557,7 +549,6 @@ public class Dse6GuardsTest extends TestBaseImpl
     @Test
     public void aSearchIndexAndASolrDataDirectoryRefuseTheStart() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         try (Cluster cluster = formerDseNodes(1, builder -> {}))
         {
             IInvokableInstance node = cluster.get(1);

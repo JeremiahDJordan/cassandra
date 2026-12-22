@@ -19,13 +19,9 @@ package org.apache.cassandra.config;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.index.sai.disk.format.Version;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DSE_MODES_ENABLED;
 import static org.apache.cassandra.config.StorageCompatibilityModeForks.run;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * What a tool writes when its cassandra.yaml has no {@code storage_compatibility_mode}, and a client without
@@ -40,30 +36,6 @@ public class StorageCompatibilityModeUnsetTest
     public void toolWritesAsANodeInHcd1()
     {
         run(ToolInHcd1.class, "HCD_1");
-    }
-
-    /** A client in a default mode this release refuses doesn't initialize. */
-    @Test
-    public void clientRefusesADseDefaultMode()
-    {
-        run(ClientInDse68.class, "DSE_6_8");
-    }
-
-    /** Runs only through {@link #clientRefusesADseDefaultMode()}. */
-    public static class ClientInDse68
-    {
-        @Test
-        public void refused()
-        {
-            try (WithProperties properties = new WithProperties().clear(TEST_DSE_MODES_ENABLED))
-            {
-                assertThatThrownBy(DatabaseDescriptor::clientInitialization)
-                .isInstanceOf(ConfigurationException.class)
-                .hasMessage("storage_compatibility_mode DSE_6_8 is not supported by this release: DSE clusters upgrade " +
-                            "to HCD 2.0 (DataStax 5.0) first, and from there to this release in " +
-                            "storage_compatibility_mode HCD_2");
-            }
-        }
     }
 
     /** Runs only through {@link #toolWritesAsANodeInHcd1()}. */

@@ -127,7 +127,6 @@ public class Dse6UpgradeNodesPersistenceTest extends CQLTester
     @Test
     public void theDseImportInDse6ModeOrWithAMarker() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, false);
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         assertThat(Dse6UpgradeNodesPersistence.handlesNodesDirectory()).isTrue();
@@ -251,7 +250,6 @@ public class Dse6UpgradeNodesPersistenceTest extends CQLTester
     @Test
     public void aNodeThatLeftTheModeStartsOutsideIt() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         StartupChecksConfiguration options = new StartupChecksConfiguration(new StartupChecks(), new HashMap<>());
         Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, true);
         assertRefusedOutsideTheMode(options);

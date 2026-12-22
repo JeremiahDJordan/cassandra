@@ -33,7 +33,6 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.UUIDType;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.sstable.SSTableIdFactory;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.nodes.LocalInfo;
@@ -79,8 +78,6 @@ public class DseSystemTablesTest extends CQLTester
     {
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            if (!mode.isSupported())
-                continue;
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             Tables tables = SystemKeyspace.metadata().tables;
             TableMetadata history = tables.getNullable(SystemKeyspace.COMPACTION_HISTORY);
@@ -107,7 +104,6 @@ public class DseSystemTablesTest extends CQLTester
     @Test
     public void localIsFlushedWithoutThePortColumnsInTheDseModes()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         ColumnFamilyStore local = ColumnFamilyStore.getIfExists(SchemaConstants.SYSTEM_KEYSPACE_NAME,
                                                                 SystemKeyspace.LOCAL);
         local.disableAutoCompaction();
@@ -145,7 +141,6 @@ public class DseSystemTablesTest extends CQLTester
     @Test
     public void schemaRowsOfLocalKeyspacesAreNotWrittenInTheDseModes()
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         String select = "SELECT keyspace_name FROM system_schema.keyspaces WHERE keyspace_name = 'system'";
         // the save writes at FBUtilities.timestampMicros() + 1: the deletion is before it
         String delete = "DELETE FROM system_schema.keyspaces USING TIMESTAMP ? WHERE keyspace_name = 'system'";

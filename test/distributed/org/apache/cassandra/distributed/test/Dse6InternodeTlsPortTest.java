@@ -38,12 +38,10 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.service.DseUpgradeMarker;
 import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT;
@@ -75,7 +73,6 @@ public class Dse6InternodeTlsPortTest extends AbstractEncryptionOptionsImpl
     @Test
     public void aDse6NodeListensWithTlsOnSslStoragePort() throws Throwable
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
         // the mode sets the trie version as a system property the in-JVM instances share: restored at the end
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION);
              Cluster cluster = builder().withNodes(2).withConfig(c -> {

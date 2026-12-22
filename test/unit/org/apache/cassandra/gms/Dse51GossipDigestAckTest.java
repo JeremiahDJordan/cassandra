@@ -80,7 +80,6 @@ public class Dse51GossipDigestAckTest
     @Test
     public void theCapturedAckIsDecodedWithThisSoftwaresOrdinals() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Dse51Fixtures.Message captured = DSE51.messages("gossip-digest-ack").get(0);
         InetAddressAndPort sender = InetAddressAndPort.getByName(captured.from);
         Message<GossipDigestAck> message;
@@ -113,7 +112,6 @@ public class Dse51GossipDigestAckTest
     @Test
     public void thisNodeGossipsTheDseStateInDse51Form() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Dse51Fixtures.Message captured = DSE51.messages("gossip-digest-ack").get(0);
         InetAddressAndPort sender = InetAddressAndPort.getByName(captured.from);
         Message<GossipDigestAck> message;
@@ -138,7 +136,6 @@ public class Dse51GossipDigestAckTest
     @Test
     public void releaseVersionsSentAtVersion11ParseOnPre40Nodes() throws Exception
     {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         // the pattern of CassandraVersion in Apache Cassandra 3.x
         Pattern pre40 = Pattern.compile("(\\d+)\\.(\\d+)(?:\\.(\\w+))?(\\-[.\\w]+)?([.+][.\\w]+)?");
         Map<InetAddressAndPort, EndpointState> sent = new HashMap<>();

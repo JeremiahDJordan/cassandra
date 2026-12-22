@@ -51,6 +51,7 @@ import org.apache.cassandra.utils.KillerForTests;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.COMMITLOG_IGNORE_REPLAY_ERRORS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.UNSAFE_SYSTEM;
 
 public class CommitLogReaderTest extends CQLTester
@@ -110,12 +111,11 @@ public class CommitLogReaderTest extends CQLTester
     public void testReadAllInEachStorageCompatibilityMode() throws Throwable
     {
         StorageCompatibilityMode original = DatabaseDescriptor.getStorageCompatibilityMode();
-        try
+        // the DSE modes refuse schema changes without it
+        try (WithProperties allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
-                if (!mode.isSupported())
-                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 CommitLog.instance.resetUnsafe(true);
 
@@ -268,12 +268,11 @@ public class CommitLogReaderTest extends CQLTester
     public void testReadDroppedTableInEachStorageCompatibilityMode() throws Throwable
     {
         StorageCompatibilityMode original = DatabaseDescriptor.getStorageCompatibilityMode();
-        try
+        // the DSE modes refuse schema changes without it
+        try (WithProperties allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
-                if (!mode.isSupported())
-                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 CommitLog.instance.resetUnsafe(true);
 
