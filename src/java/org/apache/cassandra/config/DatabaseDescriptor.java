@@ -5702,6 +5702,16 @@ public class DatabaseDescriptor
         conf.trie_read_path_enabled = enabled;
     }
 
+    public static boolean isTrieNativeProtocolEnabled()
+    {
+        return conf != null && conf.trie_native_protocol_enabled;
+    }
+
+    public static void setTrieNativeProtocolEnabled(boolean enabled)
+    {
+        conf.trie_native_protocol_enabled = enabled;
+    }
+
     public static int getTrieReadExactTombstoneBudget()
     {
         if (conf == null)

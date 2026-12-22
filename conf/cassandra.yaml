@@ -2531,6 +2531,10 @@ storage_compatibility_mode: HCD_1
 # deletions. The default, 0, derives it from tombstone_warn_threshold: a sixteenth of it, or 64 if that is disabled.
 # trie_read_exact_tombstone_budget: 0
 
+# Enable native protocol v5 TRIE_FORMAT=1 negotiation (TRIE_ROWS responses, PREPARE write templates, and
+# TRIE_MUTATION requests). Requires trie_read_path_enabled: true for TRIE_ROWS. Defaults to false.
+# trie_native_protocol_enabled: false
+
 
 # Prevents preparing a repair session or beginning a repair streaming session if pending compactions is over
 # the given value.  Defaults to disabled.

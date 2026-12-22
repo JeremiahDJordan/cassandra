@@ -147,6 +147,7 @@ public class ClientState
     
     // Options provided by the client
     private volatile Map<String,String> clientOptions;
+    private volatile boolean trieFormatEnabled;
 
     // The biggest timestamp that was returned by getTimestamp/assigned to a query. This is global to ensure that the
     // timestamp assigned are strictly monotonic on a node, which is likely what user expect intuitively (more likely,
@@ -188,6 +189,7 @@ public class ClientState
         this.driverName = source.driverName;
         this.driverVersion = source.driverVersion;
         this.clientOptions = source.clientOptions;
+        this.trieFormatEnabled = source.trieFormatEnabled;
     }
 
     private ClientState(AuthenticatedUser user)
@@ -351,6 +353,16 @@ public class ClientState
     public void setClientOptions(Map<String,String> clientOptions)
     {
         this.clientOptions = ImmutableMap.copyOf(clientOptions);
+    }
+
+    public boolean isTrieFormatEnabled()
+    {
+        return trieFormatEnabled;
+    }
+
+    public void setTrieFormatEnabled(boolean trieFormatEnabled)
+    {
+        this.trieFormatEnabled = trieFormatEnabled;
     }
 
     public static QueryHandler getCQLQueryHandler()

@@ -1,0 +1,492 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.transport.messages;
+
+import java.net.InetSocketAddress;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
+import io.netty.channel.embedded.EmbeddedChannel;
+import org.apache.cassandra.config.DataStorageSpec;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.CQLStatement;
+import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.ResultSet;
+import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
+import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.db.marshal.SetType;
+import org.apache.cassandra.db.marshal.TimeUUIDType;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.exceptions.ReadSizeAbortException;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.transport.Connection;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.Message;
+import org.apache.cassandra.transport.ProtocolException;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+public class TrieNativeProtocolReadTest extends CQLTester
+{
+    private boolean prevTrieReadPath;
+    private boolean prevTrieNativeProtocol;
+    private DataStorageSpec.LongBytesBound prevCoordWarn;
+    private DataStorageSpec.LongBytesBound prevCoordFail;
+
+    @BeforeClass
+    public static void setupNetwork()
+    {
+        requireNetwork();
+    }
+
+    @Before
+    public void saveFlags()
+    {
+        prevTrieReadPath = DatabaseDescriptor.isTrieReadPathEnabled();
+        prevTrieNativeProtocol = DatabaseDescriptor.isTrieNativeProtocolEnabled();
+        prevCoordWarn = DatabaseDescriptor.getCoordinatorReadSizeWarnThreshold();
+        prevCoordFail = DatabaseDescriptor.getCoordinatorReadSizeFailThreshold();
+    }
+
+    @After
+    public void restoreFlags()
+    {
+        DatabaseDescriptor.setTrieReadPathEnabled(prevTrieReadPath);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(prevTrieNativeProtocol);
+        DatabaseDescriptor.setCoordinatorReadSizeWarnThreshold(prevCoordWarn);
+        DatabaseDescriptor.setCoordinatorReadSizeFailThreshold(prevCoordFail);
+    }
+
+    @Test
+    public void testOptionsAdvertisementAndStartupNegotiation()
+    {
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(false);
+        SupportedMessage offSupported = (SupportedMessage) new OptionsMessage()
+            .execute(QueryState.forInternalCalls(), Dispatcher.RequestTime.forImmediateExecution())
+            .syncUninterruptibly().getNow();
+        assertFalse("TRIE_FORMAT must not be advertised when disabled",
+                    offSupported.supported.containsKey(StartupMessage.TRIE_FORMAT));
+
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        SupportedMessage onSupported = (SupportedMessage) new OptionsMessage()
+            .execute(QueryState.forInternalCalls(), Dispatcher.RequestTime.forImmediateExecution())
+            .syncUninterruptibly().getNow();
+        assertEquals(Collections.singletonList("1"), onSupported.supported.get(StartupMessage.TRIE_FORMAT));
+
+        // StartupMessage V5 negotiation when enabled vs disabled vs bad version vs V4 rejection.
+        Connection.Tracker noopTracker = new Connection.Tracker()
+        {
+            @Override
+            public void addConnection(Channel ch, Connection connection)
+            {
+            }
+
+            @Override
+            public boolean isRunning()
+            {
+                return true;
+            }
+        };
+        Map<String, String> startupOpts = new HashMap<>();
+        startupOpts.put(StartupMessage.CQL_VERSION, "3.0.0");
+        startupOpts.put(StartupMessage.TRIE_FORMAT, "1");
+
+        ClientState csOff = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(false);
+        StartupMessage startupOff = new StartupMessage(startupOpts);
+        startupOff.attach(new Connection(new EmbeddedChannel(), ProtocolVersion.V5, noopTracker));
+        startupOff.execute(new QueryState(csOff), Dispatcher.RequestTime.forImmediateExecution()).syncUninterruptibly().getNow();
+        assertFalse("TRIE_FORMAT must be ignored when feature flag is off", csOff.isTrieFormatEnabled());
+
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        ClientState csOn = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
+        StartupMessage startupOn = new StartupMessage(startupOpts);
+        startupOn.attach(new Connection(new EmbeddedChannel(), ProtocolVersion.V5, noopTracker));
+        startupOn.execute(new QueryState(csOn), Dispatcher.RequestTime.forImmediateExecution()).syncUninterruptibly().getNow();
+        assertTrue("TRIE_FORMAT=1 must negotiate on enabled server", csOn.isTrieFormatEnabled());
+
+        ClientState csV4 = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
+        StartupMessage startupV4 = new StartupMessage(startupOpts);
+        startupV4.attach(new Connection(new EmbeddedChannel(), ProtocolVersion.V4, noopTracker));
+        try
+        {
+            startupV4.execute(new QueryState(csV4), Dispatcher.RequestTime.forImmediateExecution()).syncUninterruptibly().getNow();
+            fail("TRIE_FORMAT on V4 must throw ProtocolException");
+        }
+        catch (ProtocolException expected)
+        {
+            // expected
+        }
+
+        Map<String, String> badOpts = new HashMap<>();
+        badOpts.put(StartupMessage.CQL_VERSION, "3.0.0");
+        badOpts.put(StartupMessage.TRIE_FORMAT, "99");
+        ClientState csBad = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
+        StartupMessage startupBad = new StartupMessage(badOpts);
+        startupBad.attach(new Connection(new EmbeddedChannel(), ProtocolVersion.V5, noopTracker));
+        try
+        {
+            startupBad.execute(new QueryState(csBad), Dispatcher.RequestTime.forImmediateExecution()).syncUninterruptibly().getNow();
+            fail("Unsupported TRIE_FORMAT version must throw ProtocolException");
+        }
+        catch (ProtocolException expected)
+        {
+            // expected
+        }
+    }
+
+    @Test
+    public void testTrieLayoutDescriptorAndTrieRowsCodecRoundTrip()
+    {
+        createTable("CREATE TABLE %s (pk1 int, pk2 text, ck1 int, ck2 text, s text static, v int, m map<text, int>, l list<int>, st set<text>, PRIMARY KEY ((pk1, pk2), ck1, ck2)) WITH CLUSTERING ORDER BY (ck1 ASC, ck2 DESC)");
+        TableMetadata meta = currentTableMetadata();
+
+        TrieLayoutDescriptor layout = new TrieLayoutDescriptor(
+            TrieLayoutDescriptor.LAYOUT_VERSION_1,
+            TrieLayoutDescriptor.PARTITIONER_MURMUR3,
+            Arrays.asList(Int32Type.instance, UTF8Type.instance),
+            Arrays.asList(new TrieLayoutDescriptor.ClusteringComponent(Int32Type.instance, false),
+                          new TrieLayoutDescriptor.ClusteringComponent(UTF8Type.instance, true)),
+            Arrays.asList(
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_PK_COMP, 0, TrieLayoutDescriptor.COMPLEX_NONE, null),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_CK_COMP, 1, TrieLayoutDescriptor.COMPLEX_NONE, null),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_STATIC_SIMPLE, 0, TrieLayoutDescriptor.COMPLEX_NONE, null),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE, 0, TrieLayoutDescriptor.COMPLEX_NONE, null),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE, 0, TrieLayoutDescriptor.COMPLEX_NONE, null),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX, 1, TrieLayoutDescriptor.COMPLEX_MAP, UTF8Type.instance),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX, 2, TrieLayoutDescriptor.COMPLEX_LIST, TimeUUIDType.instance),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX, 3, TrieLayoutDescriptor.COMPLEX_SET, UTF8Type.instance)));
+
+        ByteBuf layoutBuf = Unpooled.buffer();
+        try
+        {
+            int expectedSize = TrieLayoutDescriptor.codec.encodedSize(layout, ProtocolVersion.V5);
+            TrieLayoutDescriptor.codec.encode(layout, layoutBuf, ProtocolVersion.V5);
+            assertEquals(expectedSize, layoutBuf.readableBytes());
+            TrieLayoutDescriptor decoded = TrieLayoutDescriptor.codec.decode(layoutBuf, ProtocolVersion.V5);
+            assertEquals(0, layoutBuf.readableBytes());
+            assertEquals(layout, decoded);
+            assertTrue(MapType.getInstance(UTF8Type.instance, Int32Type.instance, true).isMultiCell());
+            assertTrue(ListType.getInstance(Int32Type.instance, true).isMultiCell());
+            assertTrue(SetType.getInstance(UTF8Type.instance, true).isMultiCell());
+        }
+        finally
+        {
+            layoutBuf.release();
+        }
+
+        EncodingStats stats = new EncodingStats(1_000_000L, 1_700_000_000L, 60);
+        ResultMessage.TrieRows.Segment seg1 = new ResultMessage.TrieRows.Segment(
+            (byte) (ResultMessage.TrieRows.SEGMENT_FLAG_SINGLE_PARTITION | ResultMessage.TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW),
+            3,
+            ByteBufferUtil.bytes(42),
+            stats,
+            new int[]{ 0 },
+            new int[]{ 0 },
+            new int[]{ 0, 2 },
+            new int[]{ 0, 1 },
+            128L,
+            new byte[]{ 1, 2, 3, 4, 5 });
+        ResultMessage.TrieRows.Segment seg2 = new ResultMessage.TrieRows.Segment(
+            ResultMessage.TrieRows.SEGMENT_FLAG_REVERSED,
+            2,
+            null,
+            EncodingStats.NO_STATS,
+            new int[0],
+            new int[0],
+            new int[]{ 1 },
+            new int[]{ 3 },
+            64L,
+            new byte[]{ 9, 8, 7 });
+
+        ResultSet.ResultMetadata rsMeta = new ResultSet.ResultMetadata(Arrays.asList(
+            meta.partitionKeyColumns().get(0),
+            meta.clusteringColumns().get(1),
+            meta.staticColumns().iterator().next()));
+        ResultMessage.TrieRows msg = new ResultMessage.TrieRows(rsMeta, layout, Arrays.asList(seg1, seg2));
+        assertEquals(5, msg.totalRowCount());
+
+        ByteBuf msgBuf = Unpooled.buffer();
+        try
+        {
+            int expectedSize = ResultMessage.codec.encodedSize(msg, ProtocolVersion.V5);
+            ResultMessage.codec.encode(msg, msgBuf, ProtocolVersion.V5);
+            assertEquals(expectedSize, msgBuf.readableBytes());
+
+            ResultMessage<?> decodedMsg = ResultMessage.codec.decode(msgBuf, ProtocolVersion.V5);
+            assertEquals(0, msgBuf.readableBytes());
+            assertTrue(decodedMsg instanceof ResultMessage.TrieRows);
+            ResultMessage.TrieRows decoded = (ResultMessage.TrieRows) decodedMsg;
+            assertEquals(5, decoded.totalRowCount());
+            assertEquals(layout, decoded.layout);
+            assertEquals(2, decoded.segments.size());
+
+            ResultMessage.TrieRows.Segment d1 = decoded.segments.get(0);
+            assertTrue(d1.isSinglePartition());
+            assertTrue(d1.hasStaticRow());
+            assertFalse(d1.isReversed());
+            assertEquals(3, d1.segmentRowCount);
+            assertEquals(ByteBufferUtil.bytes(42), d1.singlePartitionKey);
+            assertEquals(stats, d1.encodingStats);
+            assertArrayEquals(new int[]{ 0 }, d1.staticTrieColIds);
+            assertArrayEquals(new int[]{ 0, 2 }, d1.regularTrieColIds);
+            assertEquals(128L, d1.liveTrieRootPos);
+            assertArrayEquals(new byte[]{ 1, 2, 3, 4, 5 }, d1.liveTrieBytes);
+
+            ResultMessage.TrieRows.Segment d2 = decoded.segments.get(1);
+            assertFalse(d2.isSinglePartition());
+            assertTrue(d2.isReversed());
+            assertNull(d2.singlePartitionKey);
+            assertEquals(64L, d2.liveTrieRootPos);
+            assertArrayEquals(new byte[]{ 9, 8, 7 }, d2.liveTrieBytes);
+        }
+        finally
+        {
+            msgBuf.release();
+        }
+
+        // Truncated trie payload must throw ProtocolException.
+        ByteBuf truncated = Unpooled.buffer();
+        try
+        {
+            ResultMessage.codec.encode(msg, truncated, ProtocolVersion.V5);
+            truncated.writerIndex(truncated.writerIndex() - 2);
+            try
+            {
+                ResultMessage.codec.decode(truncated, ProtocolVersion.V5);
+                fail("Expected ProtocolException on truncated TRIE_ROWS payload");
+            }
+            catch (ProtocolException expected)
+            {
+                // expected
+            }
+        }
+        finally
+        {
+            truncated.release();
+        }
+    }
+
+    @Test
+    public void testEndToEndSelectTrieRowsPagingMultiSegmentAndFallbacks() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s text static, v int, m map<text, int>, PRIMARY KEY (pk, ck))");
+        for (int pk = 1; pk <= 3; pk++)
+        {
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, "static_" + pk);
+            for (int ck = 1; ck <= 5; ck++)
+            {
+                Map<String, Integer> map = new HashMap<>();
+                map.put("k" + ck, pk * 100 + ck);
+                execute("INSERT INTO %s (pk, ck, v, m) VALUES (?, ?, ?, ?)", pk, ck, pk * 10 + ck, map);
+            }
+        }
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+
+        QueryState trieState = trieQueryState();
+        QueryState legacyState = legacyQueryState();
+
+        // 1. Unnegotiated connection stays on ResultMessage.Rows.
+        ResultMessage<?> legacyRes = executeCql(legacyState, formatQuery("SELECT pk, ck, s, v, m FROM %s WHERE pk = 1"), PageSize.NONE, null);
+        assertTrue("Unnegotiated client must receive ResultMessage.Rows", legacyRes instanceof ResultMessage.Rows);
+        assertEquals(5, ((ResultMessage.Rows) legacyRes).result.size());
+
+        // 2. Negotiated TRIE_FORMAT=1 returns ResultMessage.TrieRows for point, slice, reversed, duplicate & aliased projection.
+        ResultMessage<?> trieRes = executeCql(trieState, formatQuery("SELECT pk, ck, s, v AS v1, v AS v2, m FROM %s WHERE pk = 1"), PageSize.NONE, null);
+        assertTrue("Negotiated client must receive ResultMessage.TrieRows", trieRes instanceof ResultMessage.TrieRows);
+        ResultMessage.TrieRows trieRows = (ResultMessage.TrieRows) trieRes;
+        assertEquals(5, trieRows.totalRowCount());
+        assertEquals(1, trieRows.segments.size());
+        assertTrue(trieRows.segments.get(0).isSinglePartition());
+        assertTrue(trieRows.segments.get(0).hasStaticRow());
+        assertEquals(6, trieRows.layout.projectionSlots.size());
+
+        // QueryMessage SKIP_METADATA must strip column metadata on TrieRows too.
+        QueryOptions skipMetaOpts = QueryOptions.create(ConsistencyLevel.ONE,
+                                                        Collections.emptyList(),
+                                                        true,
+                                                        PageSize.NONE,
+                                                        null,
+                                                        null,
+                                                        ProtocolVersion.V5,
+                                                        null);
+        Message.Response qmResp = new QueryMessage(formatQuery("SELECT pk, ck, v FROM %s WHERE pk = 1"), skipMetaOpts)
+                                  .execute(trieState, Dispatcher.RequestTime.forImmediateExecution())
+                                  .syncUninterruptibly().getNow();
+        assertTrue(qmResp instanceof ResultMessage.TrieRows);
+        assertTrue(((ResultMessage.TrieRows) qmResp).metadata.getFlags().contains(ResultSet.Flag.NO_METADATA));
+
+        // SERIAL consistency must fall back cleanly to Paxos ResultMessage.Rows (never TrieRows).
+        ResultMessage<?> serialRes = executeCql(trieState, formatQuery("SELECT pk, ck, v FROM %s WHERE pk = 1"),
+                                                ConsistencyLevel.SERIAL, PageSize.NONE, null);
+        assertTrue("SERIAL read must fall back to ResultMessage.Rows", serialRes instanceof ResultMessage.Rows);
+        assertEquals(5, ((ResultMessage.Rows) serialRes).result.size());
+
+        // Static-only partition + dropped column parity between TRIE_ROWS and ROWS.
+        execute("INSERT INTO %s (pk, s) VALUES (99, 'only_static')");
+        ResultMessage<?> staticOnlyLegacy = executeCql(legacyState, formatQuery("SELECT pk, ck, s, v FROM %s WHERE pk = 99"), PageSize.NONE, null);
+        ResultMessage<?> staticOnlyTrie = executeCql(trieState, formatQuery("SELECT pk, ck, s, v FROM %s WHERE pk = 99"), PageSize.NONE, null);
+        assertTrue(staticOnlyTrie instanceof ResultMessage.TrieRows);
+        assertEquals(((ResultMessage.Rows) staticOnlyLegacy).result.size(), ((ResultMessage.TrieRows) staticOnlyTrie).totalRowCount());
+        assertTrue(((ResultMessage.TrieRows) staticOnlyTrie).segments.get(0).hasStaticRow());
+
+        // Partition with NO static cells must NOT set SEGMENT_FLAG_HAS_STATIC_ROW.
+        execute("INSERT INTO %s (pk, ck, v) VALUES (100, 1, 555)");
+        ResultMessage<?> noStaticTrie = executeCql(trieState, formatQuery("SELECT pk, ck, s, v FROM %s WHERE pk = 100"), PageSize.NONE, null);
+        assertTrue(noStaticTrie instanceof ResultMessage.TrieRows);
+        assertFalse(((ResultMessage.TrieRows) noStaticTrie).segments.get(0).hasStaticRow());
+
+        // Single-partition paging with PER PARTITION LIMIT must honor per-partition limit across pages.
+        int pplTotal = 0;
+        PagingState pplPaging = null;
+        int pplPages = 0;
+        do
+        {
+            ResultMessage<?> pageRes = executeCql(trieState, formatQuery("SELECT pk, ck, v FROM %s WHERE pk = 1 PER PARTITION LIMIT 3"),
+                                                  PageSize.inRows(2), pplPaging);
+            assertTrue(pageRes instanceof ResultMessage.TrieRows);
+            ResultMessage.TrieRows page = (ResultMessage.TrieRows) pageRes;
+            pplTotal += page.totalRowCount();
+            pplPages++;
+            pplPaging = page.metadata.getPagingState();
+            assertTrue(pplPages <= 3);
+        }
+        while (pplPaging != null);
+        assertEquals(3, pplTotal);
+
+        ResultMessage<?> revRes = executeCql(trieState, formatQuery("SELECT pk, ck, v FROM %s WHERE pk = 1 ORDER BY ck DESC"), PageSize.NONE, null);
+        assertTrue(revRes instanceof ResultMessage.TrieRows);
+        ResultMessage.TrieRows revRows = (ResultMessage.TrieRows) revRes;
+        assertEquals(5, revRows.totalRowCount());
+        assertTrue(revRows.segments.get(0).isReversed());
+
+        // 3. Paging across a single partition returns all 5 rows over 3 pages (2 + 2 + 1) and terminates cleanly.
+        int pagedTotal = 0;
+        int pages = 0;
+        PagingState pagingState = null;
+        do
+        {
+            ResultMessage<?> pageRes = executeCql(trieState, formatQuery("SELECT pk, ck, v FROM %s WHERE pk = 2"), PageSize.inRows(2), pagingState);
+            assertTrue(pageRes instanceof ResultMessage.TrieRows);
+            ResultMessage.TrieRows page = (ResultMessage.TrieRows) pageRes;
+            pagedTotal += page.totalRowCount();
+            pages++;
+            pagingState = page.metadata.getPagingState();
+            assertTrue("Paging loop must terminate", pages <= 4);
+        }
+        while (pagingState != null);
+        assertEquals(5, pagedTotal);
+        assertTrue(pages >= 3);
+
+        // 4. Multi-partition IN query without post-query ordering passes through multiple segments directly.
+        ResultMessage<?> inRes = executeCql(trieState, formatQuery("SELECT pk, ck, v FROM %s WHERE pk IN (1, 3) AND ck <= 2"), PageSize.NONE, null);
+        assertTrue(inRes instanceof ResultMessage.TrieRows);
+        ResultMessage.TrieRows inRows = (ResultMessage.TrieRows) inRes;
+        assertEquals(4, inRows.totalRowCount());
+        assertEquals(2, inRows.segments.size());
+
+        // 5. Full-table range scan returns all 17 rows (15 + pk=99 static-only + pk=100 single row) as ResultMessage.TrieRows.
+        ResultMessage<?> rangeRes = executeCql(trieState, formatQuery("SELECT pk, ck, v FROM %s"), PageSize.NONE, null);
+        assertTrue(rangeRes instanceof ResultMessage.TrieRows);
+        assertEquals(17, ((ResultMessage.TrieRows) rangeRes).totalRowCount());
+
+        // 6. Ineligible queries fall back cleanly to ResultMessage.Rows: SELECT JSON, COUNT(*), IN ORDER BY, system.*, flag off.
+        assertTrue(executeCql(trieState, formatQuery("SELECT JSON pk, ck, v FROM %s WHERE pk = 1"), PageSize.NONE, null) instanceof ResultMessage.Rows);
+        assertTrue(executeCql(trieState, formatQuery("SELECT COUNT(*) FROM %s WHERE pk = 1"), PageSize.NONE, null) instanceof ResultMessage.Rows);
+        assertTrue(executeCql(trieState, formatQuery("SELECT pk, ck, v FROM %s WHERE pk IN (1, 2) ORDER BY ck DESC"), PageSize.NONE, null) instanceof ResultMessage.Rows);
+        assertTrue(executeCql(trieState, "SELECT key FROM system.local", PageSize.NONE, null) instanceof ResultMessage.Rows);
+
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(false);
+        assertTrue(executeCql(trieState, formatQuery("SELECT pk, ck, v FROM %s WHERE pk = 1"), PageSize.NONE, null) instanceof ResultMessage.Rows);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+
+        // 7. Coordinator read-size fail threshold aborts multi-row TRIE_ROWS response while allowing single-row response.
+        DatabaseDescriptor.setCoordinatorReadSizeFailThreshold(new DataStorageSpec.LongBytesBound(16));
+        try
+        {
+            executeCql(trieState, formatQuery("SELECT pk, ck, s, v, m FROM %s WHERE pk = 1"), PageSize.NONE, null);
+            fail("Expected ReadSizeAbortException when exceeding coordinator_read_size_fail_threshold");
+        }
+        catch (ReadSizeAbortException expected)
+        {
+            // expected
+        }
+        ResultMessage<?> singleRowOk = executeCql(trieState, formatQuery("SELECT pk, ck, s, v, m FROM %s WHERE pk = 1 AND ck = 1"), PageSize.NONE, null);
+        assertTrue("Single-row response must still succeed above threshold", singleRowOk instanceof ResultMessage.TrieRows);
+    }
+
+    private static QueryState trieQueryState()
+    {
+        ClientState cs = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
+        cs.setTrieFormatEnabled(true);
+        return new QueryState(cs);
+    }
+
+    private static QueryState legacyQueryState()
+    {
+        ClientState cs = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
+        cs.setTrieFormatEnabled(false);
+        return new QueryState(cs);
+    }
+
+    private static ResultMessage<?> executeCql(QueryState state, String cql, PageSize pageSize, PagingState pagingState)
+    {
+        return executeCql(state, cql, ConsistencyLevel.ONE, pageSize, pagingState);
+    }
+
+    private static ResultMessage<?> executeCql(QueryState state, String cql, ConsistencyLevel cl, PageSize pageSize, PagingState pagingState)
+    {
+        CQLStatement stmt = QueryProcessor.parseStatement(cql, state.getClientState());
+        QueryOptions opts = QueryOptions.create(cl,
+                                                Collections.emptyList(),
+                                                false,
+                                                pageSize,
+                                                pagingState,
+                                                null,
+                                                ProtocolVersion.V5,
+                                                null);
+        return QueryProcessor.instance.processStatement(stmt, state, opts, Dispatcher.RequestTime.forImmediateExecution());
+    }
+}

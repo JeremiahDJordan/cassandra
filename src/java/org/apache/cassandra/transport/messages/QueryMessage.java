@@ -191,8 +191,13 @@ public class QueryMessage extends Message.Request
             Response response = queryHandler.process(statement, queryState, options, getCustomPayload(), requestTime);
             QueryEvents.instance.notifyQuerySuccess(statement, query, options, queryState, requestStartMillisTime, response);
 
-            if (options.skipMetadata() && response instanceof ResultMessage.Rows)
-                ((ResultMessage.Rows) response).result.metadata.setSkipMetadata();
+            if (options.skipMetadata())
+            {
+                if (response instanceof ResultMessage.Rows)
+                    ((ResultMessage.Rows) response).result.metadata.setSkipMetadata();
+                else if (response instanceof ResultMessage.TrieRows)
+                    ((ResultMessage.TrieRows) response).metadata.setSkipMetadata();
+            }
 
             return response;
         }

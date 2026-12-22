@@ -19,6 +19,7 @@ package org.apache.cassandra.cql3.selection;
 
 import java.nio.ByteBuffer;
 import java.util.*;
+import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Predicate;
@@ -94,6 +95,11 @@ public abstract class Selection
     public boolean isWildcard()
     {
         return false;
+    }
+
+    public boolean isJson()
+    {
+        return isJson;
     }
 
     /**
@@ -317,6 +323,15 @@ public abstract class Selection
 
     public abstract boolean isAggregate();
 
+    /// Returns the per-output-slot [ColumnMetadata] list if every selector in this selection is a plain column
+    /// reference (including duplicates and aliases), or `null` if any selector performs function/literal/element
+    /// processing, JSON encoding, or aggregation.
+    @Nullable
+    public List<ColumnMetadata> tryExtractPlainProjectedColumns()
+    {
+        return null;
+    }
+
     @Override
     public String toString()
     {
@@ -487,6 +502,12 @@ public abstract class Selection
             return false;
         }
 
+        @Override
+        public List<ColumnMetadata> tryExtractPlainProjectedColumns()
+        {
+            return isJson() ? null : getColumns();
+        }
+
         public Selectors newSelectors(QueryOptions options)
         {
             return new Selectors()
@@ -598,6 +619,34 @@ public abstract class Selection
         public boolean isAggregate()
         {
             return factories.doesAggregation();
+        }
+
+        @Override
+        public List<ColumnMetadata> tryExtractPlainProjectedColumns()
+        {
+            if (isJson() || isAggregate())
+                return null;
+            int outCount = getResultMetadata().names.size();
+            if (outCount == 0 || factories.size() < outCount)
+                return null;
+            List<ColumnMetadata> projected = new ArrayList<>(outCount);
+            int i = 0;
+            for (Selector.Factory factory : factories)
+            {
+                if (i >= outCount)
+                    break;
+                Selector.Factory unwrapped = factory;
+                while (unwrapped instanceof ForwardingFactory)
+                    unwrapped = ((ForwardingFactory) unwrapped).delegate();
+                if (!(unwrapped instanceof SimpleSelector.SimpleSelectorFactory))
+                    return null;
+                ColumnMetadata col = ((SimpleSelector.SimpleSelectorFactory) unwrapped).getColumn();
+                if (!col.type.equals(factory.getReturnType()))
+                    return null;
+                projected.add(col);
+                i++;
+            }
+            return projected.size() == outCount ? projected : null;
         }
 
         public Selectors newSelectors(final QueryOptions options) throws InvalidRequestException

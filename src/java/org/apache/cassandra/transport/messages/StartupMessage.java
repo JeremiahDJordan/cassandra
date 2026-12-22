@@ -54,6 +54,7 @@ public class StartupMessage extends Message.Request
     public static final String PAGE_UNIT = "PAGE_UNIT";
     public static final String SERVER_VERSION = "SERVER_VERSION";
     public static final String PRODUCT_TYPE = "PRODUCT_TYPE";
+    public static final String TRIE_FORMAT = "TRIE_FORMAT";
 
     public static final Message.Codec<StartupMessage> codec = new Message.Codec<StartupMessage>()
     {
@@ -151,6 +152,16 @@ public class StartupMessage extends Message.Request
         connection.setThrowOnOverload("1".equals(options.get(THROW_ON_OVERLOAD)));
 
         ClientState clientState = state.getClientState();
+        if (options.containsKey(TRIE_FORMAT) && DatabaseDescriptor.isTrieNativeProtocolEnabled())
+        {
+            String trieFormat = options.get(TRIE_FORMAT);
+            ProtocolVersion negotiatedVersion = getSource() != null ? getSource().header.version : connection.getVersion();
+            if (negotiatedVersion != null && !negotiatedVersion.isGreaterOrEqualTo(ProtocolVersion.V5))
+                throw new ProtocolException("TRIE_FORMAT requires native protocol version V5 or higher");
+            if (!"1".equals(trieFormat))
+                throw new ProtocolException(String.format("Unsupported TRIE_FORMAT value: %s (expected 1)", trieFormat));
+            clientState.setTrieFormatEnabled(true);
+        }
         clientState.setClientOptions(options);
         String driverName = options.get(DRIVER_NAME);
         if (null != driverName)

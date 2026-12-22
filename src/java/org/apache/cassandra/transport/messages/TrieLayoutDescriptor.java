@@ -1,0 +1,500 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.transport.messages;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+import javax.annotation.Nullable;
+
+import io.netty.buffer.ByteBuf;
+import org.agrona.collections.Object2IntHashMap;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
+import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.db.marshal.ReversedType;
+import org.apache.cassandra.db.marshal.SetType;
+import org.apache.cassandra.db.marshal.ShortType;
+import org.apache.cassandra.db.marshal.TimeUUIDType;
+import org.apache.cassandra.db.marshal.UserType;
+import org.apache.cassandra.db.rows.TrieBackedRow;
+import org.apache.cassandra.dht.ByteOrderedPartitioner;
+import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.RandomPartitioner;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.transport.CBCodec;
+import org.apache.cassandra.transport.DataType;
+import org.apache.cassandra.transport.ProtocolException;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.vint.VIntCoding;
+
+/// Self-contained table and projection layout descriptor carried inline on [ResultMessage.TrieRows].
+///
+/// Describes the partitioner, full partition key schema, full clustering key schema (including reversal bits stripped
+/// from standard `ResultMetadata`), and per-result-column projection slots so clients can decode raw `OSS50` trie
+/// payloads directly without schema drift across `ALTER TABLE` or multi-node queries.
+public final class TrieLayoutDescriptor
+{
+    public static final byte LAYOUT_VERSION_1 = 1;
+
+    public static final byte PARTITIONER_MURMUR3 = 0;
+    public static final byte PARTITIONER_BYTE_ORDERED = 1;
+    public static final byte PARTITIONER_RANDOM = 2;
+
+    public static final byte SOURCE_PK_COMP = 0;
+    public static final byte SOURCE_CK_COMP = 1;
+    public static final byte SOURCE_STATIC_SIMPLE = 2;
+    public static final byte SOURCE_STATIC_COMPLEX = 3;
+    public static final byte SOURCE_REGULAR_SIMPLE = 4;
+    public static final byte SOURCE_REGULAR_COMPLEX = 5;
+
+    public static final byte COMPLEX_NONE = -1;
+    public static final byte COMPLEX_MAP = 0;
+    public static final byte COMPLEX_SET = 1;
+    public static final byte COMPLEX_LIST = 2;
+    public static final byte COMPLEX_UDT = 3;
+
+    public static final CBCodec<TrieLayoutDescriptor> codec = new Codec();
+
+    public static final class ClusteringComponent
+    {
+        public final AbstractType<?> baseType;
+        public final boolean reversed;
+
+        public ClusteringComponent(AbstractType<?> baseType, boolean reversed)
+        {
+            this.baseType = baseType;
+            this.reversed = reversed;
+        }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            if (this == o)
+                return true;
+            if (!(o instanceof ClusteringComponent))
+                return false;
+            ClusteringComponent that = (ClusteringComponent) o;
+            return reversed == that.reversed && Objects.equals(baseType, that.baseType);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return Objects.hash(baseType, reversed);
+        }
+    }
+
+    public static final class ProjectionSlot
+    {
+        public final byte sourceKind;
+        public final int index;
+        public final byte complexKind;
+        @Nullable
+        public final AbstractType<?> cellPathType;
+
+        public ProjectionSlot(byte sourceKind, int index, byte complexKind, @Nullable AbstractType<?> cellPathType)
+        {
+            this.sourceKind = sourceKind;
+            this.index = index;
+            this.complexKind = complexKind;
+            this.cellPathType = cellPathType;
+        }
+
+        public boolean isComplex()
+        {
+            return sourceKind == SOURCE_STATIC_COMPLEX || sourceKind == SOURCE_REGULAR_COMPLEX;
+        }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            if (this == o)
+                return true;
+            if (!(o instanceof ProjectionSlot))
+                return false;
+            ProjectionSlot that = (ProjectionSlot) o;
+            return sourceKind == that.sourceKind
+                   && index == that.index
+                   && complexKind == that.complexKind
+                   && Objects.equals(cellPathType, that.cellPathType);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return Objects.hash(sourceKind, index, complexKind, cellPathType);
+        }
+    }
+
+    public final byte layoutVersion;
+    public final byte partitionerId;
+    public final List<AbstractType<?>> partitionKeyTypes;
+    public final List<ClusteringComponent> clusteringComponents;
+    public final List<ProjectionSlot> projectionSlots;
+
+    public TrieLayoutDescriptor(byte layoutVersion,
+                                byte partitionerId,
+                                List<AbstractType<?>> partitionKeyTypes,
+                                List<ClusteringComponent> clusteringComponents,
+                                List<ProjectionSlot> projectionSlots)
+    {
+        this.layoutVersion = layoutVersion;
+        this.partitionerId = partitionerId;
+        this.partitionKeyTypes = Collections.unmodifiableList(new ArrayList<>(partitionKeyTypes));
+        this.clusteringComponents = Collections.unmodifiableList(new ArrayList<>(clusteringComponents));
+        this.projectionSlots = Collections.unmodifiableList(new ArrayList<>(projectionSlots));
+    }
+
+    public static byte partitionerIdFor(IPartitioner partitioner)
+    {
+        if (partitioner instanceof Murmur3Partitioner)
+            return PARTITIONER_MURMUR3;
+        if (partitioner instanceof ByteOrderedPartitioner)
+            return PARTITIONER_BYTE_ORDERED;
+        if (partitioner instanceof RandomPartitioner)
+            return PARTITIONER_RANDOM;
+        return -1;
+    }
+
+    /// Builds a [TrieLayoutDescriptor] for `table` and `projectedColumns` (in result-set slot order).
+    /// Returns `null` if the table partitioner or any column type is unsupported for native trie encoding.
+    @Nullable
+    public static TrieLayoutDescriptor from(TableMetadata table, List<ColumnMetadata> projectedColumns)
+    {
+        byte partId = partitionerIdFor(table.partitioner);
+        if (partId < 0)
+            return null;
+
+        List<AbstractType<?>> pkTypes = new ArrayList<>(table.partitionKeyColumns().size());
+        for (ColumnMetadata pk : table.partitionKeyColumns())
+            pkTypes.add(pk.type);
+
+        List<ClusteringComponent> ckComps = new ArrayList<>(table.clusteringColumns().size());
+        for (ColumnMetadata ck : table.clusteringColumns())
+        {
+            if (ck.type instanceof ReversedType)
+                ckComps.add(new ClusteringComponent(((ReversedType<?>) ck.type).baseType, true));
+            else
+                ckComps.add(new ClusteringComponent(ck.type, false));
+        }
+
+        Object2IntHashMap<ColumnIdentifier> staticIds =
+            TrieBackedRow.columnIdsMap(table.regularAndStaticColumns().statics);
+        Object2IntHashMap<ColumnIdentifier> regularIds =
+            TrieBackedRow.columnIdsMap(table.regularAndStaticColumns().regulars);
+
+        List<ProjectionSlot> slots = new ArrayList<>(projectedColumns.size());
+        for (int i = 0; i < projectedColumns.size(); i++)
+        {
+            ColumnMetadata col = projectedColumns.get(i);
+            switch (col.kind)
+            {
+                case PARTITION_KEY:
+                    slots.add(new ProjectionSlot(SOURCE_PK_COMP, col.position(), COMPLEX_NONE, null));
+                    break;
+                case CLUSTERING:
+                    slots.add(new ProjectionSlot(SOURCE_CK_COMP, col.position(), COMPLEX_NONE, null));
+                    break;
+                case STATIC:
+                    if (col.isComplex())
+                    {
+                        byte ck = complexKindFor(col.type);
+                        AbstractType<?> pathType = cellPathTypeFor(col.type);
+                        if (ck == COMPLEX_NONE || pathType == null)
+                            return null;
+                        int idx = staticIds.getValue(col.name);
+                        if (idx < 0)
+                            return null;
+                        slots.add(new ProjectionSlot(SOURCE_STATIC_COMPLEX, idx, ck, pathType));
+                    }
+                    else
+                    {
+                        int idx = staticIds.getValue(col.name);
+                        if (idx < 0)
+                            return null;
+                        slots.add(new ProjectionSlot(SOURCE_STATIC_SIMPLE, idx, COMPLEX_NONE, null));
+                    }
+                    break;
+                case REGULAR:
+                    if (col.isComplex())
+                    {
+                        byte ck = complexKindFor(col.type);
+                        AbstractType<?> pathType = cellPathTypeFor(col.type);
+                        if (ck == COMPLEX_NONE || pathType == null)
+                            return null;
+                        int idx = regularIds.getValue(col.name);
+                        if (idx < 0)
+                            return null;
+                        slots.add(new ProjectionSlot(SOURCE_REGULAR_COMPLEX, idx, ck, pathType));
+                    }
+                    else
+                    {
+                        int idx = regularIds.getValue(col.name);
+                        if (idx < 0)
+                            return null;
+                        slots.add(new ProjectionSlot(SOURCE_REGULAR_SIMPLE, idx, COMPLEX_NONE, null));
+                    }
+                    break;
+                default:
+                    return null;
+            }
+        }
+
+        return new TrieLayoutDescriptor(LAYOUT_VERSION_1, partId, pkTypes, ckComps, slots);
+    }
+
+    private static byte complexKindFor(AbstractType<?> type)
+    {
+        if (type instanceof MapType)
+            return COMPLEX_MAP;
+        if (type instanceof SetType)
+            return COMPLEX_SET;
+        if (type instanceof ListType)
+            return COMPLEX_LIST;
+        if (type instanceof UserType)
+            return COMPLEX_UDT;
+        return COMPLEX_NONE;
+    }
+
+    @Nullable
+    private static AbstractType<?> cellPathTypeFor(AbstractType<?> type)
+    {
+        if (type instanceof MapType)
+            return ((MapType<?, ?>) type).getKeysType();
+        if (type instanceof SetType)
+            return ((SetType<?>) type).getElementsType();
+        if (type instanceof ListType)
+            return TimeUUIDType.instance;
+        if (type instanceof UserType)
+            return ShortType.instance;
+        return null;
+    }
+
+    @Override
+    public boolean equals(Object o)
+    {
+        if (this == o)
+            return true;
+        if (!(o instanceof TrieLayoutDescriptor))
+            return false;
+        TrieLayoutDescriptor that = (TrieLayoutDescriptor) o;
+        return layoutVersion == that.layoutVersion
+               && partitionerId == that.partitionerId
+               && partitionKeyTypes.equals(that.partitionKeyTypes)
+               && clusteringComponents.equals(that.clusteringComponents)
+               && projectionSlots.equals(that.projectionSlots);
+    }
+
+    @Override
+    public int hashCode()
+    {
+        return Objects.hash(layoutVersion, partitionerId, partitionKeyTypes, clusteringComponents, projectionSlots);
+    }
+
+    private static final class Codec implements CBCodec<TrieLayoutDescriptor>
+    {
+        @Override
+        public TrieLayoutDescriptor decode(ByteBuf body, ProtocolVersion version)
+        {
+            byte layoutVer = body.readByte();
+            if (layoutVer != LAYOUT_VERSION_1)
+                throw new ProtocolException("Unsupported TRIE_ROWS layout version: " + layoutVer);
+            byte partId = body.readByte();
+            if (partId < PARTITIONER_MURMUR3 || partId > PARTITIONER_RANDOM)
+                throw new ProtocolException("Unsupported partitioner id in TRIE_ROWS layout: " + partId);
+
+            int pkCount = readUnsignedVInt32(body);
+            List<AbstractType<?>> pkTypes = new ArrayList<>(pkCount);
+            for (int i = 0; i < pkCount; i++)
+                pkTypes.add(DataType.toType(DataType.codec.decodeOne(body, version)));
+
+            int ckCount = readUnsignedVInt32(body);
+            List<ClusteringComponent> ckComps = new ArrayList<>(ckCount);
+            for (int i = 0; i < ckCount; i++)
+            {
+                AbstractType<?> baseType = DataType.toType(DataType.codec.decodeOne(body, version));
+                boolean reversed = body.readByte() != 0;
+                ckComps.add(new ClusteringComponent(baseType, reversed));
+            }
+
+            int slotCount = readUnsignedVInt32(body);
+            List<ProjectionSlot> slots = new ArrayList<>(slotCount);
+            for (int i = 0; i < slotCount; i++)
+            {
+                byte sourceKind = body.readByte();
+                int idx = readUnsignedVInt32(body);
+                byte complexKind = COMPLEX_NONE;
+                AbstractType<?> cellPathType = null;
+                if (sourceKind == SOURCE_STATIC_COMPLEX || sourceKind == SOURCE_REGULAR_COMPLEX)
+                {
+                    complexKind = body.readByte();
+                    cellPathType = DataType.toType(DataType.codec.decodeOne(body, version));
+                }
+                else if (sourceKind < SOURCE_PK_COMP || sourceKind > SOURCE_REGULAR_SIMPLE)
+                {
+                    throw new ProtocolException("Invalid projection source kind in TRIE_ROWS layout: " + sourceKind);
+                }
+                slots.add(new ProjectionSlot(sourceKind, idx, complexKind, cellPathType));
+            }
+
+            return new TrieLayoutDescriptor(layoutVer, partId, pkTypes, ckComps, slots);
+        }
+
+        @Override
+        public void encode(TrieLayoutDescriptor desc, ByteBuf dest, ProtocolVersion version)
+        {
+            dest.writeByte(desc.layoutVersion);
+            dest.writeByte(desc.partitionerId);
+
+            writeUnsignedVInt32(desc.partitionKeyTypes.size(), dest);
+            for (int i = 0; i < desc.partitionKeyTypes.size(); i++)
+                DataType.codec.writeOne(DataType.fromType(desc.partitionKeyTypes.get(i), version), dest, version);
+
+            writeUnsignedVInt32(desc.clusteringComponents.size(), dest);
+            for (int i = 0; i < desc.clusteringComponents.size(); i++)
+            {
+                ClusteringComponent cc = desc.clusteringComponents.get(i);
+                DataType.codec.writeOne(DataType.fromType(cc.baseType, version), dest, version);
+                dest.writeByte(cc.reversed ? 1 : 0);
+            }
+
+            writeUnsignedVInt32(desc.projectionSlots.size(), dest);
+            for (int i = 0; i < desc.projectionSlots.size(); i++)
+            {
+                ProjectionSlot slot = desc.projectionSlots.get(i);
+                dest.writeByte(slot.sourceKind);
+                writeUnsignedVInt32(slot.index, dest);
+                if (slot.isComplex())
+                {
+                    dest.writeByte(slot.complexKind);
+                    Pair<DataType, Object> dt = DataType.fromType(slot.cellPathType != null ? slot.cellPathType : Int32Type.instance, version);
+                    DataType.codec.writeOne(dt, dest, version);
+                }
+            }
+        }
+
+        @Override
+        public int encodedSize(TrieLayoutDescriptor desc, ProtocolVersion version)
+        {
+            int size = 2; // layoutVersion + partitionerId
+            size += sizeOfUnsignedVInt(desc.partitionKeyTypes.size());
+            for (int i = 0; i < desc.partitionKeyTypes.size(); i++)
+                size += DataType.codec.oneSerializedSize(DataType.fromType(desc.partitionKeyTypes.get(i), version), version);
+
+            size += sizeOfUnsignedVInt(desc.clusteringComponents.size());
+            for (int i = 0; i < desc.clusteringComponents.size(); i++)
+            {
+                ClusteringComponent cc = desc.clusteringComponents.get(i);
+                size += DataType.codec.oneSerializedSize(DataType.fromType(cc.baseType, version), version);
+                size += 1;
+            }
+
+            size += sizeOfUnsignedVInt(desc.projectionSlots.size());
+            for (int i = 0; i < desc.projectionSlots.size(); i++)
+            {
+                ProjectionSlot slot = desc.projectionSlots.get(i);
+                size += 1 + sizeOfUnsignedVInt(slot.index);
+                if (slot.isComplex())
+                {
+                    size += 1;
+                    Pair<DataType, Object> dt = DataType.fromType(slot.cellPathType != null ? slot.cellPathType : Int32Type.instance, version);
+                    size += DataType.codec.oneSerializedSize(dt, version);
+                }
+            }
+            return size;
+        }
+    }
+
+    // Cassandra VIntCoding helpers over Netty ByteBuf (identical wire representation to VIntCoding).
+
+    public static void writeUnsignedVInt(long value, ByteBuf dest)
+    {
+        int size = VIntCoding.computeUnsignedVIntSize(value);
+        if (size == 1)
+        {
+            dest.writeByte((int) value);
+            return;
+        }
+        int extraBytes = size - 1;
+        if (size == 9)
+        {
+            dest.writeByte(0xFF);
+            dest.writeLong(value);
+            return;
+        }
+        int firstByteMask = (~0) << (8 - extraBytes);
+        dest.writeByte(firstByteMask | (int) (value >>> (extraBytes * 8)));
+        for (int shift = (extraBytes - 1) * 8; shift >= 0; shift -= 8)
+            dest.writeByte((int) (value >>> shift));
+    }
+
+    public static void writeUnsignedVInt32(int value, ByteBuf dest)
+    {
+        writeUnsignedVInt(Integer.toUnsignedLong(value), dest);
+    }
+
+    public static void writeSignedVInt(long value, ByteBuf dest)
+    {
+        writeUnsignedVInt(VIntCoding.encodeZigZag64(value), dest);
+    }
+
+    public static long readUnsignedVInt(ByteBuf body)
+    {
+        if (!body.isReadable())
+            throw new ProtocolException("Unexpected end of frame while reading unsigned vint");
+        int firstByte = body.readByte();
+        if (firstByte >= 0)
+            return firstByte;
+        int extraBytes = Integer.numberOfLeadingZeros(~(firstByte << 24));
+        if (body.readableBytes() < extraBytes)
+            throw new ProtocolException("Truncated unsigned vint in frame");
+        long retval = firstByte & (0xFF >>> extraBytes);
+        for (int i = 0; i < extraBytes; i++)
+            retval = (retval << 8) | (body.readByte() & 0xFFL);
+        return retval;
+    }
+
+    public static int readUnsignedVInt32(ByteBuf body)
+    {
+        long v = readUnsignedVInt(body);
+        if (v < 0 || v > Integer.MAX_VALUE)
+            throw new ProtocolException("Unsigned vint32 out of range: " + v);
+        return (int) v;
+    }
+
+    public static long readSignedVInt(ByteBuf body)
+    {
+        return VIntCoding.decodeZigZag64(readUnsignedVInt(body));
+    }
+
+    public static int sizeOfUnsignedVInt(long value)
+    {
+        return VIntCoding.computeUnsignedVIntSize(value);
+    }
+
+    public static int sizeOfSignedVInt(long value)
+    {
+        return VIntCoding.computeVIntSize(value);
+    }
+}

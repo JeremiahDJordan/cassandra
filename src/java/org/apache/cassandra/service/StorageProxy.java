@@ -2440,16 +2440,9 @@ public class StorageProxy implements StorageProxyMBean
         });
     }
 
-    /**
-     * Performs the actual reading of a row out of the StorageService, fetching
-     * a specific set of column names from a given column family.
-     */
-    public static PartitionIterator read(SinglePartitionReadCommand.Group group,
-                                         ConsistencyLevel consistencyLevel,
-                                         ClientState clientState,
-                                         Dispatcher.RequestTime requestTime,
-                                         QueryInfoTracker.ReadTracker readTracker)
-    throws UnavailableException, IsBootstrappingException, ReadFailureException, ReadTimeoutException, InvalidRequestException
+    public static void checkSinglePartitionReadGates(SinglePartitionReadCommand.Group group,
+                                                     ConsistencyLevel consistencyLevel)
+    throws IsBootstrappingException, InvalidRequestException
     {
         DseReadGuard.checkReadCommands(group.queries);
 
@@ -2477,6 +2470,38 @@ public class StorageProxy implements StorageProxyMBean
                 }
             }
         }
+    }
+
+    public static void checkRangeReadGates(PartitionRangeReadCommand command) throws InvalidRequestException
+    {
+        DseReadGuard.checkReadCommand(command);
+
+        if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistRangeReadsEnabled())
+        {
+            final int denylisted = partitionDenylist.getDeniedKeysInRangeCount(command.metadata().id, command.dataRange().keyRange());
+            if (denylisted > 0)
+            {
+                denylistMetrics.incrementRangeReadsRejected();
+                String tokens = command.loggableTokens();
+                throw new InvalidRequestException(String.format("Attempted to read a range containing %d denylisted keys in %s/%s." +
+                                                                " Range read: %s", denylisted, command.metadata().keyspace, command.metadata().name,
+                                                                tokens));
+            }
+        }
+    }
+
+    /**
+     * Performs the actual reading of a row out of the StorageService, fetching
+     * a specific set of column names from a given column family.
+     */
+    public static PartitionIterator read(SinglePartitionReadCommand.Group group,
+                                         ConsistencyLevel consistencyLevel,
+                                         ClientState clientState,
+                                         Dispatcher.RequestTime requestTime,
+                                         QueryInfoTracker.ReadTracker readTracker)
+    throws UnavailableException, IsBootstrappingException, ReadFailureException, ReadTimeoutException, InvalidRequestException
+    {
+        checkSinglePartitionReadGates(group, consistencyLevel);
 
         return consistencyLevel.isSerialConsistency()
              ? readWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker)
@@ -3010,20 +3035,7 @@ public class StorageProxy implements StorageProxyMBean
                                                   Dispatcher.RequestTime requestTime,
                                                   ClientState clientState)
     {
-        DseReadGuard.checkReadCommand(command);
-
-        if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistRangeReadsEnabled())
-        {
-            final int denylisted = partitionDenylist.getDeniedKeysInRangeCount(command.metadata().id, command.dataRange().keyRange());
-            if (denylisted > 0)
-            {
-                denylistMetrics.incrementRangeReadsRejected();
-                String tokens = command.loggableTokens();
-                throw new InvalidRequestException(String.format("Attempted to read a range containing %d denylisted keys in %s/%s." +
-                                                                " Range read: %s", denylisted, command.metadata().keyspace, command.metadata().name,
-                                                                tokens));
-            }
-        }
+        checkRangeReadGates(command);
         QueryInfoTracker.ReadTracker readTracker = queryTracker().onRangeRead(clientState,
                                                                               command.metadata(),
                                                                               command,

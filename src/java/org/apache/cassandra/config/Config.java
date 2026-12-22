@@ -569,6 +569,7 @@ public class Config
 
     public volatile boolean trie_read_path_enabled = false;
     public volatile int trie_read_exact_tombstone_budget = 0;
+    public volatile boolean trie_native_protocol_enabled = false;
 
     public final ReplicaFilteringProtectionOptions replica_filtering_protection = new ReplicaFilteringProtectionOptions();
 

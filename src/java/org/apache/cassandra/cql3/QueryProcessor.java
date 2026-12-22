@@ -326,9 +326,19 @@ public class QueryProcessor implements QueryHandler
         }
 
         Tracing.trace("Executing prepared statement");
-        ResultMessage result = options.getConsistency() == ConsistencyLevel.NODE_LOCAL
-                               ? processNodeLocalStatement(statement, queryState, options, requestTime)
-                               : statement.execute(queryState, options, requestTime);
+        ResultMessage result;
+        if (options.getConsistency() == ConsistencyLevel.NODE_LOCAL)
+        {
+            result = processNodeLocalStatement(statement, queryState, options, requestTime);
+        }
+        else if (statement instanceof SelectStatement && clientState.isTrieFormatEnabled())
+        {
+            result = ((SelectStatement) statement).executeForClient(queryState, options, requestTime);
+        }
+        else
+        {
+            result = statement.execute(queryState, options, requestTime);
+        }
 
         return result == null ? new ResultMessage.Void() : result;
     }
