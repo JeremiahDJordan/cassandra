@@ -48,6 +48,7 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.ReplicationParams;
@@ -293,13 +294,13 @@ public class GossipHelper
      * The version of a node in gossip mode: its release version, and the metadata serialization version of the
      * messaging version it announces: {@link Version#V10} for Apache Cassandra 6.0's, the current one for the
      * DataStax versions with cluster metadata (see {@link MessagingService#isVersion60OrLater}), or
-     * {@link Version#OLD} for another one or none yet.
+     * {@link Version#OLD} for another one or none yet, and for a node in a DSE mode, which gossips DSE's state.
      */
     public static NodeVersion getNodeVersion(@Nullable CassandraVersion releaseVersion, EndpointState epState)
     {
         CassandraVersion cassandraVersion = releaseVersion == null ? NodeVersion.CURRENT.cassandraVersion : releaseVersion;
         VersionedValue netVersion = epState.getApplicationState(NET_VERSION);
-        if (netVersion == null)
+        if (netVersion == null || DsePeers.gossipedDseRelease(epState) != null)
             return new NodeVersion(cassandraVersion, Version.OLD);
 
         try

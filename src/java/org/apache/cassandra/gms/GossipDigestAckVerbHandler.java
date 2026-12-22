@@ -29,6 +29,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.net.Verb.GOSSIP_DIGEST_ACK2;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
@@ -89,14 +90,15 @@ public class GossipDigestAckVerbHandler extends GossipVerbHandler<GossipDigestAc
 
     /** The states {@code from} asks for with the digests of its ack. */
     @VisibleForTesting
-    static Map<InetAddressAndPort, EndpointState> requestedStates(List<GossipDigest> gDigestList,
-                                                                  InetAddressAndPort from)
+    static Map<InetAddressAndPort, EndpointState> requestedStates(List<GossipDigest> gDigestList, InetAddressAndPort from)
     {
         Map<InetAddressAndPort, EndpointState> deltaEpStateMap = new HashMap<>();
         for (GossipDigest gDigest : gDigestList)
         {
             InetAddressAndPort addr = gDigest.getEndpoint();
-            EndpointState localEpStatePtr = Gossiper.instance.getStateForVersionBiggerThan(addr, gDigest.getMaxVersion());
+            int maxVersion = addr.equals(FBUtilities.getBroadcastAddressAndPort()) && DseGossipStates.sendsAllOwnStates(from)
+                             ? HeartBeatState.EMPTY_VERSION : gDigest.getMaxVersion();
+            EndpointState localEpStatePtr = Gossiper.instance.getStateForVersionBiggerThan(addr, maxVersion);
             if (localEpStatePtr != null)
                 deltaEpStateMap.put(addr, localEpStatePtr);
         }

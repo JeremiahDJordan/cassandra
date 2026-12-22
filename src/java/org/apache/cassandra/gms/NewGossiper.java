@@ -37,6 +37,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
@@ -158,8 +159,13 @@ public class NewGossiper
     void onAck(InetAddressAndPort from, Map<InetAddressAndPort, EndpointState> epStateMap)
     {
         ShadowRoundHandler srh = handler;
-        if (srh != null && !srh.isDone())
-            srh.onAck(from, epStateMap);
+        if (srh == null || srh.isDone())
+            return;
+        // as Gossiper#applyStateLocally does with the states of gossip
+        if (DseCompat.isDse6())
+            for (Map.Entry<InetAddressAndPort, EndpointState> state : epStateMap.entrySet())
+                DseGossipStates.deriveAddressesAndPorts(state.getKey(), state.getValue(), null);
+        srh.onAck(from, epStateMap);
     }
 
     /**

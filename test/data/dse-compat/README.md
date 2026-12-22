@@ -294,6 +294,9 @@ publishes, with the values a peer of this software receives at messaging version
 `NET_VERSION` 1536, `RELEASE_VERSION` 4.0.0.6926, the DSE-only port states). The names map to DSE's
 `ApplicationState` ordinals; `TOKENS` is printed hidden.
 
+`gossip/dse-6.8.66/gossipinfo.txt` and `nodes/dse-6.8.66/` (`local` and `peers`, which have the tokens) are of the first
+node of a cluster of three DSE 6.8.66 nodes, 16 tokens per node (2026-12-22).
+
 ## `paxos/dse-6.8.65/system-paxos.tsv`
 
 Paxos state DSE 6.8.65 left in `system.paxos`: the 118 rows tagged with DSE's messaging version 1024

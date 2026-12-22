@@ -1998,11 +1998,9 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
      * and the delta state are built up.
      *
      * When a {@link EndpointState} is "empty" then it is filtered out and not added to the delta state (see CASSANDRA-16213).
-     *
-     * @param from the peer that sent the digests ({@link DseGossipStates#sendsAllOwnStates})
      */
     void examineGossiper(List<GossipDigest> gDigestList, List<GossipDigest> deltaGossipDigestList,
-                         Map<InetAddressAndPort, EndpointState> deltaEpStateMap, InetAddressAndPort from)
+                         Map<InetAddressAndPort, EndpointState> deltaEpStateMap)
     {
         assert !gDigestList.isEmpty() : "examineGossiper called with empty digest list";
         for ( GossipDigest gDigest : gDigestList )
@@ -2736,7 +2734,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                             newValue = valueFactory.releaseVersion(metadata.directory.version(nodeId).cassandraVersion.toString());
                             break;
                         case RPC_ADDRESS:
-                            newValue = valueFactory.rpcaddress(endpoint.getAddress());
+                            // DSE nodes give it to their clients as the native address of this node
+                            newValue = valueFactory.rpcaddress((isLocal && DseCompat.enabled() ? addresses.nativeAddress : endpoint).getAddress());
                             break;
                         case HOST_ID:
                             // If still running in gossip mode, meaning the upgrade to TCM isn't fully complete,

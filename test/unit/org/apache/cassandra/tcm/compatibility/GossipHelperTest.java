@@ -120,6 +120,22 @@ public class GossipHelperTest
     }
 
     @Test
+    public void nodesInADseModeAreNotUpgraded()
+    {
+        String[] netVersions = { "12", "1024", String.valueOf(MessagingService.current_version) };
+        for (String netVersion : netVersions)
+        {
+            EndpointState state = new EndpointState(new HeartBeatState(1, 0));
+            state.addApplicationState(NET_VERSION, VersionedValue.unsafeMakeVersionedValue(netVersion, 1));
+            state.addApplicationState(ApplicationState.X_11_PADDING, vvf.dseState("5.1.51"));
+            assertEquals(netVersion, Version.OLD, GossipHelper.getNodeVersion(NodeVersion.CURRENT.cassandraVersion, state).serializationVersion());
+        }
+        EndpointState upgrading = new EndpointState(new HeartBeatState(1, 0));
+        upgrading.addApplicationState(NET_VERSION, vvf.networkVersion(MessagingService.current_version));
+        assertEquals(NodeVersion.CURRENT, GossipHelper.getNodeVersion(NodeVersion.CURRENT.cassandraVersion, upgrading));
+    }
+
+    @Test
     public void transitionalStates() throws UnknownHostException
     {
         Keyspaces kss = Keyspaces.NONE.with(KSM);

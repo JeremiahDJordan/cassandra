@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.DseDialectVersions;
+import org.apache.cassandra.net.EndpointMessagingVersions;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.NoSpamLogger;
 
@@ -45,7 +46,7 @@ import org.apache.cassandra.utils.NoSpamLogger;
  * 21 is {@code DISK_USAGE}; its padding (22 to 31) is dropped. A DSE address and its port are combined into this
  * software's address-and-port states ({@link #deriveAddressesAndPorts}); states written to a DSE node are cut to DSE's
  * ordinals ({@link #toDse}). The endpoint-state serializer applies fromDse and toDse below 4.0 in the DSE 6 mode; the
- * gossiper applies deriveAddressesAndPorts.
+ * gossiper and the shadow round apply deriveAddressesAndPorts.
  */
 final class DseGossipStates
 {
@@ -133,13 +134,16 @@ final class DseGossipStates
     }
 
     /**
-     * Whether a digest of {@code peer} about this node is answered with all of this node's states (CASSANDRA-19983):
-     * not to a peer at a pre-4.0 version in a DSE mode. DSE fires its listeners for every state it receives, so it
-     * would handle this node's STATUS as new, update its topology and pull the schema every gossip round.
+     * Whether {@code peer} is sent all the states of this node when it asks for the newer ones: in a DSE mode, a peer
+     * known at 4.0 or later. It may have got them cut to those DSE has, from a DSE node that relays them, under a
+     * heartbeat above the versions of those left out, which it then never asks for. Not a DSE node, which fires its
+     * listeners for every state it receives and would handle this node's STATUS as new, update its topology and pull
+     * the schema every gossip round.
      */
     static boolean sendsAllOwnStates(InetAddressAndPort peer)
     {
-        return !DseCompat.enabled() || !DseDialectVersions.isPre40(MessagingService.instance().versions, peer);
+        EndpointMessagingVersions versions = MessagingService.instance().versions;
+        return DseCompat.enabled() && versions.knows(peer) && !DseDialectVersions.isPre40(versions, peer);
     }
 
     /** The states of an endpoint as a DSE node reads them: at DSE's ordinals, each at most once. */
@@ -270,8 +274,8 @@ final class DseGossipStates
      * Adds to a state received for {@code endpoint} the address-and-port states of this software that its DSE address
      * and port states describe, taking the piece a gossip delta does not carry from what this node already stores
      * ({@code stored}, null for an endpoint seen for the first time; ignored when it is of another generation). Called
-     * by the gossiper for every received endpoint state in DSE 6 compatibility mode; a state without DSE port slots is
-     * left alone.
+     * for every endpoint state received by the gossiper or a shadow round in DSE 6 compatibility mode; a state without
+     * DSE port slots is left alone.
      */
     static void deriveAddressesAndPorts(InetAddressAndPort endpoint, EndpointState received,
                                         @Nullable EndpointState stored)

@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -860,6 +861,18 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                 throw new RuntimeException(String.format("Cannot replace node %s which is not currently joined", replaceAddress));
 
             BootstrapAndReplace.checkUnsafeReplace(shouldBootstrap());
+        }
+
+        // before gossip starts, as DSE nodes take the version of this node from its first states
+        if (DseCompat.enabled())
+        {
+            Map<ApplicationState, VersionedValue> dseStates = new EnumMap<>(ApplicationState.class);
+            dseStates.put(ApplicationState.NET_VERSION, valueFactory.networkVersion());
+            DseCompat.addDseState(dseStates, valueFactory);
+            List<Pair<ApplicationState, VersionedValue>> states = new ArrayList<>();
+            for (Map.Entry<ApplicationState, VersionedValue> state : dseStates.entrySet())
+                states.add(Pair.create(state.getKey(), state.getValue()));
+            Gossiper.instance.addLocalApplicationStates(states);
         }
 
         if (isReplacing() && isReplacingSameAddress())

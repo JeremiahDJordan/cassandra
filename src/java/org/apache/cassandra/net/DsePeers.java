@@ -182,8 +182,8 @@ public final class DsePeers
      * ACK2 without a gossip round of its own and handles the messages of one connection in order on its single gossip
      * thread, so an answer means that the peer took the version before the shutdown is announced. Only the new states
      * are sent: DSE fires its listeners for every state it receives, and would handle this node's other states, its
-     * STATUS among them, as new ({@code DseGossipStates#sendsAllOwnStates}). A state the peer missed before is not sent
-     * again, which does not matter once this gossip generation ends.
+     * STATUS among them, as new. A state the peer missed before is not sent again, which does not matter once
+     * this gossip generation ends.
      * <p>
      * A DSE node keeps the messaging version of a peer while the peer is down, and dials it at that version when it
      * comes back; once it has the shutdown announcement, it takes no later state of that gossip generation, so the
