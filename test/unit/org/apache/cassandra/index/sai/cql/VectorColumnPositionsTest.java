@@ -390,6 +390,18 @@ public class VectorColumnPositionsTest extends VectorTester.Versioned
     }
 
     @Test
+    public void testStaticColumnWithRangeTombstone() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, s vector<float, 2> static, v int, PRIMARY KEY(k, c))");
+        createVectorIndex("%s", "s");
+
+        execute("INSERT INTO %s (k, c, s, v) VALUES (1, 10, [0.1, 0.1], 1)");
+        execute("INSERT INTO %s (k, c, s, v) VALUES (2, 10, [0.1, 0.2], 2)");
+        execute("DELETE FROM %s WHERE k = 1 AND c < 10");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT k, c FROM %s ORDER BY s ANN OF [0.1, 0.1] LIMIT 10"), row(1, 10), row(2, 10)));
+    }
+
+    @Test
     public void testStaticColumnWithRowsTogether() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, c int, s vector<float, 2> static, v int, PRIMARY KEY(k, c))");

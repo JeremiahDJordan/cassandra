@@ -96,6 +96,30 @@ public class IntersectFilteringQueryTest extends GuardrailTester
     }
 
     @Test
+    public void shouldWarnOnFilteringQueryOnCollectionElements()
+    {
+        cluster.forEach(instance -> instance.runOnInstance((IIsolatedExecutor.SerializableRunnable) () -> Guardrails.instance.setIntersectFilteringQueryWarned(true)));
+        cluster.forEach(instance -> instance.runOnInstance((IIsolatedExecutor.SerializableRunnable) () -> Guardrails.instance.setIntersectFilteringQueryEnabled(true)));
+
+        schemaChange("CREATE TABLE %s (k bigint, c bigint, s set<bigint>, m map<bigint, bigint>, PRIMARY KEY (k, c))");
+        List<String> warnings = executeViaDriver(format("SELECT * FROM %s WHERE s CONTAINS 0 AND s CONTAINS 1 ALLOW FILTERING"));
+        assertThat(warnings).satisfiesOnlyOnce(w -> assertThat(w).contains(Guardrails.intersectFilteringQueryEnabled.reason));
+        warnings = executeViaDriver(format("SELECT * FROM %s WHERE m[0] > 1 AND m[0] < 5 ALLOW FILTERING"));
+        assertThat(warnings).isEmpty();
+    }
+
+    @Test
+    public void shouldNotWarnOnFilteringDisjunction()
+    {
+        cluster.forEach(instance -> instance.runOnInstance((IIsolatedExecutor.SerializableRunnable) () -> Guardrails.instance.setIntersectFilteringQueryWarned(true)));
+        cluster.forEach(instance -> instance.runOnInstance((IIsolatedExecutor.SerializableRunnable) () -> Guardrails.instance.setIntersectFilteringQueryEnabled(true)));
+
+        schemaChange("CREATE TABLE %s (k bigint, c bigint, v1 bigint, v2 bigint, PRIMARY KEY (k, c))");
+        List<String> warnings = executeViaDriver(format("SELECT * FROM %s WHERE k = 0 AND (v1 = 0 OR v2 = 0) ALLOW FILTERING"));
+        assertThat(warnings).isEmpty();
+    }
+
+    @Test
     public void shouldFailOnFilteringQuery()
     {
         cluster.forEach(instance -> instance.runOnInstance((IIsolatedExecutor.SerializableRunnable) () -> Guardrails.instance.setIntersectFilteringQueryEnabled(false)));

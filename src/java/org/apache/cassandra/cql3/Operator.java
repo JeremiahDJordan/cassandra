@@ -400,6 +400,10 @@ public enum Operator
         @Override
         public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
         {
+            // A query without terms matches no row, as an index has no posting list for it.
+            if (rightTokens.isEmpty())
+                return false;
+
             Iterator<ByteBuffer> it = rightTokens.iterator();
 
             do

@@ -44,6 +44,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.ReadCommand;
@@ -58,6 +59,7 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -549,7 +551,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             queryContext.addPostFilteringReadLatency(Clock.Global.nanoTime() - startTimeNanos);
 
             queryContext.addKeysFetched(keys.size());
-            return applyIndexFilter(counted, filterTree);
+            return applyIndexFilter(counted, filterTree, true);
         }
 
         @Override
@@ -764,7 +766,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 queryContext.addKeysFetched(sourceKeys.size());
 
                 UnfilteredRowIterator counted = fetchedRowsCounter.apply(partition);
-                UnfilteredRowIterator clusters = applyIndexFilter(counted, filterTree);
+                UnfilteredRowIterator clusters = applyIndexFilter(counted, filterTree, false);
 
                 if (clusters == null)
                     return null;
@@ -891,9 +893,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
     }
 
-    private static UnfilteredRowIterator applyIndexFilter(UnfilteredRowIterator partition, FilterTree tree)
+    private static UnfilteredRowIterator applyIndexFilter(UnfilteredRowIterator partition, FilterTree tree, boolean forwardsRangeTombstones)
     {
-        FilteringPartitionIterator filtered = new FilteringPartitionIterator(partition, tree);
+        FilteringPartitionIterator filtered = new FilteringPartitionIterator(partition, tree, forwardsRangeTombstones);
         if (!filtered.hasNext() && !filtered.matchesStaticRow())
         {
             filtered.close();
@@ -912,8 +914,16 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
         private final DecoratedKey key;
         private final Row staticRow;
+        private final boolean matchesStaticRow;
+        // Whether to return the range tombstone markers of a partition that matches by its static row. The coordinator
+        // completes such a partition with the rows of the other replicas, so its range tombstones go with it.
+        private final boolean returnsStaticMatchMarkers;
 
-        public FilteringPartitionIterator(UnfilteredRowIterator partition, FilterTree filter)
+        // The deletion of the range tombstone the iterator is in, folded into the matching rows, so that the
+        // coordinator can shadow the data of other replicas with it.
+        private DeletionTime activeDeletion = DeletionTime.LIVE;
+
+        public FilteringPartitionIterator(UnfilteredRowIterator partition, FilterTree filter, boolean forwardsRangeTombstones)
         {
             super(partition.metadata(),
                   partition.partitionKey(),
@@ -927,11 +937,13 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.filter = filter;
             this.key = partition.partitionKey();
             this.staticRow = partition.staticRow();
+            this.matchesStaticRow = filter.isSatisfiedBy(key, staticRow, staticRow);
+            this.returnsStaticMatchMarkers = forwardsRangeTombstones && matchesStaticRow;
         }
 
         public boolean matchesStaticRow()
         {
-            return filter.isSatisfiedBy(key, staticRow, staticRow);
+            return matchesStaticRow;
         }
 
         @Override
@@ -939,10 +951,28 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         {
             while (rows.hasNext())
             {
-                Unfiltered row = rows.next();
+                Unfiltered unfiltered = rows.next();
 
-                if (!row.isRow() || ((Row)row).isStatic())
+                if (unfiltered.isRangeTombstoneMarker())
+                {
+                    if (returnsStaticMatchMarkers)
+                        return unfiltered;
+
+                    RangeTombstoneMarker marker = (RangeTombstoneMarker) unfiltered;
+                    activeDeletion = marker.isOpen(isReverseOrder()) ? marker.openDeletionTime(isReverseOrder()) : DeletionTime.LIVE;
                     continue;
+                }
+
+                Row row = (Row) unfiltered;
+                if (row.isStatic())
+                    continue;
+
+                if (!activeDeletion.isLive())
+                {
+                    row = row.filter(null, activeDeletion, true, metadata());
+                    if (row == null)
+                        continue;
+                }
 
                 if (filter.isSatisfiedBy(key, row, staticRow))
                     return row;

@@ -1069,6 +1069,34 @@ public class QueryPagerTest
         }
     }
 
+    /**
+     * A range read of a single partition ends with the partition, also when the per-partition limit is reached, and
+     * continues the paging state of a single-partition read of that partition.
+     */
+    @Test
+    public void testSinglePartitionRangePaging()
+    {
+        executeInternal(String.format("TRUNCATE TABLE %s.%s", KEYSPACE_CQL, CF_CQL));
+
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 2; j++)
+                executeInternal(String.format("INSERT INTO %s.%s(k, c, v) VALUES('k%s', 'c%s', 'ignored')", KEYSPACE_CQL, CF_CQL, i, j));
+
+        ColumnFamilyStore cfs = cfs(KEYSPACE_CQL, CF_CQL);
+        ReadCommand command = Util.cmd(cfs).fromKeyIncl("k1").toKeyIncl("k1").withNowInSeconds(nowInSec).withPerPartitionLimit(1).build();
+        QueryPager pager = command.getPager(null, ProtocolVersion.CURRENT);
+        assertRow(query(pager, 1, 1).get(0), "k1", "c0");
+        query(pager, 1, 0);
+        assertTrue(pager.isExhausted());
+
+        QueryPager singlePartitionPager = sliceQuery(cfs, "k1", "c0", "c1").getPager(null, ProtocolVersion.CURRENT);
+        assertRow(query(singlePartitionPager, 1, 1).get(0), "k1", "c0");
+        command = Util.cmd(cfs).fromKeyIncl("k1").toKeyIncl("k1").withNowInSeconds(nowInSec).build();
+        pager = command.getPager(singlePartitionPager.state(), ProtocolVersion.CURRENT);
+        assertRow(query(pager, 10, 1).get(0), "k1", "c1");
+        assertTrue(pager.isExhausted());
+    }
+
     @Test
     public void toStringTest()
     {
