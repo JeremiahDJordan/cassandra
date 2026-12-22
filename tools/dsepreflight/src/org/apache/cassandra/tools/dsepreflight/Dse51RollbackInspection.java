@@ -62,6 +62,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.DseUpgradeMarker;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -111,7 +112,10 @@ final class Dse51RollbackInspection
                                                         SystemKeyspace.AVAILABLE_RANGES_V2,
                                                         SystemKeyspace.TRANSFERRED_RANGES_V2,
                                                         SystemKeyspace.VIEW_BUILDS_IN_PROGRESS,
-                                                        SystemKeyspace.REPAIRS, SystemKeyspace.TOP_PARTITIONS);
+                                                        SystemKeyspace.REPAIRS, SystemKeyspace.TOP_PARTITIONS,
+                                                        SystemKeyspace.METADATA_LOG,
+                                                        SystemKeyspace.SNAPSHOT_TABLE_NAME,
+                                                        SystemKeyspace.CONSENSUS_MIGRATION_STATE);
     /** This software's tables of {@code system_schema}, which DSE 5.1 does not have. */
     @VisibleForTesting
     static final Set<String> OWN_SCHEMA_TABLES = Set.of(SchemaKeyspaceTables.COLUMN_MASKS);
@@ -1135,7 +1139,8 @@ final class Dse51RollbackInspection
 
     /**
      * The upgrade marker, which HCD 2.0 writes at its first start in the mode and the rollback keeps, as it keeps the
-     * file that owes the fill of the grants of DSE 5.1 into the reverse index.
+     * file that owes the fill of the grants of DSE 5.1 into the reverse index. It removes the record of the mode, with
+     * which a later upgrade in another mode is refused.
      */
     private void checkMetadataDirectory()
     {
@@ -1147,7 +1152,8 @@ final class Dse51RollbackInspection
         }
         // by the names listed, so that a directory that can be listed but not searched hides nothing
         File[] files = directory.tryList(f -> f.name().equals(DseUpgradeMarker.FILE_NAME) ||
-                                              f.name().equals(CassandraAuthorizer.RESOURCE_INDEX_FILL_OWED));
+                                              f.name().equals(CassandraAuthorizer.RESOURCE_INDEX_FILL_OWED) ||
+                                              f.name().equals(UpgradeSourceRecord.FILE));
         if (files == null)
         {
             findings.add(blocking("METADATA_UNREADABLE", "cannot list the metadata directory " + directory));
@@ -1159,6 +1165,8 @@ final class Dse51RollbackInspection
         {
             if (file.name().equals(DseUpgradeMarker.FILE_NAME))
                 marker = file;
+            else if (file.name().equals(UpgradeSourceRecord.FILE))
+                toRemove.add(file.toString());
             else
                 fillOwed = file;
         }

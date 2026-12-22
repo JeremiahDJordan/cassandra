@@ -71,6 +71,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.service.DseUpgradeMarker;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -921,7 +922,7 @@ public class Dse51RollbackInspectionTest
     /**
      * The marker HCD 2.0 writes at its first start in the mode: without it, or without the metadata directory, the
      * directory read may not be HCD 2.0's; one that can be listed but not searched is read by the names listed. The
-     * file that owes the fill of the reverse index is kept with it.
+     * file that owes the fill of the reverse index is kept with it, the one that records the mode is removed.
      */
     @Test
     public void checksTheMarker() throws IOException
@@ -937,7 +938,10 @@ public class Dse51RollbackInspectionTest
         });
         Path fillOwed = node.metadata.resolve(CassandraAuthorizer.RESOURCE_INDEX_FILL_OWED);
         Files.write(fillOwed, new byte[0]);
-        assertThat(listed(assertReady(node), "kept")).endsWith(marker.toString(), fillOwed.toString());
+        Path sourceMode = Files.write(node.metadata.resolve(UpgradeSourceRecord.FILE), "DSE_5_1".getBytes(StandardCharsets.UTF_8));
+        DsePreflightTest.Run run = assertReady(node);
+        assertThat(listed(run, "kept")).endsWith(marker.toString(), fillOwed.toString());
+        assertThat(listed(run, "to_remove")).contains(sourceMode.toString());
         Files.delete(fillOwed);
         Files.delete(marker);
         assertThat(assertBlocked(node, "MARKER_NOT_FOUND").messages("MARKER_NOT_FOUND"))
@@ -1258,6 +1262,11 @@ public class Dse51RollbackInspectionTest
                                                                                              "column_masks")
                                                                              .toHexString());
         removed.add(Files.write(Files.createDirectories(columnMasks).resolve("me-1-big-TOC.txt"), new byte[0])
+                         .toString());
+        Path metadataLog = node.data.resolve("system").resolve("local_metadata_log-" +
+                                                               TableId.forSystemTable("system", "local_metadata_log")
+                                                                      .toHexString());
+        removed.add(Files.write(Files.createDirectories(metadataLog).resolve("me-1-big-TOC.txt"), new byte[0])
                          .toString());
         // in a second data directory
         Path second = node.root.resolve("var").resolve("data2");

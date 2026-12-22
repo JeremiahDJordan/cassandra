@@ -40,14 +40,15 @@ import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.compress.LZ4Compressor;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The rule of the rollback check on the commit log ({@link Dse51RollbackInspection#countEntries}), on segments this
  * software writes: an entry per mutation but for those of the tables a refused start writes, and none once the tables
- * are flushed, the segments recycled and the commit log shut down, the steps of a drain, here in the storage mode
- * {@code NONE}. Neither the inspection nor the {@code DSE_5_1} startup checks refuse {@code commitlog_compression},
+ * are flushed, the segments recycled and the commit log shut down, the steps of a drain, here in the storage mode of
+ * the test JVM. Neither the inspection nor the {@code DSE_5_1} startup checks refuse {@code commitlog_compression},
  * so the drain runs without compression and with it.
  */
 public class Dse51RollbackCommitLogTest extends CQLTester
@@ -56,6 +57,7 @@ public class Dse51RollbackCommitLogTest extends CQLTester
     public static void assumeShipped()
     {
         DseFixtures.assumeDsePreflightShipped();
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
     }
 
     /** The entries of every segment of the commit log directory, and the errors of their reads. */
@@ -96,6 +98,23 @@ public class Dse51RollbackCommitLogTest extends CQLTester
     public void theWritesOfARefusedStartAreNotCounted() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        // the segments of a node in the mode, of commit log version 7
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+        try
+        {
+            restartCommitLog(DatabaseDescriptor.getCommitLogCompression());
+            countTheWritesOfAStart();
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            restartCommitLog(DatabaseDescriptor.getCommitLogCompression());
+        }
+    }
+
+    private void countTheWritesOfAStart() throws Throwable
+    {
         CommitLog.instance.sync(true);
         List<String> errors = new ArrayList<>();
         int before = entries(errors);
@@ -183,5 +202,7 @@ public class Dse51RollbackCommitLogTest extends CQLTester
         // the disk access mode depends on the compression; a stale one leaves the restarted commit log without segments
         DatabaseDescriptor.initializeCommitLogDiskAccessMode();
         CommitLog.instance.resetUnsafe(true);
+        // the segment after the first is created in the background
+        CommitLog.instance.getSegmentManager().awaitManagementTasksCompletion();
     }
 }
