@@ -24,6 +24,7 @@ import java.io.InputStream;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -78,6 +79,9 @@ import org.msgpack.jackson.dataformat.MessagePackFactory;
 public final class CC4NodesFileReader
 {
     private static final Logger logger = LoggerFactory.getLogger(CC4NodesFileReader.class);
+
+    /** The name {@link #archiveCC4NodesDirectory} gives the nodes directory. */
+    public static final String ARCHIVE_NAME = "nodes.migrated";
 
     private CC4NodesFileReader()
     {
@@ -148,6 +152,37 @@ public final class CC4NodesFileReader
     static UUID readLocalHostId()
     {
         return readLocalWithoutRecovery("host id", CC4LocalInfo.class, cc4Local -> cc4Local.hostId);
+    }
+
+    /**
+     * Reads only the release of the file {@link #tryReadLocalInfo()} would read, the backup of an interrupted write if
+     * there is one, without recovering it.
+     *
+     * @return the release, or null if both files or the release is absent
+     * @throws RuntimeException if a file cannot be looked up, read or parsed
+     */
+    static CassandraVersion readLocalReleaseVersion()
+    {
+        Path nodesDir = DatabaseDescriptor.getMetadataDirectory().toPath().resolve("nodes");
+        for (String name : new String[]{ "local.old", "local" })
+        {
+            Path path = nodesDir.resolve(name);
+            // not Files.exists, which is false too for a directory that cannot be searched
+            try (InputStream in = new BufferedInputStream(Files.newInputStream(path, StandardOpenOption.READ)))
+            {
+                ReleaseVersionField local = createCC4ObjectMapper().readerFor(ReleaseVersionField.class).readValue(in);
+                return local.releaseVersion;
+            }
+            catch (NoSuchFileException e)
+            {
+                // absent
+            }
+            catch (Exception e)
+            {
+                throw new RuntimeException("Failed to read the release version from the node metadata file " + path, e);
+            }
+        }
+        return null;
     }
 
     /**
@@ -256,7 +291,7 @@ public final class CC4NodesFileReader
             return;
         }
 
-        Path archivedDir = nodesDir.resolveSibling("nodes.migrated");
+        Path archivedDir = nodesDir.resolveSibling(ARCHIVE_NAME);
         try
         {
             Files.move(nodesDir, archivedDir, StandardCopyOption.ATOMIC_MOVE);
@@ -483,6 +518,13 @@ public final class CC4NodesFileReader
     }
 
     // ---- CC4 deserialization target classes ----
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    static class ReleaseVersionField
+    {
+        @JsonProperty("release_version")
+        CassandraVersion releaseVersion;
+    }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     static class CC4LocalInfo
