@@ -17,7 +17,6 @@
 package org.apache.cassandra.service.reads.trie;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -33,7 +32,6 @@ import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
-import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.BTreeRow;
@@ -225,20 +223,14 @@ public final class TrieReadResult implements AutoCloseable
         private final Trie<Object> trie;
         private final boolean reversed;
         private final boolean selectsFullPartition;
-        @Nullable
-        private final Int2IntHashMap staticMap;
-        @Nullable
-        private final Int2IntHashMap regularMap;
-        private final ColumnMetadata[] statics;
-        private final ColumnMetadata[] regulars;
+        private final RowDecoder statics;
+        private final RowDecoder regulars;
         @Nullable
         private final DecoratedKey singleKey;
 
-        /// Partition roots of a multi-partition segment, walked forward and skipping each partition's branch.
+        /// Goes through the partition roots of a multi-partition segment, skipping each partition's branch.
         @Nullable
-        private Cursor<Object> partitions;
-        private final TriePathReconstructor path = new TriePathReconstructor();
-        private long pos;
+        private final Walk partitions;
         private boolean exhausted;
         @Nullable
         private LazyPartition current;
@@ -259,18 +251,18 @@ public final class TrieReadResult implements AutoCloseable
                                         TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                         false,
                                         segment.liveTrieRootPos);
-            this.staticMap = TrieReadMergeResolver.buildColumnIndexRemap(
-                segment.staticColumnNames, segment.staticColumnIndexes, metadata.regularAndStaticColumns().statics);
-            this.regularMap = TrieReadMergeResolver.buildColumnIndexRemap(
-                segment.regularColumnNames, segment.regularColumnIndexes, metadata.regularAndStaticColumns().regulars);
-            this.statics = columnsArray(metadata.regularAndStaticColumns().statics);
-            this.regulars = columnsArray(metadata.regularAndStaticColumns().regulars);
+            Columns staticColumns = metadata.regularAndStaticColumns().statics;
+            Columns regularColumns = metadata.regularAndStaticColumns().regulars;
+            this.statics = new RowDecoder(metadata,
+                                          staticColumns,
+                                          TrieReadMergeResolver.buildColumnIndexRemap(segment.staticColumnNames, segment.staticColumnIndexes, staticColumns),
+                                          false);
+            this.regulars = new RowDecoder(metadata,
+                                           regularColumns,
+                                           TrieReadMergeResolver.buildColumnIndexRemap(segment.regularColumnNames, segment.regularColumnIndexes, regularColumns),
+                                           reversed);
             this.singleKey = segment.isSinglePartition() ? metadata.partitioner.decorateKey(segment.singlePartitionKey) : null;
-            if (singleKey == null)
-            {
-                partitions = trie.cursor(Direction.FORWARD);
-                pos = partitions.getPositionAndAssertFresh();
-            }
+            this.partitions = singleKey == null ? new Walk(trie.cursor(Direction.FORWARD)) : null;
         }
 
         @Nullable
@@ -288,55 +280,39 @@ public final class TrieReadResult implements AutoCloseable
             closeCurrent();
             while (!exhausted)
             {
-                DecoratedKey dk;
-                Trie<Object> partitionTrie;
                 if (singleKey != null)
                 {
                     exhausted = true;
-                    dk = singleKey;
-                    partitionTrie = trie;
+                    current = result.openPartition(singleKey, trie, reversed, statics, regulars, selectsFullPartition);
+                }
+                else if (!toPartitionRoot())
+                {
+                    exhausted = true;
                 }
                 else
                 {
-                    byte[] pkPrefix = nextPartitionPrefix();
-                    if (pkPrefix == null)
-                        return null;
-                    ByteComparable pkBc = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkPrefix);
-                    dk = BufferDecoratedKey.fromByteComparable(pkBc, TrieBackedPartition.BYTE_COMPARABLE_VERSION, result.metadata.partitioner);
-                    partitionTrie = trie.tailTrie(pkBc);
-                    if (partitionTrie == null)
-                        continue;
+                    DecoratedKey dk = BufferDecoratedKey.fromByteComparable(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                                                                      partitions.path.keyBytes, 0, partitions.path.keyPos),
+                                                                            TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                                            result.metadata.partitioner);
+                    current = result.openPartition(dk, partitions.cursor::tailCursor, reversed, statics, regulars, selectsFullPartition);
+                    partitions.skipBranch();
                 }
-                current = result.openPartition(dk, partitionTrie, reversed, staticMap, regularMap, statics, regulars, selectsFullPartition);
                 if (current != null)
                     return current;
             }
             return null;
         }
 
-        @Nullable
-        private byte[] nextPartitionPrefix()
+        private boolean toPartitionRoot()
         {
-            while (!Cursor.isExhausted(pos))
+            while (!partitions.isExhausted())
             {
-                Object content = BasicCursor.content(partitions, pos);
-                if (TrieBackedPartition.isPartitionBoundary(content))
-                {
-                    byte[] prefix = Arrays.copyOf(path.keyBytes, path.keyPos);
-                    advance(partitions.skipTo(Cursor.positionForSkippingBranch(pos)));
-                    return prefix;
-                }
-                advance(partitions.advanceMultiple(path));
+                if (TrieBackedPartition.isPartitionBoundary(partitions.content()))
+                    return true;
+                partitions.advance();
             }
-            exhausted = true;
-            return null;
-        }
-
-        private void advance(long next)
-        {
-            if (!Cursor.isExhausted(next))
-                TrieReadMergeResolver.advancePath(path, pos, next);
-            pos = next;
+            return false;
         }
 
         private void closeCurrent()
@@ -353,11 +329,133 @@ public final class TrieReadResult implements AutoCloseable
         {
             closeCurrent();
             if (partitions != null)
-            {
                 partitions.close();
-                partitions = null;
-            }
             exhausted = true;
+        }
+    }
+
+    /// A walk of a cursor that keeps the path it is at.
+    private static final class Walk implements AutoCloseable
+    {
+        final Cursor<Object> cursor;
+        final TriePathReconstructor path = new TriePathReconstructor();
+        private long position;
+
+        Walk(Cursor<Object> cursor)
+        {
+            this.cursor = cursor;
+            this.position = cursor.getPositionAndAssertFresh();
+        }
+
+        boolean isExhausted()
+        {
+            return Cursor.isExhausted(position);
+        }
+
+        int depth()
+        {
+            return Cursor.depth(position);
+        }
+
+        @Nullable
+        Object content()
+        {
+            return BasicCursor.content(cursor, position);
+        }
+
+        void advance()
+        {
+            moveTo(cursor.advanceMultiple(path));
+        }
+
+        void skipBranch()
+        {
+            moveTo(cursor.skipTo(Cursor.positionForSkippingBranch(position)));
+        }
+
+        private void moveTo(long next)
+        {
+            if (!Cursor.isExhausted(next))
+                TrieReadMergeResolver.advancePath(path, position, next);
+            position = next;
+        }
+
+        @Override
+        public void close()
+        {
+            cursor.close();
+        }
+    }
+
+    /// Decodes the static rows or the regular rows of a segment.
+    private static final class RowDecoder
+    {
+        private final TableMetadata metadata;
+        private final ColumnMetadata[] columns;
+        /// The time each column was dropped, or null if none of the table was.
+        @Nullable
+        private final long[] droppedTimes;
+        /// The index in [#columns] of each column of the segment, or null if they are the same.
+        @Nullable
+        private final Int2IntHashMap columnMap;
+        private final Row.Builder builder;
+        private final int[] columnEnd = new int[1];
+
+        RowDecoder(TableMetadata metadata, Columns columns, @Nullable Int2IntHashMap columnMap, boolean reversed)
+        {
+            this.metadata = metadata;
+            this.columns = new ColumnMetadata[columns.size()];
+            this.droppedTimes = metadata.droppedColumns.isEmpty() ? null : new long[columns.size()];
+            int i = 0;
+            for (ColumnMetadata column : columns)
+            {
+                if (droppedTimes != null)
+                {
+                    DroppedColumn dropped = metadata.droppedColumns.get(column.name.bytes);
+                    droppedTimes[i] = dropped != null ? dropped.droppedTime : Long.MIN_VALUE;
+                }
+                this.columns[i++] = column;
+            }
+            this.columnMap = columnMap;
+            this.builder = columnMap == null && !reversed ? BTreeRow.sortedBuilder() : BTreeRow.unsortedBuilder();
+        }
+
+        /// Reads the row whose liveness `walk` is at, whose path starts with the clustering, and leaves `walk` after it.
+        /// Returns null if the row has no data.
+        @Nullable
+        Row read(Walk walk, Clustering<?> clustering, LivenessInfo liveness)
+        {
+            int rowDepth = walk.depth();
+            int rowEnd = walk.path.keyPos;
+            boolean hasData = !liveness.isEmpty();
+            builder.newRow(clustering);
+            if (hasData)
+                builder.addPrimaryKeyLivenessInfo(liveness);
+            for (walk.advance(); !walk.isExhausted() && walk.depth() > rowDepth; walk.advance())
+            {
+                Object content = walk.content();
+                if (content instanceof CellData)
+                    hasData |= addCell((CellData<?, ?>) content, walk.path.keyBytes, rowEnd, walk.path.keyPos);
+            }
+            Row row = builder.build();
+            return hasData ? row : null;
+        }
+
+        private boolean addCell(CellData<?, ?> cell, byte[] path, int start, int end)
+        {
+            int index = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path, start, end, columnEnd);
+            if (columnMap != null)
+                index = columnMap.get(index);
+            if (index < 0 || index >= columns.length)
+                return false;
+            if (droppedTimes != null && cell.timestamp() <= droppedTimes[index])
+                return false;
+            ColumnMetadata column = columns[index];
+            CellPath cellPath = column.isComplex() && columnEnd[0] < end
+                                ? TrieBackedRow.cellPath(column, ByteSource.peekable(ByteSource.preencoded(path, columnEnd[0], end - columnEnd[0])))
+                                : null;
+            builder.addCell(cell.toCell(column, cellPath));
+            return true;
         }
     }
 
@@ -366,10 +464,8 @@ public final class TrieReadResult implements AutoCloseable
     private LazyPartition openPartition(DecoratedKey dk,
                                         Trie<Object> partitionTrie,
                                         boolean reversed,
-                                        @Nullable Int2IntHashMap staticMap,
-                                        @Nullable Int2IntHashMap regularMap,
-                                        ColumnMetadata[] statics,
-                                        ColumnMetadata[] regulars,
+                                        RowDecoder statics,
+                                        RowDecoder regulars,
                                         boolean selectsFullPartition)
     {
         Row staticRow = Rows.EMPTY_STATIC_ROW;
@@ -378,13 +474,17 @@ public final class TrieReadResult implements AutoCloseable
             Trie<Object> staticTail = partitionTrie.tailTrie(TrieBackedPartition.STATIC_CLUSTERING_PATH);
             if (staticTail != null)
             {
-                Row built = decodeSingleRow(Clustering.STATIC_CLUSTERING, staticTail, true, staticMap, statics);
-                if (built != null && !built.isEmpty())
-                    staticRow = built;
+                try (Walk walk = new Walk(staticTail.cursor(Direction.FORWARD)))
+                {
+                    Object content = walk.content();
+                    Row row = statics.read(walk, Clustering.STATIC_CLUSTERING, content instanceof LivenessInfo ? (LivenessInfo) content : LivenessInfo.EMPTY);
+                    if (row != null)
+                        staticRow = row;
+                }
             }
         }
 
-        LazyPartition partition = new LazyPartition(dk, staticRow, partitionTrie, reversed, regularMap, regulars);
+        LazyPartition partition = new LazyPartition(dk, staticRow, partitionTrie.cursor(reversed ? Direction.REVERSE : Direction.FORWARD), reversed, regulars);
         if (!partition.hasNext())
         {
             boolean hasStatic = !staticRow.isEmpty();
@@ -397,152 +497,48 @@ public final class TrieReadResult implements AutoCloseable
         return partition;
     }
 
-    @Nullable
-    private Row decodeSingleRow(Clustering<?> clustering,
-                                Trie<Object> rowTail,
-                                boolean isStatic,
-                                @Nullable Int2IntHashMap colMap,
-                                ColumnMetadata[] colsByIdx)
-    {
-        Row.Builder builder = BTreeRow.unsortedBuilder();
-        builder.newRow(clustering);
-        boolean hasData = false;
-
-        try (Cursor<Object> cursor = rowTail.cursor(Direction.FORWARD))
-        {
-            TriePathReconstructor path = new TriePathReconstructor();
-            long pos = cursor.getPositionAndAssertFresh();
-            while (true)
-            {
-                Object content = BasicCursor.content(cursor, pos);
-                if (path.keyPos == 0 && content instanceof LivenessInfo)
-                {
-                    LivenessInfo info = (LivenessInfo) content;
-                    if (!info.isEmpty())
-                    {
-                        builder.addPrimaryKeyLivenessInfo(info);
-                        hasData = true;
-                    }
-                }
-                else if (path.keyPos > 0 && content instanceof CellData)
-                {
-                    int[] colEnd = new int[1];
-                    int srcColIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, 0, path.keyPos, colEnd);
-                    int dstColIdx = colMap == null ? srcColIdx : colMap.get(srcColIdx);
-                    if (dstColIdx >= 0 && dstColIdx < colsByIdx.length)
-                    {
-                        ColumnMetadata col = colsByIdx[dstColIdx];
-                        CellData<?, ?> cellData = (CellData<?, ?>) content;
-                        DroppedColumn dropped = metadata.droppedColumns.get(col.name.bytes);
-                        if (dropped == null || cellData.timestamp() > dropped.droppedTime)
-                        {
-                            CellPath cellPath = null;
-                            if (col.isComplex() && colEnd[0] < path.keyPos)
-                            {
-                                cellPath = TrieBackedRow.cellPath(
-                                    col,
-                                    ByteSource.peekable(ByteSource.preencoded(path.keyBytes, colEnd[0], path.keyPos - colEnd[0])));
-                            }
-                            builder.addCell(cellData.toCell(col, cellPath));
-                            hasData = true;
-                        }
-                    }
-                }
-                long next = cursor.advanceMultiple(path);
-                if (Cursor.isExhausted(next))
-                    break;
-                TrieReadMergeResolver.advancePath(path, pos, next);
-                pos = next;
-            }
-        }
-
-        if (!hasData)
-            return null;
-        return builder.build();
-    }
-
-    private static ColumnMetadata[] columnsArray(Columns cols)
-    {
-        ColumnMetadata[] arr = new ColumnMetadata[cols.size()];
-        int i = 0;
-        for (ColumnMetadata c : cols)
-            arr[i++] = c;
-        return arr;
-    }
-
     /// The rows of one partition, decoded as they are iterated.
     private final class LazyPartition implements RowIterator
     {
         private final DecoratedKey key;
         private final Row staticRow;
-        private final Trie<Object> partitionTrie;
         private final boolean reversed;
-        @Nullable
-        private final Int2IntHashMap regularMap;
-        private final ColumnMetadata[] regulars;
-        @Nullable
-        private Cursor<Object> cursor;
-        private final TriePathReconstructor path = new TriePathReconstructor();
-        private long pos;
+        private final RowDecoder decoder;
+        private final Walk walk;
         @Nullable
         private Row next;
 
-        LazyPartition(DecoratedKey key,
-                      Row staticRow,
-                      Trie<Object> partitionTrie,
-                      boolean reversed,
-                      @Nullable Int2IntHashMap regularMap,
-                      ColumnMetadata[] regulars)
+        LazyPartition(DecoratedKey key, Row staticRow, Cursor<Object> cursor, boolean reversed, RowDecoder decoder)
         {
             this.key = key;
             this.staticRow = staticRow;
-            this.partitionTrie = partitionTrie;
             this.reversed = reversed;
-            this.regularMap = regularMap;
-            this.regulars = regulars;
-            this.cursor = partitionTrie.cursor(reversed ? Direction.REVERSE : Direction.FORWARD);
-            this.pos = cursor.getPositionAndAssertFresh();
+            this.decoder = decoder;
+            this.walk = new Walk(cursor);
         }
 
         @Nullable
         private Row computeNext()
         {
-            while (cursor != null)
+            while (!walk.isExhausted())
             {
-                Object content = BasicCursor.content(cursor, pos);
-                Row row = null;
-                long nextPos;
-                if (content instanceof LivenessInfo && path.keyPos > 0)
+                Object content = walk.content();
+                TriePathReconstructor path = walk.path;
+                if (!(content instanceof LivenessInfo) || path.keyPos == 0)
                 {
-                    if (!TrieBackedPartition.isStaticClusteringPath(path.keyBytes, 0, path.keyPos))
-                    {
-                        byte[] ckBytes = Arrays.copyOf(path.keyBytes, path.keyPos);
-                        Clustering<?> clustering = metadata.comparator.clusteringFromByteComparable(
-                            ByteBufferAccessor.instance,
-                            v -> ByteSource.preencoded(ckBytes, 0, ckBytes.length),
-                            TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-                        Trie<Object> rowTail = partitionTrie.tailTrie(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, ckBytes));
-                        if (rowTail != null)
-                            row = decodeSingleRow(clustering, rowTail, false, regularMap, regulars);
-                    }
-                    nextPos = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
+                    walk.advance();
+                }
+                else if (TrieBackedPartition.isStaticClusteringPath(path.keyBytes, 0, path.keyPos))
+                {
+                    walk.skipBranch();
                 }
                 else
                 {
-                    nextPos = cursor.advanceMultiple(path);
+                    Clustering<?> clustering = TrieBackedPartition.clusteringFromPath(metadata.comparator, path.keyBytes, 0, path.keyPos);
+                    Row row = decoder.read(walk, clustering, (LivenessInfo) content);
+                    if (row != null)
+                        return row;
                 }
-                if (Cursor.isExhausted(nextPos))
-                {
-                    cursor.close();
-                    cursor = null;
-                }
-                else
-                {
-                    TrieReadMergeResolver.advancePath(path, pos, nextPos);
-                    pos = nextPos;
-                }
-                if (row != null && !row.isEmpty())
-                    return row;
             }
             return null;
         }
@@ -606,11 +602,7 @@ public final class TrieReadResult implements AutoCloseable
         @Override
         public void close()
         {
-            if (cursor != null)
-            {
-                cursor.close();
-                cursor = null;
-            }
+            walk.close();
         }
     }
 
