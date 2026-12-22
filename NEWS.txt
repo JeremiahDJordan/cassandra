@@ -307,11 +307,13 @@ Upgrading
       It is also sent to nodes that are joining, and data of a table that is being streamed to a node while the table
       is truncated is not added any more. A bootstrap, rebuild, decommission or move discards it and goes on, or fails
       if the truncation fails on that node or the node has to wait for it longer than truncate_request_timeout. A
-      repair or bulk load (sstableloader) of the table fails. An operation that failed has to be run again, or with
-      "nodetool bootstrap resume" for a bootstrap. Before, the truncated rows came back in all of these cases. They
-      still do on nodes that are not upgraded yet, and can when the data to stream was chosen before the TRUNCATE and
-      starts to be streamed once the receiving node is truncated. A view update that was sent before the TRUNCATE and
-      arrives after it can also leave a row in a materialized view.
+      repair or bulk load (sstableloader) of the table fails. A decommission, move or repair also fails if the table
+      is truncated between the start of the operation and the sending of its data. An operation that failed has to be
+      run again: a bootstrap with "nodetool bootstrap resume", and a move after a restart of the node. Before, the
+      truncated rows came back in all of these cases. They still do while the node that sends the data or the one that
+      receives it is not upgraded yet, and can when the node that sends the data is truncated later than the one that
+      receives it, or with the files of a bulk load that starts to send them after the TRUNCATE. A view update that
+      was sent before the TRUNCATE and arrives after it can also leave a row in a materialized view.
 
 5.0.8
 ======
