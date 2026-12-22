@@ -39,6 +39,7 @@ import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLIENT_STORAGE_COMPATIBILITY_MODE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.config.DseCompatibilityConfig.DSE_6_TRIE_INDEX_FORMAT_VERSION;
@@ -129,6 +130,35 @@ public class DseCompatibilityConfigTest
             assertThat(DseCompat.enabled()).as(storage.name()).isEqualTo(storage.isDse());
             assertThat(DseCompat.isDse6()).as(storage.name()).isEqualTo(storage.isDse6());
             assertThat(DseCompat.writesForDse6()).as(storage.name()).isEqualTo(storage.isDse6());
+        }
+    }
+
+    /** The refusal of a checksum type other than CRC32, also asserted by {@link DseCompatibilityConfigToolTest}. */
+    static String checksumTypeRefusal(String found)
+    {
+        return "storage_compatibility_mode DSE_6_8 requires the sstable checksum type CRC32, found " + found +
+               ": DSE 6 only reads the digest Digest.crc32; remove -D" + SSTABLE_CHECKSUM_TYPE.getKey() +
+               " from the JVM options (conf/jvm-server.options or JVM_EXTRA_OPTS for the node, " +
+               "conf/jvm-clients.options or JVM_OPTS for a tool), then restart the node or run the tool again";
+    }
+
+    @Test
+    public void dse6RequiresTheChecksumTypeCrc32()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+        for (String type : new String[]{ "CRC32C", "CRC64NVME" })
+        {
+            try (WithProperties properties = new WithProperties().set(SSTABLE_CHECKSUM_TYPE, type))
+            {
+                assertThatThrownBy(() -> DseCompatibilityConfig.apply(dse6Config()))
+                .as(type)
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessage(checksumTypeRefusal(type));
+            }
+        }
+        try (WithProperties properties = new WithProperties().set(SSTABLE_CHECKSUM_TYPE, "CRC32"))
+        {
+            DseCompatibilityConfig.apply(dse6Config());
         }
     }
 
