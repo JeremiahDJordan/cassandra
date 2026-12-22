@@ -819,6 +819,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         DiskErrorsHandlerService.configure();
         CassandraDaemon.getInstanceForTesting().migrateSystemDataIfNeeded();
 
+        CassandraDaemon.getInstanceForTesting().runStartupChecksBeforeCommitLogStart();
         CommitLog.instance.start();
 
         SnapshotManager.instance.start(false);
@@ -880,7 +881,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             throw new RuntimeException(e);
         }
 
-        Nodes.getInstance().reload();
+        CassandraDaemon.getInstanceForTesting().reloadNodesAfterCommitLogReplay();
 
         try
         {
@@ -896,6 +897,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         JVMStabilityInspector.replaceKiller(new InstanceKiller(Instance.this::shutdown));
 
         // see org.apache.cassandra.service.CassandraDaemon.setup: before the node joins the ring
+        CassandraDaemon.getInstanceForTesting().verifyDseAccessControlAtStartup();
         NodeToolServerExtensions.setupAll(NodeToolServerExtensions.load());
 
         StorageService.instance.registerDaemon(CassandraDaemon.getInstanceForTesting());

@@ -30,7 +30,6 @@ import java.util.regex.Pattern;
 
 import org.junit.After;
 import org.junit.Before;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -40,6 +39,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
@@ -407,7 +407,6 @@ public class Dse6GuardsTest extends TestBaseImpl
         return plan.isSuccess() ? null : String.valueOf(plan.cause());
     }
 
-    @Ignore("the in-JVM start of a node doesn't run the check of DSE's access controls")
     @Test
     public void dseAccessControlsRefuseTheStart() throws Throwable
     {
@@ -435,6 +434,8 @@ public class Dse6GuardsTest extends TestBaseImpl
 
             // the replica does not start again in the mode while the grant exists
             IInvokableInstance node = cluster.get(replica);
+            // the refusal comes late in the start: what it started is shut down below
+            node.config().set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false);
             node.shutdown().get();
             Throwable failure = catchThrowable(node::startup);
             assertThat(failure).isNotNull();
@@ -454,7 +455,6 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
-    @Ignore("the in-JVM start of a node doesn't run the check of DSE's access controls")
     @Test
     public void tablesRestrictedToRowsRefuseTheStart() throws Throwable
     {
@@ -475,6 +475,8 @@ public class Dse6GuardsTest extends TestBaseImpl
             assertThat(messages(local)).contains(found);
 
             // the node does not start again in the mode while the table is restricted
+            // the refusal comes late in the start: what it started is shut down below
+            node.config().set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false);
             node.shutdown().get();
             Throwable failure = catchThrowable(node::startup);
             assertThat(failure).isNotNull();

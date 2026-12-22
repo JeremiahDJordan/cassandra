@@ -17,6 +17,8 @@
 package org.apache.cassandra.distributed.test.dsecompat;
 
 import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -56,6 +58,7 @@ import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
+import org.apache.cassandra.service.DseUpgradeMarker;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -300,9 +303,13 @@ public class Dse6ModeToMetadataServiceTest extends TestBaseImpl
     private static void restart(IInvokableInstance node, String mode) throws Exception
     {
         node.shutdown().get();
-        // set by the DSE 6 mode for the whole JVM
         if (!mode.startsWith("DSE_"))
+        {
+            // set by the DSE 6 mode for the whole JVM
             TRIE_INDEX_FORMAT_VERSION.clearValue(); // checkstyle: suppress nearby 'clearValueSystemPropertyUsage'
+            // the operator's sign that no DSE node is left
+            Files.deleteIfExists(Paths.get(node.config().getString("metadata_directory"), DseUpgradeMarker.FILE_NAME));
+        }
         node.config().set("storage_compatibility_mode", mode);
         node.startup();
     }
