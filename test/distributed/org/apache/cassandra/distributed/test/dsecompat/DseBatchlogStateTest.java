@@ -27,7 +27,6 @@ import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
-import org.apache.cassandra.batchlog.BatchlogManager;
 import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
@@ -130,13 +129,13 @@ public class DseBatchlogStateTest extends TestBaseImpl
             }
 
             IInvokableInstance first = cluster.get(1);
-            stopBatchlogReplay(first);
+            DseDialectTestBase.stopBatchlogReplay(first);
             long hintsBefore = first.callOnInstance(() -> StorageMetrics.totalHints.getCount());
             String insert = "INSERT INTO system.batches (id, mutations, version) VALUES (?, ?, ?)";
             first.executeInternal(insert, batch68, dse68, DseVersion.DSE_6_8_65.relativeMessagingVersion << 8);
             first.executeInternal(insert, batch69, dse69, DseVersion.DSE_6_9_26.relativeMessagingVersion << 8);
 
-            replayFromTheFirstBatch(first);
+            DseDialectTestBase.replayFromTheFirstBatch(first);
             // the second replica acknowledged the replayed mutations: none was hinted
             assertThat(first.callOnInstance(() -> StorageMetrics.totalHints.getCount())).isEqualTo(hintsBefore);
 
@@ -156,40 +155,5 @@ public class DseBatchlogStateTest extends TestBaseImpl
             for (IInvokableInstance node : cluster)
                 assertThat(node.logs().grep("Exception in thread Thread\\[node\\d+_BatchlogTasks").getResult()).describedAs("node " + node.config().num()).isEmpty();
         }
-    }
-
-    /**
-     * Stops the batchlog replay of {@code node}, which runs every 10 seconds and moves the start of its scan past the batches
-     * a test writes an hour in the past, so that {@link #replayFromTheFirstBatch} alone replays them.
-     */
-    static void stopBatchlogReplay(IInvokableInstance node)
-    {
-        node.runOnInstance(() -> {
-            try
-            {
-                BatchlogManager.instance.shutdownAndWait(1, TimeUnit.MINUTES);
-            }
-            catch (Exception e)
-            {
-                throw new AssertionError(e);
-            }
-        });
-    }
-
-    /** Replays the batchlog of {@code node} from its first batch, as its first replay after a start does. */
-    static void replayFromTheFirstBatch(IInvokableInstance node)
-    {
-        node.runOnInstance(() -> {
-            BatchlogManager restarted = new BatchlogManager();
-            try
-            {
-                restarted.forceBatchlogReplay();
-                restarted.shutdownAndWait(1, TimeUnit.MINUTES);
-            }
-            catch (Exception e)
-            {
-                throw new AssertionError(e);
-            }
-        });
     }
 }

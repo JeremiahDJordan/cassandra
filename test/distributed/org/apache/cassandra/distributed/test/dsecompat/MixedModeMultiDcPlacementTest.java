@@ -244,23 +244,21 @@ public class MixedModeMultiDcPlacementTest extends DseDialectTestBase
         return nodes(cluster, endpoints);
     }
 
-    /** The data center and rack of node {@code other} as the snitch of {@code node} gives them: {@code <dc>/<rack>}. */
+    /**
+     * The data center and rack of node {@code other} as {@code node} gives them, {@code <dc>/<rack>}, through
+     * {@code EndpointSnitchInfo}, which both versions have.
+     */
     private static String snitchOf(UpgradeableCluster cluster, int node, int other)
     {
         try
         {
-            ClassLoader classLoader = instanceClassLoader(node);
-            Object snitch = Class.forName("org.apache.cassandra.config.DatabaseDescriptor", true, classLoader)
-                                 .getMethod("getEndpointSnitch")
-                                 .invoke(null);
-            Class<?> addressClass = Class.forName("org.apache.cassandra.locator.InetAddressAndPort", true, classLoader);
+            Class<?> snitchInfo = Class.forName("org.apache.cassandra.locator.EndpointSnitchInfo", true,
+                                                instanceClassLoader(node));
+            Object snitch = snitchInfo.getConstructor().newInstance();
             InetSocketAddress broadcast = cluster.get(other).broadcastAddress();
-            Object address = addressClass.getMethod("getByName", String.class)
-                                         .invoke(null, broadcast.getAddress().getHostAddress() + ':' +
-                                                       broadcast.getPort());
-            Class<?> snitchInterface = Class.forName("org.apache.cassandra.locator.IEndpointSnitch", true, classLoader);
-            return snitchInterface.getMethod("getDatacenter", addressClass).invoke(snitch, address) + "/" +
-                   snitchInterface.getMethod("getRack", addressClass).invoke(snitch, address);
+            String address = broadcast.getAddress().getHostAddress() + ':' + broadcast.getPort();
+            return snitchInfo.getMethod("getDatacenter", String.class).invoke(snitch, address) + "/" +
+                   snitchInfo.getMethod("getRack", String.class).invoke(snitch, address);
         }
         catch (ReflectiveOperationException e)
         {

@@ -78,17 +78,26 @@ public class Dse6DialectSmokeTest extends DseDialectTestBase
         .setup(cluster -> cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".t (k int PRIMARY KEY, v text)"))
         .runAfterNodeUpgrade((cluster, node) -> {
             assertThat(peersAtDialect(cluster, node)).isEqualTo(1);
+            assertThat(countMatches(cluster.get(node).nodetoolResult("status").getStdout(), "(?m)^UN ")).isEqualTo(2);
             // a write coordinated by the upgraded node reaches the HCD 1.2 replica at version 11 ...
             cluster.coordinator(node).execute("INSERT INTO " + KEYSPACE + ".t (k, v) VALUES (1, 'one')",
                                               ConsistencyLevel.ALL);
             assertThat(cluster.get(2).executeInternal("SELECT v FROM " + KEYSPACE + ".t WHERE k = 1")[0][0])
             .isEqualTo("one");
+            Object[][] own = cluster.coordinator(node).execute("SELECT v FROM " + KEYSPACE + ".t WHERE k = 1",
+                                                               ConsistencyLevel.ALL);
+            assertThat(own).isEqualTo(new Object[][]{ { "one" } });
             // ... and a read coordinated by the HCD 1.2 node reaches the upgraded replica
             cluster.get(node).executeInternal("INSERT INTO " + KEYSPACE + ".t (k, v) VALUES (2, 'two')");
             Object[][] rows = cluster.coordinator(2).execute("SELECT v FROM " + KEYSPACE + ".t WHERE k = 2",
                                                              ConsistencyLevel.ALL);
             assertThat(rows).hasNumberOfRows(1);
             assertThat(rows[0][0]).isEqualTo("two");
+            // so does a write
+            cluster.coordinator(2).execute("INSERT INTO " + KEYSPACE + ".t (k, v) VALUES (3, 'three')",
+                                           ConsistencyLevel.ALL);
+            assertThat(cluster.get(node).executeInternal("SELECT v FROM " + KEYSPACE + ".t WHERE k = 3"))
+            .isEqualTo(new Object[][]{ { "three" } });
         })
         .run();
     }

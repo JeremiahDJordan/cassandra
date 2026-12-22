@@ -355,6 +355,15 @@ public class UpgradeTestBase extends DistributedTestBase
             return this;
         }
 
+        /** As {@link #singleUpgrade(Version, Version)}, to nodes in the given storage compatibility mode **/
+        public TestCase singleUpgrade(Version from, Version to, StorageCompatibilityMode mode)
+        {
+            TestVersions tests = new TestVersions(from, Arrays.asList(to), Arrays.asList(mode), Collections.emptyList(), null);
+            logger.info("Adding upgrade of {}", tests);
+            this.upgrade.add(tests);
+            return this;
+        }
+
         /** Will test this specific upgrade path **/
         public TestCase strictSingleUpgradeToCurrent(Semver from)
         {

@@ -20,6 +20,8 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.MalformedURLException;
 import java.net.URL;
@@ -28,6 +30,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -39,16 +43,20 @@ import java.util.function.Predicate;
 
 import com.google.common.collect.ImmutableSet;
 
+import org.junit.After;
 import org.junit.Assume;
 import org.junit.BeforeClass;
 
+import org.apache.cassandra.batchlog.BatchlogManager;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.UpgradeableCluster;
+import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.api.IInstance;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
+import org.apache.cassandra.distributed.api.IInstanceInitializer;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.impl.AbstractCluster;
@@ -60,11 +68,21 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.upgrade.UpgradeTestBase;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.HeartBeatState;
+import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseDialectVersions;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.distributed.impl.TestEndpointCache.toCassandraInetAddressAndPort;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 
 /**
@@ -90,6 +108,12 @@ import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
  * by the {@code test-jvm-dtest-dse} target; with {@code test-jvm-dtest-some} rebuild it by hand after every product
  * change, or the test runs stale code).
  * Without the HCD 1.2 jar the tests are skipped; without the jar of this build they fail with "No … versions found".
+ * <p>
+ * An upgraded node learns the ring from its saved peers, as a node whose peers don't answer its shadow round, which
+ * HCD 1.2 nodes without gossip ignore; {@link #completeNodeFiles} gives them the {@code nodes/} files of a DSE node.
+ * After each start the harness checks that the node derived the others as joined with their tokens, data center and
+ * rack. Then it gives the node the one state their gossip would add, the messaging version, and the node marks the
+ * running ones up on the answers to its echo ({@link #bringUpHcd12Peers}).
  * <p>
  * Where this software follows DSE rather than HCD 1.2 at version 11, HCD 1.2 is not an oracle and the tests must not
  * exercise the difference: GROUP BY reads (DSE writes its own DataLimits kind ordinals at 11, 2 and 3 for GROUP BY,
@@ -125,6 +149,8 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
      * initializer.
      */
     private static final Map<Integer, ClassLoader> INSTANCE_CLASS_LOADERS = new ConcurrentHashMap<>();
+    /** The cluster of the running test, whose HCD 1.2 nodes {@link #completeNodeFiles} prepared for the upgrade. */
+    private static volatile UpgradeableCluster cluster;
 
     /**
      * The native-library classes are shared between the instance class loaders of this build (one JNA registration
@@ -155,6 +181,14 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
                           Files.isRegularFile(jar));
     }
 
+    /** The clusters of the test are closed: their class loaders must not be kept alive, nor used by the next test. */
+    @After
+    public void forgetCluster()
+    {
+        cluster = null;
+        INSTANCE_CLASS_LOADERS.clear();
+    }
+
     @BeforeClass
     public static void assumeDse6Supported()
     {
@@ -166,23 +200,109 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
         return Paths.get(HCD12_DTEST_JAR_DIRECTORY, "dtest-" + HCD12_DTEST_JAR_VERSION + ".jar");
     }
 
+    private static Version hcd12Version()
+    {
+        try
+        {
+            return new Version(HCD12_DTEST_JAR_VERSION, new URL[]{ hcd12DtestJar().toUri().toURL() });
+        }
+        catch (MalformedURLException e)
+        {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * Completes the {@code nodes/} files of the running HCD 1.2 nodes with what a DSE node's hold and those of a node
+     * started without gossip lack: its tokens and that its bootstrap is complete, without which this software does not
+     * start from the stored peers, and the data center and rack of each peer, without which it leaves the peer out of the
+     * ring.
+     */
+    private static void completeNodeFiles(UpgradeableCluster cluster)
+    {
+        DseDialectTestBase.cluster = cluster;
+        for (int node = 1; node <= cluster.size(); node++)
+        {
+            ClassLoader classLoader = instanceClassLoader(node);
+            try
+            {
+                Class<?> storageServiceClass = Class.forName("org.apache.cassandra.service.StorageService", true, classLoader);
+                Class<?> bootstrapStateClass = Class.forName("org.apache.cassandra.nodes.BootstrapState", true, classLoader);
+                Method setBootstrapState = storageServiceClass.getDeclaredMethod("setBootstrapState", bootstrapStateClass);
+                setBootstrapState.setAccessible(true);
+                setBootstrapState.invoke(null, bootstrapStateClass.getField("COMPLETED").get(null));
+
+                Object nodes = Class.forName("org.apache.cassandra.nodes.Nodes", true, classLoader).getMethod("nodes").invoke(null);
+                Class<?> addressClass = Class.forName("org.apache.cassandra.locator.InetAddressAndPort", true, classLoader);
+                Object storageService = storageServiceClass.getField("instance").get(null);
+                Object tokenMetadata = storageServiceClass.getMethod("getTokenMetadata").invoke(storageService);
+                Object local = nodes.getClass().getMethod("getLocal").invoke(nodes);
+                local.getClass().getMethod("updateTokens", Collection.class)
+                     .invoke(local, tokenMetadata.getClass().getMethod("getTokens", addressClass)
+                                                 .invoke(tokenMetadata, address(addressClass, cluster.get(node).config())));
+                Method update = nodes.getClass().getMethod("update", addressClass, Consumer.class);
+                for (int other = 1; other <= cluster.size(); other++)
+                {
+                    if (other == node)
+                        continue;
+                    IInstanceConfig peer = cluster.get(other).config();
+                    Consumer<Object> setLocation = info -> {
+                        set(info, "setDataCenter", peer.localDatacenter());
+                        set(info, "setRack", peer.localRack());
+                    };
+                    update.invoke(nodes, address(addressClass, peer), setLocation);
+                }
+                nodes.getClass().getMethod("syncToDisk").invoke(nodes);
+            }
+            catch (ReflectiveOperationException e)
+            {
+                throw new AssertionError("cannot complete the nodes/ files of node " + node, e);
+            }
+        }
+    }
+
+    /** The broadcast address of a node as an {@code InetAddressAndPort} of the HCD 1.2 instance {@code addressClass} is of. */
+    private static Object address(Class<?> addressClass, IInstanceConfig config) throws ReflectiveOperationException
+    {
+        InetSocketAddress address = config.broadcastAddress();
+        return addressClass.getMethod("getByAddressOverrideDefaults", InetAddress.class, Integer.class)
+                           .invoke(null, address.getAddress(), address.getPort());
+    }
+
+    private static void set(Object target, String setter, String value)
+    {
+        try
+        {
+            target.getClass().getMethod(setter, String.class).invoke(target, value);
+        }
+        catch (ReflectiveOperationException e)
+        {
+            throw new AssertionError(e);
+        }
+    }
+
+    /**
+     * The JVM-wide properties of the harness, restored when closed. The upgraded nodes set the trie version property.
+     * The HCD 1.2 nodes run without gossip and never answer the shadow round of an upgraded node, which then starts from
+     * its stored peers: one short attempt is enough.
+     */
+    protected static WithProperties harnessProperties()
+    {
+        return new WithProperties().clear(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION)
+                                   .set(CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS, 1)
+                                   .set(CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT, 2000);
+    }
+
     /**
      * A test case whose nodes start as HCD 1.2 at version 11 and are upgraded to this software in the DSE 6 mode. The
      * configuration, builder and before-restart hooks a test adds run after the harness ones instead of replacing them.
      */
     protected static TestCase dse6TestCase(int nodes)
     {
-        Version hcd12;
-        try
-        {
-            hcd12 = new Version(HCD12_DTEST_JAR_VERSION, new URL[]{ hcd12DtestJar().toUri().toURL() });
-        }
-        catch (MalformedURLException e)
-        {
-            throw new RuntimeException(e);
-        }
         Versions versions = Versions.find();
-        return new Dse6TestCase(versions).nodes(nodes).singleUpgrade(hcd12, versions.getLatest(CURRENT));
+        return new Dse6TestCase(versions).nodes(nodes)
+                                         .withoutDataStax40()
+                                         .singleUpgrade(hcd12Version(), versions.getLatest(CURRENT), StorageCompatibilityMode.DSE_6_8);
     }
 
     /**
@@ -215,6 +335,22 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
     {
         builder.withInstanceInitializer(DseDialectTestBase::initializeInstance)
                .withSharedClasses(sharedClasses());
+        IInstanceInitializer initializer = builder.getInstanceInitializer2();
+        builder.withInstanceInitializer(new IInstanceInitializer()
+        {
+            @Override
+            public void initialise(ClassLoader classLoader, ThreadGroup threadGroup, int node, int generation)
+            {
+                initializer.initialise(classLoader, threadGroup, node, generation);
+            }
+
+            @Override
+            public void afterStartup(IInstance instance)
+            {
+                if (runsThisSoftware(instance.config().num()) && !instance.config().has(Feature.GOSSIP))
+                    bringUpHcd12Peers((IInvokableInstance) instance);
+            }
+        });
     }
 
     private static void harnessBeforeNodeRestart(UpgradeableCluster cluster, int node)
@@ -243,6 +379,15 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
         }
 
         @Override
+        public TestCase setup(RunOnCluster setup)
+        {
+            return super.setup(cluster -> {
+                completeNodeFiles(cluster);
+                setup.run(cluster);
+            });
+        }
+
+        @Override
         public TestCase withConfig(Consumer<IInstanceConfig> config)
         {
             hasConfig = checkOnce(hasConfig, "withConfig");
@@ -268,13 +413,11 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
             });
         }
 
-        /** The upgraded nodes set the JVM-wide trie version property, which is restored once the cluster is closed. */
         @Override
         public void run() throws Throwable
         {
             INSTANCE_CLASS_LOADERS.clear();
-            try (WithProperties trieVersion =
-                 new WithProperties().clear(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION))
+            try (WithProperties properties = harnessProperties())
             {
                 super.run();
             }
@@ -363,6 +506,68 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
         {
             throw new RuntimeException(e);
         }
+    }
+
+    private static boolean runsThisSoftware(int node)
+    {
+        return isLoadable(THIS_SOFTWARE_MARKER_CLASS, instanceClassLoader(node));
+    }
+
+    /**
+     * Checks that a node of this software, just started without gossip, has every other node of the cluster as a joined
+     * member with its tokens, data center and rack. It derived the HCD 1.2 nodes from its saved peers, as nothing gave it
+     * their states; the nodes of this software gave it theirs. Then applies the state it has of each running HCD 1.2 node
+     * again as gossip would, with a later generation and the messaging version, which the saved peers don't have, and
+     * waits until they have answered the echo that marks them up.
+     */
+    private static void bringUpHcd12Peers(IInvokableInstance instance)
+    {
+        List<InetSocketAddress> running = new ArrayList<>();
+        for (int other = 1; other <= cluster.size(); other++)
+        {
+            IInstanceConfig peer = cluster.get(other).config();
+            if (peer.num() == instance.config().num())
+                continue;
+            InetSocketAddress address = peer.broadcastAddress();
+            String member = instance.callOnInstance(() -> member(address));
+            String expected = "JOINED [" + peer.getString("initial_token") + "] " + peer.localDatacenter() + ' ' + peer.localRack();
+            if (!expected.equals(member))
+                throw new AssertionError("node " + instance.config().num() + " derived node " + other + " as " + member +
+                                         " instead of " + expected);
+            if (cluster.get(other).isShutdown() || runsThisSoftware(other))
+                continue;
+            instance.runOnInstance(() -> applyMessagingVersion(address));
+            running.add(address);
+        }
+        awaitAsserted(() -> {
+            for (InetSocketAddress address : running)
+                if (!instance.callOnInstance(() -> Gossiper.instance.getLiveMembers().contains(toCassandraInetAddressAndPort(address))))
+                    throw new AssertionError("node " + instance.config().num() + " got no answer to its echo from " + address);
+        });
+    }
+
+    /** What the cluster metadata of the instance has of the node at {@code address}. */
+    private static String member(InetSocketAddress address)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId id = metadata.directory.peerId(toCassandraInetAddressAndPort(address));
+        if (id == null)
+            return "unknown";
+        Location location = metadata.directory.location(id);
+        return metadata.directory.peerState(id) + " " + metadata.tokenMap.tokens(id) + ' ' + location.datacenter + ' ' + location.rack;
+    }
+
+    private static void applyMessagingVersion(InetSocketAddress address)
+    {
+        InetAddressAndPort endpoint = toCassandraInetAddressAndPort(address);
+        Gossiper.runInGossipStageBlocking(() -> {
+            EndpointState saved = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+            EndpointState state = new EndpointState(new HeartBeatState(saved.getHeartBeatState().getGeneration() + 1, 0));
+            for (Map.Entry<ApplicationState, VersionedValue> entry : saved.states())
+                state.addApplicationState(entry.getKey(), entry.getValue());
+            state.addApplicationState(ApplicationState.NET_VERSION, StorageService.instance.valueFactory.networkVersion(DSE_DIALECT));
+            Gossiper.instance.applyStateLocally(Collections.singletonMap(endpoint, state));
+        });
     }
 
     private static boolean isLoadable(String className, ClassLoader classLoader)
@@ -527,6 +732,41 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
         {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * Stops the batchlog replay of {@code node}, which runs every 10 seconds and moves the start of its scan past the batches
+     * a test writes an hour in the past, so that {@link #replayFromTheFirstBatch} alone replays them.
+     */
+    static void stopBatchlogReplay(IInvokableInstance node)
+    {
+        node.runOnInstance(() -> {
+            try
+            {
+                BatchlogManager.instance.shutdownAndWait(1, TimeUnit.MINUTES);
+            }
+            catch (Exception e)
+            {
+                throw new AssertionError(e);
+            }
+        });
+    }
+
+    /** Replays the batchlog of {@code node} from its first batch, as its first replay after a start does. */
+    static void replayFromTheFirstBatch(IInvokableInstance node)
+    {
+        node.runOnInstance(() -> {
+            BatchlogManager restarted = new BatchlogManager();
+            try
+            {
+                restarted.forceBatchlogReplay();
+                restarted.shutdownAndWait(1, TimeUnit.MINUTES);
+            }
+            catch (Exception e)
+            {
+                throw new AssertionError(e);
+            }
+        });
     }
 
     /**

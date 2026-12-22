@@ -68,13 +68,13 @@ public class MixedModeDseBatchlogTest extends DseDialectTestBase
             UUID batch68 = atUnixMillis(hourAgo, 0).asUUID();
             UUID batch69 = atUnixMillis(hourAgo + 1, 0).asUUID();
             IInvokableInstance first = upgraded(cluster);
-            DseBatchlogStateTest.stopBatchlogReplay(first);
+            stopBatchlogReplay(first);
             long hintsBefore = first.callOnInstance(() -> StorageMetrics.totalHints.getCount());
             String insert = "INSERT INTO system.batches (id, mutations, version) VALUES (?, ?, ?)";
             first.executeInternal(insert, batch68, dse68, DseVersion.DSE_6_8_65.relativeMessagingVersion << 8);
             first.executeInternal(insert, batch69, dse69, DseVersion.DSE_6_9_26.relativeMessagingVersion << 8);
 
-            DseBatchlogStateTest.replayFromTheFirstBatch(first);
+            replayFromTheFirstBatch(first);
 
             assertRows(first.executeInternal("SELECT count(*) FROM system.batches"), row(0L));
             // the old replica acknowledged the replayed mutations: none was hinted

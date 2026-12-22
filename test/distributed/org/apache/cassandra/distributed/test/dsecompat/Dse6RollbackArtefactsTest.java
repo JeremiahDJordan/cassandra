@@ -94,7 +94,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  *     and CRC32); deleting it makes that upgrade a first import whatever DSE did, without relying on the fingerprint or
  *     on the host id check. Its temporary file {@code nodes/.hcd-import-marker.tmp}, left only by a crash while the
  *     marker is written: delete too; the upgrade marker {@code dse-upgrade-in-progress}: keep while the cluster is
- *     mixed (it is what refuses a start of this software without the mode);</li>
+ *     mixed (it is what refuses a start of this software without the mode); the record of the mode the node upgrades
+ *     from, {@code upgrade_source_mode}: delete, or a later upgrade in the mode of another DSE release is refused;</li>
  * <li>saved caches: only cache files of this software, if any (none after a forced save here): delete.</li>
  * </ul>
  * A real first start also snapshots the local system keyspaces ({@code snapshots/upgrade-<old>-<new>-<ts>}, from
@@ -246,6 +247,7 @@ public class Dse6RollbackArtefactsTest extends DseDialectTestBase
 
             Path metadataDir = Path.of(config.getString("metadata_directory"));
             assertThat(walk(metadataDir.toString())).containsExactlyInAnyOrder("dse-upgrade-in-progress",
+                                                                               "upgrade_source_mode",
                                                                                "nodes/local",
                                                                                "nodes/peers",
                                                                                "nodes/.imported-by-hcd");
