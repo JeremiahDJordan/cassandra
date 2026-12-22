@@ -2257,6 +2257,15 @@ drop_compact_storage_enabled: false
 
 # Guardrail enabling secondary index queries that do not restrict on partition key (defaults to true)
 #non_partition_restricted_index_query_enabled: true
+
+# Whether SAI queries at a consistency level that waits for more than one replica, whose restrictions intersect
+# several non-key columns or several elements of one non-frozen collection, find the rows whose matching values were
+# written to different replicas. Each replica then returns the rows that match any of the restricted cells, and the
+# coordinator filters the reconciled rows, so these queries read and send more rows. Partition-restricted queries of
+# this kind run as range reads. Turn it on once every node runs this version, and set it to the same value on
+# every node.
+# sai_non_strict_filtering_enabled: false
+
 # Maximum number of referenced SAI indexes on a replica when executing a SELECT query
 # before emitting a warning (defaults to 32)
 #sai_sstable_indexes_per_query_warn_threshold: 32

@@ -48,6 +48,10 @@ If query performance degrades on large (`sstable_max_size` ~2GB) SAI indexed SST
 The `cassandra.yaml` options `sai_sstable_indexes_per_query_warn_threshold` (default: 32) and `sai_sstable_indexes_per_query_fail_threshold` (default: disabled) determine the number of SSTable indexes a SAI query touches before warning clients and failing queries respectively.
 When enabled, they can provide feedback for clients and protection for the database in the face of sub-optimal read queries.
 
+The `cassandra.yaml` option `sai_non_strict_filtering_enabled` (default: false) makes SAI queries at a consistency level that waits for more than one replica find rows whose restricted columns, or restricted elements of a non-frozen collection, were written to different replicas.
+Each replica then returns the rows that match any of the restricted cells, and the coordinator filters the reconciled rows, so these queries read and send more rows, and partition-restricted queries of this kind run as range reads.
+Turn it on once every node runs a version that has it, and set the same value on every node.
+
 == About SAI encryption
 
 With SAI indexes, its on-disk components are simply additional SSTable data.

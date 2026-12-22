@@ -110,6 +110,22 @@ New features
       and uuid columns. Strings are ordered by their bytes (code points, no collation). Indexes with an analyzer
       ('case_sensitive': false, 'normalize', 'ascii', 'index_analyzer', 'query_analyzer') don't serve these
       restrictions. No index rebuild, new index version or messaging change is needed.
+    - New setting sai_non_strict_filtering_enabled, false by default. When it is true, SAI queries at a consistency
+      level that waits for more than one replica, whose restrictions intersect several non-key columns, a static column
+      and another column, or several elements of one non-frozen collection, also return the rows whose matching values
+      were written to different replicas. Each replica then returns the rows that match any of the restricted cells,
+      including restrictions on indexed key columns, and the coordinator filters the reconciled rows, so these queries
+      read and send more rows. A query fails with an OverloadedException when the coordinator caches more of these rows
+      for a page than replica_filtering_protection.cached_rows_fail_threshold (32000 by default). Such queries
+      restricted to one partition run as range reads of that partition: they use range_request_timeout and the range
+      read metrics, get no digest reads or speculative retries, and a denylisted partition is refused with
+      denylist_reads_enabled as for other reads of a partition. A read that waits for one replica, such as LOCAL_QUORUM
+      with one replica in the local datacenter, filters on that replica and no longer counts for the
+      intersect_filtering_query guardrail. Reads of a full primary key that skip the index, SERIAL and LOCAL_SERIAL
+      reads, top-k queries, disjunctions with a static column and queries of other indexes still filter on each replica.
+      The coordinator compares an SAI-indexed inet column in CQL order, so a range restriction that mixes IPv4 and IPv6
+      addresses can match other rows than without the setting. Turn it on once every node runs this version, and set the
+      same value on every node.
 
 Upgrading
 ---------
@@ -129,6 +145,16 @@ Upgrading
       last row can be returned; BM25 on indexes before version ED averages document lengths over different documents. By
       default the cap is an eighth of the heap at 1 KiB per key divided by concurrent_reads (32768 keys for 8 GiB and 32
       reads); 0 or a negative value turns the switch off.
+    - For a matching row inside a range tombstone, SAI queries no longer return older cells of other replicas that the
+      range tombstone deletes, and for a partition that matches by its static row, no longer return rows of other
+      replicas that a range tombstone deletes. Filtering queries now read and return the range tombstones of such a
+      partition, which count for tombstone_warn_threshold and tombstone_failure_threshold. An analyzed match (':', or
+      '=' on an analyzed index) of a value without terms, such as stop words only, now matches no row also where the
+      index doesn't serve the read, as it does where the index serves it; where the index doesn't serve them, analyzed
+      CONTAINS and CONTAINS KEY of such a value match no element, and NOT CONTAINS and NOT CONTAINS KEY match every row.
+      The intersect_filtering_query guardrail now counts restrictions on different elements of one non-frozen
+      collection, such as s CONTAINS 1 AND s CONTAINS 2, as an intersection, and no longer counts a disjunction of
+      restrictions on different regular columns, such as k = 0 AND (a = 1 OR b = 2).
     - memtable_offheap_space: 0 is now rejected at startup when memtable_allocation_type is
     offheap_buffers or offheap_objects. Set a positive memtable_offheap_space, or an allocation
     type that does not allocate off-heap. See CASSANDRA-21019.

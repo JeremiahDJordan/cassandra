@@ -42,9 +42,6 @@ import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 
 public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
 {
-    public static final String UNSUPPORTED_NON_STRICT_OPERATOR =
-    "Operator %s is only supported in intersections for reads that do not require replica reconciliation.";
-
     private final ColumnFamilyStore cfs;
     private final TableQueryMetrics queryMetrics;
 
@@ -245,6 +242,12 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     public boolean supportsMultiRangeReadCommand()
     {
         return true;
+    }
+
+    @Override
+    public boolean relaxesNonStrictFilters()
+    {
+        return DatabaseDescriptor.getSaiNonStrictFilteringEnabled();
     }
 
     @Override

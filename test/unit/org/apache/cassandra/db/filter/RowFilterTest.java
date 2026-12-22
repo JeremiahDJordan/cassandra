@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.filter;
 
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.Test;
@@ -31,6 +32,8 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
@@ -46,6 +49,7 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.InvalidPatternException;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -140,6 +144,9 @@ public class RowFilterTest
                                               .addPartitionKeyColumn("pk", Int32Type.instance)
                                               .addRegularColumn("r", Int32Type.instance)
                                               .addRegularColumn("t", UTF8Type.instance)
+                                              .addRegularColumn("s", SetType.getInstance(Int32Type.instance, true))
+                                              .addRegularColumn("fs", SetType.getInstance(Int32Type.instance, false))
+                                              .addRegularColumn("m", MapType.getInstance(Int32Type.instance, Int32Type.instance, true))
                                               .build();
 
         // Empty filter - no expressions
@@ -169,6 +176,106 @@ public class RowFilterTest
         builder.add(t, Operator.EQ, ByteBufferUtil.EMPTY_BYTE_BUFFER);
         filter = builder.build();
         assertTrue(filter.isMutableIntersection());
+
+        // Single expression on a multi-cell collection column
+        ColumnMetadata s = metadata.getColumn(new ColumnIdentifier("s", true));
+        builder = RowFilter.builder(false);
+        builder.add(s, Operator.CONTAINS, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        filter = builder.build();
+        assertFalse(filter.isMutableIntersection());
+
+        // Two expressions on a multi-cell collection column target different cells, which can be on different
+        // replicas - this is a mutable intersection
+        builder = RowFilter.builder(false);
+        builder.add(s, Operator.CONTAINS, ByteBufferUtil.bytes(1));
+        builder.add(s, Operator.CONTAINS, ByteBufferUtil.bytes(2));
+        filter = builder.build();
+        assertTrue(filter.isMutableIntersection());
+
+        // Two expressions on a frozen collection column, which is a single cell
+        ColumnMetadata fs = metadata.getColumn(new ColumnIdentifier("fs", true));
+        builder = RowFilter.builder(false);
+        builder.add(fs, Operator.GT, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        builder.add(fs, Operator.LT, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        filter = builder.build();
+        assertFalse(filter.isMutableIntersection());
+
+        // Two expressions on one entry of a multi-cell map, and on two entries
+        ColumnMetadata m = metadata.getColumn(new ColumnIdentifier("m", true));
+        RowFilter.Expression m1Lower = new RowFilter.MapComparisonExpression(m, ByteBufferUtil.bytes(1), Operator.GT, ByteBufferUtil.bytes(1));
+        RowFilter.Expression m1Upper = new RowFilter.MapComparisonExpression(m, ByteBufferUtil.bytes(1), Operator.LT, ByteBufferUtil.bytes(5));
+        RowFilter.Expression m2 = new RowFilter.MapComparisonExpression(m, ByteBufferUtil.bytes(2), Operator.EQ, ByteBufferUtil.bytes(1));
+        assertFalse(filter(false, List.of(m1Lower, m1Upper)).isMutableIntersection());
+        RowFilter.Expression m1Key = new RowFilter.SimpleExpression(m, Operator.CONTAINS_KEY, ByteBufferUtil.bytes(1), null, null);
+        RowFilter.Expression m1NotKey = new RowFilter.SimpleExpression(m, Operator.NOT_CONTAINS_KEY, ByteBufferUtil.bytes(1), null, null);
+        RowFilter.Expression m1Neq = new RowFilter.MapComparisonExpression(m, ByteBufferUtil.bytes(1), Operator.NEQ, ByteBufferUtil.bytes(6));
+        assertFalse(filter(false, List.of(m1Key, m1Neq)).isMutableIntersection());
+        assertFalse(filter(false, List.of(m1NotKey, m1Neq)).isMutableIntersection());
+        assertTrue(filter(false, List.of(m1Lower, m2)).isMutableIntersection());
+
+        // A disjunction of two columns, or of two elements of a multi-cell collection column
+        RowFilter.Expression r1 = new RowFilter.SimpleExpression(r, Operator.EQ, ByteBufferUtil.bytes(1), null, null);
+        RowFilter.Expression t1 = new RowFilter.SimpleExpression(t, Operator.EQ, ByteBufferUtil.bytes("a"), null, null);
+        RowFilter.Expression s1 = new RowFilter.SimpleExpression(s, Operator.CONTAINS, ByteBufferUtil.bytes(1), null, null);
+        RowFilter.Expression s2 = new RowFilter.SimpleExpression(s, Operator.CONTAINS, ByteBufferUtil.bytes(2), null, null);
+        assertFalse(filter(true, List.of(r1, t1)).isMutableIntersection());
+        assertFalse(filter(true, List.of(s1, s2)).isMutableIntersection());
+
+        // A key restriction and a disjunction of two columns
+        ColumnMetadata pk = metadata.getColumn(new ColumnIdentifier("pk", true));
+        RowFilter.Expression pk1 = new RowFilter.SimpleExpression(pk, Operator.EQ, ByteBufferUtil.bytes(1), null, null);
+        assertFalse(filter(false, List.of(pk1), element(true, List.of(r1, t1))).isMutableIntersection());
+
+        // A column and a disjunction on another column, or a disjunction of an intersection
+        assertTrue(filter(false, List.of(r1), element(true, List.of(t1, s1))).isMutableIntersection());
+        assertTrue(filter(true, List.of(s1), element(false, List.of(r1, t1))).isMutableIntersection());
+    }
+
+    private static RowFilter filter(boolean isDisjunction, List<RowFilter.Expression> expressions, RowFilter.FilterElement... children)
+    {
+        return new RowFilter(element(isDisjunction, expressions, children), true, IndexHints.NONE, OptimizerOptions.NONE);
+    }
+
+    private static RowFilter.FilterElement element(boolean isDisjunction, List<RowFilter.Expression> expressions, RowFilter.FilterElement... children)
+    {
+        return new RowFilter.FilterElement(isDisjunction, expressions, List.of(children));
+    }
+
+    /**
+     * An analyzed CONTAINS KEY doesn't match a row without the map.
+     */
+    @Test
+    public void testAnalyzedContainsKeyWithoutMap()
+    {
+        TableMetadata metadata = TableMetadata.builder("testks", "testcf")
+                                              .addPartitionKeyColumn("pk", Int32Type.instance)
+                                              .addRegularColumn("r", Int32Type.instance)
+                                              .addRegularColumn("m", MapType.getInstance(UTF8Type.instance, Int32Type.instance, true))
+                                              .build();
+        ColumnMetadata r = metadata.getColumn(new ColumnIdentifier("r", true));
+        ColumnMetadata m = metadata.getColumn(new ColumnIdentifier("m", true));
+
+        Index.Analyzer analyzer = new Index.Analyzer()
+        {
+            public List<ByteBuffer> indexedTokens(ByteBuffer value)
+            {
+                return List.of(value);
+            }
+
+            public List<ByteBuffer> queriedTokens()
+            {
+                return List.of(UTF8Type.instance.decompose("a"));
+            }
+        };
+        RowFilter.Expression containsKey = new RowFilter.SimpleExpression(m, Operator.CONTAINS_KEY, UTF8Type.instance.decompose("a"), analyzer, null);
+        RowFilter filter = new RowFilter(element(false, List.of(containsKey)), false, IndexHints.NONE, OptimizerOptions.NONE);
+
+        Row row = BTreeRow.create(Clustering.EMPTY,
+                                  LivenessInfo.EMPTY,
+                                  Row.Deletion.LIVE,
+                                  BTree.singleton(new BufferCell(r, 1, Cell.NO_TTL, Cell.NO_DELETION_TIME, Int32Type.instance.decompose(1), null)));
+        DecoratedKey key = Murmur3Partitioner.instance.decorateKey(Int32Type.instance.decompose(1));
+        assertFalse(filter.isSatisfiedBy(metadata, key, row, 1));
     }
 
     /**

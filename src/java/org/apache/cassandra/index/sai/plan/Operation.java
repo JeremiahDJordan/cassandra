@@ -297,7 +297,7 @@ public class Operation
 
         static Node buildTree(QueryController controller, List<RowFilter.Expression> expressions, List<RowFilter.FilterElement> children, boolean isDisjunction)
         {
-            OperatorNode node = isDisjunction ? new OrNode() : new AndNode();
+            OperatorNode node = isDisjunction ? new OrNode() : new AndNode(controller.usesStrictFiltering());
             for (RowFilter.Expression expression : expressions)
                 node.add(buildExpression(controller, expression, isDisjunction));
             for (RowFilter.FilterElement child : children)
@@ -432,6 +432,21 @@ public class Operation
 
     public static class AndNode extends OperatorNode
     {
+        // Whether the restrictions are intersected. If not, the node returns the rows that match any restricted cell:
+        // a row that matches once the coordinator reconciles it matches each restriction on the replica that has the
+        // latest value of the cell. The restrictions on a column that is a single cell are still intersected.
+        private final boolean strict;
+
+        public AndNode()
+        {
+            this(true);
+        }
+
+        AndNode(boolean strict)
+        {
+            this.strict = strict;
+        }
+
         @Override
         protected OperationType operationType()
         {
@@ -442,6 +457,84 @@ public class Operation
         protected Plan.Builder planBuilder(QueryController controller)
         {
             return controller.planFactory.intersectionBuilder();
+        }
+
+        @Override
+        FilterTree filterTree()
+        {
+            if (strict)
+                return super.filterTree();
+
+            if (hasEmptyChild())
+                return EmptyNode.EMPTY_TREE;
+
+            ListMultimap<ColumnMetadata, Expression> union = ArrayListMultimap.create();
+            List<FilterTree> cells = new ArrayList<>();
+            for (ColumnMetadata column : expressionMap.keySet())
+            {
+                List<Expression> expressions = expressionMap.get(column);
+                if (isCellIntersection(column, expressions))
+                {
+                    ListMultimap<ColumnMetadata, Expression> cell = ArrayListMultimap.create();
+                    cell.putAll(column, expressions);
+                    cells.add(new FilterTree(OperationType.AND, cell));
+                }
+                else
+                {
+                    union.putAll(column, expressions);
+                }
+            }
+
+            FilterTree tree = new FilterTree(OperationType.OR, union);
+            for (FilterTree cell : cells)
+                tree.addChild(cell);
+            for (Node child : children())
+                if (child.canFilter())
+                    tree.addChild(child.filterTree());
+            return tree;
+        }
+
+        @Override
+        Plan.KeysIteration plan(QueryController controller)
+        {
+            if (strict)
+                return super.plan(controller);
+
+            if (hasEmptyChild())
+                return controller.planFactory.nothing;
+
+            Plan.Builder builder = controller.planFactory.intersectionBuilder();
+            for (ColumnMetadata column : expressionMap.keySet())
+            {
+                List<Expression> expressions = expressionMap.get(column);
+                if (isCellIntersection(column, expressions))
+                {
+                    Plan.Builder cell = controller.planFactory.intersectionBuilder();
+                    controller.buildPlanForExpressions(cell, expressions);
+                    builder.add(cell.build());
+                }
+                else
+                {
+                    controller.buildPlanForExpressions(builder, expressions);
+                }
+            }
+            for (Node child : children)
+                if (child.canFilter())
+                    builder.add(child.plan(controller));
+            return builder.buildUnion();
+        }
+
+        private static boolean isCellIntersection(ColumnMetadata column, List<Expression> expressions)
+        {
+            return expressions.size() > 1 && !column.type.isMultiCell();
+        }
+
+        private boolean hasEmptyChild()
+        {
+            for (Node child : children)
+                if (child instanceof EmptyNode)
+                    return true;
+            return false;
         }
 
         @Override
@@ -519,7 +612,7 @@ public class Operation
     public static class EmptyNode extends Node
     {
         // A FilterTree that filters out all rows
-        private static final FilterTree EMPTY_TREE = new FilterTree(OperationType.OR, ArrayListMultimap.create());
+        static final FilterTree EMPTY_TREE = new FilterTree(OperationType.OR, ArrayListMultimap.create());
 
         @Override
         boolean canFilter()

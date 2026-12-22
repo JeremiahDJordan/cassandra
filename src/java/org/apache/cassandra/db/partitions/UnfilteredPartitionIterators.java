@@ -85,13 +85,16 @@ public abstract class UnfilteredPartitionIterators
 
     public static UnfilteredRowIterator getOnlyElement(final UnfilteredPartitionIterator iter, SinglePartitionReadCommand command)
     {
+        return getOnlyElement(iter, command.metadata(), command.partitionKey(), command.clusteringIndexFilter().isReversed());
+    }
+
+    public static UnfilteredRowIterator getOnlyElement(final UnfilteredPartitionIterator iter, TableMetadata metadata, DecoratedKey partitionKey, boolean isReversed)
+    {
         // If the query has no results, we'll get an empty iterator, but we still
         // want a RowIterator out of this method, so we return an empty one.
         UnfilteredRowIterator toReturn = iter.hasNext()
                               ? iter.next()
-                              : EmptyIterators.unfilteredRow(command.metadata(),
-                                                             command.partitionKey(),
-                                                             command.clusteringIndexFilter().isReversed());
+                              : EmptyIterators.unfilteredRow(metadata, partitionKey, isReversed);
 
         // Note that in general, we should wrap the result so that it's close method actually
         // close the whole UnfilteredPartitionIterator.

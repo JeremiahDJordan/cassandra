@@ -250,6 +250,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
+     * Whether this replica intersects the restrictions of the row filter on its own data, or returns the rows that
+     * match any restricted cell (see {@link RowFilter#relaxesIntersections}). It does so only for range reads, as the
+     * coordinator returns the response of a single-partition read whose digests match without filtering it.
+     */
+    boolean usesStrictFiltering()
+    {
+        return command instanceof SinglePartitionReadCommand || !command.rowFilter().relaxesIntersections(command.indexQueryPlan());
+    }
+
+    /**
      * @return token ranges used in the read command
      */
     List<DataRange> dataRanges()

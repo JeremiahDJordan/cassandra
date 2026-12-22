@@ -40,7 +40,10 @@ public class PartitionRangeQueryPager extends AbstractQueryPager<PartitionRangeR
 
         if (state != null)
         {
-            lastReturnedKey = query.metadata().partitioner.decorateKey(state.partitionKey);
+            // A paging state of a single-partition pager has no key, and continues the read of a single partition
+            lastReturnedKey = state.partitionKey == null && query.dataRange().isSinglePartition()
+                              ? (DecoratedKey) query.dataRange().startKey()
+                              : query.metadata().partitioner.decorateKey(state.partitionKey);
             lastReturnedRow = state.rowMark;
             restoreState(lastReturnedKey, state.remaining, state.remainingInPartition);
         }
@@ -86,15 +89,15 @@ public class PartitionRangeQueryPager extends AbstractQueryPager<PartitionRangeR
             pageRange = fullRange;
             limits = limits.forPaging(pageSize);
         }
-        // if the last key was the one of the end of the range we know that we are done
-        else if (lastReturnedKey.equals(fullRange.keyRange().right) && remainingInPartition() == 0 && lastReturnedRow == null)
-        {
-            return null;
-        }
         else
         {
             // We want to include the last returned key only if we haven't achieved our per-partition limit, otherwise, don't bother.
             boolean includeLastKey = remainingInPartition() > 0 && lastReturnedRow != null;
+
+            // if the last key was the one of the end of the range we know that we are done
+            if (!includeLastKey && lastReturnedKey.equals(fullRange.keyRange().right))
+                return null;
+
             AbstractBounds<PartitionPosition> bounds = makeKeyBounds(lastReturnedKey, includeLastKey);
             if (includeLastKey)
             {

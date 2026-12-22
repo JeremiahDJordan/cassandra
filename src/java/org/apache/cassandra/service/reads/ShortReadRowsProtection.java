@@ -26,8 +26,10 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
@@ -42,6 +44,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.transform.MoreRows;
 import org.apache.cassandra.db.transform.Transformation;
+import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tracing.Tracing;
@@ -214,8 +217,8 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
         ColumnFamilyStore.metricsFor(metadata.id).shortReadProtectionRequests.mark();
         Tracing.trace("Requesting {} extra rows from {} for short read protection", lastQueried, source);
 
-        SinglePartitionReadCommand cmd = makeFetchAdditionalRowsReadCommand(lastQueried);
-        UnfilteredRowIterator rows = UnfilteredPartitionIterators.getOnlyElement(commandExecutor.apply(cmd), cmd);
+        ReadCommand cmd = makeFetchAdditionalRowsReadCommand(lastQueried);
+        UnfilteredRowIterator rows = UnfilteredPartitionIterators.getOnlyElement(commandExecutor.apply(cmd), metadata, partitionKey, cmd.isReversed());
         return null == lastClosingBound ? rows : new RowsAfterClosingBound(rows, lastClosingBound);
     }
 
@@ -325,11 +328,24 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
         }
     }
 
-    private SinglePartitionReadCommand makeFetchAdditionalRowsReadCommand(int toQuery)
+    private ReadCommand makeFetchAdditionalRowsReadCommand(int toQuery)
     {
         ClusteringIndexFilter filter = command.clusteringIndexFilter(partitionKey);
         if (null != lastClustering)
             filter = filter.forPaging(metadata.comparator, lastClustering, false);
+
+        // Replicas relax the intersections of a filter that isn't strict only for range reads
+        if (!(command instanceof SinglePartitionReadCommand) && command.rowFilter().relaxesIntersections(command.indexQueryPlan()))
+        {
+            return PartitionRangeReadCommand.create(command.metadata(),
+                                                    command.nowInSec(),
+                                                    command.columnFilter(),
+                                                    command.rowFilter(),
+                                                    command.limits().forShortReadRetry(toQuery),
+                                                    new DataRange(new Bounds<>(partitionKey, partitionKey), filter),
+                                                    command.indexQueryPlan(),
+                                                    false);
+        }
 
         return SinglePartitionReadCommand.create(command.metadata(),
                                                  command.nowInSec(),

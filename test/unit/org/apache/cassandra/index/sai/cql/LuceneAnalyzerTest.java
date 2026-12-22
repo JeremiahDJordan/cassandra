@@ -428,6 +428,23 @@ public class LuceneAnalyzerTest extends SAITester
         assertRows(execute("SELECT id FROM %s WHERE val : 'the' AND val : 'test'"));
     }
 
+    /**
+     * A query of stop words only matches no row, also where the index doesn't serve it.
+     */
+    @Test
+    public void testStopWordsOnlyWithPrimaryKey() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer':'english'}");
+        execute("INSERT INTO %s (k, v) VALUES (0, 'the quick fox')");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k FROM %s WHERE v : 'the'"));
+            assertRows(execute("SELECT k FROM %s WHERE k = 0 AND v : 'the'"));
+            assertRows(execute("SELECT k FROM %s WHERE k = 0 AND v : 'quick'"), row(0));
+        });
+    }
+
     @Test
     public void testCharfilter()
     {

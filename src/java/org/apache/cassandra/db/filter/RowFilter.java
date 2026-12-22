@@ -268,28 +268,36 @@ public class RowFilter
     }
 
     /**
-     * @return true if this filter contains an intersection on either any static column or two regular mutable columns
+     * Whether the replicas of a range read with this filter return the rows that match any restricted cell of its
+     * intersections, so that the coordinator finds the rows that match once it reconciles them with the data of the
+     * other replicas. That is the case for a filter that isn't strict, served by an index query plan that relaxes such
+     * filters, other than top-k reads, whose rows the coordinator doesn't filter, and disjunctions with a static column,
+     * whose static and regular parts the coordinator filters separately.
+     *
+     * @param indexQueryPlan the index query plan of the read, if any
+     */
+    public boolean relaxesIntersections(@Nullable Index.QueryPlan indexQueryPlan)
+    {
+        return indexQueryPlan != null
+               && indexQueryPlan.relaxesNonStrictFilters()
+               && !indexQueryPlan.isTopK()
+               && !isStrict()
+               && !(containsDisjunctions() && hasStaticExpression());
+    }
+
+    /**
+     * @return true if this filter contains an intersection on either any static column, two regular mutable columns,
+     * or two elements of a non-frozen collection, which are separate cells
      */
     public boolean isMutableIntersection()
     {
         List<Expression> exprs = expressions();
-        Set<ColumnMetadata> columns = null;
         for (Expression e : exprs)
         {
             if (e.column.isStatic() && exprs.size() > 1)
                 return true;
-
-            if (!e.column.isPrimaryKeyColumn())
-            {
-                if (columns == null)
-                    columns = new HashSet<>(exprs.size());
-
-                columns.add(e.column);
-                if (columns.size() > 1)
-                    return true;
-            }
         }
-        return false;
+        return root.isMutableIntersection();
     }
 
     /**
@@ -896,6 +904,66 @@ public class RowFilter
         public List<Expression> expressions()
         {
             return expressions;
+        }
+
+        private boolean isMutableIntersection()
+        {
+            for (FilterElement child : children)
+            {
+                if (child.isMutableIntersection())
+                    return true;
+            }
+
+            if (isDisjunction)
+                return false;
+
+            // Two operands of a conjunction can be matched on different replicas, unless both restrict the same cell.
+            Set<Object> cells = new HashSet<>();
+            int operands = 0;
+            for (Expression e : expressions)
+            {
+                Object cell = mutableCell(e);
+                if (cell != null)
+                {
+                    cells.add(cell);
+                    operands++;
+                }
+            }
+            for (FilterElement child : children)
+            {
+                boolean restrictsCell = false;
+                for (Expression e : child.traversedExpressions())
+                {
+                    Object cell = mutableCell(e);
+                    if (cell != null)
+                    {
+                        cells.add(cell);
+                        restrictsCell = true;
+                    }
+                }
+                if (restrictsCell)
+                    operands++;
+            }
+            return operands > 1 && cells.size() > 1;
+        }
+
+        /**
+         * @return what identifies the cell restricted by the expression, or null for a primary key column. Each
+         * element of a non-frozen collection is a separate cell, identified by its key for a map comparison or a
+         * (NOT) CONTAINS KEY without analyzer, and by the expression otherwise.
+         */
+        @Nullable
+        private static Object mutableCell(Expression e)
+        {
+            if (e.column.isPrimaryKeyColumn())
+                return null;
+            if (!e.column.type.isMultiCell())
+                return e.column;
+            if (e instanceof MapComparisonExpression)
+                return Pair.create(e.column, ((MapComparisonExpression) e).key);
+            if ((e.operator == Operator.CONTAINS_KEY || e.operator == Operator.NOT_CONTAINS_KEY) && e.analyzer() == null)
+                return Pair.create(e.column, e.value);
+            return e;
         }
 
         private List<Expression> traversedExpressions()
@@ -1877,7 +1945,11 @@ public class RowFilter
             {
                 if (analyzer != null)
                 {
-                    for (Cell<?> cell : row.getComplexColumnData(column))
+                    ComplexColumnData complexData = row.getComplexColumnData(column);
+                    if (complexData == null)
+                        return false;
+
+                    for (Cell<?> cell : complexData)
                     {
                         AbstractType<?> elementType = mapType.nameComparator();
                         ByteBuffer elementValue = cell.path().get(0);

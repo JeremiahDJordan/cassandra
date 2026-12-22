@@ -121,6 +121,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
@@ -1034,6 +1035,16 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         SinglePartitionReadQuery.Group<? extends SinglePartitionReadQuery> group =
             SinglePartitionReadQuery.createGroup(table, nowInSec, columnFilter, rowFilter, limit, decoratedKeys, filter);
+
+        // Replicas relax the intersections of a filter that isn't strict only for range reads, as the coordinator
+        // returns the response of a single-partition read whose digests match without filtering it (CASSANDRA-19968).
+        if (group.queries.size() == 1
+            && !options.getConsistency().isSerialConsistency()
+            && rowFilter.relaxesIntersections(group.queries.get(0).indexQueryPlan()))
+        {
+            DecoratedKey key = decoratedKeys.get(0);
+            return PartitionRangeReadQuery.create(table, nowInSec, columnFilter, rowFilter, limit, new DataRange(new Bounds<>(key, key), filter));
+        }
 
         return group;
     }

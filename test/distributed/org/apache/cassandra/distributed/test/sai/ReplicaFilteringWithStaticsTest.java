@@ -19,6 +19,7 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
+import java.util.Set;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -156,6 +157,66 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         // don't post-filter at the coordinator with no regular column predicates in the query.
         String select = withKeyspace("SELECT pk0, ck0, ck1, s0, s1 FROM %s." + table + " WHERE ck1 = 2" + (sai ? "" : " ALLOW FILTERING"));
         assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(0, 1, 2, 6, 7));
+    }
+
+    @Test
+    public void testRangeTombstoneFromOtherReplica()
+    {
+        String table = "index_query_range_tombstone";
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk0 int, pk1 int, ck0 boolean, v1 set<int>, PRIMARY KEY ((pk0, pk1), ck0)) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(pk1) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+        disableCompaction(CLUSTER, KEYSPACE, table);
+
+        // node 2 has the stale element, node 1 has the range tombstone and the new row
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, pk1, ck0, v1) VALUES (1, 2, false, {1}) USING TIMESTAMP 1"));
+        CLUSTER.get(1).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk0 = 1 AND pk1 = 2 AND ck0 >= false AND ck0 <= false"));
+        CLUSTER.get(1).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 3 SET v1 = v1 + {2, 3, 4} WHERE pk0 = 1 AND pk1 = 2 AND ck0 = false"));
+
+        CLUSTER.get(1).flush(KEYSPACE);
+        CLUSTER.get(2).flush(KEYSPACE);
+
+        String select = withKeyspace("SELECT ck0, v1 FROM %s." + table + " WHERE pk1 = 2 ALLOW FILTERING");
+        assertRows(CLUSTER.coordinator(1).execute(select, ALL), row(false, Set.of(2, 3, 4)));
+    }
+
+    @Test
+    public void testRangeTombstoneWithinSinglePartition()
+    {
+        String table = "index_query_single_partition_range_tombstone";
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk0 int, pk1 int, ck0 boolean, v1 set<int>, x int, PRIMARY KEY ((pk0, pk1), ck0)) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(x) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+        disableCompaction(CLUSTER, KEYSPACE, table);
+
+        // node 2 has the stale element, node 1 has the range tombstone and the new row
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, pk1, ck0, v1, x) VALUES (1, 2, false, {1}, 5) USING TIMESTAMP 1"));
+        CLUSTER.get(1).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk0 = 1 AND pk1 = 2 AND ck0 >= false AND ck0 <= false"));
+        CLUSTER.get(1).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 3 SET v1 = v1 + {2, 3, 4}, x = 5 WHERE pk0 = 1 AND pk1 = 2 AND ck0 = false"));
+
+        CLUSTER.get(1).flush(KEYSPACE);
+        CLUSTER.get(2).flush(KEYSPACE);
+
+        String select = withKeyspace("SELECT ck0, v1 FROM %s." + table + " WHERE pk0 = 1 AND pk1 = 2 AND x = 5 LIMIT 10");
+        assertRows(CLUSTER.coordinator(1).execute(select, ALL), row(false, Set.of(2, 3, 4)));
+    }
+
+    @Test
+    public void testRangeTombstoneWithStaticMatch()
+    {
+        String table = "index_query_static_range_tombstone";
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (k int, c int, s int static, v int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(s) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+        disableCompaction(CLUSTER, KEYSPACE, table);
+
+        // node 2 has a row that node 1 deletes with a range tombstone, node 1 has the matching static value
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s." + table + " (k, c, v) VALUES (0, 1, 2) USING TIMESTAMP 1"));
+        CLUSTER.get(1).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE k = 0 AND c >= 1"));
+        CLUSTER.get(1).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 3 SET s = 1 WHERE k = 0"));
+
+        String select = withKeyspace("SELECT k, c, s, v FROM %s." + table + " WHERE s = 1");
+        assertRows(CLUSTER.coordinator(1).execute(select, ALL), row(0, null, 1, null));
     }
 
     @AfterClass

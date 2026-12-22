@@ -1311,6 +1311,15 @@ public interface Index
         }
         
         /**
+         * @return true if the replicas of a range read with this plan return the rows that match any restricted cell
+         * of the intersections of a row filter that isn't strict (see {@link RowFilter#relaxesIntersections})
+         */
+        default boolean relaxesNonStrictFilters()
+        {
+            return false;
+        }
+
+        /**
          * @return true if the indexes in this plan support querying multiple vnode ranges at once.
          */
         default boolean supportsMultiRangeReadCommand()
