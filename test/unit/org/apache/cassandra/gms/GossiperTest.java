@@ -54,8 +54,10 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SeedProvider;
+import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MockMessagingService;
 import org.apache.cassandra.net.MockMessagingSpy;
+import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.StubClusterMetadataService;
@@ -351,6 +353,34 @@ public class GossiperTest
 
             assertFalse(Gossiper.instance.getLiveMembers().contains(remoteHostAddress));
             assertTrue(Gossiper.instance.getUnreachableMembers().contains(remoteHostAddress));
+        }
+        finally
+        {
+            MockMessagingService.cleanup();
+            Gossiper.instance.clearUnsafe();
+        }
+    }
+
+    @Test
+    public void testPeerIsUnreachableUntilItAnswersEcho() throws Exception
+    {
+        Gossiper.instance.clearUnsafe();
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
+        ClusterMetadataTestHelper.register(peer);
+        try
+        {
+            MockMessagingService.when(verb(Verb.ECHO_REQ)).dontReply();
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(peer, new EndpointState(new HeartBeatState(2))));
+            assertFalse(Gossiper.instance.getLiveMembers().contains(peer));
+            assertTrue(Gossiper.instance.getUnreachableMembers().contains(peer));
+            Util.spinAssertEquals(true, () -> Gossiper.instance.getEndpointDowntime(peer) > 0, 10);
+
+            MockMessagingService.cleanup();
+            MockMessagingService.when(verb(Verb.ECHO_REQ)).respondWithPayloadForEachReceiver((Message<NoPayload> echo) -> NoPayload.noPayload, Verb.ECHO_RSP);
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(peer, new EndpointState(new HeartBeatState(3))));
+            Util.spinAssertEquals(false, () -> Gossiper.instance.getUnreachableMembers().contains(peer), 10);
+            assertTrue(Gossiper.instance.getLiveMembers().contains(peer));
+            assertEquals(0, Gossiper.instance.getEndpointDowntime(peer));
         }
         finally
         {
