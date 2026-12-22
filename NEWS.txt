@@ -332,6 +332,10 @@ Upgrading
       before the view was flushed for another reason. This is one more flush for each view and one of system.batches
       for each stream session and table, so a repair with many sessions can leave more small sstables in the views and
       in system.batches.
+    - Setting the native transport timeout at runtime, with setNativeTransportTimeoutMillis of the JMX MBean
+      `org.apache.cassandra.db:type=StorageService`, now takes effect: it changes the deadlines of requests, load
+      shedding and when a queued request is refused. Before, a node kept using the timeout it had at its first request,
+      although the getter returned the new one.
 
 5.0.8
 ======
