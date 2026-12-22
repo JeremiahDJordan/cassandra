@@ -48,6 +48,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.SyncUtil;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -279,6 +280,25 @@ public class Dse6UpgradeNodesPersistence extends NodesPersistence
     public static DseNodeWorkloads localWorkloadsInNodesDirectory()
     {
         return CC4NodesFileReader.readLocalWorkloads();
+    }
+
+    /**
+     * The release of {@code nodes/local}, read without recovering an interrupted DSE write.
+     * @return the release, or null if there is no {@code nodes/local}
+     * @throws RuntimeException if the file cannot be looked up, read or parsed
+     */
+    public static CassandraVersion releaseVersionInNodesDirectory()
+    {
+        return CC4NodesFileReader.readLocalReleaseVersion();
+    }
+
+    /**
+     * Whether a start in the DSE 6 mode imported the files of the nodes directory as they are now.
+     * @throws RuntimeException if the directory or a file in it exists but cannot be read
+     */
+    public static boolean isImported()
+    {
+        return importState(false) == ImportState.DONE;
     }
 
     /**

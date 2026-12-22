@@ -365,4 +365,15 @@ public final class DseCompat
             return null;
         return new int[]{ build.charAt(1) - '0', Integer.parseInt(build.substring(2)) };
     }
+
+    /** The mode of a node upgraded from the given DSE 6.8 or 6.9 release; null for any other release. */
+    @Nullable
+    public static StorageCompatibilityMode dse6Mode(@Nullable CassandraVersion release)
+    {
+        int[] minorAndPatch = dse6MinorAndPatch(release);
+        if (minorAndPatch == null)
+            return null;
+        return minorAndPatch[0] == 8 ? StorageCompatibilityMode.DSE_6_8
+                                     : minorAndPatch[0] == 9 ? StorageCompatibilityMode.DSE_6_9 : null;
+    }
 }

@@ -553,8 +553,10 @@ a second copy; uncomment those it has commented out):
 permissions after the switch to `UPGRADING` (section 5, F4). Take
 `/var/lib/cassandra/metadata`, where the preflight tool and the rollback check look for it whatever DSE's directories
 are; another directory works if every inspection of a node by the tool, item 0's preflight included, and every
-`--rollback-check` names it with `--metadata-dir` (`--aggregate` takes no such option). Keep it the same at every start
-until the switch to `UPGRADING`. Leave `flush_compression` unset, or `fast` or `table`; leave `hints_compression` unset,
+`--rollback-check` names it with `--metadata-dir` (`--aggregate` takes no such option). At the first
+start it holds no node metadata of another installation (`nodes/` or `nodes.migrated`), which would hide DSE's data from
+the check of the mode; keep it the same through the whole upgrade. Leave `flush_compression` unset, or
+`fast` or `table`; leave `hints_compression` unset,
 or set one DSE 5.1 can build (`LZ4Compressor`, `SnappyCompressor` or `DeflateCompressor`; appendix A); leave
 `transient_replication_enabled` false, and `-Dcassandra.sstable.checksums.type` and
 `-Dcassandra.sstable.compression.selector.class` unset; the shipped file names `paxos_variant` only in a comment: add
@@ -564,8 +566,10 @@ nodes without it). Add no `-Dcassandra.sai.latest.version` (section 2) and no
 `-Dcassandra.storage_compatibility_mode.dse_version` (the node gossips the DSE version 5.1.51 itself). Do not change the
 seed list. Keep `storage_compatibility_mode: DSE_5_1` while the node runs in the mode: it is the value of the DSE
 release the cluster ran. In the mode, `system.local` records only the numbers of the release (`SELECT release_version
-FROM system.local` shows them, `nodetool version` the whole release): DSE 5.1 parses them after a rollback. A start in a
-DSE 6 mode is refused once the node has started in `DSE_5_1`: its upgrade marker names DSE 5.1 (appendix A.1).
+FROM system.local` shows them, `nodetool version` the whole release): DSE 5.1 parses them after a rollback. A start on
+DSE 5.1's data in any other mode, `HCD_1` (the value of the shipped file), `UPGRADING` and `NONE` included, is refused
+before it changes a file, by the data directories at the first start and by the node's upgrade marker after it (appendix
+A.1). A single node goes through the DSE 5.1 mode and section 5 too.
 
 <a id="s3b-truststore"></a>**The truststore, with internode TLS.** DSE 5.1 opens the truststore without its password,
 HCD 2.0 opens the same file with it, so the certificates in it must be unencrypted; otherwise DSE 5.1 fails with `No
@@ -1142,6 +1146,15 @@ without the upgrade owner's decision.
   options or `lib/` beyond this runbook's settings and start again; otherwise report.
 * `storage_compatibility_mode DSE_5_1 gossips the DSE version 5.1.51: remove
   cassandra.storage_compatibility_mode.dse_version`: remove that `-D` option.
+* `The data directories are those of a DSE 5.1 node, with <directory>: start this node in storage_compatibility_mode
+  DSE_5_1, not <mode>`, in every other mode, on a single node too: the start changed no file. Set
+  `storage_compatibility_mode: DSE_5_1` and `sstable: selected_format: big` (section 3b step 3), then start the node.
+* `nodes/local in the metadata directory names DSE release <release>: …` or `The data directories are those of a DSE 6
+  node, …`: the node ran DSE 6; the start changed no file. Follow [RUNBOOK-DSE6.md](RUNBOOK-DSE6.md) for it (its
+  appendix A.1 lists these texts).
+* `Unable to check the node metadata files for a DSE release: <reason>` or `Unable to check for the data of a DSE node:
+  cannot read <path> (<error>). …`, in every mode: the start changed no file. Give HCD 2.0's OS user access to
+  `<metadata_directory>` or to what the text names, then start the node again.
 * `The DSE upgrade marker <path> is not of DSE 5.1: set the storage_compatibility_mode of the release it names`: the
   node is part of an upgrade from DSE 6 (its marker names DSE 6). Restart it in its DSE 6 mode (`DSE_6_8` or `DSE_6_9`)
   and follow [RUNBOOK-DSE6.md](RUNBOOK-DSE6.md), never in `DSE_5_1`: its way back is to DSE 6, which this runbook's
@@ -1182,11 +1195,7 @@ Logged: ERROR `Unable to write the DSE 5.1 upgrade marker <path>: create it by h
 5.1 mode is not refused`: create the file by hand (`dse-upgrade-in-progress`, with the line `DSE 5.1 upgrade in
 progress`, the release the check of appendix A.1 reads, owned by HCD 2.0's OS user). The WARN `Unable to write the
 content of the DSE 5.1 upgrade marker <path>: write the line 'DSE 5.1 upgrade in progress' into it, or a start in the
-mode of the other DSE release is not refused`: write that line into the file. WARN
-`Unable to check for the DSE upgrade marker <path>: the start with storage_compatibility_mode <mode> is not refused by
-it`: the metadata directory cannot be searched, so a start outside the modes went ahead without the check of the marker;
-make the directory searchable by HCD 2.0's OS user. If a DSE 5.1 node still runs, the node has started outside the mode,
-the point of no return (section 5): stop it and report to the upgrade owner.
+mode of the other DSE release is not refused`: write that line into the file.
 
 ### <a id="a3"></a>A.3 Schema, compression and column types, refused at startup
 

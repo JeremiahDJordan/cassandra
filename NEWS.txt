@@ -241,6 +241,19 @@ Upgrading
       in UPGRADING once every node ran 5.0, although the nodes still in HCD_1 or CASSANDRA_4 stored such expirations in
       formats that read them back as invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter and the offline
       tools apply the limit of their configured mode too (see below).
+    - A node refuses to start on the data of a DataStax Enterprise 5.1, 6.8 or 6.9 node in any other
+      storage_compatibility_mode than the one of its DSE release: DSE_5_1, DSE_6_8 or DSE_6_9. This holds for HCD_1, the
+      mode of the shipped cassandra.yaml, and for UPGRADING and NONE too, and for a single node: it can no longer go
+      straight from DSE to NONE, but starts in its DSE mode first, then in UPGRADING, then in NONE
+      (docs/dse-to-cc5/RUNBOOK-DSE51.md and RUNBOOK-DSE6.md). Earlier releases started outside the DSE modes, and
+      could leave data on which neither the DSE mode nor DSE itself started. The refusal comes before the node changes
+      an existing file (it creates configured directories that do not exist) and names the mode to set ("nodes/local in
+      the metadata directory names DSE release ..." or "The data directories are those of a DSE ... node"). A node also
+      refuses to start on data of a DSE 6 release other than 6.8 and 6.9, on data of DSE 6 when metadata_directory is
+      not DSE's, and, whatever its data, when it cannot read its metadata or data directories ("Unable to check ..."). A
+      node upgraded from DSE starts in UPGRADING and NONE once a start in its DSE mode has replayed the commit log. The
+      refusals hold for the first start on DSE's data, with a metadata_directory without the files of another
+      installation; after it they depend on metadata_directory, which must stay the same through the whole upgrade.
     - In storage_compatibility_mode DSE_6_8, DSE_6_9 and DSE_5_1, a coordinator refuses a read with a LIKE pattern
       other than a prefix ('ab%'), suffix ('%ab') or substring ('%ab%') match, such as 'a_b', 'a%b', '%a_b%' or a
       pattern without wildcards: DSE replicas would answer it with wrong rows. In DSE_5_1 it also refuses a read whose

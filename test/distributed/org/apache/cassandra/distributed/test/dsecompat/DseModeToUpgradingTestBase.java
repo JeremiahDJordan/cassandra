@@ -16,7 +16,9 @@
 
 package org.apache.cassandra.distributed.test.dsecompat;
 
+import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.HashSet;
 import java.util.List;
@@ -68,6 +70,17 @@ public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
     {
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int)"));
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.lwt (k int PRIMARY KEY, v int)"));
+    }
+
+    /** Creates the table directories of a DSE node, of which those DSE alone has stay after the upgrade. */
+    static void createDseTableDirectories(Cluster cluster, List<String> directories) throws IOException
+    {
+        for (IInvokableInstance instance : cluster)
+        {
+            Path data = Paths.get(((String[]) instance.config().get("data_file_directories"))[0]);
+            for (String directory : directories)
+                Files.createDirectories(data.resolve(directory));
+        }
     }
 
     /**

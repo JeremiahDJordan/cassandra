@@ -637,9 +637,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 LoggingSupportFactory.getLoggingSupport().onStartup();
 
                 FileUtils.setFSErrorHandler(new DefaultFSErrorHandler());
+                CassandraDaemon.getInstanceForTesting().runStartupChecksBeforeCommitLogStart();
                 CassandraDaemon.getInstanceForTesting().migrateSystemDataIfNeeded();
                 CassandraDaemon.logSystemInfo(inInstancelogger);
-                CassandraDaemon.getInstanceForTesting().runStartupChecksBeforeCommitLogStart();
                 CommitLog.instance.start();
 
                 // MessagingService setup needs to be configured before any interaction with Schema because Schema
