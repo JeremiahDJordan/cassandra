@@ -37,6 +37,7 @@ import java.util.zip.CRC32;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import io.netty.util.concurrent.FastThreadLocal;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -83,6 +84,15 @@ public class CommitLog implements CommitLogMBean
 {
     private static final Logger logger = LoggerFactory.getLogger(CommitLog.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 10, TimeUnit.SECONDS);
+
+    private static final FastThreadLocal<CRC32> checksums = new FastThreadLocal<CRC32>()
+    {
+        @Override
+        protected CRC32 initialValue()
+        {
+            return new CRC32();
+        }
+    };
 
     public static final CommitLog instance = CommitLog.construct();
 
@@ -473,6 +483,10 @@ public class CommitLog implements CommitLogMBean
             throw new FSWriteError(new IllegalStateException(errorMsg), segmentManager.allocatingFrom().getPath());
         }
 
+        byte[] serialized = Mutation.serializer.cachedSerialization(mutation, storageVersion);
+        if (serialized != null)
+            return addSerialized(mutation, serialized);
+
         try (DataOutputBuffer dob = DataOutputBuffer.scratchBuffer.get())
         {
             Mutation.serializer.serialize(mutation, dob, storageVersion);
@@ -510,6 +524,38 @@ public class CommitLog implements CommitLogMBean
         {
             throw new FSWriteError(e, segmentManager.allocatingFrom().getPath());
         }
+    }
+
+    /**
+     * Writes a mutation from the serialization it keeps in memory, computing both checksums before the space for
+     * it is allocated.
+     */
+    private CommitLogPosition addSerialized(Mutation mutation, byte[] serialized)
+    {
+        int size = serialized.length;
+        CRC32 checksum = checksums.get();
+        checksum.reset();
+        updateChecksumInt(checksum, size);
+        int sizeChecksum = (int) checksum.getValue();
+        checksum.update(serialized, 0, size);
+        int mutationChecksum = (int) checksum.getValue();
+
+        Allocation alloc = segmentManager.allocate(mutation, size + ENTRY_OVERHEAD_SIZE);
+        try
+        {
+            ByteBuffer buffer = alloc.getBuffer();
+            buffer.putInt(size);
+            buffer.putInt(sizeChecksum);
+            buffer.put(serialized, 0, size);
+            buffer.putInt(mutationChecksum);
+        }
+        finally
+        {
+            alloc.markWritten();
+        }
+
+        executor.finishWriteFor(alloc);
+        return alloc.getCommitLogPosition();
     }
 
     /**

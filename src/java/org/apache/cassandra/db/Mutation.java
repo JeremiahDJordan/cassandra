@@ -568,6 +568,16 @@ public class Mutation implements IMutation, Supplier<Mutation>
         }
 
         /**
+         * The serialization of the mutation at the given version if it is kept in memory, computed and kept first if
+         * it was not, or null if the mutation is too large to keep it. The array must not be modified.
+         */
+        public byte[] cachedSerialization(Mutation mutation, int version)
+        {
+            Serialization serialization = serialization(mutation, version);
+            return serialization instanceof CachedSerialization ? ((CachedSerialization) serialization).serialized : null;
+        }
+
+        /**
          * Retrieve the cached serialization of this mutation, or compute and cache said serialization if it doesn't
          * exist yet. Note that this method is _not_ synchronized even though it may (and will often) be called
          * concurrently. Concurrent calls are still safe however, the only risk is that the value is not cached yet,
@@ -654,33 +664,14 @@ public class Mutation implements IMutation, Supplier<Mutation>
 
         public Mutation deserialize(DataInputPlus in, int version, DeserializationHelper.Flag flag) throws IOException
         {
-            Mutation m;
-            TeeDataInputPlus teeIn;
+            // A mutation read with the LOCAL flag is replayed from the commit log, and is not logged or sent again.
+            if (flag == DeserializationHelper.Flag.LOCAL)
+                return deserializeUpdates(in, version, flag);
+
             try (DataOutputBuffer dob = DataOutputBuffer.scratchBuffer.get())
             {
-                teeIn = new TeeDataInputPlus(in, dob, CACHEABLE_MUTATION_SIZE_LIMIT);
-
-                int size = teeIn.readUnsignedVInt32();
-                assert size > 0;
-
-                PartitionUpdate update = partitionUpdateSerializer.deserialize(teeIn, version, flag);
-                if (size == 1)
-                {
-                    m = new Mutation(update);
-                }
-                else
-                {
-                    ImmutableMap.Builder<TableId, PartitionUpdate> modifications = new ImmutableMap.Builder<>();
-                    DecoratedKey dk = update.partitionKey();
-
-                    modifications.put(update.metadata().id, update);
-                    for (int i = 1; i < size; ++i)
-                    {
-                        update = partitionUpdateSerializer.deserialize(teeIn, version, flag);
-                        modifications.put(update.metadata().id, update);
-                    }
-                    m = new Mutation(update.metadata().keyspace, dk, modifications.build(), approxTime.now());
-                }
+                TeeDataInputPlus teeIn = new TeeDataInputPlus(in, dob, CACHEABLE_MUTATION_SIZE_LIMIT);
+                Mutation m = deserializeUpdates(teeIn, version, flag);
 
                 //Only cache serializations that don't hit the limit
                 if (!teeIn.isLimitReached())
@@ -689,6 +680,27 @@ public class Mutation implements IMutation, Supplier<Mutation>
 
                 return m;
             }
+        }
+
+        private Mutation deserializeUpdates(DataInputPlus in, int version, DeserializationHelper.Flag flag) throws IOException
+        {
+            int size = in.readUnsignedVInt32();
+            assert size > 0;
+
+            PartitionUpdate update = partitionUpdateSerializer.deserialize(in, version, flag);
+            if (size == 1)
+                return new Mutation(update);
+
+            ImmutableMap.Builder<TableId, PartitionUpdate> modifications = new ImmutableMap.Builder<>();
+            DecoratedKey dk = update.partitionKey();
+
+            modifications.put(update.metadata().id, update);
+            for (int i = 1; i < size; ++i)
+            {
+                update = partitionUpdateSerializer.deserialize(in, version, flag);
+                modifications.put(update.metadata().id, update);
+            }
+            return new Mutation(update.metadata().keyspace, dk, modifications.build(), approxTime.now());
         }
 
         public Mutation deserialize(DataInputPlus in, int version) throws IOException

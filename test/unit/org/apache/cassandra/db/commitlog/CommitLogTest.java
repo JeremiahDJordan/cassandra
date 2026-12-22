@@ -1065,6 +1065,37 @@ public abstract class CommitLogTest
                      replayed instanceof TriePartitionUpdate);
     }
 
+    /// A mutation small enough to keep its serialization in memory is logged from it, and a larger one is serialized
+    /// into the log; both are replayed as they were added, with the size of their serialization.
+    @Test
+    public void replayMutationsBelowAndAboveCacheableSize() throws IOException
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STANDARD1);
+        int valueLength = (int) CassandraRelevantProperties.CACHEABLE_MUTATION_SIZE_LIMIT.getLong() + 1;
+        List<Mutation> mutations = new ArrayList<>();
+        mutations.add(new RowUpdateBuilder(cfs.metadata(), 0, "small").clustering("bytes").add("val", bytes("value")).build());
+        mutations.add(new RowUpdateBuilder(cfs.metadata(), 0, "large").clustering("bytes").add("val", ByteBuffer.allocate(valueLength)).build());
+        mutations.add(new RowUpdateBuilder(cfs.metadata(), 1, "small").clustering("other").add("val", bytes("other")).build());
+        for (Mutation mutation : mutations)
+            CommitLog.instance.add(mutation);
+        CommitLog.instance.sync(true);
+
+        List<String> activeSegments = CommitLog.instance.getActiveSegmentNames();
+        File[] files = CommitLog.instance.getSegmentManager().storageDirectory.tryList((file, name) -> activeSegments.contains(name));
+        CapturingReplayer replayer = new CapturingReplayer(CommitLog.instance, cfs.metadata());
+        replayer.replayFiles(files);
+
+        int version = StorageCompatibilityMode.current().commitLogMessagingVersion();
+        assertEquals(mutations.size(), replayer.updates.size());
+        for (int i = 0; i < mutations.size(); i++)
+        {
+            Mutation mutation = mutations.get(i);
+            assertEquals(mutation.serializedSize(version), (int) replayer.sizes.get(i));
+            assertEquals(TriePartitionUpdate.asTrieUpdate(mutation.getPartitionUpdate(cfs.metadata())),
+                         TriePartitionUpdate.asTrieUpdate(replayer.updates.get(i)));
+        }
+    }
+
     /// The trie encoding keys each column by its position among the table's columns when the mutation was logged. A
     /// schema change before replay that renumbers them -- here an added column that sorts before the others -- must
     /// not make the replayed cells land in the wrong columns.
@@ -1392,6 +1423,7 @@ public abstract class CommitLogTest
     {
         private final TableMetadata metadata;
         final List<PartitionUpdate> updates = new ArrayList<>();
+        final List<Integer> sizes = new ArrayList<>();
 
         CapturingReplayer(CommitLog commitLog, TableMetadata metadata)
         {
@@ -1405,7 +1437,10 @@ public abstract class CommitLogTest
             for (PartitionUpdate update : m.getPartitionUpdates())
             {
                 if (update.metadata().id.equals(metadata.id))
+                {
                     updates.add(update);
+                    sizes.add(size);
+                }
             }
         }
     }
