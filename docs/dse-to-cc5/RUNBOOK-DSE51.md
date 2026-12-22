@@ -1238,9 +1238,9 @@ the point of no return (section 5): stop it and report to the upgrade owner.
   class HCD 2.0 does not have (section 1 item 1b): roll the node back (section 4) and fix it on DSE 5.1 as those
   sections say.
 
-Not refused: a change of a table's compression over JMX (`setCompressionParameters` or `setCompressionParametersJson`
-of the table's MBean). Do not use it in `DSE_5_1`: with a compressor DSE 5.1 does not read, the node writes sstables DSE
-5.1 cannot read after a rollback.
+A change of a table's compression over JMX (`setCompressionParameters` or `setCompressionParametersJson` of the table's
+MBean) to a compressor DSE 5.1 does not read, and a `CQLSSTableWriter` in `DSE_5_1` whose table has one, are refused
+with the text of the schema change: use `LZ4Compressor`, `SnappyCompressor` or `DeflateCompressor`.
 
 ### <a id="a4"></a>A.4 Access controls and DSE features, refused at startup
 

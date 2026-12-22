@@ -86,6 +86,25 @@ public class CQLSSTableWriterDse6ClientTest
     }
 
     @Test
+    public void testCompressorDse6DoesNotReadRefused() throws Exception
+    {
+        try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
+                                                             .set(CLIENT_STORAGE_COMPATIBILITY_MODE, "DSE_6_8"))
+        {
+            CQLSSTableWriter.Builder builder =
+                CQLSSTableWriter.builder()
+                                .inDirectory(tempFolder.newFolder().getAbsolutePath())
+                                .forTable("CREATE TABLE ks.zstd (k int PRIMARY KEY, v int) " +
+                                          "WITH compression = {'class': 'ZstdCompressor'}")
+                                .using("INSERT INTO ks.zstd (k, v) VALUES (?, ?)");
+            assertThatThrownBy(builder::build)
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessage("storage_compatibility_mode DSE_6_8 refuses compressors DSE 6 does not read: DSE could not " +
+                        "read what it writes after a rollback; found: [ks.zstd (ZstdCompressor)]");
+        }
+    }
+
+    @Test
     public void testBigFormatRefused() throws Exception
     {
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
