@@ -851,6 +851,10 @@ public class RowFilterPeerGateTest extends CQLTester
         Gossiper.instance.getEndpointStateForEndpoint(other).markDead();
         versions.reset(other);
         assertAccepted();
+        // unless it's registered at a metadata version of Apache Cassandra 6.0
+        ClusterMetadataTestHelper.setNodeVersion(other, new NodeVersion(new CassandraVersion("6.0.0"), Version.V10));
+        awaitPeerUpdates();
+        assertRejected();
         removeFromRing(other);
 
         // a down peer removed from gossip, which forgets its version, isn't counted

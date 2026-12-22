@@ -16,24 +16,51 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
+import java.net.InetSocketAddress;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.distributed.UpgradeableCluster;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.Versions.Version;
+import org.apache.cassandra.gms.FailureDetector;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_APACHE_60_DTEST_JAR_DIR;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
+import static org.apache.cassandra.distributed.api.ConsistencyLevel.ONE;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 import static org.apache.cassandra.distributed.upgrade.Apache60UpgradeTest.assertVersions;
 import static org.apache.cassandra.distributed.upgrade.Apache60UpgradeTest.restart;
+import static org.apache.cassandra.distributed.upgrade.ApacheMixedClusterTestBase.bootstrapNode;
 import static org.apache.cassandra.distributed.upgrade.ApacheMixedClusterTestBase.startCluster;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 public class Apache60ReadTest extends UpgradeTestBase
 {
+    private static final String ANALYZED_READ = withKeyspace("SELECT k FROM %s.analyzed WHERE k = ? AND a = 'APPLE'");
+
+    // the read planned on node 1, kept there until node 3 is back
+    private static SinglePartitionReadCommand.Group planned;
+
     @Test
     public void testNegationsThroughoutUpgrade() throws Throwable
     {
@@ -76,6 +103,69 @@ public class Apache60ReadTest extends UpgradeTestBase
                 for (int key = 1; key <= 3; key++)
                     checkTTL(cluster, n, key);
             }
+        }
+    }
+
+    /**
+     * A read of a full primary key with an analyzed restriction, planned by a node in UPGRADING while the replica of
+     * the key, an Apache Cassandra 6.0 node that joined to roll back, is down and its messaging version unknown, and
+     * sent once the replica is back.
+     */
+    @Test
+    public void testAnalyzedFullKeyReadPlannedWhileApacheReplicaIsUnknown() throws Throwable
+    {
+        Version version = dtestJarVersion(TEST_APACHE_60_DTEST_JAR_DIR);
+        try (UpgradeableCluster cluster = startCluster(3, config -> {}, version, version))
+        {
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.analyzed (k int PRIMARY KEY, a text)"));
+            cluster.schemaChange(withKeyspace("CREATE INDEX a_idx ON %s.analyzed (a) USING 'sai' WITH OPTIONS = {'case_sensitive': 'false'}"));
+            restart(cluster, 1, CURRENT_VERSION, "CASSANDRA_6");
+            restart(cluster, 2, CURRENT_VERSION, "CASSANDRA_6");
+            restart(cluster, 1, CURRENT_VERSION, "UPGRADING");
+            bootstrapNode(cluster, version);
+
+            IInvokableInstance coordinator = (IInvokableInstance) cluster.get(1);
+            InetSocketAddress apache = cluster.get(3).broadcastAddress();
+            int key = coordinator.callOnInstance(BytePagingReads.keyWithReplicas(KEYSPACE, "analyzed", 0, List.of(apache.getAddress().getHostAddress() + ':')));
+            cluster.coordinator(3).execute(withKeyspace("INSERT INTO %s.analyzed (k, a) VALUES (?, 'Apple')"), ONE, key);
+
+            // node 2 stays down: a node known to be on version 14 is counted for the whole keyspace
+            for (int n = 3; n >= 1; n--)
+                cluster.get(n).shutdown().get();
+            cluster.get(1).startup();
+
+            coordinator.runOnInstance(() -> {
+                InetAddressAndPort replica = InetAddressAndPort.getByAddress(apache);
+                assertThat(MessagingService.instance().versions.getRawIfKnown(replica)).isNull();
+                assertThat(FailureDetector.instance.isAlive(replica)).isFalse();
+                SelectStatement select = (SelectStatement) QueryProcessor.parseStatement(ANALYZED_READ).prepare(ClientState.forInternalCalls());
+                QueryOptions options = QueryOptions.forInternalCalls(ConsistencyLevel.ONE, Collections.singletonList(Int32Type.instance.decompose(key)));
+                planned = (SinglePartitionReadCommand.Group) select.getQuery(options, FBUtilities.nowInSeconds());
+            });
+
+            cluster.get(3).startup();
+            await().atMost(2, TimeUnit.MINUTES)
+                   .until(() -> coordinator.callOnInstance(() -> FailureDetector.instance.isAlive(InetAddressAndPort.getByAddress(apache))));
+            assertThat(coordinator.callOnInstance(() -> {
+                int rows = 0;
+                try (PartitionIterator partitions = StorageProxy.read(planned, ConsistencyLevel.ONE, ClientState.forInternalCalls(),
+                                                                      Dispatcher.RequestTime.forImmediateExecution()))
+                {
+                    while (partitions.hasNext())
+                    {
+                        try (RowIterator partition = partitions.next())
+                        {
+                            while (partition.hasNext())
+                            {
+                                partition.next();
+                                rows++;
+                            }
+                        }
+                    }
+                }
+                return rows;
+            })).isEqualTo(1);
         }
     }
 

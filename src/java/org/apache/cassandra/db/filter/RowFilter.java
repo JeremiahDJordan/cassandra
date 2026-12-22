@@ -119,6 +119,11 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
@@ -322,8 +327,9 @@ public class RowFilter
      * of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node otherwise), is or may be on,
      * in ascending order. A live node with an unknown version, and a node below DS 10 that refused a filter in the
      * last second (see {@link #markPeersBelowDS10}) but at NODE_LOCAL, count as nodes on
-     * {@link MessagingService#minimum_version}. The endpoints are checked again after a change of the nodes (see
-     * {@link PeerCheckCache}).
+     * {@link MessagingService#minimum_version}, a down one with an unknown version that is registered at a metadata
+     * version of Apache Cassandra as one on {@link MessagingService#VERSION_60}. The endpoints are checked again after a
+     * change of the nodes (see {@link PeerCheckCache}).
      */
     private static Set<Integer> peerVersions(String keyspace, ConsistencyLevel consistency)
     {
@@ -413,11 +419,31 @@ public class RowFilter
             else if (isAlive(endpoint))
             {
                 // A live node of unknown version may be an Apache node: count it as one on the lowest version, which is
-                // the safe side for this check; a down one can't be sent a read anyway.
+                // the safe side for this check.
                 versions.add(MessagingService.minimum_version);
+            }
+            else if (registeredApacheVersion(endpoint))
+            {
+                // a down one may be back by the time the read is sent
+                versions.add(MessagingService.VERSION_60);
             }
         }
         return Collections.unmodifiableSet(versions);
+    }
+
+    /**
+     * Whether the given node is registered in the cluster metadata at a metadata version of Apache Cassandra, as Apache
+     * Cassandra 6.0 nodes and those in CASSANDRA_6 are.
+     */
+    private static boolean registeredApacheVersion(InetAddressAndPort endpoint)
+    {
+        Directory directory = ClusterMetadata.current().directory;
+        NodeId id = directory.peerId(endpoint);
+        if (id == null)
+            return false;
+
+        NodeVersion version = directory.version(id);
+        return version.isUpgraded() && Version.dataStaxLevel(version.serializationVersion) == 0;
     }
 
     /**
