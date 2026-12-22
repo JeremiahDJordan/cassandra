@@ -224,6 +224,13 @@ public class BatchlogManager implements BatchlogManagerMBean
 
         for (Mutation mutation : batch.decodedMutations)
         {
+            byte[] serialized = Mutation.serializer.cachedSerialization(mutation, storageVersion);
+            if (serialized != null)
+            {
+                mutations.add(ByteBuffer.wrap(serialized));
+                continue;
+            }
+
             try (DataOutputBuffer buffer = new DataOutputBuffer())
             {
                 Mutation.serializer.serialize(mutation, buffer, storageVersion);

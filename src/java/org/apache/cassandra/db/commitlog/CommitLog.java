@@ -473,6 +473,10 @@ public class CommitLog implements CommitLogMBean
             throw new FSWriteError(new IllegalStateException(errorMsg), segmentManager.allocatingFrom().getPath());
         }
 
+        byte[] serialized = Mutation.serializer.cachedSerialization(mutation, storageVersion);
+        if (serialized != null)
+            return addSerialized(mutation, serialized);
+
         try (DataOutputBuffer dob = DataOutputBuffer.scratchBuffer.get())
         {
             Mutation.serializer.serialize(mutation, dob, storageVersion);
@@ -510,6 +514,37 @@ public class CommitLog implements CommitLogMBean
         {
             throw new FSWriteError(e, segmentManager.allocatingFrom().getPath());
         }
+    }
+
+    /**
+     * Writes a mutation from the serialization it keeps in memory, computing both checksums before the space for
+     * it is allocated.
+     */
+    private CommitLogPosition addSerialized(Mutation mutation, byte[] serialized)
+    {
+        int size = serialized.length;
+        CRC32 checksum = new CRC32();
+        updateChecksumInt(checksum, size);
+        int sizeChecksum = (int) checksum.getValue();
+        checksum.update(serialized, 0, size);
+        int mutationChecksum = (int) checksum.getValue();
+
+        Allocation alloc = segmentManager.allocate(mutation, size + ENTRY_OVERHEAD_SIZE);
+        try
+        {
+            ByteBuffer buffer = alloc.getBuffer();
+            buffer.putInt(size);
+            buffer.putInt(sizeChecksum);
+            buffer.put(serialized, 0, size);
+            buffer.putInt(mutationChecksum);
+        }
+        finally
+        {
+            alloc.markWritten();
+        }
+
+        executor.finishWriteFor(alloc);
+        return alloc.getCommitLogPosition();
     }
 
     /**
