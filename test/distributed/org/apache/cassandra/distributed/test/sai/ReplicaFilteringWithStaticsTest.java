@@ -19,6 +19,9 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 import com.google.common.collect.Iterators;
 import org.junit.AfterClass;
@@ -412,6 +415,148 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         String where = disjunction ? "s1 = 42 OR v0 = true" : "s1 = 42";
         String select = withKeyspace("SELECT ck0, ck1 FROM %s." + table + " WHERE " + where + (sai ? "" : " ALLOW FILTERING"));
         assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ALL, 1), row(true, 5.0));
+    }
+
+    /**
+     * The range tombstones of a partition before, between and after its matching rows reach replica filtering
+     * protection when a small limit or page size has the partition read in several batches of keys, also when there are
+     * more of them before the first match than a partition holds back. A partition whose rows were all deleted isn't
+     * returned, also when it has more of them than a partition holds back, and neither is a partition that only its
+     * static row could match.
+     */
+    @Test
+    public void testRangeTombstonesAroundMatchesWithSmallLimitSAI()
+    {
+        String table = "range_tombstones_around_matches_sai";
+        createTableWithStaticAndRegularIndexes(table);
+
+        // Every node gets the rows and an old static value. Node 3 misses the range deletions and the new static value,
+        // so it doesn't match, and RFP completion reads its whole partition. The other partitions match st = 5 but not
+        // v = 1, so that the query reads the keys of the rows of partition 1.
+        List<Integer> clusterings = new ArrayList<>();
+        for (int ck = 1; ck <= 150; ck++)
+            clusterings.add(ck);
+        clusterings.addAll(Arrays.asList(200, 201, 202, 203, 204, 210, 211, 212, 213, 214));
+        for (int node = 1; node <= 3; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 1 SET st = 4 WHERE pk = 1"));
+            for (int pk = 100; pk < 600; pk++)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk, ck, st, v) VALUES (?, 1, 5, 2) USING TIMESTAMP 1"), pk);
+            for (int ck : clusterings)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk, ck, v) VALUES (1, ?, 1) USING TIMESTAMP 1"), ck);
+        }
+        for (int node = 1; node <= 2; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk = 1 AND ck <= 150"));
+            CLUSTER.get(node).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk = 1 AND ck > 200 AND ck < 210"));
+            CLUSTER.get(node).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk = 1 AND ck > 210"));
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 3 SET st = 5 WHERE pk = 1"));
+        }
+
+        String select = withKeyspace("SELECT ck FROM %s." + table + " WHERE st = 5 AND v = 1");
+        for (int coordinator = 1; coordinator <= 3; coordinator++)
+        {
+            for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.QUORUM, ALL })
+            {
+                for (int pageSize : new int[]{ 1, 2, 100 })
+                {
+                    assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select + " LIMIT 1", cl, pageSize), row(200));
+                    assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select + " LIMIT 2", cl, pageSize), row(200), row(210));
+                    assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select, cl, pageSize), row(200), row(210));
+                }
+            }
+        }
+
+        // A partition whose rows matching v = 1 were all deleted on nodes 1 and 2, among rows that don't match.
+        String deleted = "range_tombstones_without_matches_sai";
+        createTableWithStaticAndRegularIndexes(deleted);
+        for (int node = 1; node <= 3; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + deleted + " USING TIMESTAMP 1 SET st = 4 WHERE pk = 1"));
+            for (int ck = 1; ck <= 4; ck++)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + deleted + " (pk, ck, v) VALUES (1, ?, 1) USING TIMESTAMP 1"), ck);
+            for (int ck = 100; ck < 120; ck++)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + deleted + " (pk, ck, v) VALUES (1, ?, 2) USING TIMESTAMP 1"), ck);
+        }
+        for (int node = 1; node <= 2; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("DELETE FROM %s." + deleted + " USING TIMESTAMP 2 WHERE pk = 1 AND ck <= 4"));
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + deleted + " USING TIMESTAMP 3 SET st = 5 WHERE pk = 1"));
+        }
+
+        select = withKeyspace("SELECT ck FROM %s." + deleted + " WHERE st = 5 AND v = 1");
+        for (int coordinator = 1; coordinator <= 3; coordinator++)
+        {
+            for (int pageSize : new int[]{ 1, 2, 100 })
+            {
+                assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select + " LIMIT 2", ALL, pageSize));
+                assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select, ALL, pageSize));
+            }
+        }
+
+        // Partition 1 has more deleted rows matching v = 1 than a partition holds the markers of, and no match left on
+        // nodes 1 and 2, so its markers are returned without a match. Partition 2 has a matching row.
+        String pastCap = "range_tombstones_past_held_sai";
+        createTableWithStaticAndRegularIndexes(pastCap);
+        for (int node = 1; node <= 3; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + pastCap + " USING TIMESTAMP 1 SET st = 4 WHERE pk = 1"));
+            for (int ck = 1; ck <= 150; ck++)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + pastCap + " (pk, ck, v) VALUES (1, ?, 1) USING TIMESTAMP 1"), ck);
+            for (int ck = 200; ck < 220; ck++)
+                CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + pastCap + " (pk, ck, v) VALUES (1, ?, 2) USING TIMESTAMP 1"), ck);
+            CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + pastCap + " (pk, ck, st, v) VALUES (2, 1, 5, 1) USING TIMESTAMP 1"));
+        }
+        for (int node = 1; node <= 2; node++)
+        {
+            CLUSTER.get(node).executeInternal(withKeyspace("DELETE FROM %s." + pastCap + " USING TIMESTAMP 2 WHERE pk = 1 AND ck <= 150"));
+            CLUSTER.get(node).executeInternal(withKeyspace("UPDATE %s." + pastCap + " USING TIMESTAMP 3 SET st = 5 WHERE pk = 1"));
+        }
+
+        select = withKeyspace("SELECT pk, ck FROM %s." + pastCap + " WHERE st = 5 AND v = 1");
+        for (int coordinator = 1; coordinator <= 3; coordinator++)
+        {
+            for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.QUORUM, ALL })
+            {
+                for (int pageSize : new int[]{ 1, 2, 100 })
+                {
+                    assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select + " LIMIT 1", cl, pageSize), row(2, 1));
+                    assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select + " LIMIT 2", cl, pageSize), row(2, 1));
+                    assertRows(CLUSTER.coordinator(coordinator).executeWithPaging(select, cl, pageSize), row(2, 1));
+                }
+            }
+        }
+
+        // A filter on the static column alone: partition 1's static row no longer matches what its index still holds,
+        // and it has more deletions than a partition holds back, so no row can match it, and it isn't returned.
+        String staticOnly = "range_tombstones_static_filter_sai";
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + staticOnly + " (pk int, ck1 int, ck2 int, st int static, v int, PRIMARY KEY (pk, ck1, ck2)) WITH read_repair = 'NONE'"));
+        disableCompaction(CLUSTER, KEYSPACE, staticOnly);
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + staticOnly + "(st) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
+        for (int pk = 1; pk <= 2; pk++)
+            CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s." + staticOnly + " (pk, ck1, ck2, st, v) VALUES (?, 1, 1, 5, 1)"), ALL, pk);
+        CLUSTER.forEach(node -> node.flush(KEYSPACE));
+        CLUSTER.coordinator(1).execute(withKeyspace("UPDATE %s." + staticOnly + " SET st = 4 WHERE pk = 1"), ALL);
+        for (int ck1 = 1; ck1 <= 150; ck1++)
+            CLUSTER.coordinator(1).execute(withKeyspace("DELETE FROM %s." + staticOnly + " WHERE pk = 1 AND ck1 = ?"), ALL, ck1);
+
+        select = withKeyspace("SELECT pk, st FROM %s." + staticOnly + " WHERE st = 5");
+        for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.QUORUM, ALL })
+        {
+            assertRows(CLUSTER.coordinator(1).execute(select + " AND pk = 1", cl));
+            assertRows(CLUSTER.coordinator(1).execute(select + " LIMIT 1", cl), row(2, 5));
+            assertRows(CLUSTER.coordinator(1).executeWithPaging(select, cl, 1), row(2, 5));
+        }
+    }
+
+    private static void createTableWithStaticAndRegularIndexes(String table)
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk int, ck int, st int static, v int, PRIMARY KEY (pk, ck)) WITH read_repair = 'NONE'"));
+        disableCompaction(CLUSTER, KEYSPACE, table);
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(st) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(v) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
     }
 
     @AfterClass

@@ -331,6 +331,15 @@ public class RowFilter
         return root.needsMatchingRow();
     }
 
+    /**
+     * @return {@code true} if this filter has an expression on a clustering or regular column, {@code false} if only
+     * the partition key and the static row decide whether a partition matches it.
+     */
+    public boolean hasRowLevelExpression()
+    {
+        return root.hasRowLevelExpression();
+    }
+
     protected Transformation<BaseRowIterator<?>> filter(TableMetadata metadata, long nowInSec)
     {
         // Splitting the tree in a partition level part and a row level part that must both pass is only valid when no

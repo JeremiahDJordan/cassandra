@@ -269,6 +269,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private final ReadExecutionController executionController;
         private final PrimaryKey.Factory keyFactory;
         private final int partitionRowBatchSize;
+        // the range tombstone markers of the current partition held back across its batches of keys
+        private PartitionMarkers partitionMarkers;
         private final CountFetchedTransformation fetchedRowsCounter;
 
         private PrimaryKey lastKey;
@@ -552,7 +554,10 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             // If there is an unresolved static expression during RFP, completion reads to silent replicas will
             // fetch entire partitions. If we don't return range tombstones in this initial read, there may not be
             // enough information at the coordinator for RFP to shadow logically deleted rows from those replicas.
-            return applyIndexFilter(counted, filterTree, command.rowFilter().hasStaticExpression());
+            // Whether a row of the partition matches is decided over all its batches of keys.
+            if (partitionMarkers == null || !partitionMarkers.key.equals(counted.partitionKey()))
+                partitionMarkers = new PartitionMarkers(counted.partitionKey(), command.rowFilter().hasRowLevelExpression());
+            return applyIndexFilter(counted, filterTree, command.rowFilter().hasStaticExpression(), partitionMarkers);
         }
 
         @Override
@@ -768,7 +773,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
                 UnfilteredRowIterator counted = fetchedRowsCounter.apply(partition);
                 // Scored queries do not involve RFP, and therefore can ignore range tombstones.
-                UnfilteredRowIterator clusters = applyIndexFilter(counted, filterTree, false);
+                UnfilteredRowIterator clusters = applyIndexFilter(counted, filterTree, false, new PartitionMarkers(counted.partitionKey(), false));
 
                 if (clusters == null)
                     return null;
@@ -895,9 +900,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
     }
 
-    private static UnfilteredRowIterator applyIndexFilter(UnfilteredRowIterator partition, FilterTree tree, boolean matchTombstones)
+    private static UnfilteredRowIterator applyIndexFilter(UnfilteredRowIterator partition, FilterTree tree, boolean matchTombstones, PartitionMarkers markers)
     {
-        FilteringPartitionIterator filtered = new FilteringPartitionIterator(partition, tree, matchTombstones);
+        FilteringPartitionIterator filtered = new FilteringPartitionIterator(partition, tree, matchTombstones, markers);
         if (!filtered.hasNext() && !filtered.matchesStaticRow())
         {
             filtered.close();
@@ -907,11 +912,46 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     }
 
     /**
+     * The range tombstone markers of a partition held back until one of its rows matches, across the batches of keys
+     * the partition is read in. At most as many markers as a full batch of keys gives are held: past that they are
+     * returned, which can make the coordinator read more but never shadows less.
+     */
+    private static final class PartitionMarkers
+    {
+        // an open and a close marker for each key of a full batch
+        private static final int MAX_HELD = 2 * PARTITION_ROW_BATCH_SIZE;
+
+        private final DecoratedKey key;
+        // whether a row can match the filter: if not, only the static row can, and the markers are held for nothing
+        private final boolean rowsCanMatch;
+        private final Queue<Unfiltered> pending = new ArrayDeque<>();
+        // whether the markers are returned instead of held: once a row or the static row matched, or too many are held
+        private boolean returned;
+
+        private PartitionMarkers(DecoratedKey key, boolean rowsCanMatch)
+        {
+            this.key = key;
+            this.rowsCanMatch = rowsCanMatch;
+        }
+
+        private void hold(Unfiltered marker)
+        {
+            if (!rowsCanMatch)
+                return;
+            pending.add(marker);
+            if (pending.size() > MAX_HELD)
+                returned = true;
+        }
+    }
+
+    /**
      * Filters the rows in the partition so that only non-static rows that match given filter are returned.
      * <p>
      * If {@code matchTombstones} is true, range tombstone markers are also returned, but only if at least one row
      * (or the static row) matches the filter: range tombstones do not constitute matches on their own, so they are
-     * buffered until the first match and discarded if there is none (CASSANDRA-21332).
+     * buffered until the first match and discarded if there is none (CASSANDRA-21332), unless too many are held. The
+     * partition is read in batches of keys, each filtered by its own iterator, so the buffer and whether a row matched
+     * are kept in the {@link PartitionMarkers} of the partition, across its batches.
      */
     private static class FilteringPartitionIterator extends AbstractUnfilteredRowIterator
     {
@@ -922,11 +962,11 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private final DecoratedKey key;
         private final Row staticRow;
 
-        // range tombstone markers (and the first matching row following them) not yet returned
-        private final Queue<Unfiltered> pending = new ArrayDeque<>();
-        private boolean matchedRow = false;
+        // range tombstone markers (and the first matching row following them) not yet returned, of every batch
+        private final PartitionMarkers markers;
+        private final Queue<Unfiltered> pending;
 
-        public FilteringPartitionIterator(UnfilteredRowIterator partition, FilterTree filter, boolean matchTombstones)
+        public FilteringPartitionIterator(UnfilteredRowIterator partition, FilterTree filter, boolean matchTombstones, PartitionMarkers markers)
         {
             super(partition.metadata(),
                   partition.partitionKey(),
@@ -941,6 +981,10 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.matchTombstones = matchTombstones;
             this.key = partition.partitionKey();
             this.staticRow = partition.staticRow();
+            this.markers = markers;
+            this.pending = markers.pending;
+            if (matchTombstones && matchesStaticRow())
+                markers.returned = true;
         }
 
         public boolean matchesStaticRow()
@@ -951,7 +995,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         @Override
         protected Unfiltered computeNext()
         {
-            if (!pending.isEmpty())
+            if (markers.returned && !pending.isEmpty())
                 return pending.poll();
 
             while (rows.hasNext())
@@ -960,10 +1004,13 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
                 if (matchTombstones && row.isRangeTombstoneMarker())
                 {
-                    // Once something matched, the markers can be returned directly; until then, hold them back.
-                    if (matchedRow)
+                    // Once something matched, or too many are held, the markers are returned directly; until then,
+                    // hold them back.
+                    if (markers.returned)
                         return row;
-                    pending.add(row);
+                    markers.hold(row);
+                    if (markers.returned)
+                        return pending.poll();
                     continue;
                 }
 
@@ -972,7 +1019,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
                 if (filter.isSatisfiedBy(key, row, staticRow))
                 {
-                    matchedRow = true;
+                    markers.returned = true;
                     if (pending.isEmpty())
                         return row;
                     pending.add(row);
@@ -980,11 +1027,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 }
             }
 
-            // No more rows. Buffered markers are only returned if the partition matched through its static row.
-            if (!pending.isEmpty() && matchesStaticRow())
-                return pending.poll();
-
-            pending.clear();
+            // markers still held are kept for the next batch of the partition
             return endOfData();
         }
 
