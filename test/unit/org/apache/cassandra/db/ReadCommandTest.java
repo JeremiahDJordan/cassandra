@@ -1908,6 +1908,50 @@ public class ReadCommandTest
         }
     }
 
+    /**
+     * The read of a lightweight transaction with static conditions only allows conflicts with transactions, a flag DSE
+     * doesn't know: a DSE peer is sent the flags of any other data or digest read.
+     */
+    @Test
+    public void flagsOfTheReadOfALightweightTransactionSentToAPre40Peer() throws Exception
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        TableMetadata metadata = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF2).metadata();
+        SinglePartitionReadCommand data = SinglePartitionReadCommand.create(metadata,
+                                                                            FBUtilities.nowInSeconds(),
+                                                                            ColumnFilter.all(metadata),
+                                                                            RowFilter.none(),
+                                                                            DataLimits.NONE,
+                                                                            Util.dk("key"),
+                                                                            new ClusteringIndexSliceFilter(Slices.NONE, false),
+                                                                            ReadCommand.PotentialTxnConflicts.ALLOW);
+        ReadCommand digest = data.copyAsDigestQuery(ReplicaUtils.full(FBUtilities.getBroadcastAddressAndPort()));
+        assertEquals(ReadCommand.PotentialTxnConflicts.ALLOW, digest.potentialTxnConflicts());
+        StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+        try
+        {
+            assertEquals(0x00, flags(data, MessagingService.VERSION_3014));
+            assertEquals(0x01, flags(digest, MessagingService.VERSION_3014));
+            assertEquals(0x20, flags(data, MessagingService.current_version));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(before);
+        }
+    }
+
+    private static int flags(ReadCommand read, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            ReadCommand.serializer.serialize(read, out, version);
+            assertEquals(ReadCommand.serializer.serializedSize(read, version), out.getLength());
+            // after the kind
+            return out.toByteArray()[1];
+        }
+    }
+
     private static final String THRIFT_REFUSED = "storage_compatibility_mode DSE_5_1 refuses Thrift read from a " +
                                                  "DSE 5.1 peer: this software does not serve Thrift clients; set " +
                                                  "start_rpc: false on the DSE 5.1 nodes; found: ";

@@ -2109,14 +2109,15 @@ public abstract class ReadCommand extends AbstractReadQuery
             out.writeByte(command.kind.ordinal());
             // the pre-4.0 layout has no NEEDS_RECONCILIATION bit (a DSE 6 replica filters strictly, see
             // CASSANDRA-19018: a filtered read above ONE can then miss a row built by partial updates on different
-            // replicas) and no ACCEPTS_TRANSIENT bit (DSE has no transient replication)
+            // replicas), no ACCEPTS_TRANSIENT bit (DSE has no transient replication) and no
+            // ALLOWS_POTENTIAL_TXN_CONFLICTS bit (DSE has no transactions)
             boolean pre40 = DseCompat.isPre40Layout(version);
             out.writeByte(
             digestFlag(command.isDigestQuery())
             | indexFlag(null != command.indexQueryPlan())
             | acceptsTransientFlag(!pre40 && command.acceptsTransient())
             | needsReconciliationFlag(!pre40 && command.rowFilter().needsReconciliation())
-            | potentialTxnConflicts(command.potentialTxnConflicts)
+            | (pre40 ? 0 : potentialTxnConflicts(command.potentialTxnConflicts))
             );
         }
 

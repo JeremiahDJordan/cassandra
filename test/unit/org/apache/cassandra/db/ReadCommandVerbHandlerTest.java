@@ -30,7 +30,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.Before;
 import org.junit.BeforeClass;
-import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
@@ -44,7 +43,12 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.SetType;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.CellPath;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -74,8 +78,8 @@ import static org.apache.cassandra.net.Verb.READ_REQ;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class ReadCommandVerbHandlerTest
@@ -87,6 +91,7 @@ public class ReadCommandVerbHandlerTest
     private static TableMetadata metadata_with_transient;
     private static TableMetadata metadata_with_set;
     private static TableMetadata metadata_with_static;
+    private static TableMetadata metadata_with_sets;
     private static DecoratedKey KEY;
 
     private static final String TEST_NAME = "read_command_vh_test_";
@@ -113,6 +118,12 @@ public class ReadCommandVerbHandlerTest
                                                      .addStaticColumn("st", Int32Type.instance)
                                                      .build());
         metadata_with_static = Schema.instance.getTableMetadata(KEYSPACE, "with_static");
+        SchemaTestUtil.announceNewTable(TableMetadata.builder(KEYSPACE, "with_sets")
+                                                     .addPartitionKeyColumn("k", Int32Type.instance)
+                                                     .addRegularColumn("deleted", SetType.getInstance(Int32Type.instance, true))
+                                                     .addRegularColumn("live", SetType.getInstance(Int32Type.instance, true))
+                                                     .build());
+        metadata_with_sets = Schema.instance.getTableMetadata(KEYSPACE, "with_sets");
         KEY = key(metadata, 1);
         InetAddressAndPort ep1 = InetAddressAndPort.getByName("127.0.0.2");
         InetAddressAndPort ep2 = InetAddressAndPort.getByName("127.0.0.3");
@@ -284,35 +295,10 @@ public class ReadCommandVerbHandlerTest
                               .build());
     }
 
-    @Ignore("this release doesn't build the read of a pre-4.0 coordinator at its version yet")
-    @Test
-    public void buildsDataResponseAtPre40PeerVersion()
-    {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
-        MessagingService messaging = MessagingService.instance();
-        InetAddressAndPort peer = peer();
-        StorageCompatibilityMode previous = DatabaseDescriptor.getStorageCompatibilityMode();
-        try
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
-            messaging.versions.set(peer, MessagingService.VERSION_3014);
-
-            ReadResponse.DataResponse data = respond(new TrackingSinglePartitionReadCommand(metadata), peer);
-            assertFalse(data.mayIncludeRepairedDigest());
-            assertSame(data.pre40Data(MessagingService.VERSION_3014), data.pre40Data(MessagingService.VERSION_30));
-        }
-        finally
-        {
-            messaging.versions.reset(peer);
-            DatabaseDescriptor.setStorageCompatibilityMode(previous);
-        }
-    }
-
     /**
      * The data of a response built at the version of a pre-4.0 coordinator holds what the response built at the current
      * version holds, which is what the handler builds without the mode, whatever version the coordinator has.
      */
-    @Ignore("this release doesn't build the read of a pre-4.0 coordinator at its version yet")
     @Test
     public void buildsDataResponseAtCurrentVersionWithoutTheMode()
     {
@@ -339,6 +325,46 @@ public class ReadCommandVerbHandlerTest
                 assertTrue(partitions.hasNext());
             }
             assertEquals(atCurrentVersion.digest(command), digestAtPeerVersion);
+        }
+        finally
+        {
+            messaging.versions.reset(peer);
+            DatabaseDescriptor.setStorageCompatibilityMode(previous);
+        }
+    }
+
+    /**
+     * A row with a deletion in one of its two collections, which gives both a deletion time on the wire: the live one of
+     * the other is encoded differently below 4.0. The data the handler builds for a pre-4.0 coordinator is, unconverted,
+     * what the data built at the current version is converted to.
+     */
+    @Test
+    public void buildsLiveCollectionDeletionAtPre40PeerVersion()
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        SetType<Integer> type = SetType.getInstance(Int32Type.instance, true);
+        ColumnMetadata deleted = metadata_with_sets.getColumn(ByteBufferUtil.bytes("deleted"));
+        ColumnMetadata live = metadata_with_sets.getColumn(ByteBufferUtil.bytes("live"));
+        Row.Builder row = BTreeRow.sortedBuilder();
+        row.newRow(Clustering.EMPTY);
+        row.addComplexDeletion(deleted, DeletionTime.build(1, FBUtilities.nowInSeconds()));
+        row.addCell(BufferCell.live(live, 2, ByteBufferUtil.EMPTY_BYTE_BUFFER, CellPath.create(type.getElementsType().decompose(3))));
+        new Mutation(PartitionUpdate.singleRowUpdate(metadata_with_sets, key(metadata_with_sets, 1), row.build())).applyUnsafe();
+        MessagingService messaging = MessagingService.instance();
+        InetAddressAndPort peer = peer();
+        StorageCompatibilityMode previous = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            ReadCommand command = new TrackingSinglePartitionReadCommand(metadata_with_sets, key(metadata_with_sets, 1));
+            messaging.versions.set(peer, MessagingService.VERSION_3014);
+            ReadResponse.DataResponse atPeerVersion = respond(command, peer);
+            assertFalse(atPeerVersion.mayIncludeRepairedDigest());
+            messaging.versions.set(peer, MessagingService.current_version);
+            ReadResponse.DataResponse atCurrentVersion = respond(command, peer);
+            ByteBuffer converted = atCurrentVersion.pre40Data(MessagingService.VERSION_3014);
+            assertEquals(converted, atPeerVersion.getSerializedData());
+            assertNotEquals(atCurrentVersion.getSerializedData(), converted);
         }
         finally
         {
@@ -391,6 +417,11 @@ public class ReadCommandVerbHandlerTest
         
         TrackingSinglePartitionReadCommand(TableMetadata metadata)
         {
+            this(metadata, KEY);
+        }
+
+        TrackingSinglePartitionReadCommand(TableMetadata metadata, DecoratedKey key)
+        {
             super(metadata.epoch,
                   false,
                   0,
@@ -401,7 +432,7 @@ public class ReadCommandVerbHandlerTest
                   ColumnFilter.all(metadata),
                   RowFilter.none(),
                   DataLimits.NONE,
-                  KEY,
+                  key,
                   new ClusteringIndexSliceFilter(Slices.ALL, false),
                   null,
                   false,

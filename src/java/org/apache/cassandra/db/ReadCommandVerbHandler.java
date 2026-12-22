@@ -37,6 +37,7 @@ import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.TCMMetrics;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
@@ -67,11 +68,18 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
 
     public ReadResponse doRead(ReadCommand command, boolean trackRepairedData)
     {
+        return doRead(command, trackRepairedData, MessagingService.current_version);
+    }
+
+    private static ReadResponse doRead(ReadCommand command, boolean trackRepairedData, int version)
+    {
         ReadResponse response;
         try (ReadExecutionController controller = command.executionController(trackRepairedData);
              UnfilteredPartitionIterator iterator = command.executeLocally(controller))
         {
-            response = command.createResponse(iterator, controller.getRepairedDataInfo());
+            response = version < MessagingService.VERSION_40
+                       ? command.createResponse(iterator, controller.getRepairedDataInfo(), version)
+                       : command.createResponse(iterator, controller.getRepairedDataInfo());
         }
 
         return response;
@@ -149,7 +157,11 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
         long readStartNanos = Clock.Global.nanoTime();
         try
         {
-            response = doRead(command, message.trackRepairedData());
+            // DSE compatibility mode: the data for a pre-4.0 coordinator is built at its version
+            int version = DseCompat.enabled() && !command.isDigestQuery()
+                          ? MessagingService.instance().versions.get(message.from())
+                          : MessagingService.current_version;
+            response = doRead(command, message.trackRepairedData(), version);
         }
         catch (RejectException e)
         {
