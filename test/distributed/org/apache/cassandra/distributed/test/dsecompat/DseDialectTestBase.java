@@ -213,6 +213,21 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
     }
 
     /**
+     * A running cluster of HCD 1.2 nodes at version 11, for a test that starts nodes of this software on their data
+     * itself, once {@link #prepareUpgrade} prepared it, as one whose start is refused. To be used and closed within
+     * {@link #harnessProperties}.
+     */
+    protected static UpgradeableCluster hcd12Cluster(int nodes, Consumer<IInstanceConfig> extraConfig) throws IOException
+    {
+        INSTANCE_CLASS_LOADERS.clear();
+        Consumer<IInstanceConfig> config = DseDialectTestBase::harnessConfig;
+        UpgradeableCluster cluster = init(UpgradeableCluster.create(nodes, hcd12Version(), config.andThen(extraConfig),
+                                                                    DseDialectTestBase::harnessBuilder));
+        completeNodeFiles(cluster);
+        return cluster;
+    }
+
+    /**
      * Completes the {@code nodes/} files of the running HCD 1.2 nodes with what a DSE node's hold and those of a node
      * started without gossip lack: its tokens and that its bootstrap is complete, without which this software does not
      * start from the stored peers, and the data center and rack of each peer, without which it leaves the peer out of the
@@ -279,6 +294,15 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
         {
             throw new AssertionError(e);
         }
+    }
+
+    /** Stops the node, which starts next as this software in {@code mode}, a DSE 6 mode, on the files it has. */
+    protected static void prepareUpgrade(UpgradeableCluster cluster, int node, StorageCompatibilityMode mode) throws Exception
+    {
+        cluster.get(node).shutdown().get();
+        cluster.get(node).setVersion(Versions.find().getLatest(CURRENT));
+        harnessBeforeNodeRestart(cluster, node);
+        cluster.get(node).config().set("storage_compatibility_mode", mode.name());
     }
 
     /**
