@@ -212,7 +212,10 @@ public class MixedModeReadWriteTest extends DseDialectTestBase
             // element operations on the non-frozen collections and a field update of the non-frozen UDT
             cluster.coordinator(writer).execute("UPDATE " + table + " SET l = [0] + l, l = l + [9], s = s - {'x'}, s = s + {'z'}, " +
                                                 "m['c'] = 3, nu.zip = 20 WHERE k = ?", writeCl, k);
+            // the deletion by index reads the list, at ONE maybe from a replica the update has yet to reach
+            assertOnEveryReplica(cluster, "SELECT l FROM " + table + " WHERE k = " + k, row(ImmutableList.of(0, 1, 2, 3, 9)));
             cluster.coordinator(writer).execute("DELETE m['a'], l[1] FROM " + table + " WHERE k = ?", writeCl, k);
+            assertOnEveryReplica(cluster, "SELECT l FROM " + table + " WHERE k = " + k, row(ImmutableList.of(0, 2, 3, 9)));
             cluster.coordinator(writer).execute("UPDATE " + table + " SET l = l - [3] WHERE k = ?", writeCl, k);
             Object[] expected = row("{\"street\": \"main\", \"zip\": 1}", "{\"street\": \"side\", \"zip\": 20}", "[3, \"three\"]",
                                     ImmutableList.of(0, 2, 9), ImmutableSet.of("a", "b", "z"), ImmutableMap.of("b", 2, "c", 3),
