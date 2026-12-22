@@ -443,6 +443,36 @@ public class OperationTest extends IndexingSchemaLoader
         }
     }
 
+    /**
+     * An intersection that isn't strict matches the rows that match any restricted cell, and the restrictions on one
+     * cell together.
+     */
+    @Test
+    public void testSatisfiedByNonStrictIntersection()
+    {
+        final ColumnMetadata timestamp = getColumn(UTF8Type.instance.decompose("timestamp"));
+        final ColumnMetadata age = getColumn(UTF8Type.instance.decompose("age"));
+
+        // age != 5 AND age != 6 AND timestamp = 10
+        Operation.AndNode node = new Operation.AndNode(false);
+        node.add(new Operation.ExpressionNode(new SimpleExpression(age, Operator.NEQ, Int32Type.instance.decompose(5))));
+        node.add(new Operation.ExpressionNode(new SimpleExpression(age, Operator.NEQ, Int32Type.instance.decompose(6))));
+        node.add(new Operation.ExpressionNode(new SimpleExpression(timestamp, Operator.EQ, LongType.instance.decompose(10L))));
+        FilterTree filterTree = node.buildFilter(controller);
+
+        DecoratedKey key = buildKey("0");
+        Row staticRow = buildRow(Clustering.STATIC_CLUSTERING);
+        long now = System.currentTimeMillis();
+        Assert.assertTrue(filterTree.isSatisfiedBy(key, buildRow(buildCell(age, instance.decompose(7), now), buildCell(timestamp, LongType.instance.decompose(1L), now)), staticRow));
+        Assert.assertTrue(filterTree.isSatisfiedBy(key, buildRow(buildCell(age, instance.decompose(5), now), buildCell(timestamp, LongType.instance.decompose(10L), now)), staticRow));
+        Assert.assertFalse(filterTree.isSatisfiedBy(key, buildRow(buildCell(age, instance.decompose(5), now), buildCell(timestamp, LongType.instance.decompose(1L), now)), staticRow));
+
+        // with an empty IN
+        node.add(new Operation.EmptyNode());
+        filterTree = node.buildFilter(controller);
+        Assert.assertFalse(filterTree.isSatisfiedBy(key, buildRow(buildCell(age, instance.decompose(7), now), buildCell(timestamp, LongType.instance.decompose(10L), now)), staticRow));
+    }
+
     @Test
     public void testAnalyzeNotIndexedButDefinedColumn()
     {

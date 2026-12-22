@@ -35,6 +35,7 @@ import com.google.common.collect.Iterables;
 import org.apache.commons.lang3.builder.ToStringBuilder;
 import org.apache.commons.lang3.builder.ToStringStyle;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Ordering;
@@ -1160,10 +1161,14 @@ public class StatementRestrictions
         if (hasAnnOptions && !hasAnnOrdering())
             throw new InvalidRequestException(ANN_OPTIONS_WITHOUT_ORDER_BY_ANN);
 
-        // If there is only one replica, we don't need reconciliation at any consistency level.
+        // If there is only one replica, we don't need reconciliation at any consistency level. With non-strict SAI
+        // filtering, a read that waits for one replica, such as LOCAL_QUORUM with one replica in the local datacenter,
+        // doesn't either, as it gets no short read protection for the rows the coordinator filters out.
         boolean needsReconciliation = !table.isVirtual()
                                       && options.getConsistency().needsReconciliation()
-                                      && Keyspace.open(table.keyspace).getReplicationStrategy().getReplicationFactor().allReplicas > 1;
+                                      && (DatabaseDescriptor.getSaiNonStrictFilteringEnabled()
+                                          ? options.getConsistency().blockFor(Keyspace.open(table.keyspace).getReplicationStrategy()) > 1
+                                          : Keyspace.open(table.keyspace).getReplicationStrategy().getReplicationFactor().allReplicas > 1);
 
         ANNOptions annOptions = selectOptions.parseANNOptions();
         OptimizerOptions optimizerOptions = selectOptions.parseOptimizerOptions();

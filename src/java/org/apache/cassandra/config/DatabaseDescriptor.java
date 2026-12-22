@@ -5564,6 +5564,16 @@ public class DatabaseDescriptor
         return conf == null ? new RepairRetrySpec() : conf.repair.retries;
     }
 
+    public static boolean getSaiNonStrictFilteringEnabled()
+    {
+        return conf.sai_non_strict_filtering_enabled;
+    }
+
+    public static void setSaiNonStrictFilteringEnabled(boolean enabled)
+    {
+        conf.sai_non_strict_filtering_enabled = enabled;
+    }
+
     public static int getSaiSSTableIndexesPerQueryWarnThreshold()
     {
         return conf.sai_sstable_indexes_per_query_warn_threshold;

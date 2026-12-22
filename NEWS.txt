@@ -110,6 +110,22 @@ New features
       and uuid columns. Strings are ordered by their bytes (code points, no collation). Indexes with an analyzer
       ('case_sensitive': false, 'normalize', 'ascii', 'index_analyzer', 'query_analyzer') don't serve these
       restrictions. No index rebuild, new index version or messaging change is needed.
+    - New setting sai_non_strict_filtering_enabled, false by default. When it is true, SAI queries at a consistency
+      level that waits for more than one replica, whose restrictions intersect several non-key columns, a static column
+      and another column, or several elements of one non-frozen collection, also return the rows whose matching values
+      were written to different replicas. Each replica then returns the rows that match any of the restricted cells,
+      including restrictions on indexed key columns, and the coordinator filters the reconciled rows, so these queries
+      read and send more rows. A query fails with an OverloadedException when the coordinator caches more of these rows
+      for a page than replica_filtering_protection.cached_rows_fail_threshold (32000 by default). Such queries
+      restricted to one partition run as range reads of that partition: they use range_request_timeout and the range
+      read metrics, get no digest reads or speculative retries, and a denylisted partition is refused with
+      denylist_reads_enabled as for other reads of a partition. A read that waits for one replica, such as LOCAL_QUORUM
+      with one replica in the local datacenter, filters on that replica and no longer counts for the
+      intersect_filtering_query guardrail. Reads of a full primary key that skip the index, SERIAL and LOCAL_SERIAL
+      reads, top-k queries, disjunctions with a static column and queries of other indexes still filter on each replica.
+      The coordinator compares an SAI-indexed inet column in CQL order, so a range restriction that mixes IPv4 and IPv6
+      addresses can match other rows than without the setting. Turn it on once every node runs this version, and set the
+      same value on every node.
 
 Upgrading
 ---------

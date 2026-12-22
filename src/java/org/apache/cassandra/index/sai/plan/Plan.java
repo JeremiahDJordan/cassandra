@@ -2467,6 +2467,18 @@ abstract public class Plan
             // Should never hit this
             throw new AssertionError("Unexpected builder type: " + type);
         }
+
+        /**
+         * @return the union of the subplans other than everything, or everything if there are none
+         */
+        public KeysIteration buildUnion()
+        {
+            List<KeysIteration> restricting = new ArrayList<>(subplans.size());
+            for (KeysIteration subplan : subplans)
+                if (subplan != factory.everything)
+                    restricting.add(subplan);
+            return restricting.isEmpty() ? factory.everything : factory.union(restricting);
+        }
     }
 
     /** hit-rate-scale the raw cost */

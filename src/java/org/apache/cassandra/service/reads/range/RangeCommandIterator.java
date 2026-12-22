@@ -186,6 +186,11 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
         if (command.isDigestQuery())
             return false;
 
+        // An index query restricted to a partition can run as a range read of that partition, which has no ranges to
+        // group, and whose replicas get the read repair of the table
+        if (command.isSinglePartition() && command.rowFilter().relaxesIntersections(command.indexQueryPlan()))
+            return false;
+
         // A DSE replica has no multi-range read verb: in DSE compatibility mode every range is
         // queried on its own, whichever replicas would be chosen
         if (DseCompat.enabled())

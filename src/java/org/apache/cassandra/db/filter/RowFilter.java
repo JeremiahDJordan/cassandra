@@ -268,6 +268,24 @@ public class RowFilter
     }
 
     /**
+     * Whether the replicas of a range read with this filter return the rows that match any restricted cell of its
+     * intersections, so that the coordinator finds the rows that match once it reconciles them with the data of the
+     * other replicas. That is the case for a filter that isn't strict, served by an index query plan that relaxes such
+     * filters, other than top-k reads, whose rows the coordinator doesn't filter, and disjunctions with a static column,
+     * whose static and regular parts the coordinator filters separately.
+     *
+     * @param indexQueryPlan the index query plan of the read, if any
+     */
+    public boolean relaxesIntersections(@Nullable Index.QueryPlan indexQueryPlan)
+    {
+        return indexQueryPlan != null
+               && indexQueryPlan.relaxesNonStrictFilters()
+               && !indexQueryPlan.isTopK()
+               && !isStrict()
+               && !(containsDisjunctions() && hasStaticExpression());
+    }
+
+    /**
      * @return true if this filter contains an intersection on either any static column, two regular mutable columns,
      * or two elements of a non-frozen collection, which are separate cells
      */

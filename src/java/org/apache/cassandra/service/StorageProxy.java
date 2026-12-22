@@ -2928,7 +2928,19 @@ public class StorageProxy implements StorageProxyMBean
     {
         DseReadGuard.checkReadCommand(command);
 
-        if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistRangeReadsEnabled())
+        // An index query restricted to a partition can run as a range read of that partition
+        if (command.isSinglePartition() && command.rowFilter().relaxesIntersections(command.indexQueryPlan()))
+        {
+            DecoratedKey key = (DecoratedKey) command.dataRange().startKey();
+            if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistReadsEnabled()
+                && !partitionDenylist.isKeyPermitted(command.metadata().id, key.getKey()))
+            {
+                denylistMetrics.incrementReadsRejected();
+                throw new InvalidRequestException(String.format("Unable to read denylisted partition [0x%s] in %s/%s",
+                                                                key.toString(), command.metadata().keyspace, command.metadata().name));
+            }
+        }
+        else if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistRangeReadsEnabled())
         {
             final int denylisted = partitionDenylist.getDeniedKeysInRangeCount(command.metadata().id, command.dataRange().keyRange());
             if (denylisted > 0)

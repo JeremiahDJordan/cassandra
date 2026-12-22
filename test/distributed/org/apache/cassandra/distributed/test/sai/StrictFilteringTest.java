@@ -21,20 +21,20 @@ package org.apache.cassandra.distributed.test.sai;
 import java.io.IOException;
 import java.util.Iterator;
 
-import org.assertj.core.api.Assertions;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
-import org.junit.Ignore;
 import org.junit.Test;
 
-import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
-import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
+import org.apache.cassandra.service.StorageProxy;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -54,41 +54,55 @@ public class StrictFilteringTest extends TestBaseImpl
     @BeforeClass
     public static void setUpCluster() throws IOException
     {
-        CLUSTER = init(Cluster.build(2).withConfig(config -> config.set("hinted_handoff_enabled", false).with(GOSSIP).with(NETWORK)).start());
+        CLUSTER = init(Cluster.build(2).withConfig(config -> config.set("hinted_handoff_enabled", false)
+                                                                   .set("sai_non_strict_filtering_enabled", true)
+                                                                   .set("partition_denylist_enabled", true)
+                                                                   .with(GOSSIP).with(NETWORK)).start());
     }
 
     @Test
-    @Ignore("CNDB-9331: Address CC rebase conflicts with CASSANDRA-19018")
-    public void shouldRejectNonStrictIN()
+    public void shouldDegradeToUnionOnSingleStatic()
     {
-        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.reject_in (k int PRIMARY KEY, a int, b int) WITH read_repair = 'NONE'"));
-        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.reject_in(a) USING 'sai'"));
-        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.reject_in(b) USING 'sai'"));
-        SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.single_static (pk0 int, ck0 int, ck1 int, s0 int static, v0 int, PRIMARY KEY (pk0, ck0, ck1)) " +
+                                          "WITH read_repair = 'NONE' AND CLUSTERING ORDER BY (ck0 ASC, ck1 DESC)"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.single_static(ck0) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.single_static(s0) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
 
-        // insert an unrepaired row
-        CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.reject_in(k, a) VALUES (0, 1)"));
-        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s.reject_in(k, b) VALUES (0, 2)"));
+        // To present the coordinator with enough data to find a row match, both replicas must degrade to OR at query
+        // time. The static column match from node 2 and the clustering key match from node 1 must be merged.
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s.single_static (pk0, ck0, ck1, s0, v0) VALUES (0, 1, 2, 3, 4)"));
+        CLUSTER.get(1).executeInternal(withKeyspace("UPDATE %s.single_static SET v0 = 5 WHERE pk0 = 0 AND ck0 = 6 AND ck1 = 7"));
 
-        String select = withKeyspace("SELECT * FROM %s.reject_in WHERE a = 1 AND b IN (2, 3) ALLOW FILTERING");
-
-        // This should fail, as strict filtering is not allowed:
-        Assertions.assertThatThrownBy(() -> CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL))
-                  .hasMessageContaining(String.format(StorageAttachedIndexQueryPlan.UNSUPPORTED_NON_STRICT_OPERATOR, Operator.IN));
-
-        // Repair fixes the split row, although we still only allow the query when reconciliation is not required:
-        CLUSTER.get(1).nodetoolResult("repair", KEYSPACE).asserts().success();
-        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ONE), row(0, 1, 2));
+        // A static column predicate and ANY other predicate makes strict filtering impossible, as the static match
+        // applies to the entire partition.
+        String select = withKeyspace("SELECT * FROM %s.single_static WHERE s0 = 3 AND ck0 = 6");
+        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(0, 6, 7, 3, 5));
     }
 
     @Test
-    @Ignore("CNDB-9331: Address CC rebase conflicts with CASSANDRA-19018")
+    public void testPartialUpdatesWithIN()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.partial_updates_in (k int PRIMARY KEY, a int, b int) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.partial_updates_in(a) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.partial_updates_in(b) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        // insert a split row
+        CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.partial_updates_in(k, a) VALUES (0, 1)"));
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s.partial_updates_in(k, b) VALUES (0, 2)"));
+
+        String select = withKeyspace("SELECT * FROM %s.partial_updates_in WHERE a = 1 AND b IN (2, 3) ALLOW FILTERING");
+        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(0, 1, 2));
+    }
+
+    @Test
     public void testPartialUpdates()
     {
         CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.partial_updates (k int PRIMARY KEY, a int, b int) WITH read_repair = 'NONE'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.partial_updates(a) USING 'sai'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.partial_updates(b) USING 'sai'"));
-        SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
 
         // insert a split row
         CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.partial_updates(k, a) VALUES (0, 1) USING TIMESTAMP 1"));
@@ -97,6 +111,87 @@ public class StrictFilteringTest extends TestBaseImpl
         String select = withKeyspace("SELECT * FROM %s.partial_updates WHERE a = 1 AND b = 2");
         Object[][] initialRows = CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL);
         assertRows(initialRows, row(0, 1, 2));
+    }
+
+    @Test
+    public void testPartialUpdatesWithINOnNonIndexedColumn()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.partial_updates_in_non_indexed (k int PRIMARY KEY, a int, b int) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.partial_updates_in_non_indexed(a) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        // insert a split row
+        CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.partial_updates_in_non_indexed(k, a) VALUES (0, 1)"));
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s.partial_updates_in_non_indexed(k, b) VALUES (0, 2)"));
+
+        String select = withKeyspace("SELECT * FROM %s.partial_updates_in_non_indexed WHERE a = 1 AND b IN (2, 3) ALLOW FILTERING");
+        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(0, 1, 2));
+    }
+
+    @Test
+    public void testShortReadWithinPartition()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.short_read_within_partition (k int, c int, a int, b int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.short_read_within_partition(a) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.short_read_within_partition(b) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        // a row that each replica may match but that doesn't match once reconciled
+        CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.short_read_within_partition(k, c, a, b) VALUES (0, 0, 1, 3) USING TIMESTAMP 3"));
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s.short_read_within_partition(k, c, b) VALUES (0, 0, 2) USING TIMESTAMP 2"));
+
+        // a split row that matches once reconciled
+        CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.short_read_within_partition(k, c, a) VALUES (0, 1, 1) USING TIMESTAMP 1"));
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s.short_read_within_partition(k, c, b) VALUES (0, 1, 2) USING TIMESTAMP 2"));
+
+        String select = withKeyspace("SELECT * FROM %s.short_read_within_partition WHERE a = 1 AND b = 2 LIMIT 1");
+        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(0, 1, 1, 2));
+        select = withKeyspace("SELECT * FROM %s.short_read_within_partition WHERE k = 0 AND a = 1 AND b = 2 LIMIT 1");
+        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(0, 1, 1, 2));
+    }
+
+    @Test
+    public void testPagingWithPartitionKey()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.paging_pk (k int, c int, a int, b int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.paging_pk(a) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.paging_pk(b) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        // split rows
+        for (int k = 0; k < 3; k++)
+        {
+            for (int c = 0; c < 2; c++)
+            {
+                CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.paging_pk(k, c, a) VALUES (?, ?, 1)"), k, c);
+                CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s.paging_pk(k, c, b) VALUES (?, ?, 2)"), k, c);
+            }
+        }
+
+        String select = withKeyspace("SELECT k, c FROM %s.paging_pk WHERE k = 1 AND a = 1 AND b = 2");
+        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(1, 0), row(1, 1));
+        select = withKeyspace("SELECT k, c FROM %s.paging_pk WHERE k = 1 AND a = 1 AND b = 2 PER PARTITION LIMIT 1");
+        assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ConsistencyLevel.ALL, 1), row(1, 0));
+        select = withKeyspace("SELECT k, c FROM %s.paging_pk WHERE k = 1 AND a = 1 AND b = 2");
+        assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ConsistencyLevel.ALL, 1), row(1, 0), row(1, 1));
+    }
+
+    @Test
+    public void testPartialUpdatesOnNonIndexedColumns()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.partial_updates_non_indexed_columns (k int PRIMARY KEY, a int, b int, c int) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.partial_updates_non_indexed_columns(a) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.partial_updates_non_indexed_columns(k, a) VALUES (0, 1) USING TIMESTAMP 1"), ConsistencyLevel.ALL);
+
+        // insert a split row
+        CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.partial_updates_non_indexed_columns(k, b) VALUES (0, 2) USING TIMESTAMP 2"));
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s.partial_updates_non_indexed_columns(k, c) VALUES (0, 3) USING TIMESTAMP 3"));
+
+        String select = withKeyspace("SELECT * FROM %s.partial_updates_non_indexed_columns WHERE a = 1 AND b = 2 AND c = 3 ALLOW FILTERING");
+        Object[][] initialRows = CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL);
+        assertRows(initialRows, row(0, 1, 2, 3));
     }
 
     @Test
@@ -170,13 +265,12 @@ public class StrictFilteringTest extends TestBaseImpl
     }
 
     @Test
-    @Ignore("CNDB-9331: Address CC rebase conflicts with CASSANDRA-19018")
     public void testShortReadWithRegularColumns()
     {
         CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.partial_updates_short_read (k int PRIMARY KEY, a int, b int) WITH read_repair = 'NONE'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.partial_updates_short_read(a) USING 'sai'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.partial_updates_short_read(b) USING 'sai'"));
-        SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
 
         // insert a split row
         CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.partial_updates_short_read(k, a) VALUES (0, 1) USING TIMESTAMP 1"));
@@ -301,13 +395,12 @@ public class StrictFilteringTest extends TestBaseImpl
     }
 
     @Test
-    @Ignore("CNDB-9331: Address CC rebase conflicts with CASSANDRA-19018")
     public void testShortReadWithStaticColumn()
     {
         CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.partial_updates_short_read_static (k int, c int, a int, b int static, PRIMARY KEY(k, c)) WITH read_repair = 'NONE'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.partial_updates_short_read_static(a) USING 'sai'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.partial_updates_short_read_static(b) USING 'sai'"));
-        SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
 
         // insert a split row
         CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.partial_updates_short_read_static(k, c, a) VALUES (0, 0, 1) USING TIMESTAMP 1"));
@@ -322,13 +415,12 @@ public class StrictFilteringTest extends TestBaseImpl
     }
 
     @Test
-    @Ignore("CNDB-9331: Address CC rebase conflicts with CASSANDRA-19018")
     public void testTimestampCollision()
     {
         CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.timestamp_collision (k int PRIMARY KEY, a int, b int) WITH read_repair = 'NONE'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.timestamp_collision(a) USING 'sai'"));
         CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.timestamp_collision(b) USING 'sai'"));
-        SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
 
         // insert a split row
         CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.timestamp_collision(k, a, b) VALUES (0, 1, 2) USING TIMESTAMP 1"));
@@ -352,6 +444,203 @@ public class StrictFilteringTest extends TestBaseImpl
         // resolved via replica filtering protection
         Object[][] initialRows = CLUSTER.coordinator(1).execute(withKeyspace("SELECT * FROM %s.one_column WHERE a = 1"), ConsistencyLevel.ALL);
         assertRows(initialRows);
+    }
+
+    @Test
+    public void shouldMatchCollectionElementsSplitAcrossReplicas()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.split_elements_sai (pk int PRIMARY KEY, m map<int, int>, km map<int, int>, s set<int>) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.split_elements_sai(ENTRIES(m)) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.split_elements_sai(KEYS(km)) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.split_elements_sai(VALUES(km)) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.split_elements_sai(s) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        // the elements of a non-frozen collection are separate cells, so each replica only holds part of the collection
+        CLUSTER.get(1).executeInternal(withKeyspace("UPDATE %s.split_elements_sai SET m = m + {1:10}, km = km + {1:10}, s = s + {1} WHERE pk = 0"));
+        CLUSTER.get(2).executeInternal(withKeyspace("UPDATE %s.split_elements_sai SET m = m + {2:20}, km = km + {2:20}, s = s + {2} WHERE pk = 0"));
+
+        // several element restrictions on one column must be evaluated against the merged collection
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT pk FROM %s.split_elements_sai WHERE m[1] = 10 AND m[2] = 20"), ConsistencyLevel.ALL), row(0));
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT pk FROM %s.split_elements_sai WHERE s CONTAINS 1 AND s CONTAINS 2"), ConsistencyLevel.ALL), row(0));
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT pk FROM %s.split_elements_sai WHERE km CONTAINS KEY 1 AND km CONTAINS 20"), ConsistencyLevel.ALL), row(0));
+    }
+
+    @Test
+    public void testPartialUpdatesWithNonStrictFilteringDisabled()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.strict_filtering (k int, c int, a int, b int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.strict_filtering(a) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.strict_filtering(b) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        // insert a split row
+        CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s.strict_filtering(k, c, a) VALUES (0, 0, 1) USING TIMESTAMP 1"));
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s.strict_filtering(k, c, b) VALUES (0, 0, 2) USING TIMESTAMP 2"));
+
+        String select = withKeyspace("SELECT * FROM %s.strict_filtering WHERE a = 1 AND b = 2");
+        String selectInPartition = withKeyspace("SELECT * FROM %s.strict_filtering WHERE k = 0 AND a = 1 AND b = 2");
+
+        // each replica intersects the restrictions on its own data
+        setNonStrictFilteringEnabled(false);
+        try
+        {
+            assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL));
+            assertRows(CLUSTER.coordinator(1).execute(selectInPartition, ConsistencyLevel.ALL));
+        }
+        finally
+        {
+            setNonStrictFilteringEnabled(true);
+        }
+
+        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(0, 0, 1, 2));
+        assertRows(CLUSTER.coordinator(1).execute(selectInPartition, ConsistencyLevel.ALL), row(0, 0, 1, 2));
+    }
+
+    @Test
+    public void testPagingStateOfSinglePartitionRead()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.single_partition_paging (k int, c int, a int, b int, PRIMARY KEY (k, c))"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.single_partition_paging(a) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.single_partition_paging(b) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        for (int c = 0; c < 3; c++)
+            CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.single_partition_paging(k, c, a, b) VALUES (0, ?, 1, 2)"), ConsistencyLevel.ALL, c);
+
+        // the first page is a single-partition read, the next ones are range reads of the partition
+        String select = withKeyspace("SELECT c FROM %s.single_partition_paging WHERE k = 0 AND a = 1 AND b = 2");
+        Iterator<Object[]> rows;
+        CLUSTER.get(1).runOnInstance(() -> DatabaseDescriptor.setSaiNonStrictFilteringEnabled(false));
+        try
+        {
+            rows = CLUSTER.coordinator(1).executeWithPaging(select, ConsistencyLevel.ALL, 1);
+            assertEquals(0, rows.next()[0]);
+        }
+        finally
+        {
+            CLUSTER.get(1).runOnInstance(() -> DatabaseDescriptor.setSaiNonStrictFilteringEnabled(true));
+        }
+        assertRows(rows, row(1), row(2));
+    }
+
+    @Test
+    public void testLegacyIndexQueryWithPartitionKey()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.legacy_index (k int, c int, a int, b int, PRIMARY KEY (k, c))"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.legacy_index(a) USING 'legacy_local_table'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.legacy_index(b) USING 'legacy_local_table'"));
+
+        for (int c = 0; c < 2; c++)
+            CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.legacy_index(k, c, a, b) VALUES (0, ?, 1, 2)"), ConsistencyLevel.ALL, c);
+
+        // queries of other indexes than SAI keep single-partition reads
+        long rangeReadsBefore = rangeReads("legacy_index");
+        String select = withKeyspace("SELECT c FROM %s.legacy_index WHERE k = 0 AND a = 1 AND b = 2 ALLOW FILTERING");
+        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(0), row(1));
+        assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ConsistencyLevel.ALL, 1), row(0), row(1));
+        assertEquals(rangeReadsBefore, rangeReads("legacy_index"));
+    }
+
+    @Test
+    public void testSinglePartitionReadsWithPartitionKey()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.single_partition_reads (k int, c int, st int static, a int, b int, s set<int>, PRIMARY KEY (k, c))"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.single_partition_reads(st) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.single_partition_reads(a) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.single_partition_reads(b) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.single_partition_reads(s) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.single_partition_reads(k, c, st, a, b, s) VALUES (0, 0, 1, 1, 2, {1, 2})"), ConsistencyLevel.ALL);
+
+        // disjunctions, which each replica that has the latest value of a cell matches, disjunctions with a static
+        // column, and serial reads keep single-partition reads
+        long rangeReadsBefore = rangeReads("single_partition_reads");
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT c FROM %s.single_partition_reads WHERE k = 0 AND (a = 1 OR b = 5)"), ConsistencyLevel.ALL), row(0));
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT c FROM %s.single_partition_reads WHERE k = 0 AND (s CONTAINS 1 OR s CONTAINS 5)"), ConsistencyLevel.ALL), row(0));
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT c FROM %s.single_partition_reads WHERE k = 0 AND (st = 1 OR a = 5)"), ConsistencyLevel.ALL), row(0));
+        String intersection = withKeyspace("SELECT c FROM %s.single_partition_reads WHERE k = 0 AND a = 1 AND b = 2");
+        assertRows(CLUSTER.coordinator(1).execute(intersection, ConsistencyLevel.SERIAL), row(0));
+        assertRows(CLUSTER.coordinator(1).execute(intersection, ConsistencyLevel.LOCAL_SERIAL), row(0));
+        assertEquals(rangeReadsBefore, rangeReads("single_partition_reads"));
+
+        assertRows(CLUSTER.coordinator(1).execute(intersection, ConsistencyLevel.ALL), row(0));
+        assertEquals(rangeReadsBefore + 1, rangeReads("single_partition_reads"));
+    }
+
+    @Test
+    public void testDenylistedPartition()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.denylisted (k int, c int, a int, b int, PRIMARY KEY (k, c))"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.denylisted(a) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.denylisted(b) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        for (int k = 0; k < 2; k++)
+            CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.denylisted(k, c, a, b) VALUES (?, 0, 1, 2)"), ConsistencyLevel.ALL, k);
+        assertTrue(CLUSTER.get(1).callOnInstance(() -> StorageProxy.instance.denylistKey(KEYSPACE, "denylisted", "0")));
+
+        String select = withKeyspace("SELECT k FROM %s.denylisted WHERE k = ? AND a = 1 AND b = 2");
+        assertThatThrownBy(() -> CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL, 0))
+        .hasMessageContaining("Unable to read denylisted partition");
+        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL, 1), row(1));
+    }
+
+    @Test
+    public void testReadRepairWithPartitionKey()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.read_repair_pk (k int, c int, a int, b int, v int, PRIMARY KEY (k, c)) WITH read_repair = 'BLOCKING'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.read_repair_pk(a) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.read_repair_pk(b) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.read_repair_pk(k, c, a, b, v) VALUES (0, 0, 1, 2, 1) USING TIMESTAMP 1"), ConsistencyLevel.ALL);
+        CLUSTER.get(1).executeInternal(withKeyspace("UPDATE %s.read_repair_pk USING TIMESTAMP 2 SET v = 2 WHERE k = 0 AND c = 0"));
+
+        String select = withKeyspace("SELECT v FROM %s.read_repair_pk WHERE k = 0 AND a = 1 AND b = 2");
+        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(2));
+        assertRows(CLUSTER.get(2).executeInternal(withKeyspace("SELECT v FROM %s.read_repair_pk WHERE k = 0 AND c = 0")), row(2));
+    }
+
+    @Test
+    public void testAnalyzedMatchWithoutTerms()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.analyzed_no_terms (k int PRIMARY KEY, a int, v text)"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.analyzed_no_terms(a) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.analyzed_no_terms(v) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.analyzed_no_terms(k, a, v) VALUES (0, 1, 'hello')"), ConsistencyLevel.ALL);
+
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT k FROM %s.analyzed_no_terms WHERE a = 1 AND v : ''"), ConsistencyLevel.ALL));
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT k FROM %s.analyzed_no_terms WHERE a = 1 AND v : 'hello'"), ConsistencyLevel.ALL), row(0));
+    }
+
+    @Test
+    public void testRangeTombstoneWithStaticMatch()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.static_range_tombstone (k int, c int, s int static, b int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.static_range_tombstone(s) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        // node 2 has a row that node 1 deletes with a range tombstone, node 1 has the matching static value
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s.static_range_tombstone(k, c, b) VALUES (0, 1, 2) USING TIMESTAMP 1"));
+        CLUSTER.get(1).executeInternal(withKeyspace("DELETE FROM %s.static_range_tombstone USING TIMESTAMP 2 WHERE k = 0 AND c >= 1"));
+        CLUSTER.get(1).executeInternal(withKeyspace("UPDATE %s.static_range_tombstone USING TIMESTAMP 3 SET s = 1 WHERE k = 0"));
+
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT * FROM %s.static_range_tombstone WHERE s = 1 AND b = 2 ALLOW FILTERING"), ConsistencyLevel.ALL));
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT * FROM %s.static_range_tombstone WHERE k = 0 AND s = 1 AND b = 2 ALLOW FILTERING"), ConsistencyLevel.ALL));
+    }
+
+    private static void setNonStrictFilteringEnabled(boolean enabled)
+    {
+        CLUSTER.forEach(instance -> instance.runOnInstance(() -> DatabaseDescriptor.setSaiNonStrictFilteringEnabled(enabled)));
+    }
+
+    private static long rangeReads(String table)
+    {
+        return CLUSTER.get(1).callOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(table).metric.coordinatorScanLatency.tableOrKeyspaceTimer().getCount());
     }
 
     @AfterClass
