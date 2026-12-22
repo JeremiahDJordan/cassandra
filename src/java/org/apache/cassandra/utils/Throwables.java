@@ -171,7 +171,18 @@ public final class Throwables
 
     public static Throwable perform(Throwable accumulate, DiscreteAction<?> ... actions)
     {
-        return perform(accumulate, Arrays.stream(actions));
+        for (DiscreteAction<?> action : actions)
+        {
+            try
+            {
+                action.perform();
+            }
+            catch (Throwable t)
+            {
+                accumulate = merge(accumulate, t);
+            }
+        }
+        return accumulate;
     }
 
     public static Throwable perform(Throwable accumulate, Stream<? extends DiscreteAction<?>> actions)
