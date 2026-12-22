@@ -20,7 +20,6 @@ import java.util.List;
 
 import org.junit.After;
 import org.junit.Before;
-import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -174,7 +173,6 @@ public class Dse51ColumnTypesTest extends CQLTester
      * In {@code DSE_5_1}, with {@code allow_ddl}, a table or a column of a vector is refused, counted, and changes
      * nothing; the other types run; with {@code NONE} the statement runs.
      */
-    @Ignore("this release doesn't refuse yet the schema changes of DSE_5_1 that DSE 5.1 can't read")
     @Test
     public void aStatementGivingATableAVectorIsRefusedInDse51Mode() throws Throwable
     {
@@ -211,7 +209,6 @@ public class Dse51ColumnTypesTest extends CQLTester
      * In {@code DSE_5_1}, with {@code allow_ddl}, while a column of a vector exists (one a schema pulled from a node
      * outside the mode gave), any other schema change is refused, naming it; dropping that column runs.
      */
-    @Ignore("this release doesn't refuse yet the schema changes of DSE_5_1 that DSE 5.1 can't read")
     @Test
     public void anUnreadableColumnAlreadyThereRefusesEveryOtherChangeInDse51Mode() throws Throwable
     {
@@ -237,7 +234,6 @@ public class Dse51ColumnTypesTest extends CQLTester
     }
 
     /** In {@code DSE_5_1}, with {@code allow_ddl}, a field of a vector added to a user type a table uses is refused. */
-    @Ignore("this release doesn't refuse yet the schema changes of DSE_5_1 that DSE 5.1 can't read")
     @Test
     public void aVectorFieldAddedToAUserTypeIsRefusedInDse51Mode() throws Throwable
     {

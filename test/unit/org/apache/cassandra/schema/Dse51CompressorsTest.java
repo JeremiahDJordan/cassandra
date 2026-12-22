@@ -23,7 +23,6 @@ import java.util.Set;
 
 import org.junit.After;
 import org.junit.Before;
-import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -133,7 +132,6 @@ public class Dse51CompressorsTest extends CQLTester
      * In the DSE 5.1 mode a schema change that compresses a table with a compressor DSE 5.1 does not read is refused,
      * even with {@code allow_ddl}; not in another mode.
      */
-    @Ignore("this release doesn't refuse yet the schema changes of DSE_5_1 that DSE 5.1 can't read")
     @Test
     public void aSchemaChangeToACompressorDse51DoesNotReadIsRefused() throws Throwable
     {
