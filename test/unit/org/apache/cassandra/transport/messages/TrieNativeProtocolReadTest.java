@@ -125,7 +125,7 @@ public class TrieNativeProtocolReadTest extends CQLTester
         SupportedMessage onSupported = (SupportedMessage) new OptionsMessage()
             .execute(QueryState.forInternalCalls(), Dispatcher.RequestTime.forImmediateExecution())
             .syncUninterruptibly().getNow();
-        assertEquals(Collections.singletonList("1"), onSupported.supported.get(StartupMessage.TRIE_FORMAT));
+        assertEquals(Arrays.asList("1", "2"), onSupported.supported.get(StartupMessage.TRIE_FORMAT));
 
         // StartupMessage V5 negotiation when enabled vs disabled vs bad version vs V4 rejection.
         Connection.Tracker noopTracker = new Connection.Tracker()
@@ -158,6 +158,17 @@ public class TrieNativeProtocolReadTest extends CQLTester
         startupOn.attach(new Connection(new EmbeddedChannel(), ProtocolVersion.V5, noopTracker));
         startupOn.execute(new QueryState(csOn), Dispatcher.RequestTime.forImmediateExecution()).syncUninterruptibly().getNow();
         assertTrue("TRIE_FORMAT=1 must negotiate on enabled server", csOn.isTrieFormatEnabled());
+        assertFalse(csOn.supportsOrderedTrieRows());
+
+        startupOpts.put(StartupMessage.TRIE_FORMAT, "2");
+        ClientState csOrdered = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
+        StartupMessage startupOrdered = new StartupMessage(startupOpts);
+        startupOrdered.attach(new Connection(new EmbeddedChannel(), ProtocolVersion.V5, noopTracker));
+        startupOrdered.execute(new QueryState(csOrdered), Dispatcher.RequestTime.forImmediateExecution()).syncUninterruptibly().getNow();
+        assertTrue(csOrdered.isTrieFormatEnabled());
+        assertTrue(csOrdered.supportsOrderedTrieRows());
+        assertTrue(csOrdered.cloneWithKeyspaceIfSet(KEYSPACE).supportsOrderedTrieRows());
+        startupOpts.put(StartupMessage.TRIE_FORMAT, "1");
 
         ClientState csV4 = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
         StartupMessage startupV4 = new StartupMessage(startupOpts);

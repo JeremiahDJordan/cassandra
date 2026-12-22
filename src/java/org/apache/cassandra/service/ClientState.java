@@ -147,7 +147,7 @@ public class ClientState
     
     // Options provided by the client
     private volatile Map<String,String> clientOptions;
-    private volatile boolean trieFormatEnabled;
+    private volatile int trieFormatVersion;
 
     // The biggest timestamp that was returned by getTimestamp/assigned to a query. This is global to ensure that the
     // timestamp assigned are strictly monotonic on a node, which is likely what user expect intuitively (more likely,
@@ -189,7 +189,7 @@ public class ClientState
         this.driverName = source.driverName;
         this.driverVersion = source.driverVersion;
         this.clientOptions = source.clientOptions;
-        this.trieFormatEnabled = source.trieFormatEnabled;
+        this.trieFormatVersion = source.trieFormatVersion;
     }
 
     private ClientState(AuthenticatedUser user)
@@ -357,12 +357,28 @@ public class ClientState
 
     public boolean isTrieFormatEnabled()
     {
-        return trieFormatEnabled;
+        return trieFormatVersion >= 1;
+    }
+
+    /// Whether the connection negotiated `TRIE_FORMAT=2`, which allows `TRIE_ROWS` segments carrying a row order.
+    public boolean supportsOrderedTrieRows()
+    {
+        return trieFormatVersion >= 2;
+    }
+
+    public int getTrieFormatVersion()
+    {
+        return trieFormatVersion;
     }
 
     public void setTrieFormatEnabled(boolean trieFormatEnabled)
     {
-        this.trieFormatEnabled = trieFormatEnabled;
+        this.trieFormatVersion = trieFormatEnabled ? 1 : 0;
+    }
+
+    public void setTrieFormatVersion(int trieFormatVersion)
+    {
+        this.trieFormatVersion = trieFormatVersion;
     }
 
     public static QueryHandler getCQLQueryHandler()

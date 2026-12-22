@@ -280,7 +280,6 @@ public class ResultSet
             return flags;
         }
 
-        @VisibleForTesting
         public int getColumnCount()
         {
             return columnCount;

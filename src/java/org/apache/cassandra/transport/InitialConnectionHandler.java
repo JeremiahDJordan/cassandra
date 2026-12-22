@@ -21,7 +21,6 @@ package org.apache.cassandra.transport;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -96,7 +95,7 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                     if (DatabaseDescriptor.isTrieNativeProtocolEnabled()
                         && inbound.header.version.isGreaterOrEqualTo(ProtocolVersion.V5))
                     {
-                        supportedOptions.put(StartupMessage.TRIE_FORMAT, Collections.singletonList("1"));
+                        supportedOptions.put(StartupMessage.TRIE_FORMAT, StartupMessage.SUPPORTED_TRIE_FORMATS);
                     }
                     SupportedMessage supported = new SupportedMessage(supportedOptions);
                     outbound = supported.encode(inbound.header.version, inbound.header.streamId);

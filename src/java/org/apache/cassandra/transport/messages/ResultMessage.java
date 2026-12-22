@@ -446,6 +446,9 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
         public static final byte SEGMENT_FLAG_SINGLE_PARTITION = 1 << 0;
         public static final byte SEGMENT_FLAG_REVERSED = 1 << 1;
         public static final byte SEGMENT_FLAG_HAS_STATIC_ROW = 1 << 2;
+        /// Set on the only segment of a `TRIE_FORMAT=2` response whose rows are returned in `rowOrder` order.
+        public static final byte SEGMENT_FLAG_HAS_ROW_ORDER = 1 << 3;
+        private static final int KNOWN_SEGMENT_FLAGS = 0x0F;
 
         public static final class Segment
         {
@@ -465,6 +468,10 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
             private volatile ByteBuffer liveTrieBuffer;
             @Nullable
             private volatile ByteBuffer ownedPoolBuffer;
+            /// Result position `i` holds the segment row at trie order `rowOrder[i]`; set iff
+            /// [#SEGMENT_FLAG_HAS_ROW_ORDER] is set.
+            @Nullable
+            public final int[] rowOrder;
 
             public Segment(byte segmentFlags,
                            int segmentRowCount,
@@ -486,8 +493,34 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                      regularTrieColIds,
                      regularLayoutColIds,
                      liveTrieRootPos,
-                     liveTrieBytes != null && liveTrieBytes.length > 0 ? ByteBuffer.wrap(liveTrieBytes) : ByteBufferUtil.EMPTY_BYTE_BUFFER,
+                     liveTrieBytes,
                      null);
+            }
+
+            public Segment(byte segmentFlags,
+                           int segmentRowCount,
+                           @Nullable ByteBuffer singlePartitionKey,
+                           EncodingStats encodingStats,
+                           int[] staticTrieColIds,
+                           int[] staticLayoutColIds,
+                           int[] regularTrieColIds,
+                           int[] regularLayoutColIds,
+                           long liveTrieRootPos,
+                           byte[] liveTrieBytes,
+                           @Nullable int[] rowOrder)
+            {
+                this(segmentFlags,
+                     segmentRowCount,
+                     singlePartitionKey,
+                     encodingStats,
+                     staticTrieColIds,
+                     staticLayoutColIds,
+                     regularTrieColIds,
+                     regularLayoutColIds,
+                     liveTrieRootPos,
+                     liveTrieBytes != null && liveTrieBytes.length > 0 ? ByteBuffer.wrap(liveTrieBytes) : ByteBufferUtil.EMPTY_BYTE_BUFFER,
+                     null,
+                     rowOrder);
             }
 
             public Segment(byte segmentFlags,
@@ -502,6 +535,35 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                            @Nullable ByteBuffer liveTrieBuffer,
                            @Nullable ByteBuffer ownedPoolBuffer)
             {
+                this(segmentFlags,
+                     segmentRowCount,
+                     singlePartitionKey,
+                     encodingStats,
+                     staticTrieColIds,
+                     staticLayoutColIds,
+                     regularTrieColIds,
+                     regularLayoutColIds,
+                     liveTrieRootPos,
+                     liveTrieBuffer,
+                     ownedPoolBuffer,
+                     null);
+            }
+
+            public Segment(byte segmentFlags,
+                           int segmentRowCount,
+                           @Nullable ByteBuffer singlePartitionKey,
+                           EncodingStats encodingStats,
+                           int[] staticTrieColIds,
+                           int[] staticLayoutColIds,
+                           int[] regularTrieColIds,
+                           int[] regularLayoutColIds,
+                           long liveTrieRootPos,
+                           @Nullable ByteBuffer liveTrieBuffer,
+                           @Nullable ByteBuffer ownedPoolBuffer,
+                           @Nullable int[] rowOrder)
+            {
+                assert ((segmentFlags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0) == (rowOrder != null);
+                assert rowOrder == null || rowOrder.length == segmentRowCount;
                 this.segmentFlags = segmentFlags;
                 this.segmentRowCount = segmentRowCount;
                 this.singlePartitionKey = singlePartitionKey;
@@ -513,6 +575,7 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                 this.liveTrieRootPos = liveTrieRootPos;
                 this.liveTrieBuffer = liveTrieBuffer != null ? liveTrieBuffer : ByteBufferUtil.EMPTY_BYTE_BUFFER;
                 this.ownedPoolBuffer = ownedPoolBuffer;
+                this.rowOrder = rowOrder;
             }
 
             private ByteBuffer requireLiveTrieBuffer()
@@ -569,6 +632,30 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
             {
                 return (segmentFlags & SEGMENT_FLAG_HAS_STATIC_ROW) != 0;
             }
+
+            public boolean hasRowOrder()
+            {
+                return (segmentFlags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0;
+            }
+        }
+
+        /// Reads `rowCount` unsigned vints and checks that they form a permutation of `[0, rowCount)`.
+        private static int[] readRowOrder(ByteBuf body, int rowCount)
+        {
+            // Every vint takes at least one byte, so this bounds the allocation by the frame size.
+            if (body.readableBytes() < rowCount)
+                throw new ProtocolException("Truncated rowOrder in TRIE_ROWS segment");
+            int[] rowOrder = new int[rowCount];
+            boolean[] seen = new boolean[rowCount];
+            for (int i = 0; i < rowCount; i++)
+            {
+                long idx = TrieLayoutDescriptor.readUnsignedVInt(body);
+                if (idx < 0 || idx >= rowCount || seen[(int) idx])
+                    throw new ProtocolException(String.format("Invalid rowOrder entry %d in TRIE_ROWS segment of %d rows", idx, rowCount));
+                seen[(int) idx] = true;
+                rowOrder[i] = (int) idx;
+            }
+            return rowOrder;
         }
 
         public static final Message.Codec<ResultMessage> subcodec = new Message.Codec<ResultMessage>()
@@ -578,10 +665,14 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                 ResultSet.ResultMetadata metadata = ResultSet.ResultMetadata.codec.decode(body, version);
                 TrieLayoutDescriptor layout = TrieLayoutDescriptor.codec.decode(body, version);
                 int segmentCount = TrieLayoutDescriptor.readUnsignedVInt32(body);
-                List<Segment> segments = new ArrayList<>(segmentCount);
+                List<Segment> segments = new ArrayList<>(Math.min(segmentCount, body.readableBytes()));
                 for (int i = 0; i < segmentCount; i++)
                 {
                     byte flags = body.readByte();
+                    if ((flags & ~KNOWN_SEGMENT_FLAGS) != 0)
+                        throw new ProtocolException(String.format("Unknown TRIE_ROWS segment flags 0x%02x", flags & 0xFF));
+                    if ((flags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0 && segmentCount != 1)
+                        throw new ProtocolException("TRIE_ROWS rowOrder requires a single segment, got " + segmentCount);
                     int rowCount = TrieLayoutDescriptor.readUnsignedVInt32(body);
                     ByteBuffer singlePk = null;
                     if ((flags & SEGMENT_FLAG_SINGLE_PARTITION) != 0)
@@ -622,7 +713,8 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                         throw new ProtocolException("Truncated liveTrieBytes in TRIE_ROWS segment");
                     byte[] trieBytes = new byte[trieLen];
                     body.readBytes(trieBytes);
-                    segments.add(new Segment(flags, rowCount, singlePk, stats, sTrie, sLayout, rTrie, rLayout, rootPos, trieBytes));
+                    int[] rowOrder = (flags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0 ? readRowOrder(body, rowCount) : null;
+                    segments.add(new Segment(flags, rowCount, singlePk, stats, sTrie, sLayout, rTrie, rLayout, rootPos, trieBytes, rowOrder));
                 }
                 return new TrieRows(metadata, layout, segments);
             }
@@ -671,6 +763,11 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                     TrieLayoutDescriptor.writeUnsignedVInt32(trieLen, dest);
                     if (trieLen > 0)
                         dest.writeBytes(seg.liveTrieBuffer());
+                    if (seg.rowOrder != null)
+                    {
+                        for (int r = 0; r < seg.rowOrder.length; r++)
+                            TrieLayoutDescriptor.writeUnsignedVInt32(seg.rowOrder[r], dest);
+                    }
                 }
             }
 
@@ -711,6 +808,11 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
                     size += TrieLayoutDescriptor.sizeOfUnsignedVInt(seg.liveTrieRootPos);
                     int trieLen = seg.liveTrieLength();
                     size += TrieLayoutDescriptor.sizeOfUnsignedVInt(trieLen) + trieLen;
+                    if (seg.rowOrder != null)
+                    {
+                        for (int r = 0; r < seg.rowOrder.length; r++)
+                            size += TrieLayoutDescriptor.sizeOfUnsignedVInt(seg.rowOrder[r]);
+                    }
                 }
                 return size;
             }
