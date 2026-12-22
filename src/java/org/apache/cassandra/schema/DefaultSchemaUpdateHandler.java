@@ -354,4 +354,10 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
     {
         return migrationCoordinator.outstandingVersions();
     }
+
+    @Override
+    public UUID getVersion()
+    {
+        return schema.getVersion();
+    }
 }
