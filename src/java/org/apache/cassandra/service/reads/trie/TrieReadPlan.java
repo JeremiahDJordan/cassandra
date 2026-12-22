@@ -1,0 +1,701 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.service.reads.trie;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.List;
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.cql3.selection.Selection;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.DataRange;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadQuery;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.filter.ClusteringIndexFilter;
+import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.ExcludingBounds;
+import org.apache.cassandra.dht.IncludingExcludingBounds;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.exceptions.UnavailableException;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
+import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.locator.ReplicaPlan;
+import org.apache.cassandra.locator.ReplicaPlans;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
+import org.apache.cassandra.service.reads.range.RangeCommands;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.messages.TrieLayoutDescriptor;
+
+/// Upfront eligibility planner for coordinator and native-protocol trie reads.
+///
+/// Computes replica plans and verifies all command, table, peer, and protocol constraints before any I/O starts
+/// so ineligible queries fall through cleanly without partial execution.
+public final class TrieReadPlan
+{
+    private TrieReadPlan()
+    {
+    }
+
+    public static final class SinglePartitionPlan
+    {
+        public final SinglePartitionReadCommand command;
+        public final ColumnFamilyStore cfs;
+        public final SpeculativeRetryPolicy retryPolicy;
+        public final ReplicaPlan.ForTokenRead replicaPlan;
+        public final ConsistencyLevel consistencyLevel;
+
+        SinglePartitionPlan(SinglePartitionReadCommand command,
+                            ColumnFamilyStore cfs,
+                            SpeculativeRetryPolicy retryPolicy,
+                            ReplicaPlan.ForTokenRead replicaPlan,
+                            ConsistencyLevel consistencyLevel)
+        {
+            this.command = command;
+            this.cfs = cfs;
+            this.retryPolicy = retryPolicy;
+            this.replicaPlan = replicaPlan;
+            this.consistencyLevel = consistencyLevel;
+        }
+    }
+
+    public static final class SinglePartitionGroupPlan
+    {
+        public final List<SinglePartitionPlan> plans;
+        public final ConsistencyLevel consistencyLevel;
+        public final boolean isTopK;
+
+        SinglePartitionGroupPlan(List<SinglePartitionPlan> plans, ConsistencyLevel consistencyLevel, boolean isTopK)
+        {
+            this.plans = plans;
+            this.consistencyLevel = consistencyLevel;
+            this.isTopK = isTopK;
+        }
+    }
+
+    public static final class RangeSubQueryPlan
+    {
+        public final PartitionRangeReadCommand command;
+        public final ReplicaPlan.ForRangeRead replicaPlan;
+
+        RangeSubQueryPlan(PartitionRangeReadCommand command, ReplicaPlan.ForRangeRead replicaPlan)
+        {
+            this.command = command;
+            this.replicaPlan = replicaPlan;
+        }
+    }
+
+    public static final class TopKRangePlan
+    {
+        public final PartitionRangeReadCommand command;
+        public final ReplicaPlan.ForRangeRead replicaPlan;
+        /// The command for each contact of the plan, in the same order (see [RangeCommands#scanAllRangesPlan]).
+        public final List<ReadCommand> commands;
+        public final ConsistencyLevel consistencyLevel;
+
+        TopKRangePlan(PartitionRangeReadCommand command,
+                      ReplicaPlan.ForRangeRead replicaPlan,
+                      List<ReadCommand> commands,
+                      ConsistencyLevel consistencyLevel)
+        {
+            this.command = command;
+            this.replicaPlan = replicaPlan;
+            this.commands = commands;
+            this.consistencyLevel = consistencyLevel;
+        }
+    }
+
+    public enum NativeMode
+    {
+        EMPTY,
+        TOP_K_SINGLE,
+        TOP_K_RANGE,
+        SINGLE_PARTITION_GROUP,
+        RANGE
+    }
+
+    public static final class NativePlan
+    {
+        public final NativeMode mode;
+        public final TableMetadata table;
+        public final Selection selection;
+        public final StatementRestrictions restrictions;
+        public final ReadQuery query;
+        public final QueryState state;
+        public final QueryOptions options;
+        public final ConsistencyLevel consistencyLevel;
+        public final TrieLayoutDescriptor layout;
+        public final boolean isSingle;
+        public final boolean isPaging;
+        @Nullable
+        public final PageSize pageSize;
+        @Nullable
+        public final PagingState incomingPaging;
+        public final int userLimit;
+        public final int remainingGlobal;
+        public final int userPerPartitionLimit;
+        public final DataLimits baseLimits;
+        public final DataLimits effectiveLimits;
+
+        @Nullable
+        final SinglePartitionPlan topKSinglePlan;
+        @Nullable
+        final TopKRangePlan topKRangePlan;
+        @Nullable
+        final List<SinglePartitionPlan> singlePartitionPlans;
+        @Nullable
+        final PartitionRangeReadCommand effectiveRangeCommand;
+        @Nullable
+        final List<ReplicaPlan.ForRangeRead> rangeReplicaPlans;
+
+        NativePlan(NativeMode mode,
+                   TableMetadata table,
+                   Selection selection,
+                   StatementRestrictions restrictions,
+                   ReadQuery query,
+                   QueryState state,
+                   QueryOptions options,
+                   ConsistencyLevel consistencyLevel,
+                   TrieLayoutDescriptor layout,
+                   boolean isSingle,
+                   boolean isPaging,
+                   @Nullable PageSize pageSize,
+                   @Nullable PagingState incomingPaging,
+                   int userLimit,
+                   int remainingGlobal,
+                   int userPerPartitionLimit,
+                   DataLimits baseLimits,
+                   DataLimits effectiveLimits,
+                   @Nullable SinglePartitionPlan topKSinglePlan,
+                   @Nullable TopKRangePlan topKRangePlan,
+                   @Nullable List<SinglePartitionPlan> singlePartitionPlans,
+                   @Nullable PartitionRangeReadCommand effectiveRangeCommand,
+                   @Nullable List<ReplicaPlan.ForRangeRead> rangeReplicaPlans)
+        {
+            this.mode = mode;
+            this.table = table;
+            this.selection = selection;
+            this.restrictions = restrictions;
+            this.query = query;
+            this.state = state;
+            this.options = options;
+            this.consistencyLevel = consistencyLevel;
+            this.layout = layout;
+            this.isSingle = isSingle;
+            this.isPaging = isPaging;
+            this.pageSize = pageSize;
+            this.incomingPaging = incomingPaging;
+            this.userLimit = userLimit;
+            this.remainingGlobal = remainingGlobal;
+            this.userPerPartitionLimit = userPerPartitionLimit;
+            this.baseLimits = baseLimits;
+            this.effectiveLimits = effectiveLimits;
+            this.topKSinglePlan = topKSinglePlan;
+            this.topKRangePlan = topKRangePlan;
+            this.singlePartitionPlans = singlePartitionPlans;
+            this.effectiveRangeCommand = effectiveRangeCommand;
+            this.rangeReplicaPlans = rangeReplicaPlans;
+        }
+    }
+
+    @Nullable
+    public static SinglePartitionPlan planSinglePartition(SinglePartitionReadCommand command,
+                                                          ConsistencyLevel consistencyLevel)
+    {
+        if (!DatabaseDescriptor.isTrieReadPathEnabled())
+            return null;
+        Keyspace keyspace = Keyspace.open(command.metadata().keyspace);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(command.metadata().id);
+        SpeculativeRetryPolicy retryPolicy = cfs.metadata().params.speculativeRetry;
+        ReplicaPlan.ForTokenRead replicaPlan = ReplicaPlans.forRead(keyspace,
+                                                                    command.partitionKey().getToken(),
+                                                                    command.indexQueryPlan(),
+                                                                    consistencyLevel,
+                                                                    retryPolicy);
+        boolean trackRepaired = DatabaseDescriptor.getRepairedDataTrackingForPartitionReadsEnabled();
+        if (!TrieReadEligibility.isEligible(command, replicaPlan, trackRepaired))
+            return null;
+        return new SinglePartitionPlan(command, cfs, retryPolicy, replicaPlan, consistencyLevel);
+    }
+
+    @Nullable
+    public static SinglePartitionGroupPlan planSinglePartitionGroup(List<SinglePartitionReadCommand> commands,
+                                                                    ConsistencyLevel consistencyLevel)
+    {
+        int cmdCount = commands.size();
+        if (cmdCount == 0 || !DatabaseDescriptor.isTrieReadPathEnabled() || !TrieReadEligibility.isGroupEligible(commands))
+            return null;
+
+        boolean trackRepaired = DatabaseDescriptor.getRepairedDataTrackingForPartitionReadsEnabled();
+        List<SinglePartitionPlan> plans = new ArrayList<>(cmdCount);
+        for (int i = 0; i < cmdCount; i++)
+        {
+            SinglePartitionReadCommand cmd = commands.get(i);
+            Keyspace keyspace = Keyspace.open(cmd.metadata().keyspace);
+            ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(cmd.metadata().id);
+            SpeculativeRetryPolicy retryPolicy = cfs.metadata().params.speculativeRetry;
+            ReplicaPlan.ForTokenRead plan = ReplicaPlans.forRead(keyspace,
+                                                                 cmd.partitionKey().getToken(),
+                                                                 cmd.indexQueryPlan(),
+                                                                 consistencyLevel,
+                                                                 retryPolicy);
+            if (!TrieReadEligibility.isEligible(cmd, plan, trackRepaired))
+                return null;
+            plans.add(new SinglePartitionPlan(cmd, cfs, retryPolicy, plan, consistencyLevel));
+        }
+        return new SinglePartitionGroupPlan(plans, consistencyLevel, commands.get(0).isTopK());
+    }
+
+    @Nullable
+    public static RangeSubQueryPlan planRangeSubQuery(PartitionRangeReadCommand rangeCommand,
+                                                      ReplicaPlan.ForRangeRead replicaPlan,
+                                                      boolean trackRepairedStatus)
+    {
+        if (!DatabaseDescriptor.isTrieReadPathEnabled())
+            return null;
+        if (!TrieReadEligibility.isEligible(rangeCommand, replicaPlan, trackRepairedStatus))
+            return null;
+        return new RangeSubQueryPlan(rangeCommand, replicaPlan);
+    }
+
+    @Nullable
+    public static TopKRangePlan planTopKRange(PartitionRangeReadCommand command,
+                                              ConsistencyLevel consistencyLevel)
+    {
+        if (!command.isTopK() || !DatabaseDescriptor.isTrieReadPathEnabled())
+            return null;
+        RangeCommands.ScanAllRangesPlan plan = RangeCommands.scanAllRangesPlan(command, consistencyLevel);
+        if (plan == null || !TrieReadEligibility.isEligible(command, plan.replicaPlan, false))
+            return null;
+        return new TopKRangePlan(command, plan.replicaPlan, plan.commands, consistencyLevel);
+    }
+
+    @Nullable
+    public static NativePlan planNativeRead(TableMetadata table,
+                                            Selection selection,
+                                            Selection.Selectors selectors,
+                                            StatementRestrictions restrictions,
+                                            ReadQuery query,
+                                            boolean needsPostQueryOrdering,
+                                            QueryState state,
+                                            QueryOptions options,
+                                            int userLimit,
+                                            int userPerPartitionLimit,
+                                            int userOffset)
+    {
+        if (!DatabaseDescriptor.isTrieNativeProtocolEnabled()
+            || !DatabaseDescriptor.isTrieReadPathEnabled()
+            || !state.getClientState().isTrieFormatEnabled())
+        {
+            return null;
+        }
+        if (!options.getProtocolVersion().isGreaterOrEqualTo(ProtocolVersion.V5))
+            return null;
+        ConsistencyLevel cl = options.getConsistency();
+        if (cl == null || cl.isSerialConsistency())
+            return null;
+        if (SchemaConstants.isSystemKeyspace(table.keyspace) || table.isVirtual() || table.hasMaskedColumns())
+            return null;
+        if (selection.isJson() || selection.isAggregate() || userOffset > 0)
+            return null;
+        if (selectors.getColumnFilter().subSelections() != null)
+            return null;
+        List<ColumnMetadata> projectedColumns = selection.tryExtractPlainProjectedColumns();
+        if (projectedColumns == null)
+            return null;
+        if (!TrieReadEligibility.isTableEligible(table) || !TrieReadEligibility.hasExactOss50KeyTypes(table))
+            return null;
+
+        boolean isSingle = query instanceof SinglePartitionReadCommand.Group;
+        if (!isSingle && !(query instanceof PartitionRangeReadCommand))
+            return null;
+
+        boolean isTopK = isSingle
+                         ? !((SinglePartitionReadCommand.Group) query).queries.isEmpty() && ((SinglePartitionReadCommand.Group) query).queries.get(0).isTopK()
+                         : ((PartitionRangeReadCommand) query).isTopK();
+        if (needsPostQueryOrdering && !isTopK)
+            return null;
+
+        PageSize pageSize = options.getPageSize();
+        PagingState incomingPaging = options.getPagingState();
+        boolean isPaging;
+        if (isTopK)
+        {
+            if (!state.getClientState().supportsOrderedTrieRows() || incomingPaging != null)
+                return null;
+            isPaging = false;
+        }
+        else
+        {
+            isPaging = pageSize != null && pageSize.isDefined();
+            if (isPaging && pageSize.getUnit() == PageSize.PageUnit.BYTES)
+                return null;
+            if (incomingPaging != null && !isPaging)
+                return null;
+        }
+
+        if (isSingle)
+        {
+            SinglePartitionReadCommand.Group group = (SinglePartitionReadCommand.Group) query;
+            if (!TrieReadEligibility.isGroupEligible(group.queries))
+                return null;
+            for (int i = 0; i < group.queries.size(); i++)
+            {
+                if (!TrieReadEligibility.isCommandEligible(group.queries.get(i)))
+                    return null;
+            }
+        }
+        else
+        {
+            PartitionRangeReadCommand rangeCmd = (PartitionRangeReadCommand) query;
+            if (!TrieReadEligibility.isCommandEligible(rangeCmd))
+                return null;
+            if (isPaging && userPerPartitionLimit != DataLimits.NO_LIMIT)
+                return null;
+            if (!table.staticColumns().isEmpty()
+                && (incomingPaging != null || !restrictions.returnStaticContentOnPartitionWithNoRows()))
+            {
+                return null;
+            }
+        }
+
+        TrieLayoutDescriptor layout = TrieLayoutDescriptor.from(table, projectedColumns);
+        if (layout == null)
+            return null;
+
+        DataLimits baseLimits = query.limits();
+        if (baseLimits.bytes() != DataLimits.NO_LIMIT)
+            return null;
+
+        int remainingGlobal = incomingPaging != null ? Math.min(userLimit, incomingPaging.remaining) : userLimit;
+        if (remainingGlobal <= 0)
+        {
+            return new NativePlan(NativeMode.EMPTY, table, selection, restrictions, query, state, options, cl, layout,
+                                  isSingle, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
+                                  baseLimits, baseLimits, null, null, null, null, null);
+        }
+
+        DataLimits effectiveLimits = baseLimits;
+        if (isPaging)
+        {
+            PageSize clamped = clampPageSize(pageSize, remainingGlobal);
+            if (incomingPaging != null && !isSingle)
+            {
+                int remInPart = userPerPartitionLimit == DataLimits.NO_LIMIT
+                                ? DataLimits.NO_LIMIT
+                                : Math.min(userPerPartitionLimit, incomingPaging.remainingInPartition);
+                effectiveLimits = baseLimits.forPaging(clamped, incomingPaging.partitionKey, remInPart);
+            }
+            else
+            {
+                effectiveLimits = baseLimits.forPaging(clamped);
+            }
+        }
+
+        try
+        {
+            if (isTopK)
+            {
+                if (isSingle)
+                {
+                    SinglePartitionReadCommand trimmed = trimUnprojectedScoredSortColumn(
+                        ((SinglePartitionReadCommand.Group) query).queries.get(0), projectedColumns);
+                    SinglePartitionPlan sp = planSinglePartition(trimmed, cl);
+                    if (sp == null)
+                        return null;
+                    return new NativePlan(NativeMode.TOP_K_SINGLE, table, selection, restrictions, query, state, options, cl, layout,
+                                          true, false, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
+                                          baseLimits, effectiveLimits, sp, null, null, null, null);
+                }
+                PartitionRangeReadCommand trimmed = trimUnprojectedScoredSortColumn((PartitionRangeReadCommand) query, projectedColumns);
+                TopKRangePlan tp = planTopKRange(trimmed, cl);
+                if (tp == null)
+                    return null;
+                return new NativePlan(NativeMode.TOP_K_RANGE, table, selection, restrictions, query, state, options, cl, layout,
+                                      false, false, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
+                                      baseLimits, effectiveLimits, null, tp, null, null, null);
+            }
+
+            if (isSingle)
+            {
+                List<SinglePartitionPlan> singlePlans = planNativeSinglePartitionGroup(
+                    (SinglePartitionReadCommand.Group) query, table, baseLimits, effectiveLimits,
+                    pageSize, remainingGlobal, userPerPartitionLimit, incomingPaging, cl);
+                if (singlePlans == null)
+                    return null;
+                return new NativePlan(NativeMode.SINGLE_PARTITION_GROUP, table, selection, restrictions, query, state, options, cl, layout,
+                                      true, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
+                                      baseLimits, effectiveLimits, null, null, singlePlans, null, null);
+            }
+
+            PartitionRangeReadCommand effectiveRange = buildEffectiveRangeCommand((PartitionRangeReadCommand) query, table, effectiveLimits, incomingPaging);
+            if (effectiveRange == null)
+            {
+                return new NativePlan(NativeMode.EMPTY, table, selection, restrictions, query, state, options, cl, layout,
+                                      false, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
+                                      baseLimits, effectiveLimits, null, null, null, null, null);
+            }
+
+            Iterator<ReplicaPlan.ForRangeRead> planIter = RangeCommands.rangePlans(effectiveRange, cl);
+            List<ReplicaPlan.ForRangeRead> rangePlans = new ArrayList<>();
+            boolean trackRepairedCfg = DatabaseDescriptor.getRepairedDataTrackingForRangeReadsEnabled();
+            while (planIter.hasNext())
+            {
+                ReplicaPlan.ForRangeRead rp = planIter.next();
+                boolean trackRepaired = trackRepairedCfg && rp.contacts().filter(Replica::isFull).size() > 1;
+                if (!TrieReadEligibility.isEligible(effectiveRange, rp, trackRepaired))
+                    return null;
+                rangePlans.add(rp);
+            }
+            return new NativePlan(NativeMode.RANGE, table, selection, restrictions, query, state, options, cl, layout,
+                                  false, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
+                                  baseLimits, effectiveLimits, null, null, null, effectiveRange, rangePlans);
+        }
+        catch (UnavailableException e)
+        {
+            // Defer to standard StorageProxy execution so unavailable metrics and logging run identically.
+            return null;
+        }
+    }
+
+    @Nullable
+    private static List<SinglePartitionPlan> planNativeSinglePartitionGroup(SinglePartitionReadCommand.Group group,
+                                                                            TableMetadata table,
+                                                                            DataLimits baseLimits,
+                                                                            DataLimits defaultLimits,
+                                                                            @Nullable PageSize pageSize,
+                                                                            int remainingGlobal,
+                                                                            int userPerPartitionLimit,
+                                                                            @Nullable PagingState incomingPaging,
+                                                                            ConsistencyLevel cl)
+    {
+        List<SinglePartitionReadCommand> commands = group.queries;
+        int startIdx = 0;
+        Clustering<?> pagingClustering = null;
+        if (incomingPaging != null)
+        {
+            if (incomingPaging.partitionKey != null && commands.size() > 1)
+            {
+                startIdx = commands.size();
+                for (int i = 0; i < commands.size(); i++)
+                {
+                    if (commands.get(i).partitionKey().getKey().equals(incomingPaging.partitionKey))
+                    {
+                        startIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (incomingPaging.rowMark != null)
+                pagingClustering = incomingPaging.rowMark.clustering(table);
+        }
+
+        if (startIdx >= commands.size())
+            return Collections.emptyList();
+
+        List<SinglePartitionPlan> planned = new ArrayList<>(commands.size() - startIdx);
+        for (int i = startIdx; i < commands.size(); i++)
+        {
+            SinglePartitionReadCommand origCmd = commands.get(i);
+            SinglePartitionReadCommand cmd;
+            if (i == startIdx && incomingPaging != null)
+            {
+                int remInPart = userPerPartitionLimit == DataLimits.NO_LIMIT
+                                ? DataLimits.NO_LIMIT
+                                : Math.min(userPerPartitionLimit, incomingPaging.remainingInPartition);
+                if (pagingClustering == null || remInPart == 0)
+                    continue;
+                PageSize clamped = clampPageSize(pageSize, remainingGlobal);
+                DataLimits pagedLimits = baseLimits.forPaging(clamped, origCmd.partitionKey().getKey(), remInPart);
+                ClusteringIndexFilter nextFilter = origCmd.clusteringIndexFilter().forPaging(table.comparator, pagingClustering, false);
+                cmd = SinglePartitionReadCommand.create(table,
+                                                        origCmd.nowInSec(),
+                                                        origCmd.columnFilter(),
+                                                        origCmd.rowFilter(),
+                                                        pagedLimits,
+                                                        origCmd.partitionKey(),
+                                                        nextFilter,
+                                                        origCmd.indexQueryPlan());
+                if (origCmd.isTrackingWarnings())
+                    cmd.trackWarnings();
+            }
+            else
+            {
+                cmd = origCmd.withUpdatedLimit(defaultLimits);
+                if (origCmd.isTrackingWarnings())
+                    cmd.trackWarnings();
+            }
+
+            SinglePartitionPlan sp = planSinglePartition(cmd, cl);
+            if (sp == null)
+                return null;
+            planned.add(sp);
+        }
+        return planned;
+    }
+
+    @Nullable
+    private static PartitionRangeReadCommand buildEffectiveRangeCommand(PartitionRangeReadCommand command,
+                                                                        TableMetadata table,
+                                                                        DataLimits limits,
+                                                                        @Nullable PagingState incomingPaging)
+    {
+        PartitionRangeReadCommand effectiveCmd = command.withUpdatedLimit(limits);
+        if (command.isTrackingWarnings())
+            effectiveCmd.trackWarnings();
+        if (incomingPaging != null && incomingPaging.partitionKey != null)
+        {
+            DecoratedKey lastDk = table.partitioner.decorateKey(incomingPaging.partitionKey);
+            DataRange nextRange;
+            if (incomingPaging.rowMark != null && incomingPaging.remainingInPartition != 0)
+            {
+                Clustering<?> lastCk = incomingPaging.rowMark.clustering(table);
+                AbstractBounds<PartitionPosition> fromDk = inclusiveFromPartition(command.dataRange().keyRange(), lastDk);
+                if (fromDk == null)
+                    return null;
+                nextRange = command.dataRange().forPaging(fromDk, table.comparator, lastCk, false);
+            }
+            else
+            {
+                AbstractBounds<PartitionPosition> afterDk = strictlyAfterPartition(command.dataRange().keyRange(), lastDk);
+                if (afterDk == null)
+                    return null;
+                nextRange = command.dataRange().forSubRange(afterDk);
+            }
+            effectiveCmd = effectiveCmd.withUpdatedLimitsAndDataRange(limits, nextRange);
+            if (command.isTrackingWarnings())
+                effectiveCmd.trackWarnings();
+        }
+        return effectiveCmd;
+    }
+
+    static PageSize clampPageSize(PageSize pageSize, int remainingGlobal)
+    {
+        if (pageSize.getUnit() == PageSize.PageUnit.ROWS && remainingGlobal != DataLimits.NO_LIMIT && remainingGlobal < pageSize.getSize())
+            return PageSize.inRows(remainingGlobal);
+        return pageSize;
+    }
+
+    @Nullable
+    private static ColumnFilter trimScoredSortColumnFilter(ReadCommand cmd, List<ColumnMetadata> projectedColumns)
+    {
+        Index.QueryPlan plan = cmd.indexQueryPlan();
+        if (!(plan instanceof StorageAttachedIndexQueryPlan))
+            return null;
+        Orderer orderer = ((StorageAttachedIndexQueryPlan) plan).orderer();
+        if (orderer == null || (!orderer.isANN() && !orderer.isBM25()))
+            return null;
+        ColumnMetadata sortCol = orderer.context.getDefinition();
+        if (!sortCol.isRegular() || projectedColumns.contains(sortCol))
+            return null;
+        ColumnFilter cf = cmd.columnFilter();
+        if (!cf.fetches(sortCol) || !cf.fetchedColumnIsQueried(sortCol))
+            return null;
+
+        RegularAndStaticColumns.Builder qb = RegularAndStaticColumns.builder();
+        for (ColumnMetadata col : cf.queriedColumns().statics)
+            qb.add(col);
+        for (ColumnMetadata col : cf.queriedColumns().regulars)
+        {
+            if (!col.equals(sortCol))
+                qb.add(col);
+        }
+        return ColumnFilter.selection(cmd.metadata(), qb.build(), cf.fetchesAllColumns(true));
+    }
+
+    private static SinglePartitionReadCommand trimUnprojectedScoredSortColumn(SinglePartitionReadCommand cmd,
+                                                                              List<ColumnMetadata> projectedColumns)
+    {
+        ColumnFilter trimmed = trimScoredSortColumnFilter(cmd, projectedColumns);
+        if (trimmed == null)
+            return cmd;
+        SinglePartitionReadCommand copy = SinglePartitionReadCommand.create(cmd.metadata(),
+                                                                            cmd.nowInSec(),
+                                                                            trimmed,
+                                                                            cmd.rowFilter(),
+                                                                            cmd.limits(),
+                                                                            cmd.partitionKey(),
+                                                                            cmd.clusteringIndexFilter(),
+                                                                            cmd.indexQueryPlan());
+        if (cmd.isTrackingWarnings())
+            copy.trackWarnings();
+        return copy;
+    }
+
+    private static PartitionRangeReadCommand trimUnprojectedScoredSortColumn(PartitionRangeReadCommand cmd,
+                                                                             List<ColumnMetadata> projectedColumns)
+    {
+        ColumnFilter trimmed = trimScoredSortColumnFilter(cmd, projectedColumns);
+        if (trimmed == null)
+            return cmd;
+        return PartitionRangeReadCommand.create(cmd.metadata(),
+                                                cmd.nowInSec(),
+                                                trimmed,
+                                                cmd.rowFilter(),
+                                                cmd.limits(),
+                                                cmd.dataRange(),
+                                                cmd.indexQueryPlan(),
+                                                cmd.isTrackingWarnings());
+    }
+
+    @Nullable
+    private static AbstractBounds<PartitionPosition> inclusiveFromPartition(AbstractBounds<PartitionPosition> orig, DecoratedKey pk)
+    {
+        PartitionPosition right = orig.right;
+        boolean incRight = orig instanceof Bounds || orig instanceof Range;
+        if (!right.isMinimum())
+        {
+            int cmp = pk.compareTo(right);
+            if (incRight ? cmp > 0 : cmp >= 0)
+                return null;
+        }
+        return incRight ? new Bounds<>(pk, right) : new IncludingExcludingBounds<>(pk, right);
+    }
+
+    @Nullable
+    private static AbstractBounds<PartitionPosition> strictlyAfterPartition(AbstractBounds<PartitionPosition> orig, DecoratedKey lastPk)
+    {
+        PartitionPosition right = orig.right;
+        if (!right.isMinimum() && lastPk.compareTo(right) >= 0)
+            return null;
+        boolean incRight = orig instanceof Bounds || orig instanceof Range;
+        return incRight ? new Range<>(lastPk, right) : new ExcludingBounds<>(lastPk, right);
+    }
+}

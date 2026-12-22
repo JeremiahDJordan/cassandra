@@ -153,7 +153,7 @@ import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
-import org.apache.cassandra.service.reads.trie.TrieReadResult;
+import org.apache.cassandra.service.reads.trie.TrieReadPlan;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.triggers.TriggerExecutor;
@@ -2698,12 +2698,20 @@ public class StorageProxy implements StorageProxyMBean
         long start = nanoTime();
         try
         {
-            if (DatabaseDescriptor.isTrieReadPathEnabled() && group.queries.size() == 1 && group.queries.get(0).isTopK())
+            TrieReadPlan.SinglePartitionGroupPlan triePlan =
+                TrieReadPlan.planSinglePartitionGroup(group.queries, consistencyLevel);
+            if (triePlan != null)
             {
-                // The trie path returns the top-k rows already in their final order.
-                TrieReadResult trieResult = TrieCoordinatorExecutor.tryExecuteSinglePartition(group.queries.get(0), consistencyLevel, requestTime, readTracker);
+                PartitionIterator trieResult = TrieCoordinatorExecutor.executeSinglePartitionGroup(triePlan, requestTime, readTracker);
                 if (trieResult != null)
-                    return trieResult.toPartitionIterator();
+                {
+                    if (!triePlan.isTopK && group.queries.size() > 1)
+                    {
+                        boolean enforceStrictLiveness = group.queries.get(0).metadata().enforceStrictLiveness();
+                        trieResult = group.limits().filter(trieResult, group.nowInSec(), group.selectsFullPartition(), enforceStrictLiveness);
+                    }
+                    return trieResult;
+                }
             }
 
             PartitionIterator result = fetchRows(group.queries, consistencyLevel, requestTime, readTracker);
@@ -2824,25 +2832,6 @@ public class StorageProxy implements StorageProxyMBean
                                                QueryInfoTracker.ReadTracker readTracker)
     throws UnavailableException, ReadFailureException, ReadTimeoutException
     {
-        int cmdCount = commands.size();
-
-        // Top-k reads are reordered by the caller after this returns, which the trie path must not be followed by.
-        if (DatabaseDescriptor.isTrieReadPathEnabled() && !commands.get(0).isTopK())
-        {
-            if (cmdCount == 1)
-            {
-                TrieReadResult trieResult = TrieCoordinatorExecutor.tryExecuteSinglePartition(commands.get(0), consistencyLevel, requestTime, readTracker);
-                if (trieResult != null)
-                    return trieResult.toPartitionIterator();
-            }
-            else if (cmdCount > 1)
-            {
-                PartitionIterator groupIter = TrieCoordinatorExecutor.tryExecuteSinglePartitionGroup(commands, consistencyLevel, requestTime, readTracker);
-                if (groupIter != null)
-                    return groupIter;
-            }
-        }
-
         return fetchRowsLegacy(commands, consistencyLevel, requestTime, readTracker);
     }
 

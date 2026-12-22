@@ -19,7 +19,6 @@ package org.apache.cassandra.service.reads.trie;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -31,55 +30,36 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.agrona.collections.Int2IntHashMap;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
-import org.apache.cassandra.cql3.selection.Selection;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
-import org.apache.cassandra.db.DataRange;
-import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
-import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadQuery;
-import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
-import org.apache.cassandra.db.filter.ClusteringIndexFilter;
-import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskTrie;
-import org.apache.cassandra.dht.AbstractBounds;
-import org.apache.cassandra.dht.Bounds;
-import org.apache.cassandra.dht.ExcludingBounds;
-import org.apache.cassandra.dht.IncludingExcludingBounds;
-import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.UnavailableException;
-import org.apache.cassandra.index.Index;
-import org.apache.cassandra.index.sai.plan.Orderer;
-import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
-import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.metrics.TableMetrics;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
-import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.CostCalculator;
@@ -89,7 +69,6 @@ import org.apache.cassandra.sensors.SensorsFactory;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryInfoTracker;
-import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.reads.range.RangeCommands;
@@ -101,10 +80,8 @@ import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
-/// Coordinator pass-through executor that serves eligible `SELECT` queries directly as [ResultMessage.TrieRows] on
-/// connections that negotiated `TRIE_FORMAT=1` or `2`, passing resolved `liveTrieBytes` segments straight to the client
-/// without materializing intermediate `PartitionIterator` or `ResultSet` rows. SAI `ORDER BY` reads need `TRIE_FORMAT=2`:
-/// they are not paged and return one segment whose row order lists its rows by rank.
+/// Coordinator pass-through executor that serves pre-planned [TrieReadPlan.NativePlan] queries directly as
+/// [ResultMessage.TrieRows] without materializing intermediate `PartitionIterator` or `ResultSet` rows.
 public final class TrieNativeReadExecutor
 {
     private static final Logger logger = LoggerFactory.getLogger(TrieNativeReadExecutor.class);
@@ -113,127 +90,18 @@ public final class TrieNativeReadExecutor
     {
     }
 
-    /// Attempts to execute `query` and return [ResultMessage.TrieRows] directly. Returns `null` if the connection,
-    /// query, table, or peers are ineligible so the caller falls back cleanly to standard [ResultMessage.Rows].
+    /// Executes a pre-planned [TrieReadPlan.NativePlan] and returns [ResultMessage.TrieRows].
+    /// Returns `null` only if rare runtime contention or a rolling-schema drop mismatch requires legacy execution.
     @Nullable
-    public static ResultMessage.TrieRows tryExecute(TableMetadata table,
-                                                    Selection selection,
-                                                    Selection.Selectors selectors,
-                                                    StatementRestrictions restrictions,
-                                                    ReadQuery query,
-                                                    boolean needsPostQueryOrdering,
-                                                    QueryState state,
-                                                    QueryOptions options,
-                                                    int userLimit,
-                                                    int userPerPartitionLimit,
-                                                    int userOffset,
-                                                    Dispatcher.RequestTime requestTime)
+    public static ResultMessage.TrieRows execute(TrieReadPlan.NativePlan plan, Dispatcher.RequestTime requestTime)
     {
-        if (!DatabaseDescriptor.isTrieNativeProtocolEnabled()
-            || !DatabaseDescriptor.isTrieReadPathEnabled()
-            || !state.getClientState().isTrieFormatEnabled())
-        {
-            return null;
-        }
-        if (!options.getProtocolVersion().isGreaterOrEqualTo(ProtocolVersion.V5))
-            return null;
-        ConsistencyLevel cl = options.getConsistency();
-        if (cl == null || cl.isSerialConsistency())
-            return null;
-        if (SchemaConstants.isSystemKeyspace(table.keyspace) || table.isVirtual() || table.hasMaskedColumns())
-            return null;
-        if (selection.isJson() || selection.isAggregate())
-            return null;
-        if (userOffset > 0)
-            return null;
-        if (selectors.getColumnFilter().subSelections() != null)
-            return null;
-        List<ColumnMetadata> projectedColumns = selection.tryExtractPlainProjectedColumns();
-        if (projectedColumns == null)
-            return null;
-        if (!TrieReadEligibility.isTableEligible(table) || !TrieReadEligibility.hasExactOss50KeyTypes(table))
-            return null;
-        boolean isSingle = query instanceof SinglePartitionReadCommand.Group;
-        if (!isSingle && !(query instanceof PartitionRangeReadCommand))
-            return null;
+        if (plan.mode == TrieReadPlan.NativeMode.EMPTY)
+            return new ResultMessage.TrieRows(plan.selection.getResultMetadata().copy(), plan.layout, Collections.emptyList());
 
-        boolean isTopK = isSingle
-                         ? !((SinglePartitionReadCommand.Group) query).queries.isEmpty() && ((SinglePartitionReadCommand.Group) query).queries.get(0).isTopK()
-                         : ((PartitionRangeReadCommand) query).isTopK();
-        // Index ordering is done by the top-k read itself; any other post-query ordering is left to the legacy path.
-        if (needsPostQueryOrdering && !isTopK)
-            return null;
-        PageSize pageSize = options.getPageSize();
-        PagingState incomingPaging = options.getPagingState();
-        boolean isPaging;
-        if (isTopK)
-        {
-            // Top-k reads are never paged, as in SelectStatement#canSkipPaging, and return their rows in rank order.
-            if (!state.getClientState().supportsOrderedTrieRows() || incomingPaging != null)
-                return null;
-            isPaging = false;
-        }
-        else
-        {
-            isPaging = pageSize != null && pageSize.isDefined();
-            if (isPaging && pageSize.getUnit() == PageSize.PageUnit.BYTES)
-                return null;
-            if (incomingPaging != null && !isPaging)
-                return null;
-        }
-
-        if (isSingle)
-        {
-            SinglePartitionReadCommand.Group group = (SinglePartitionReadCommand.Group) query;
-            if (!TrieReadEligibility.isGroupEligible(group.queries))
-                return null;
-            for (int i = 0; i < group.queries.size(); i++)
-            {
-                if (!TrieReadEligibility.isCommandEligible(group.queries.get(i)))
-                    return null;
-            }
-        }
-        else
-        {
-            PartitionRangeReadCommand rangeCmd = (PartitionRangeReadCommand) query;
-            if (!TrieReadEligibility.isCommandEligible(rangeCmd))
-                return null;
-            if (isPaging && userPerPartitionLimit != DataLimits.NO_LIMIT)
-                return null;
-            if (!table.staticColumns().isEmpty()
-                && (incomingPaging != null || !restrictions.returnStaticContentOnPartitionWithNoRows()))
-            {
-                return null;
-            }
-        }
-
-        TrieLayoutDescriptor layout = TrieLayoutDescriptor.from(table, projectedColumns);
-        if (layout == null)
-            return null;
-
-        int remainingGlobal = incomingPaging != null ? Math.min(userLimit, incomingPaging.remaining) : userLimit;
-        if (remainingGlobal <= 0)
-            return new ResultMessage.TrieRows(selection.getResultMetadata().copy(), layout, Collections.emptyList());
-
-        DataLimits baseLimits = query.limits();
-        if (baseLimits.bytes() != DataLimits.NO_LIMIT)
-            return null;
-        DataLimits effectiveLimits = baseLimits;
-        if (isPaging)
-        {
-            PageSize clamped = clampPageSize(pageSize, remainingGlobal);
-            if (incomingPaging != null && !isSingle)
-            {
-                int remInPart = userPerPartitionLimit == DataLimits.NO_LIMIT
-                                ? DataLimits.NO_LIMIT
-                                : Math.min(userPerPartitionLimit, incomingPaging.remainingInPartition);
-                effectiveLimits = baseLimits.forPaging(clamped, incomingPaging.partitionKey, remInPart);
-            }
-            else
-            {
-                effectiveLimits = baseLimits.forPaging(clamped);
-            }
-        }
+        TableMetadata table = plan.table;
+        ConsistencyLevel cl = plan.consistencyLevel;
+        ReadQuery query = plan.query;
+        boolean isSingle = plan.isSingle;
 
         if (isSingle)
             StorageProxy.checkSinglePartitionReadGates((SinglePartitionReadCommand.Group) query, cl);
@@ -251,8 +119,8 @@ public final class TrieNativeReadExecutor
         RequestTracker.instance.set(requestSensors);
 
         QueryInfoTracker.ReadTracker readTracker = isSingle
-            ? StorageProxy.queryTracker().onRead(state.getClientState(), table, ((SinglePartitionReadCommand.Group) query).queries, cl)
-            : StorageProxy.queryTracker().onRangeRead(state.getClientState(), table, (PartitionRangeReadCommand) query, cl);
+            ? StorageProxy.queryTracker().onRead(plan.state.getClientState(), table, ((SinglePartitionReadCommand.Group) query).queries, cl)
+            : StorageProxy.queryTracker().onRangeRead(plan.state.getClientState(), table, (PartitionRangeReadCommand) query, cl);
 
         ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(table.keyspace);
         long startNanos = Clock.Global.nanoTime();
@@ -264,47 +132,30 @@ public final class TrieNativeReadExecutor
         try
         {
             int[] rowOrder = null;
-            if (isTopK)
+            switch (plan.mode)
             {
-                TrieReadResult topK;
-                if (isSingle)
+                case TOP_K_SINGLE:
                 {
-                    SinglePartitionReadCommand cmd = trimUnprojectedScoredSortColumn(
-                        ((SinglePartitionReadCommand.Group) query).queries.get(0), projectedColumns);
-                    topK = TrieCoordinatorExecutor.tryExecuteSinglePartition(cmd, cl, requestTime, readTracker);
+                    TrieReadResult topK = TrieCoordinatorExecutor.executeSinglePartition(plan.topKSinglePlan, requestTime, readTracker);
+                    rawSegments = topK == null ? null : topK.segments();
+                    rowOrder = topK == null ? null : topK.rowOrder();
+                    break;
                 }
-                else
+                case TOP_K_RANGE:
                 {
-                    PartitionRangeReadCommand cmd = trimUnprojectedScoredSortColumn(
-                        (PartitionRangeReadCommand) query, projectedColumns);
-                    topK = TrieCoordinatorExecutor.tryExecuteTopKRange(cmd, cl, requestTime, readTracker);
+                    TrieReadResult topK = TrieCoordinatorExecutor.executeTopKRange(plan.topKRangePlan, requestTime, readTracker);
+                    rawSegments = topK == null ? null : topK.segments();
+                    rowOrder = topK == null ? null : topK.rowOrder();
+                    break;
                 }
-                rawSegments = topK == null ? null : topK.segments();
-                rowOrder = topK == null ? null : topK.rowOrder();
-            }
-            else if (isSingle)
-            {
-                rawSegments = executeSinglePartitionGroup((SinglePartitionReadCommand.Group) query,
-                                                          table,
-                                                          baseLimits,
-                                                          effectiveLimits,
-                                                          isPaging,
-                                                          pageSize,
-                                                          remainingGlobal,
-                                                          userPerPartitionLimit,
-                                                          incomingPaging,
-                                                          cl,
-                                                          requestTime,
-                                                          readTracker);
-            }
-            else
-            {
-                rawSegments = executeRange((PartitionRangeReadCommand) query,
-                                           table,
-                                           effectiveLimits,
-                                           incomingPaging,
-                                           cl,
-                                           requestTime);
+                case SINGLE_PARTITION_GROUP:
+                    rawSegments = executeSinglePartitionGroup(plan, requestTime, readTracker);
+                    break;
+                case RANGE:
+                    rawSegments = executeRange(plan, requestTime);
+                    break;
+                default:
+                    throw new IllegalStateException("Unexpected native read plan mode: " + plan.mode);
             }
 
             if (rawSegments == null)
@@ -330,7 +181,7 @@ public final class TrieNativeReadExecutor
             // Convert raw TrieDataResponse segments into wire TRIE_ROWS segments without deserializing or copying trie bytes.
             boolean[] queriedStatics = new boolean[table.regularAndStaticColumns().statics.size()];
             boolean[] queriedRegulars = new boolean[table.regularAndStaticColumns().regulars.size()];
-            int duplicateProjectionFactor = computeQueriedFlags(layout, queriedStatics, queriedRegulars);
+            int duplicateProjectionFactor = computeQueriedFlags(plan.layout, queriedStatics, queriedRegulars);
 
             wireSegments = new ArrayList<>(rawSegments.size());
             int totalRows = 0;
@@ -346,42 +197,35 @@ public final class TrieNativeReadExecutor
                 totalRows += rsp.rowCount;
                 totalProjectedBytes += estimateProjectedSegmentBytes(rsp, duplicateProjectionFactor);
                 lastWithRows = rsp;
-
-                ResultMessage.TrieRows.Segment seg = buildWireSegment(table, rsp, queriedStatics, queriedRegulars, rowOrder);
-                if (seg == null)
-                {
-                    fellBack = true;
-                    return null;
-                }
-                wireSegments.add(seg);
+                wireSegments.add(buildWireSegment(table, rsp, queriedStatics, queriedRegulars, rowOrder));
             }
 
-            enforceCoordinatorReadSize(table, options, restrictions, totalRows, totalProjectedBytes);
+            enforceCoordinatorReadSize(table, plan.options, plan.restrictions, totalRows, totalProjectedBytes);
 
-            ResultSet.ResultMetadata resultMetadata = selection.getResultMetadata().copy();
-            if (isPaging && lastWithRows != null)
+            ResultSet.ResultMetadata resultMetadata = plan.selection.getResultMetadata().copy();
+            if (plan.isPaging && lastWithRows != null)
             {
-                int newRemaining = userLimit == DataLimits.NO_LIMIT
+                int newRemaining = plan.userLimit == DataLimits.NO_LIMIT
                                    ? DataLimits.NO_LIMIT
-                                   : Math.max(0, remainingGlobal - totalRows);
-                boolean hitPageLimit = pageSize.getUnit() == PageSize.PageUnit.ROWS && totalRows >= pageSize.getSize();
+                                   : Math.max(0, plan.remainingGlobal - totalRows);
+                boolean hitPageLimit = plan.pageSize.getUnit() == PageSize.PageUnit.ROWS && totalRows >= plan.pageSize.getSize();
                 if (hitPageLimit && newRemaining > 0)
                 {
                     PagingState nextPaging = buildNextPagingState(table,
                                                                   query,
                                                                   lastWithRows,
                                                                   newRemaining,
-                                                                  userPerPartitionLimit,
-                                                                  incomingPaging,
-                                                                  options.getProtocolVersion());
+                                                                  plan.userPerPartitionLimit,
+                                                                  plan.incomingPaging,
+                                                                  plan.options.getProtocolVersion());
                     if (nextPaging != null)
                         resultMetadata.setHasMorePages(nextPaging);
                 }
             }
 
             recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
-            ClientRequestSizeMetrics.recordReadResponseMetrics(totalRows, restrictions, selection);
-            ResultMessage.TrieRows result = new ResultMessage.TrieRows(resultMetadata, layout, wireSegments);
+            ClientRequestSizeMetrics.recordReadResponseMetrics(totalRows, plan.restrictions, plan.selection);
+            ResultMessage.TrieRows result = new ResultMessage.TrieRows(resultMetadata, plan.layout, wireSegments);
             returnedTrieRows = true;
             return result;
         }
@@ -485,6 +329,303 @@ public final class TrieNativeReadExecutor
         }
     }
 
+    @Nullable
+    private static List<TrieReadResponse.TrieDataResponse> executeSinglePartitionGroup(TrieReadPlan.NativePlan plan,
+                                                                                       Dispatcher.RequestTime requestTime,
+                                                                                       QueryInfoTracker.ReadTracker readTracker)
+    {
+        List<TrieReadPlan.SinglePartitionPlan> spPlans = plan.singlePartitionPlans;
+        int n = spPlans.size();
+        if (n == 0)
+            return Collections.emptyList();
+
+        List<TrieReadResponse.TrieDataResponse> out = new ArrayList<>(n);
+        if (n == 1)
+        {
+            TrieReadResult res = TrieCoordinatorExecutor.executeSinglePartition(spPlans.get(0), requestTime, readTracker);
+            if (res == null)
+                return null;
+            out.addAll(res.segments());
+            return out;
+        }
+
+        int remainingRows = plan.effectiveLimits.count();
+        boolean unclustered = plan.table.comparator.size() == 0;
+        int perPart = plan.userPerPartitionLimit;
+        int idx = 0;
+
+        try
+        {
+            while (idx < n && (remainingRows == DataLimits.NO_LIMIT || remainingRows > 0))
+            {
+                int batchSize = computeConcurrentPartitionBatchSize(n - idx, remainingRows, unclustered, perPart);
+                if (batchSize <= 1)
+                {
+                    TrieReadPlan.SinglePartitionPlan sp = updateSingleLimitIfNeeded(spPlans.get(idx), remainingRows, plan.effectiveLimits.perPartitionCount(), idx == 0 && plan.incomingPaging != null);
+                    TrieReadResult res = TrieCoordinatorExecutor.executeSinglePartition(sp, requestTime, readTracker);
+                    if (res == null)
+                    {
+                        releaseDataResponses(out);
+                        return null;
+                    }
+                    for (int s = 0; s < res.segments().size(); s++)
+                    {
+                        TrieReadResponse.TrieDataResponse seg = res.segments().get(s);
+                        out.add(seg);
+                        if (remainingRows != DataLimits.NO_LIMIT)
+                            remainingRows -= seg.rowCount;
+                    }
+                    idx++;
+                    continue;
+                }
+
+                TrieCoordinatorExecutor.AsyncSinglePartitionRead[] batch = new TrieCoordinatorExecutor.AsyncSinglePartitionRead[batchSize];
+                try
+                {
+                    for (int b = 0; b < batchSize; b++)
+                    {
+                        TrieReadPlan.SinglePartitionPlan sp = updateSingleLimitIfNeeded(
+                            spPlans.get(idx + b), remainingRows, plan.effectiveLimits.perPartitionCount(), (idx + b) == 0 && plan.incomingPaging != null);
+                        batch[b] = TrieCoordinatorExecutor.startSinglePartition(sp, requestTime, readTracker, false);
+                    }
+                    for (int b = 0; b < batchSize; b++)
+                        batch[b].maybeSpeculate();
+                    for (int b = 0; b < batchSize; b++)
+                    {
+                        TrieDataResolver.ResolvedRead resolved = batch[b].awaitResolved(false);
+                        if (resolved == null)
+                        {
+                            cancelSingleBatch(batch, b + 1);
+                            releaseDataResponses(out);
+                            return null;
+                        }
+                        out.add(resolved.response);
+                        if (remainingRows != DataLimits.NO_LIMIT)
+                            remainingRows -= resolved.response.rowCount;
+                    }
+                }
+                catch (Throwable t)
+                {
+                    cancelSingleBatch(batch, 0);
+                    throw t;
+                }
+                idx += batchSize;
+            }
+            return out;
+        }
+        catch (Throwable t)
+        {
+            releaseDataResponses(out);
+            throw t;
+        }
+    }
+
+    private static int computeConcurrentPartitionBatchSize(int remainingPartitions,
+                                                           int remainingRows,
+                                                           boolean unclustered,
+                                                           int perPartLimit)
+    {
+        if (remainingPartitions <= 1)
+            return remainingPartitions;
+        if (remainingRows == DataLimits.NO_LIMIT)
+            return remainingPartitions;
+        if (unclustered)
+            return Math.min(remainingPartitions, remainingRows);
+        if (perPartLimit != DataLimits.NO_LIMIT && perPartLimit > 0)
+            return Math.max(1, Math.min(remainingPartitions, remainingRows / perPartLimit));
+        return 1;
+    }
+
+    private static TrieReadPlan.SinglePartitionPlan updateSingleLimitIfNeeded(TrieReadPlan.SinglePartitionPlan sp,
+                                                                              int remainingRows,
+                                                                              int perPartLimit,
+                                                                              boolean isPagedFirst)
+    {
+        if (isPagedFirst || remainingRows == DataLimits.NO_LIMIT || remainingRows == sp.command.limits().count())
+            return sp;
+        DataLimits updated = DataLimits.cqlLimits(remainingRows, perPartLimit);
+        SinglePartitionReadCommand cmd = sp.command.withUpdatedLimit(updated);
+        if (sp.command.isTrackingWarnings())
+            cmd.trackWarnings();
+        return new TrieReadPlan.SinglePartitionPlan(cmd, sp.cfs, sp.retryPolicy, sp.replicaPlan, sp.consistencyLevel);
+    }
+
+    @Nullable
+    private static List<TrieReadResponse.TrieDataResponse> executeRange(TrieReadPlan.NativePlan plan,
+                                                                        Dispatcher.RequestTime requestTime)
+    {
+        PartitionRangeReadCommand effectiveCmd = plan.effectiveRangeCommand;
+        List<ReplicaPlan.ForRangeRead> rangePlans = plan.rangeReplicaPlans;
+        int totalRanges = rangePlans.size();
+        if (totalRanges == 0)
+            return Collections.emptyList();
+
+        DataLimits limits = plan.effectiveLimits;
+        int remainingRows = limits.count();
+        Keyspace keyspace = Keyspace.open(plan.table.keyspace);
+        int maxConcurrency = RangeCommands.maxConcurrencyFactor(totalRanges);
+        int concurrencyFactor = RangeCommands.initialConcurrencyFactor(effectiveCmd, keyspace, totalRanges);
+        boolean trackWarnings = plan.query instanceof ReadCommand && ((ReadCommand) plan.query).isTrackingWarnings();
+
+        List<TrieReadResponse.TrieDataResponse> out = new ArrayList<>();
+        int idx = 0;
+
+        try
+        {
+            while (idx < totalRanges && (remainingRows == DataLimits.NO_LIMIT || remainingRows > 0))
+            {
+                int batchSize = Math.min(concurrencyFactor, totalRanges - idx);
+                if (batchSize <= 1)
+                {
+                    TrieReadPlan.RangeSubQueryPlan subPlan = buildSubRangePlan(effectiveCmd, rangePlans.get(idx), idx == 0, remainingRows, limits.perPartitionCount(), trackWarnings);
+                    TrieReadResult res = TrieCoordinatorExecutor.executeRangeSubQuery(subPlan, requestTime);
+                    if (res == null)
+                    {
+                        releaseDataResponses(out);
+                        return null;
+                    }
+                    int batchRows = 0;
+                    for (int s = 0; s < res.segments().size(); s++)
+                    {
+                        TrieReadResponse.TrieDataResponse seg = res.segments().get(s);
+                        out.add(seg);
+                        batchRows += seg.rowCount;
+                    }
+                    if (remainingRows != DataLimits.NO_LIMIT)
+                        remainingRows -= batchRows;
+                    idx++;
+                    concurrencyFactor = updateRangeConcurrency(concurrencyFactor, maxConcurrency, batchSize, batchRows, remainingRows);
+                    continue;
+                }
+
+                TrieCoordinatorExecutor.AsyncRangeRead[] batch = new TrieCoordinatorExecutor.AsyncRangeRead[batchSize];
+                int batchRows = 0;
+                int consumedSubRanges = batchSize;
+                try
+                {
+                    for (int b = 0; b < batchSize; b++)
+                    {
+                        TrieReadPlan.RangeSubQueryPlan subPlan = buildSubRangePlan(effectiveCmd, rangePlans.get(idx + b), (idx + b) == 0, remainingRows, limits.perPartitionCount(), trackWarnings);
+                        batch[b] = TrieCoordinatorExecutor.startRangeSubQuery(subPlan, requestTime, false);
+                    }
+                    for (int b = 0; b < batchSize; b++)
+                    {
+                        TrieReadResult res = batch[b].awaitResult();
+                        if (res == null)
+                        {
+                            cancelRangeBatch(batch, b + 1);
+                            releaseDataResponses(out);
+                            return null;
+                        }
+                        int subRows = 0;
+                        for (int s = 0; s < res.segments().size(); s++)
+                            subRows += res.segments().get(s).rowCount;
+
+                        if (remainingRows != DataLimits.NO_LIMIT && subRows > remainingRows)
+                        {
+                            // Boundary sub-range exceeded remaining page/query limit: release trailing results and re-read
+                            // only this single boundary sub-range with the exact remaining row limit.
+                            res.release();
+                            cancelRangeBatch(batch, b + 1);
+                            TrieReadPlan.RangeSubQueryPlan exactPlan = buildSubRangePlan(
+                                effectiveCmd, rangePlans.get(idx + b), (idx + b) == 0, remainingRows, limits.perPartitionCount(), trackWarnings);
+                            TrieReadResult exactRes = TrieCoordinatorExecutor.executeRangeSubQuery(exactPlan, requestTime);
+                            if (exactRes == null)
+                            {
+                                releaseDataResponses(out);
+                                return null;
+                            }
+                            int exactRows = 0;
+                            for (int s = 0; s < exactRes.segments().size(); s++)
+                            {
+                                TrieReadResponse.TrieDataResponse seg = exactRes.segments().get(s);
+                                out.add(seg);
+                                exactRows += seg.rowCount;
+                            }
+                            batchRows += exactRows;
+                            remainingRows = Math.max(0, remainingRows - exactRows);
+                            consumedSubRanges = b + 1;
+                            break;
+                        }
+
+                        for (int s = 0; s < res.segments().size(); s++)
+                            out.add(res.segments().get(s));
+                        batchRows += subRows;
+                        if (remainingRows != DataLimits.NO_LIMIT)
+                        {
+                            remainingRows -= subRows;
+                            if (remainingRows <= 0)
+                            {
+                                cancelRangeBatch(batch, b + 1);
+                                consumedSubRanges = b + 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch (Throwable t)
+                {
+                    cancelRangeBatch(batch, 0);
+                    throw t;
+                }
+                idx += consumedSubRanges;
+                concurrencyFactor = updateRangeConcurrency(concurrencyFactor, maxConcurrency, consumedSubRanges, batchRows, remainingRows);
+            }
+            return out;
+        }
+        catch (Throwable t)
+        {
+            releaseDataResponses(out);
+            throw t;
+        }
+    }
+
+    private static TrieReadPlan.RangeSubQueryPlan buildSubRangePlan(PartitionRangeReadCommand effectiveCmd,
+                                                                    ReplicaPlan.ForRangeRead rp,
+                                                                    boolean isFirst,
+                                                                    int remainingRows,
+                                                                    int perPartLimit,
+                                                                    boolean trackWarnings)
+    {
+        PartitionRangeReadCommand subCmd = effectiveCmd.forSubRange(rp.range(), isFirst);
+        if (remainingRows != DataLimits.NO_LIMIT && remainingRows != subCmd.limits().count())
+            subCmd = subCmd.withUpdatedLimit(DataLimits.cqlLimits(remainingRows, perPartLimit));
+        if (trackWarnings)
+            subCmd.trackWarnings();
+        return new TrieReadPlan.RangeSubQueryPlan(subCmd, rp);
+    }
+
+    private static int updateRangeConcurrency(int current, int maxConcurrency, int batchRanges, int batchRows, int remainingRows)
+    {
+        if (remainingRows == DataLimits.NO_LIMIT)
+            return maxConcurrency;
+        if (remainingRows <= 0)
+            return 1;
+        if (batchRows <= 0)
+            return Math.min(maxConcurrency, current * 2);
+        float rowsPerRange = (float) batchRows / batchRanges;
+        int needed = (int) Math.ceil(remainingRows / rowsPerRange);
+        return Math.max(1, Math.min(maxConcurrency, needed));
+    }
+
+    private static void cancelSingleBatch(TrieCoordinatorExecutor.AsyncSinglePartitionRead[] batch, int fromIdx)
+    {
+        for (int i = fromIdx; i < batch.length; i++)
+        {
+            if (batch[i] != null)
+                batch[i].cancel();
+        }
+    }
+
+    private static void cancelRangeBatch(TrieCoordinatorExecutor.AsyncRangeRead[] batch, int fromIdx)
+    {
+        for (int i = fromIdx; i < batch.length; i++)
+        {
+            if (batch[i] != null)
+                batch[i].cancel();
+        }
+    }
+
     private static void recordReadMetrics(boolean isSingle,
                                           ReadQuery query,
                                           ConsistencyLevel cl,
@@ -509,260 +650,6 @@ public final class TrieNativeReadExecutor
             metrics.rangeMetrics.executionTimeMetrics.addNano(latency);
             metrics.rangeMetrics.serviceTimeMetrics.addNano(serviceLatency);
         }
-    }
-
-    @Nullable
-    private static ColumnFilter trimScoredSortColumnFilter(ReadCommand cmd, List<ColumnMetadata> projectedColumns)
-    {
-        Index.QueryPlan plan = cmd.indexQueryPlan();
-        if (!(plan instanceof StorageAttachedIndexQueryPlan))
-            return null;
-        Orderer orderer = ((StorageAttachedIndexQueryPlan) plan).orderer();
-        if (orderer == null || (!orderer.isANN() && !orderer.isBM25()))
-            return null;
-        ColumnMetadata sortCol = orderer.context.getDefinition();
-        if (!sortCol.isRegular() || projectedColumns.contains(sortCol))
-            return null;
-        ColumnFilter cf = cmd.columnFilter();
-        if (!cf.fetches(sortCol) || !cf.fetchedColumnIsQueried(sortCol))
-            return null;
-
-        RegularAndStaticColumns.Builder qb = RegularAndStaticColumns.builder();
-        for (ColumnMetadata col : cf.queriedColumns().statics)
-            qb.add(col);
-        for (ColumnMetadata col : cf.queriedColumns().regulars)
-        {
-            if (!col.equals(sortCol))
-                qb.add(col);
-        }
-        return ColumnFilter.selection(cmd.metadata(), qb.build(), cf.fetchesAllColumns(true));
-    }
-
-    private static SinglePartitionReadCommand trimUnprojectedScoredSortColumn(SinglePartitionReadCommand cmd,
-                                                                              List<ColumnMetadata> projectedColumns)
-    {
-        ColumnFilter trimmed = trimScoredSortColumnFilter(cmd, projectedColumns);
-        if (trimmed == null)
-            return cmd;
-        SinglePartitionReadCommand copy = SinglePartitionReadCommand.create(cmd.metadata(),
-                                                                            cmd.nowInSec(),
-                                                                            trimmed,
-                                                                            cmd.rowFilter(),
-                                                                            cmd.limits(),
-                                                                            cmd.partitionKey(),
-                                                                            cmd.clusteringIndexFilter(),
-                                                                            cmd.indexQueryPlan());
-        if (cmd.isTrackingWarnings())
-            copy.trackWarnings();
-        return copy;
-    }
-
-    private static PartitionRangeReadCommand trimUnprojectedScoredSortColumn(PartitionRangeReadCommand cmd,
-                                                                             List<ColumnMetadata> projectedColumns)
-    {
-        ColumnFilter trimmed = trimScoredSortColumnFilter(cmd, projectedColumns);
-        if (trimmed == null)
-            return cmd;
-        return PartitionRangeReadCommand.create(cmd.metadata(),
-                                                cmd.nowInSec(),
-                                                trimmed,
-                                                cmd.rowFilter(),
-                                                cmd.limits(),
-                                                cmd.dataRange(),
-                                                cmd.indexQueryPlan(),
-                                                cmd.isTrackingWarnings());
-    }
-
-    @Nullable
-    private static List<TrieReadResponse.TrieDataResponse> executeSinglePartitionGroup(SinglePartitionReadCommand.Group group,
-                                                                                       TableMetadata table,
-                                                                                       DataLimits baseLimits,
-                                                                                       DataLimits defaultLimits,
-                                                                                       boolean isPaging,
-                                                                                       @Nullable PageSize pageSize,
-                                                                                       int remainingGlobal,
-                                                                                       int userPerPartitionLimit,
-                                                                                       @Nullable PagingState incomingPaging,
-                                                                                       ConsistencyLevel cl,
-                                                                                       Dispatcher.RequestTime requestTime,
-                                                                                       QueryInfoTracker.ReadTracker readTracker)
-    {
-        List<SinglePartitionReadCommand> commands = group.queries;
-        List<TrieReadResponse.TrieDataResponse> out = new ArrayList<>(commands.size());
-
-        int startIdx = 0;
-        Clustering<?> pagingClustering = null;
-        if (incomingPaging != null)
-        {
-            if (incomingPaging.partitionKey != null && commands.size() > 1)
-            {
-                startIdx = commands.size();
-                for (int i = 0; i < commands.size(); i++)
-                {
-                    if (commands.get(i).partitionKey().getKey().equals(incomingPaging.partitionKey))
-                    {
-                        startIdx = i;
-                        break;
-                    }
-                }
-            }
-            if (incomingPaging.rowMark != null)
-                pagingClustering = incomingPaging.rowMark.clustering(table);
-        }
-
-        int remainingRows = defaultLimits.count();
-
-        try
-        {
-            for (int i = startIdx; i < commands.size(); i++)
-            {
-                if (remainingRows <= 0)
-                    break;
-
-                SinglePartitionReadCommand origCmd = commands.get(i);
-                SinglePartitionReadCommand cmd;
-                if (i == startIdx && incomingPaging != null)
-                {
-                    int remInPart = userPerPartitionLimit == DataLimits.NO_LIMIT
-                                    ? DataLimits.NO_LIMIT
-                                    : Math.min(userPerPartitionLimit, incomingPaging.remainingInPartition);
-                    if (pagingClustering == null || remInPart == 0)
-                        continue;
-
-                    PageSize clamped = clampPageSize(pageSize, remainingGlobal);
-                    DataLimits pagedLimits = baseLimits.forPaging(clamped, origCmd.partitionKey().getKey(), remInPart);
-                    ClusteringIndexFilter nextFilter = origCmd.clusteringIndexFilter().forPaging(table.comparator, pagingClustering, false);
-                    cmd = SinglePartitionReadCommand.create(table,
-                                                            origCmd.nowInSec(),
-                                                            origCmd.columnFilter(),
-                                                            origCmd.rowFilter(),
-                                                            pagedLimits,
-                                                            origCmd.partitionKey(),
-                                                            nextFilter,
-                                                            origCmd.indexQueryPlan());
-                    if (origCmd.isTrackingWarnings())
-                        cmd.trackWarnings();
-                }
-                else if (i > startIdx)
-                {
-                    DataLimits cmdLimits = DataLimits.cqlLimits(remainingRows, defaultLimits.perPartitionCount());
-                    cmd = origCmd.withUpdatedLimit(cmdLimits);
-                    if (origCmd.isTrackingWarnings())
-                        cmd.trackWarnings();
-                }
-                else
-                {
-                    cmd = origCmd.withUpdatedLimit(defaultLimits);
-                    if (origCmd.isTrackingWarnings())
-                        cmd.trackWarnings();
-                }
-
-                TrieReadResult res = TrieCoordinatorExecutor.tryExecuteSinglePartition(cmd, cl, requestTime, readTracker);
-                if (res == null)
-                {
-                    releaseDataResponses(out);
-                    return null;
-                }
-                for (int s = 0; s < res.segments().size(); s++)
-                {
-                    TrieReadResponse.TrieDataResponse seg = res.segments().get(s);
-                    out.add(seg);
-                    remainingRows -= seg.rowCount;
-                }
-            }
-            return out;
-        }
-        catch (Throwable t)
-        {
-            releaseDataResponses(out);
-            throw t;
-        }
-    }
-
-    @Nullable
-    private static List<TrieReadResponse.TrieDataResponse> executeRange(PartitionRangeReadCommand command,
-                                                                        TableMetadata table,
-                                                                        DataLimits limits,
-                                                                        @Nullable PagingState incomingPaging,
-                                                                        ConsistencyLevel cl,
-                                                                        Dispatcher.RequestTime requestTime)
-    {
-        PartitionRangeReadCommand effectiveCmd = command.withUpdatedLimit(limits);
-        if (command.isTrackingWarnings())
-            effectiveCmd.trackWarnings();
-        if (incomingPaging != null && incomingPaging.partitionKey != null)
-        {
-            DecoratedKey lastDk = table.partitioner.decorateKey(incomingPaging.partitionKey);
-            DataRange nextRange;
-            if (incomingPaging.rowMark != null && incomingPaging.remainingInPartition != 0)
-            {
-                Clustering<?> lastCk = incomingPaging.rowMark.clustering(table);
-                AbstractBounds<PartitionPosition> fromDk = inclusiveFromPartition(command.dataRange().keyRange(), lastDk);
-                if (fromDk == null)
-                    return Collections.emptyList();
-                nextRange = command.dataRange().forPaging(fromDk, table.comparator, lastCk, false);
-            }
-            else
-            {
-                AbstractBounds<PartitionPosition> afterDk = strictlyAfterPartition(command.dataRange().keyRange(), lastDk);
-                if (afterDk == null)
-                    return Collections.emptyList();
-                nextRange = command.dataRange().forSubRange(afterDk);
-            }
-            effectiveCmd = effectiveCmd.withUpdatedLimitsAndDataRange(limits, nextRange);
-            if (command.isTrackingWarnings())
-                effectiveCmd.trackWarnings();
-        }
-
-        Iterator<ReplicaPlan.ForRangeRead> rangePlans = RangeCommands.rangePlans(effectiveCmd, cl);
-        List<TrieReadResponse.TrieDataResponse> out = new ArrayList<>();
-        int remainingRows = limits.count();
-        boolean firstRange = true;
-
-        try
-        {
-            while (rangePlans.hasNext() && remainingRows > 0)
-            {
-                ReplicaPlan.ForRangeRead plan = rangePlans.next();
-                PartitionRangeReadCommand subCmd = effectiveCmd.forSubRange(plan.range(), firstRange);
-                firstRange = false;
-                if (remainingRows != subCmd.limits().count())
-                {
-                    DataLimits subLimits = DataLimits.cqlLimits(remainingRows, limits.perPartitionCount());
-                    subCmd = subCmd.withUpdatedLimit(subLimits);
-                }
-                if (command.isTrackingWarnings())
-                    subCmd.trackWarnings();
-
-                boolean trackRepaired = DatabaseDescriptor.getRepairedDataTrackingForRangeReadsEnabled()
-                                        && plan.contacts().filter(Replica::isFull).size() > 1;
-                TrieReadResult res = TrieCoordinatorExecutor.tryExecuteRangeSubQuery(subCmd, plan, trackRepaired, requestTime);
-                if (res == null)
-                {
-                    releaseDataResponses(out);
-                    return null;
-                }
-                for (int s = 0; s < res.segments().size(); s++)
-                {
-                    TrieReadResponse.TrieDataResponse seg = res.segments().get(s);
-                    out.add(seg);
-                    remainingRows -= seg.rowCount;
-                }
-            }
-            return out;
-        }
-        catch (Throwable t)
-        {
-            releaseDataResponses(out);
-            throw t;
-        }
-    }
-
-    private static PageSize clampPageSize(PageSize pageSize, int remainingGlobal)
-    {
-        if (pageSize.getUnit() == PageSize.PageUnit.ROWS && remainingGlobal != DataLimits.NO_LIMIT && remainingGlobal < pageSize.getSize())
-            return PageSize.inRows(remainingGlobal);
-        return pageSize;
     }
 
     private static int computeQueriedFlags(TrieLayoutDescriptor layout,
@@ -813,7 +700,6 @@ public final class TrieNativeReadExecutor
         }
     }
 
-    @Nullable
     private static ResultMessage.TrieRows.Segment buildWireSegment(TableMetadata table,
                                                                    TrieReadResponse.TrieDataResponse rsp,
                                                                    boolean[] queriedStatics,
@@ -1006,29 +892,5 @@ public final class TrieNativeReadExecutor
 
         ByteBuffer pagingPk = singlePartitionQuery ? null : pk;
         return new PagingState(pagingPk, rowMark, newRemaining, newRemInPart);
-    }
-
-    @Nullable
-    private static AbstractBounds<PartitionPosition> inclusiveFromPartition(AbstractBounds<PartitionPosition> orig, DecoratedKey pk)
-    {
-        PartitionPosition right = orig.right;
-        boolean incRight = orig instanceof Bounds || orig instanceof Range;
-        if (!right.isMinimum())
-        {
-            int cmp = pk.compareTo(right);
-            if (incRight ? cmp > 0 : cmp >= 0)
-                return null;
-        }
-        return incRight ? new Bounds<>(pk, right) : new IncludingExcludingBounds<>(pk, right);
-    }
-
-    @Nullable
-    private static AbstractBounds<PartitionPosition> strictlyAfterPartition(AbstractBounds<PartitionPosition> orig, DecoratedKey lastPk)
-    {
-        PartitionPosition right = orig.right;
-        if (!right.isMinimum() && lastPk.compareTo(right) >= 0)
-            return null;
-        boolean incRight = orig instanceof Bounds || orig instanceof Range;
-        return incRight ? new Range<>(lastPk, right) : new ExcludingBounds<>(lastPk, right);
     }
 }

@@ -49,6 +49,7 @@ import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
+import org.apache.cassandra.service.reads.trie.TrieReadPlan;
 import org.apache.cassandra.service.reads.trie.TrieReadResult;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
@@ -74,10 +75,11 @@ public class RangeCommands
                                                Dispatcher.RequestTime requestTime,
                                                QueryInfoTracker.ReadTracker readTracker)
     {
-        if (command.isTopK() && DatabaseDescriptor.isTrieReadPathEnabled())
+        TrieReadPlan.TopKRangePlan topKPlan = TrieReadPlan.planTopKRange(command, consistencyLevel);
+        if (topKPlan != null)
         {
             // The trie path returns the top-k rows already in their final order, so they are not reordered again.
-            TrieReadResult trieResult = TrieCoordinatorExecutor.tryExecuteTopKRange(command, consistencyLevel, requestTime, readTracker);
+            TrieReadResult trieResult = TrieCoordinatorExecutor.executeTopKRange(topKPlan, requestTime, readTracker);
             if (trieResult != null)
                 return command.limits().filter(trieResult.toPartitionIterator(),
                                                command.nowInSec(),
@@ -167,7 +169,7 @@ public class RangeCommands
         if (command.isTopK())
             return new ScanAllRangesCommandIterator(keyspace, replicaPlans, command, replicaPlans.size(), requestTime, readTracker);
 
-        int maxConcurrencyFactor = Math.min(replicaPlans.size(), MAX_CONCURRENT_RANGE_REQUESTS);
+        int maxConcurrencyFactor = maxConcurrencyFactor(replicaPlans.size());
         int concurrencyFactor = maxConcurrencyFactor;
         Index.QueryPlan queryPlan = command.indexQueryPlan();
         if (queryPlan == null || queryPlan.shouldEstimateInitialConcurrency())
@@ -201,6 +203,27 @@ public class RangeCommands
                                            replicaPlans.size(),
                                            requestTime,
                                            readTracker);
+    }
+
+    public static int maxConcurrencyFactor(int totalRanges)
+    {
+        return Math.max(1, Math.min(totalRanges, MAX_CONCURRENT_RANGE_REQUESTS));
+    }
+
+    public static int initialConcurrencyFactor(PartitionRangeReadCommand command, Keyspace keyspace, int totalRanges)
+    {
+        int maxConcurrency = maxConcurrencyFactor(totalRanges);
+        Index.QueryPlan queryPlan = command.indexQueryPlan();
+        if (queryPlan != null && !queryPlan.shouldEstimateInitialConcurrency())
+            return maxConcurrency;
+        float resultsPerRange = estimateResultsPerRange(command, keyspace);
+        resultsPerRange -= resultsPerRange * CONCURRENT_SUBREQUESTS_MARGIN;
+        int concurrency = resultsPerRange == 0.0
+                          ? 1
+                          : Math.max(1, Math.min(maxConcurrency, (int) Math.ceil(command.limits().count() / resultsPerRange)));
+        logger.trace("Estimated result rows per range: {}; requested rows: {}, ranges.size(): {}; concurrent range requests: {}",
+                     resultsPerRange, command.limits().count(), totalRanges, concurrency);
+        return concurrency;
     }
 
     /**

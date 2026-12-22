@@ -152,6 +152,7 @@ import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.service.reads.trie.TrieNativeReadExecutor;
+import org.apache.cassandra.service.reads.trie.TrieReadPlan;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -452,52 +453,14 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     @Override
     public ResultMessage.Rows execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
-        return execute(state, options, null, requestTime);
+        return (ResultMessage.Rows) executeInternal(state, options, null, requestTime, false);
     }
 
     /// Executes this `SELECT` for a native protocol client, returning [ResultMessage.TrieRows] directly when the
-    /// connection negotiated `TRIE_FORMAT=1` and the query is eligible, or falling back cleanly to [ResultMessage.Rows].
+    /// connection negotiated trie format and an upfront [TrieReadPlan.NativePlan] is eligible.
     public ResultMessage<?> executeForClient(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
-        ConsistencyLevel cl = options.getConsistency();
-        if (DatabaseDescriptor.isTrieNativeProtocolEnabled()
-            && DatabaseDescriptor.isTrieReadPathEnabled()
-            && state.getClientState().isTrieFormatEnabled()
-            && cl != null
-            && !cl.isSerialConsistency())
-        {
-            cl.validateForRead();
-            validateQueryOptions(state, options);
-
-            long nowInSec = options.getNowInSeconds(state);
-            int userLimit = getLimit(options);
-            int userPerPartitionLimit = getPerPartitionLimit(options);
-            int userOffset = getOffset(options);
-            AggregationSpecification aggregationSpec = getAggregationSpec(options);
-            if (aggregationSpec == null)
-            {
-                Selectors selectors = selection.newSelectors(options);
-                ReadQuery query = getQuery(options, state.getClientState(), selectors.getColumnFilter(),
-                                           nowInSec, userLimit, userPerPartitionLimit, userOffset, null);
-                if (options.isReadThresholdsEnabled())
-                    query.trackWarnings();
-                ResultMessage.TrieRows trieRows = TrieNativeReadExecutor.tryExecute(table,
-                                                                                    selection,
-                                                                                    selectors,
-                                                                                    restrictions,
-                                                                                    query,
-                                                                                    needsPostQueryOrdering(),
-                                                                                    state,
-                                                                                    options,
-                                                                                    userLimit,
-                                                                                    userPerPartitionLimit,
-                                                                                    userOffset,
-                                                                                    requestTime);
-                if (trieRows != null)
-                    return trieRows;
-            }
-        }
-        return execute(state, options, null, requestTime);
+        return executeInternal(state, options, null, requestTime, true);
     }
 
     /**
@@ -512,6 +475,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        QueryOptions options,
                                        @Nullable ReadQuery externalQuery,
                                        Dispatcher.RequestTime requestTime)
+    {
+        return (ResultMessage.Rows) executeInternal(state, options, externalQuery, requestTime, false);
+    }
+
+    private ResultMessage<?> executeInternal(QueryState state,
+                                             QueryOptions options,
+                                             @Nullable ReadQuery externalQuery,
+                                             Dispatcher.RequestTime requestTime,
+                                             boolean allowTrieRows)
     {
         ConsistencyLevel cl = options.getConsistency();
         checkNotNull(cl, "Invalid empty consistency level");
@@ -546,6 +518,28 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         if (options.isReadThresholdsEnabled())
             query.trackWarnings();
+
+        if (allowTrieRows && externalQuery == null && aggregationSpec == null)
+        {
+            TrieReadPlan.NativePlan nativePlan = TrieReadPlan.planNativeRead(table,
+                                                                             selection,
+                                                                             selectors,
+                                                                             restrictions,
+                                                                             query,
+                                                                             needsPostQueryOrdering(),
+                                                                             state,
+                                                                             options,
+                                                                             userLimit,
+                                                                             userPerPartitionLimit,
+                                                                             userOffset);
+            if (nativePlan != null)
+            {
+                ResultMessage.TrieRows trieRows = TrieNativeReadExecutor.execute(nativePlan, requestTime);
+                if (trieRows != null)
+                    return trieRows;
+            }
+        }
+
         ResultMessage.Rows rows;
 
         if (query.limits().isGroupByLimit() && pageSize != null && pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES)

@@ -27,6 +27,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
@@ -39,6 +40,7 @@ import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
+import org.apache.cassandra.service.reads.trie.TrieReadPlan;
 import org.apache.cassandra.service.reads.trie.TrieReadResult;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
@@ -73,29 +75,34 @@ public class NonGroupingRangeCommandIterator extends RangeCommandIterator
 
         try
         {
-            for (int i = 0; i < concurrencyFactor() && plans.hasNext(); )
+            int targetConcurrency = concurrencyFactor();
+            for (int i = 0; i < targetConcurrency && plans.hasNext(); )
             {
                 ReplicaPlan.ForRangeRead replicaPlan = plans.next();
                 readTracker.onReplicaPlan(replicaPlan);
 
-                TrieReadResult trieResult = null;
+                boolean isFirst = i == 0;
+                TrieReadPlan.RangeSubQueryPlan subPlan = null;
                 if (DatabaseDescriptor.isTrieReadPathEnabled())
                 {
-                    PartitionRangeReadCommand rangeCommand = command.forSubRange(replicaPlan.range(), i == 0);
+                    PartitionRangeReadCommand rangeCommand = command.forSubRange(replicaPlan.range(), isFirst);
                     boolean trackRepairData = DatabaseDescriptor.getRepairedDataTrackingForRangeReadsEnabled()
                                               && replicaPlan.contacts().filter(Replica::isFull).size() > 1;
-                    trieResult = TrieCoordinatorExecutor.tryExecuteRangeSubQuery(rangeCommand, replicaPlan, trackRepairData, requestTime);
+                    subPlan = TrieReadPlan.planRangeSubQuery(rangeCommand, replicaPlan, trackRepairData);
                 }
 
-                if (trieResult != null)
+                if (subPlan != null)
                 {
-                    concurrentQueries.add(trieResult.toPartitionIterator());
+                    boolean allowInlineLocal = targetConcurrency <= 1 || !plans.hasNext();
+                    TrieCoordinatorExecutor.AsyncRangeRead asyncRead =
+                        TrieCoordinatorExecutor.startRangeSubQuery(subPlan, requestTime, allowInlineLocal);
+                    concurrentQueries.add(new AsyncTrieRangeIterator(asyncRead, replicaPlan, isFirst));
                     readRepairs.add(NoopReadRepair.instance);
                 }
                 else
                 {
                     @SuppressWarnings("resource") // response will be closed by concatAndBlockOnRepair, or in the catch block below
-                    SingleRangeResponse response = query(replicaPlan, i == 0);
+                    SingleRangeResponse response = query(replicaPlan, isFirst);
                     concurrentQueries.add(response);
                     readRepairs.add(response.getReadRepair());
                 }
@@ -162,5 +169,83 @@ public class NonGroupingRangeCommandIterator extends RangeCommandIterator
         }
 
         return new SingleRangeResponse(resolver, handler, readRepair);
+    }
+
+    /// Lazy [PartitionIterator] backed by an in-flight [TrieCoordinatorExecutor.AsyncRangeRead] so a batch of
+    /// sub-ranges executes concurrently before results are consumed in token order.
+    private final class AsyncTrieRangeIterator implements PartitionIterator
+    {
+        private final TrieCoordinatorExecutor.AsyncRangeRead asyncRead;
+        private final ReplicaPlan.ForRangeRead replicaPlan;
+        private final boolean isFirst;
+        private PartitionIterator delegate;
+        private SingleRangeResponse legacyFallback;
+        private boolean closed;
+
+        AsyncTrieRangeIterator(TrieCoordinatorExecutor.AsyncRangeRead asyncRead,
+                               ReplicaPlan.ForRangeRead replicaPlan,
+                               boolean isFirst)
+        {
+            this.asyncRead = asyncRead;
+            this.replicaPlan = replicaPlan;
+            this.isFirst = isFirst;
+        }
+
+        private PartitionIterator ensureDelegate()
+        {
+            if (delegate == null)
+            {
+                TrieReadResult trieResult = asyncRead.awaitResult();
+                if (trieResult != null)
+                {
+                    delegate = trieResult.toPartitionIterator();
+                }
+                else
+                {
+                    legacyFallback = query(replicaPlan, isFirst);
+                    delegate = legacyFallback;
+                }
+            }
+            return delegate;
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            return !closed && ensureDelegate().hasNext();
+        }
+
+        @Override
+        public RowIterator next()
+        {
+            return ensureDelegate().next();
+        }
+
+        @Override
+        public void close()
+        {
+            if (closed)
+                return;
+            closed = true;
+            if (delegate != null)
+            {
+                try
+                {
+                    delegate.close();
+                }
+                finally
+                {
+                    if (legacyFallback != null)
+                    {
+                        legacyFallback.getReadRepair().maybeSendAdditionalWrites();
+                        legacyFallback.getReadRepair().awaitWrites();
+                    }
+                }
+            }
+            else
+            {
+                asyncRead.cancel();
+            }
+        }
     }
 }
