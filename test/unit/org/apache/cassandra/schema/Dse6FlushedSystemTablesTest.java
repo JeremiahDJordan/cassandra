@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -61,9 +62,13 @@ public class Dse6FlushedSystemTablesTest extends DseFlushedSystemTablesTestBase
                                                         SchemaConstants.AUTH_KEYSPACE_NAME,
                                                         SchemaConstants.TRACE_KEYSPACE_NAME);
 
+    private static WithProperties allowDdl;
+
     @BeforeClass
     public static void setUpClass()
     {
+        // the schema is frozen in the mode: the keyspaces and tables of the test need the property
+        allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true);
         DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
         Config config = DatabaseDescriptor.loadConfig();
         config.storage_compatibility_mode = StorageCompatibilityMode.DSE_6_9;
@@ -72,6 +77,12 @@ public class Dse6FlushedSystemTablesTest extends DseFlushedSystemTablesTestBase
         config.sstable.selected_format = BtiFormat.NAME;
         DatabaseDescriptor.daemonInitialization(() -> config);
         CQLTester.setUpClass();
+    }
+
+    @AfterClass
+    public static void clearAllowDdl()
+    {
+        allowDdl.close();
     }
 
     @Test
@@ -83,12 +94,8 @@ public class Dse6FlushedSystemTablesTest extends DseFlushedSystemTablesTestBase
         // what the start wrote, the schema rows included, before this test's own schema changes
         assertFlushedAsDseDefines(dse, KEYSPACES, DSE_6_TRIE_INDEX_FORMAT_VERSION);
 
-        // the schema is frozen in the mode: the tables of the test need the property, and their schema rows are not
-        // checked
-        try (WithProperties allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
-        {
-            runTheWriters();
-        }
+        // the schema rows of the test's tables are not checked
+        runTheWriters();
 
         Set<String> checked = assertFlushedAsDseDefines(dse, Set.of(SchemaConstants.SYSTEM_KEYSPACE_NAME,
                                                                     SchemaConstants.DISTRIBUTED_KEYSPACE_NAME,

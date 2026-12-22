@@ -54,6 +54,7 @@ import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.OverloadedException;
@@ -65,12 +66,15 @@ import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompatRefusals;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.MockMessagingService;
 import org.apache.cassandra.net.MockMessagingSpy;
+import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.RequestCallback;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.DistributedSchema;
@@ -84,6 +88,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
+import org.apache.cassandra.schema.SchemaPullVerbHandler;
 import org.apache.cassandra.schema.SchemaTransformation;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
@@ -234,6 +239,65 @@ public class GossipSchemaCoordinatorTest
             assertEquals(SchemaKeyspace.affectedKeyspaces(mutations), Collections.singleton(KEYSPACE));
         }
         assertThat(toApache50.interceptNoMsg(200, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    public void testNoSchemaExchangedWithDse6Nodes() throws Exception
+    {
+        assertNoSchemaExchangedWithDseNodes(StorageCompatibilityMode.DSE_6_8);
+    }
+
+    @Test
+    public void testNoSchemaExchangedWithDse51Nodes() throws Exception
+    {
+        assertNoSchemaExchangedWithDseNodes(StorageCompatibilityMode.DSE_5_1);
+    }
+
+    private void assertNoSchemaExchangedWithDseNodes(StorageCompatibilityMode dseMode) throws Exception
+    {
+        DseFixtures.assumeSupported(dseMode);
+        InetAddressAndPort dse = InetAddressAndPort.getByName("127.0.0.31");
+        InetAddressAndPort notNegotiated = InetAddressAndPort.getByName("127.0.0.32");
+        InetAddressAndPort unknown = InetAddressAndPort.getByName("127.0.0.33");
+        Map<InetAddressAndPort, Message<?>> answers = new ConcurrentHashMap<>();
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
+        MessagingService.instance().versions.set(dse, MessagingService.VERSION_3014);
+        MessagingService.instance().versions.set(notNegotiated, MessagingService.VERSION_40);
+        MessagingService.instance().outboundSink.add((message, to, type) -> {
+            answers.put(to, message);
+            return false;
+        });
+        try
+        {
+            long pulls = DseCompatRefusals.count(SchemaPullVerbHandler.SCHEMA_PULL_WITHOUT_SCHEMA);
+            long pushes = DseCompatRefusals.count(GossipSchemaCoordinator.SCHEMA_PUSH_IGNORED);
+            for (InetAddressAndPort from : new InetAddressAndPort[]{ dse, notNegotiated, unknown, datastax60 })
+                SchemaPullVerbHandler.instance.doVerb(Message.builder(SCHEMA_PULL_REQ, NoPayload.noPayload).from(from).withId(1).build());
+            assertEquals(Verb.SCHEMA_PULL_RSP, answers.get(dse).verb());
+            assertEquals(Collections.emptyList(), answers.get(dse).payload);
+            assertEquals(Verb.FAILURE_RSP, answers.get(notNegotiated).verb());
+            assertEquals(Verb.FAILURE_RSP, answers.get(unknown).verb());
+            assertThat((Collection<?>) answers.get(datastax60).payload).isNotEmpty();
+            assertEquals(pulls + 1, DseCompatRefusals.count(SchemaPullVerbHandler.SCHEMA_PULL_WITHOUT_SCHEMA));
+
+            ClusterMetadata before = ClusterMetadata.current();
+            TableMetadata table = before.schema.getTableMetadata(KEYSPACE, TABLE);
+            String pushed = "pushed_in_" + dseMode.name().toLowerCase();
+            Collection<Mutation> change = peerChange(before, SchemaLoader.standardCFMD(KEYSPACE, pushed).build(), table);
+            coordinator.applyPushed(dse, change);
+            assertSame(before, ClusterMetadata.current());
+            assertEquals(pushes + 1, DseCompatRefusals.count(GossipSchemaCoordinator.SCHEMA_PUSH_IGNORED));
+            coordinator.applyPushed(datastax60, change);
+            assertNotNull(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, pushed));
+            assertEquals(pushes + 1, DseCompatRefusals.count(GossipSchemaCoordinator.SCHEMA_PUSH_IGNORED));
+        }
+        finally
+        {
+            MessagingService.instance().versions.reset(dse);
+            MessagingService.instance().versions.reset(notNegotiated);
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test

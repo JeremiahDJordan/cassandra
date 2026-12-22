@@ -64,6 +64,8 @@ import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.net.DseCompatRefusals;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
@@ -123,6 +125,9 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     private static final long PULL_BACKOFF_INTERVAL_MS = 1000; // do not pull immediately if the previous pull failed
     private static final long FENCED_RETRY_INTERVAL_MS = 100;
     public static final int MAX_OUTSTANDING_VERSION_REQUESTS = 3;
+
+    /** The key under which the DSE modes count the ignored schema pushes. */
+    public static final String SCHEMA_PUSH_IGNORED = "schema push (ignored)";
 
     private static final String STILL_APPLYING = "the schema received from other nodes is still being applied and may replace the local schema";
 
@@ -474,7 +479,17 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     {
         if (!exchangesSchemaWith(from))
         {
-            logger.info("Ignoring the schema pushed by {}, a node this node exchanges no schema with", from);
+            if (DseCompat.enabled())
+            {
+                DseCompatRefusals.refused(SCHEMA_PUSH_IGNORED);
+                noSpamLogger.getStatement("Ignoring the schema pushes of nodes this node exchanges no schema with (first: {}): " +
+                                          "in the DSE modes a DSE node's schema change does not reach this node", 10, TimeUnit.MINUTES)
+                            .warn(from);
+            }
+            else
+            {
+                logger.info("Ignoring the schema pushed by {}, a node this node exchanges no schema with", from);
+            }
             return;
         }
         if (isResetRequested())

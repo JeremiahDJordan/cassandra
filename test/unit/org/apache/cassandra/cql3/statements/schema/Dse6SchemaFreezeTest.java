@@ -25,9 +25,9 @@ import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
-import org.junit.Ignore;
 import org.junit.Test;
 
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -37,15 +37,21 @@ import org.apache.cassandra.db.virtual.SimpleDataSet;
 import org.apache.cassandra.db.virtual.VirtualKeyspace;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompatRefusals;
 import org.apache.cassandra.net.DseCompatRefusalsCounters;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.triggers.TriggersTest;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
@@ -59,7 +65,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * not created in the mode, property or not. TRUNCATE runs in the DSE 6 modes, as in the modes outside DSE's;
  * DSE_5_1 refuses TRUNCATE of a replicated table with the freeze.
  */
-@Ignore("the schema freeze of the DSE modes isn't on this release's statement path yet")
 public class Dse6SchemaFreezeTest extends CQLTester
 {
     private static final String FROZEN = "storage_compatibility_mode DSE_6_8 refuses schema change: it is not " +
@@ -249,6 +254,46 @@ public class Dse6SchemaFreezeTest extends CQLTester
         assertThat(DseCompatRefusals.count(DseUpgradeGuards.SCHEMA_CHANGE)).isZero();
         assertThatThrownBy(() -> execute("ALTER TABLE %s ADD x int")).isInstanceOf(InvalidRequestException.class)
                                                                      .hasMessage(FROZEN);
+    }
+
+    /** With the freeze lifted, a DSE node in the cluster is one that is not on 4.0 yet. */
+    @Test
+    public void dropCompactStorageIsRefusedNextToDseNodes() throws Throwable
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH COMPACT STORAGE");
+        InetAddressAndPort dse = InetAddressAndPort.getByName("127.0.0.250");
+        boolean enabled = DatabaseDescriptor.enableDropCompactStorage();
+        DatabaseDescriptor.setEnableDropCompactStorage(true);
+        ClusterMetadataTestHelper.register(dse, "datacenter1", "rack1", new NodeVersion(new CassandraVersion("4.0.0.6926"), NodeVersion.CURRENT_METADATA_VERSION));
+        try (WithProperties properties = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            assertThatThrownBy(() -> execute("ALTER TABLE %s DROP COMPACT STORAGE"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("Cannot DROP COMPACT STORAGE as some nodes in the cluster ([" + dse + "]) are not on 4.0+ yet");
+            // a DSE node that is down, whose release this node doesn't know
+            ClusterMetadataTestHelper.unregister(dse);
+            ClusterMetadataTestHelper.register(dse, "datacenter1", "rack1");
+            // the removal, processed asynchronously, resets the version
+            ScheduledExecutors.optionalTasks.submit(() -> {}).get();
+            MessagingService.instance().versions.set(dse, MessagingService.VERSION_3014);
+            assertThatThrownBy(() -> execute("ALTER TABLE %s DROP COMPACT STORAGE"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("Cannot DROP COMPACT STORAGE as some nodes in the cluster ([" + dse + "]) are not on 4.0+ yet");
+
+            MessagingService.instance().versions.reset(dse);
+            ClusterMetadataTestHelper.unregister(dse);
+            execute("ALTER TABLE %s DROP COMPACT STORAGE");
+            assertThat(currentTableMetadata().isCompactTable()).isFalse();
+        }
+        finally
+        {
+            if (ClusterMetadata.current().directory.peerId(dse) != null)
+                ClusterMetadataTestHelper.unregister(dse);
+            MessagingService.instance().versions.reset(dse);
+            DatabaseDescriptor.setEnableDropCompactStorage(enabled);
+        }
     }
 
     /** In the DSE 5.1 mode the schema is frozen as in DSE_6_8, client path included, and the property lifts it. */

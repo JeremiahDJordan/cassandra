@@ -57,6 +57,8 @@ import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.IndexMetadata;
@@ -829,7 +831,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
          */
         private void validateCanDropCompactStorage()
         {
-            Set<InetAddressAndPort> before4 = new HashSet<>();
+            Set<InetAddressAndPort> before4 = new HashSet<>(DsePeers.knownDsePeers());
             Set<InetAddressAndPort> preC15897nodes = new HashSet<>();
             Set<InetAddressAndPort> with2xSStables = new HashSet<>();
             Splitter onComma = Splitter.on(',').omitEmptyStrings().trimResults();
@@ -839,7 +841,8 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
 
                 CassandraVersion version = directory.version(directory.peerId(node)).cassandraVersion;
 
-                if (version.compareTo(CassandraVersion.CASSANDRA_4_0) < 0)
+                // a DSE 6 node reports a 4.0.0 release, but is not on Cassandra 4.0
+                if (version.compareTo(CassandraVersion.CASSANDRA_4_0) < 0 || DseCompat.isDse6ReleaseVersion(version))
                 {
                     // if the cluster contains any pre-4.0 nodes (which really shouldn't be the case), reject this
                     // operation as we can't be certain all peers can support it.

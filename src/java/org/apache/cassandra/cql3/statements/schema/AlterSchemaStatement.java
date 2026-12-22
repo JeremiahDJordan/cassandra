@@ -49,6 +49,7 @@ import org.apache.cassandra.schema.SchemaTransformation;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -216,6 +217,9 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
             clientWarnings(localDiff).forEach(ClientWarn.instance::warn);
             return new ResultMessage.Void();
         }
+
+        if (DseUpgradeGuards.schemaChangesFrozen())
+            DseUpgradeGuards.refuseSchemaChange();
 
         String refusal = SchemaCompatibility.refusal(metadata, localDiff);
         if (refusal != null)
