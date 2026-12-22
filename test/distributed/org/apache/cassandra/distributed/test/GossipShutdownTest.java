@@ -26,11 +26,15 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.action.InstanceAction;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
@@ -41,8 +45,12 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.concurrent.SimpleCondition;
 
+import static org.apache.cassandra.distributed.action.GossipHelper.disseminateGossipState;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.impl.DistributedTestSnitch.toCassandraInetAddressAndPort;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.stopUnchecked;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class GossipShutdownTest extends TestBaseImpl
 {
@@ -99,6 +107,48 @@ public class GossipShutdownTest extends TestBaseImpl
         {
             es.shutdown();
         }
+    }
+
+    /**
+     * A node restarts while an echo sent to it before is still pending: the other node must mark it live again.
+     */
+    @Test
+    public void restartWithPendingEchoTest() throws IOException
+    {
+        try (Cluster cluster = init(builder().withNodes(2)
+                                             .withConfig(config -> config.with(GOSSIP)
+                                                                         .with(NETWORK)
+                                                                         // the echo stays pending through the restart
+                                                                         .set("request_timeout_in_ms", 120000))
+                                             .start()))
+        {
+            AtomicInteger echoes = new AtomicInteger();
+            cluster.filters().outbound().from(1).to(2).verbs(Verb.ECHO_REQ.id).messagesMatching((from, to, message) -> {
+                echoes.incrementAndGet();
+                return true;
+            }).drop();
+
+            InstanceAction gossipBeforeShutdown = disseminateGossipState(cluster.get(2));
+            InetSocketAddress node2 = cluster.get(2).broadcastAddress();
+            stopUnchecked(cluster.get(2));
+            awaitLiveMember(cluster.get(1), node2, false);
+
+            // gossip from before the shutdown makes node1 send an echo, which gets no answer
+            gossipBeforeShutdown.accept(cluster.get(1));
+            assertThat(echoes.get()).isPositive();
+
+            cluster.filters().reset();
+            cluster.get(2).startup();
+            awaitLiveMember(cluster.get(1), node2, true);
+        }
+    }
+
+    private static void awaitLiveMember(IInvokableInstance instance, InetSocketAddress member, boolean live)
+    {
+        instance.runOnInstance(() -> {
+            InetAddressAndPort endpoint = toCassandraInetAddressAndPort(member);
+            Util.spinAssertEquals(live, () -> Gossiper.instance.getLiveMembers().contains(endpoint), 30);
+        });
     }
 
     private static void await(SimpleCondition sc)
