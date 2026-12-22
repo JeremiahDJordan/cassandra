@@ -932,17 +932,20 @@ public class StartupChecksTest
     }
 
     @Test
-    public void yamlConfigNoBtiWarnInCassandra4() throws Exception
+    public void yamlConfigNoBtiWarnInModesThatWriteBig() throws Exception
     {
         SSTableFormat<?, ?> selectedSSTableType = DatabaseDescriptor.getSelectedSSTableFormat();
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         try
         {
-            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
             DatabaseDescriptor.setSelectedSSTableFormat(BigFormat.getInstance());
             startupChecks = startupChecks.withTest(StartupChecks.checkYamlConfig);
-            startupChecks.verify(options);
-            assertFalse(logged("Trie-based SSTables (bti)"));
+            for (StorageCompatibilityMode bigMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.CASSANDRA_4, StorageCompatibilityMode.DSE_5_1 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(bigMode);
+                startupChecks.verify(options);
+                assertFalse(bigMode.name(), logged("Trie-based SSTables (bti)"));
+            }
         }
         finally
         {
