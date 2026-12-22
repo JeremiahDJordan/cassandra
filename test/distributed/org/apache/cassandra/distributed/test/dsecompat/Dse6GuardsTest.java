@@ -18,6 +18,8 @@ package org.apache.cassandra.distributed.test.dsecompat;
 
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
@@ -64,6 +66,7 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamPlan;
 import org.apache.cassandra.streaming.StreamResultFuture;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_ADDRESS;
@@ -90,6 +93,8 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 public class Dse6GuardsTest extends TestBaseImpl
 {
     private static final String REASON = ": it is not available while the upgrade from DSE is in progress";
+    /** Startup admission's refusal of a new or replacement node. */
+    private static final String NOT_NEXT_TO_DSE = "DSE nodes, or nodes in a DSE storage_compatibility_mode, are in the cluster";
     private static final String SCHEMA_FROZEN = refused("schema change");
     private static final String ACCESS_CONTROLS_REFUSED = "storage_compatibility_mode DSE_6_8 refuses starting " +
                                                           "with DSE access controls: this software does not " +
@@ -163,11 +168,17 @@ public class Dse6GuardsTest extends TestBaseImpl
     private static void restartInDse6Mode(IInvokableInstance node) throws Throwable
     {
         node.shutdown().get();
+        restartStoppedInDse6Mode(node);
+    }
+
+    /** Starts the node in the mode as a former DSE node, which has no record of a start in another mode. */
+    static void restartStoppedInDse6Mode(IInvokableInstance node) throws Throwable
+    {
+        Files.deleteIfExists(Paths.get(node.config().getString("metadata_directory"), UpgradeSourceRecord.FILE));
         node.config().set("storage_compatibility_mode", "DSE_6_8");
         node.startup();
     }
 
-    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void operationsAndSchemaChangesAreRefusedInDse6Mode() throws Throwable
     {
@@ -205,10 +216,8 @@ public class Dse6GuardsTest extends TestBaseImpl
             assertRefused(node.nodetoolResult("move", "0"), refused("move"));
             assertRefused(node.nodetoolResult("removenode", hostId2), refused("removenode"));
             assertRefused(node.nodetoolResult("removenode", UUID.randomUUID().toString()), refused("removenode"));
-            // removenode force streams nothing: allowed (with nothing to force, no WARN)
-            long forced = node.logs().mark();
-            node.nodetoolResult("removenode", "force").asserts().success();
-            assertThat(node.logs().grep(forced, "removenode force of .* during the DSE upgrade").getResult()).isEmpty();
+            // forced or not, without a removal in progress to complete
+            assertRefused(node.nodetoolResult("removenode", "--force", hostId2), refused("removenode"));
             assertRefused(node.nodetoolResult("rebuild"), refused("rebuild"));
             // nodetool bootstrap resume is disabled in this build: the JMX operation behind it is called directly
             Throwable resume = catchThrowable(() -> node.runOnInstance(
@@ -258,7 +267,7 @@ public class Dse6GuardsTest extends TestBaseImpl
             assertThat(out).contains("Storage compatibility mode   : DSE_6_8");
             // the peer of this software is not a DSE peer
             assertThat(out).contains("DSE peers                    : 0\n");
-            assertThat(out).contains("Requests refused (upgrade)   : 14\n");
+            assertThat(out).contains("Requests refused (upgrade)   : 15\n");
             assertThat(out).containsPattern("  bulk load +1\n");
             assertThat(out).containsPattern("  changing paxos_variant to v2 +1\n");
             assertThat(out).containsPattern("  bootstrap resume +1\n");
@@ -267,14 +276,13 @@ public class Dse6GuardsTest extends TestBaseImpl
             assertThat(out).containsPattern("  move +1\n");
             assertThat(out).containsPattern("  rebuild +1\n");
             assertThat(out).containsPattern("  refresh +1\n");
-            assertThat(out).containsPattern("  removenode +2\n");
+            assertThat(out).containsPattern("  removenode +3\n");
             assertThat(out).containsPattern("  repair +1\n");
             assertThat(out).containsPattern("  resetlocalschema +1\n");
             assertThat(out).containsPattern("  schema change +2\n");
         }
     }
 
-    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void noNodeCanBootstrapOrReplaceInDse6Mode() throws Throwable
     {
@@ -290,7 +298,7 @@ public class Dse6GuardsTest extends TestBaseImpl
                 IInvokableInstance newNode = cluster.bootstrap(config);
                 Throwable failure = catchThrowable(() -> newNode.startup(cluster));
                 assertThat(failure).as("auto_bootstrap " + autoBootstrap).isNotNull();
-                assertThat(messages(failure)).contains(refused("bootstrapping a new node"));
+                assertThat(messages(failure)).contains(NOT_NEXT_TO_DSE);
                 shutdownIfRunning(newNode);
             }
 
@@ -306,14 +314,13 @@ public class Dse6GuardsTest extends TestBaseImpl
                 failure = catchThrowable(() -> replacing.startup(cluster));
             }
             assertThat(failure).isNotNull();
-            assertThat(messages(failure)).contains(refused("replacing a node"));
+            assertThat(messages(failure)).contains(NOT_NEXT_TO_DSE);
             shutdownIfRunning(replacing);
 
             cluster.get(1).nodetoolResult("status").asserts().success();
         }
     }
 
-    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void aNodeWithoutTheModeCannotJoinWhileDseNodesAreInGossip() throws Throwable
     {
@@ -351,7 +358,7 @@ public class Dse6GuardsTest extends TestBaseImpl
                 IInvokableInstance newNode = cluster.bootstrap(config);
                 Throwable failure = catchThrowable(() -> newNode.startup(cluster));
                 assertThat(failure).as("auto_bootstrap " + autoBootstrap).isNotNull();
-                assertThat(messages(failure)).contains("refuses bootstrapping a new node" + REASON);
+                assertThat(messages(failure)).contains(NOT_NEXT_TO_DSE);
                 shutdownIfRunning(newNode);
             }
 
@@ -367,7 +374,7 @@ public class Dse6GuardsTest extends TestBaseImpl
                 failure = catchThrowable(() -> replacing.startup(cluster));
             }
             assertThat(failure).isNotNull();
-            assertThat(messages(failure)).contains("refuses replacing a node" + REASON);
+            assertThat(messages(failure)).contains(NOT_NEXT_TO_DSE);
             shutdownIfRunning(replacing);
         }
     }
@@ -400,7 +407,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         return plan.isSuccess() ? null : String.valueOf(plan.cause());
     }
 
-    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
+    @Ignore("the in-JVM start of a node doesn't run the check of DSE's access controls")
     @Test
     public void dseAccessControlsRefuseTheStart() throws Throwable
     {
@@ -447,7 +454,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
-    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
+    @Ignore("the in-JVM start of a node doesn't run the check of DSE's access controls")
     @Test
     public void tablesRestrictedToRowsRefuseTheStart() throws Throwable
     {
@@ -491,7 +498,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
-    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
+    @Ignore("the in-JVM start of a node doesn't run the check of the traces of DSE features")
     @Test
     public void aKeyspaceOfAnUnsupportedDseFeatureRefusesTheStart() throws Throwable
     {
@@ -519,7 +526,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
-    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
+    @Ignore("the in-JVM start of a node doesn't run the check of the traces of DSE features")
     @Test
     public void aSearchIndexAndASolrDataDirectoryRefuseTheStart() throws Throwable
     {

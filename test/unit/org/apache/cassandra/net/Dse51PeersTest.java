@@ -31,7 +31,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dsecompat.Dse51Fixtures;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.GossipState;
-import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
@@ -49,7 +48,6 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The DSE 5.1 peers in the DSE 5.1 compatibility mode: a peer gossiping the {@code NET_VERSION} 11 of DSE 5.1 is
@@ -60,7 +58,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class Dse51PeersTest
 {
     private static final Dse51Fixtures DSE51 = DseFixtures.dse51();
-    private static final String BOOTSTRAP = "bootstrapping a new node";
     private static InetAddressAndPort node1;
     private static InetAddressAndPort node2;
 
@@ -158,7 +155,6 @@ public class Dse51PeersTest
                 assertThat(DsePeers.knownDsePeers()).as(as).isEmpty();
                 assertThat(DseUpgradeGuards.refusalWhileUpgrading(DseUpgradeGuards.BULK_LOAD)).as(as).isNull();
                 assertThat(MessagingService.instance().getDsePeers()).as(as).isEmpty();
-                DseUpgradeGuards.refuseJoinWithDsePeersInGossip(Map.of(node1, thisSoftware), BOOTSTRAP);
 
                 for (EndpointState dse51 : List.of(stateAt(version, ApplicationState.RELEASE_VERSION, dse51Release),
                                                    stateAt(version, ApplicationState.X_11_PADDING, dse51State)))
@@ -169,11 +165,6 @@ public class Dse51PeersTest
                     assertThat(MessagingService.instance().getDsePeers())
                     .as(as)
                     .containsOnlyKeys(node1.getHostAddressAndPort());
-                    assertThatThrownBy(() -> DseUpgradeGuards.refuseJoinWithDsePeersInGossip(Map.of(node1, dse51),
-                                                                                             BOOTSTRAP))
-                    .as(as)
-                    .isInstanceOf(ConfigurationException.class)
-                    .hasMessageContaining("refuses " + BOOTSTRAP);
                 }
             }
         }

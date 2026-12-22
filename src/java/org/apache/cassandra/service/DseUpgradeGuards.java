@@ -16,16 +16,12 @@
 
 package org.apache.cassandra.service;
 
-import java.util.Map;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.gms.EndpointState;
-import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.DseCompatRefusals;
 import org.apache.cassandra.net.DsePeers;
@@ -36,13 +32,12 @@ import static org.apache.cassandra.net.DseCompatRefusals.Reason.UPGRADE_IN_PROGR
 
 /**
  * The operational guards of the in-place upgrade from DSE. While it is in progress ({@link #upgradeInProgress}),
- * bootstrap, replace, bootstrap resume, join, decommission, removenode, move, rebuild, repair, refresh, import, an
+ * bootstrap, replace, bootstrap resume, decommission, removenode, move, rebuild, repair, refresh, import, an
  * incoming bulk load, resetlocalschema and a change to a Paxos v2 {@code paxos_variant} are refused and counted for
  * {@code nodetool compatstatus}; {@code assassinate} and {@code removenode force}, which stream nothing, are allowed
  * with a WARN. In a DSE mode schema, role and permission changes are refused too, and in {@code DSE_5_1}
  * {@code TRUNCATE} of a table of a keyspace without LocalStrategy, unless
- * {@code -Dcassandra.storage_compatibility_mode.allow_ddl=true}. A new node also refuses to join when its shadow
- * round shows DSE nodes ({@link #refuseJoinWithDsePeersInGossip}).
+ * {@code -Dcassandra.storage_compatibility_mode.allow_ddl=true}.
  */
 public final class DseUpgradeGuards
 {
@@ -102,24 +97,6 @@ public final class DseUpgradeGuards
         if (upgradeInProgress())
             logger.warn("{} of {} during the DSE upgrade: nothing is streamed, so their ranges keep fewer replicas " +
                         "until a repair after the upgrade", operation, nodes);
-    }
-
-    /**
-     * Refuses a new or replacement node, in any mode, whose shadow round shows a node that has not left the ring and
-     * gossips a {@code NET_VERSION} of a DSE peer ({@link DsePeers#isDseVersion}).
-     */
-    public static void refuseJoinWithDsePeersInGossip(Map<InetAddressAndPort, EndpointState> states,
-                                                      String operation) throws ConfigurationException
-    {
-        for (EndpointState state : states.values())
-            if (!DsePeers.hasLeftTheRing(state) && gossipsDseVersion(state))
-                throw new ConfigurationException(DseCompatRefusals.refuse(operation, UPGRADE_IN_PROGRESS), false);
-    }
-
-    private static boolean gossipsDseVersion(EndpointState state)
-    {
-        int netVersion = DsePeers.gossipedNetVersion(state);
-        return netVersion >= 0 && DsePeers.isDseVersion(netVersion, state);
     }
 
     /** True in a DSE mode unless {@code cassandra.storage_compatibility_mode.allow_ddl} is set. */

@@ -70,6 +70,7 @@ import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
+import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamPlan;
@@ -159,6 +160,7 @@ public final class GossipTopologyDriver
      */
     public static void decommission(boolean shutdownNetworking, boolean force)
     {
+        DseUpgradeGuards.refuseWhileUpgrading("decommission");
         StorageService.Mode mode = StorageService.instance.operationMode();
         if (mode == DECOMMISSIONED)
         {
@@ -341,6 +343,7 @@ public final class GossipTopologyDriver
             forceRemoveCompletion();
             return;
         }
+        DseUpgradeGuards.refuseWhileUpgrading("removenode");
         start("removenode");
         try
         {
@@ -444,6 +447,7 @@ public final class GossipTopologyDriver
             logger.warn("No nodes to force removal on, call 'removenode' first");
             return;
         }
+        DseUpgradeGuards.warnIfUpgrading("removenode force", removingEndpoints);
         logger.warn("Removal not confirmed for {}", StorageService.instance.replicatingNodes());
         for (InetAddressAndPort endpoint : removingEndpoints)
         {
@@ -475,6 +479,7 @@ public final class GossipTopologyDriver
      */
     public static void assassinate(InetAddressAndPort endpoint)
     {
+        DseUpgradeGuards.warnIfUpgrading("assassinate", endpoint);
         assassinate(GossipMetadataPublisher.instance, endpoint);
     }
 
@@ -668,6 +673,7 @@ public final class GossipTopologyDriver
      */
     public static void initializeForGossipJoin(Map<InetAddressAndPort, EndpointState> shadowRoundStates)
     {
+        refuseNewNodeWhileUpgradingFromDse();
         Map<InetAddressAndPort, EndpointState> states = DsePeers.withoutIgnoredGossipStates(shadowRoundStates);
         InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
         EndpointState previous = shadowRoundStates.get(self);
@@ -740,6 +746,7 @@ public final class GossipTopologyDriver
         if (!finishJoiningRing)
             throw new IllegalStateException("Write survey mode is not supported before the cluster metadata service is initialized; " +
                                             "start the node without -D" + CassandraRelevantProperties.TEST_WRITE_SURVEY.getKey());
+        refuseNewNodeWhileUpgradingFromDse();
         start("bootstrap");
         try
         {
@@ -754,6 +761,13 @@ public final class GossipTopologyDriver
             running.set(null);
         }
         return true;
+    }
+
+    // a former DSE node restarts on its own data, imported with its bootstrap complete
+    private static void refuseNewNodeWhileUpgradingFromDse()
+    {
+        if (!SystemKeyspace.bootstrapComplete())
+            DseUpgradeGuards.refuseAtStartupWhileUpgrading(StorageService.instance.isReplacing() ? "replacing a node" : "bootstrapping a new node");
     }
 
     /**
