@@ -803,3 +803,11 @@ statements.
 However, tables are the only object that can be truncated currently, and the `TABLE` keyword can be omitted.
 
 Truncating a table permanently removes all existing data from the table, but without removing the table itself.
+
+`TRUNCATE` fails if a node that owns data is down.
+It is also sent to joining nodes, but not to a joining node that is down: the truncated rows come back if that node resumes its bootstrap later, so clear its data and bootstrap it from the start instead.
+A repair or bulk load of a table fails if the table is truncated while its data is being streamed; run it again.
+A bootstrap, rebuild, decommission or move goes on without the truncated rows, but fails if the `TRUNCATE` fails or times out on the node that receives the data; run it again too, or `nodetool bootstrap resume` for a bootstrap.
+Avoid running `TRUNCATE` during any of these operations: nodes can choose the data they send long before they send it, and rows from before the `TRUNCATE` can still come back with it.
+An update of a materialized view that was sent before the `TRUNCATE` and arrives after it can also leave a row in the view.
+Running `TRUNCATE` again removes them, and also all rows that were written since.
