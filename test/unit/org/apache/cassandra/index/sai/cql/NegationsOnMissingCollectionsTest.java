@@ -65,6 +65,31 @@ public class NegationsOnMissingCollectionsTest extends SAITester
     }
 
     /**
+     * Negations on a clustering column, which a static row has no value for: partition 1 only has a row that doesn't
+     * satisfy them.
+     */
+    @Test
+    public void testNegationsOnClusteringNextToMatchingStaticRow() throws Throwable
+    {
+        String[][] restrictions = {
+        // type, value in partition 1, value in partition 2, restriction
+        { "frozen<set<int>>", "{1}", "{2}", "c NOT CONTAINS 1" },
+        { "frozen<list<int>>", "[1]", "[2]", "c NOT CONTAINS 1" },
+        { "frozen<map<int, int>>", "{1: 1}", "{2: 2}", "c NOT CONTAINS 1" },
+        { "frozen<map<int, int>>", "{1: 1}", "{2: 2}", "c NOT CONTAINS KEY 1" }
+        };
+        for (String[] restriction : restrictions)
+        {
+            createTable("CREATE TABLE %s (k int, c " + restriction[0] + ", s int static, PRIMARY KEY (k, c))");
+            createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+            for (int k = 1; k <= 2; k++)
+                execute("INSERT INTO %s (k, c, s) VALUES (" + k + ", " + restriction[k] + ", 1)");
+
+            beforeAndAfterFlush(() -> assertRowKeys("s = 1 AND " + restriction[3], 2));
+        }
+    }
+
+    /**
      * Rows 1 and 2 hold 1 and 2 in every collection, row 3 has no collection, and row 4 has empty frozen collections
      * and non-frozen collections whose only elements are deleted.
      */

@@ -1422,7 +1422,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         if (metadata().isStaticCompactTable())
             return true;
 
-        return clusteringIndexFilter.selectsAllPartition() && rowFilter().canKeepPartitionsWithOnlyStaticData();
+        return clusteringIndexFilter.selectsAllPartition() && !rowFilter().needsMatchingRow();
     }
 
     @Override

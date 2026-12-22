@@ -98,7 +98,7 @@ public interface PartitionRangeReadQuery extends MultiPartitionReadQuery
         if (metadata().isStaticCompactTable())
             return true;
 
-        return dataRange().selectsAllPartition() && rowFilter().canKeepPartitionsWithOnlyStaticData();
+        return dataRange().selectsAllPartition() && !rowFilter().needsMatchingRow();
     }
 
 }

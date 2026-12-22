@@ -44,14 +44,13 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertTrue;
 
 /**
  * A disjunction of expressions on static columns and on other columns is evaluated per row, with the values of the
- * static columns taken from the static row of the partition ({@code RowFilter#filterWithStaticRow}). The deleted and
- * expired elements of a static collection don't count as elements there, as in {@code RowFilter#filter}. Each query is
- * checked through CQL (a single replica: no reconciliation, the static row is purged before it is evaluated), and by
- * applying the filter of the query, rebuilt as one that needs reconciliation, to the unpurged rows of the table.
+ * static columns taken from the static row of the partition. The deleted and expired elements of a static collection
+ * don't count as elements there. Each query is checked through CQL (a single replica: no reconciliation, the static row
+ * is purged before it is evaluated), and by applying the filter of the query, rebuilt as one that needs reconciliation,
+ * to the unpurged rows of the table.
  */
 @RunWith(Parameterized.class)
 public class StaticDisjunctionDeadCellsTest extends CQLTester
@@ -133,7 +132,6 @@ public class StaticDisjunctionDeadCellsTest extends CQLTester
 
         // the same filter for a read that needs reconciliation, which filters the rows unpurged
         ReadCommand command = parseReadCommand(query);
-        assertTrue(restriction, command.rowFilter().root().hasMixedDisjunction() || !restriction.contains(" OR "));
         RowFilter filter = withReconciliation(command.rowFilter());
         assertEquals(restriction + ", with reconciliation", sorted, filter(filter));
     }

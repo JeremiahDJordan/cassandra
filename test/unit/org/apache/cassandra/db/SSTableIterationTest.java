@@ -223,18 +223,29 @@ public class SSTableIterationTest extends CQLTester
         testIteratorMerge(15);
     }
 
+    @Test
+    public void testIteratorMergeStaticRowAndOlderDeletionFromPartitionStart() throws Throwable
+    {
+        testIteratorMergeStaticRowAndDeletionFromPartitionStart(2, 1);
+    }
+
+    @Test
+    public void testIteratorMergeStaticRowAndNewerDeletionFromPartitionStart() throws Throwable
+    {
+        testIteratorMergeStaticRowAndDeletionFromPartitionStart(1, 2);
+    }
+
     /**
      * A deletion that opens at the start of a partition in one sstable and the static row of the partition in another.
      */
-    @Test
-    public void testIteratorMergeStaticRowAndDeletionFromPartitionStart() throws Throwable
+    private void testIteratorMergeStaticRowAndDeletionFromPartitionStart(long staticTimestamp, long deletionTimestamp) throws Throwable
     {
         String tableName = createTable("CREATE TABLE %s (a int, b int, d int, s int static, PRIMARY KEY (a, b))");
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(tableName);
         cfs.disableAutoCompaction();
-        execute("DELETE FROM %s USING TIMESTAMP 1 WHERE a = 0 AND b <= 1");
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE a = 0 AND b <= 1", deletionTimestamp);
         cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
-        execute("INSERT INTO %s (a, s) VALUES (0, 2) USING TIMESTAMP 2");
+        execute("INSERT INTO %s (a, s) VALUES (0, 2) USING TIMESTAMP ?", staticTimestamp);
         cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
 
         Set<SSTableReader> sstables = cfs.getLiveSSTables();

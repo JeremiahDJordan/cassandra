@@ -872,12 +872,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             if (!filtersRows)
                 return true;
 
-            // the whole tree, with the values of static columns from the static row, as RowFilter#filter does for a
-            // disjunction of static and other columns; a partition without rows matches if its static row alone does
-            RowFilter.FilterElement filter = command.rowFilter().root();
-            return row == null
-                   ? filter.isSatisfiedByStaticRow(command.metadata(), partitionKey, staticRow, command.nowInSec())
-                   : filter.isSatisfiedBy(command.metadata(), partitionKey, row, staticRow, command.nowInSec());
+            // the whole tree, as RowFilter#filter evaluates a disjunction of static and regular columns
+            return command.rowFilter().root().isSatisfiedBy(command.metadata(), partitionKey, row, staticRow, command.nowInSec());
         }
     }
 
@@ -1138,9 +1134,9 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         }
 
         /**
-         * Merges the given rows of this replica with the rows to fetch from it, which are only fetched again if rows
-         * were added to them: a partition read with a limit is populated at several checkpoints, and each of them can
-         * add rows to fetch.
+         * Merges the given rows of this replica with the rows to fetch from it, which are fetched again when rows are
+         * added to them: a partition read with a limit is populated at several checkpoints, and each of them can add
+         * rows to fetch.
          */
         private UnfilteredRowIterator mergeFetched(UnfilteredRowIterator original)
         {

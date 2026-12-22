@@ -16,236 +16,233 @@
 
 package org.apache.cassandra.index.sai.cql;
 
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collection;
 import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+import com.datastax.driver.core.ResultSet;
+
+import org.junit.Assume;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.RandomStaticDisjunctions;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 
-import static org.junit.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A disjunction of an expression on a static column and an expression on a regular column, like
- * {@code v = 1 OR st = 2}, is satisfied by a row if either expression is: the row's regular column or its partition's
- * static column. With or without indexes, with LIMIT and with paging.
+ * Tests the queries with the OR operator across static and regular columns with SAI indexes. The tests without indexes
+ * are in {@link org.apache.cassandra.cql3.validation.operations.SelectDisjunctionWithStaticColumnsTest}.
  */
 @RunWith(Parameterized.class)
 public class StaticColumnDisjunctionTest extends SAITester
 {
-    private List<String> columns = List.of("pk1", "pk2", "ck", "st", "v");
+    private static final String SAI = "CREATE CUSTOM INDEX ON %%s(%s) USING 'StorageAttachedIndex'";
+
+    @Parameterized.Parameters(name = "version={0}")
+    public static List<Object> data()
+    {
+        return Stream.of(Version.AA, SAIUtil.currentVersion(), Version.LATEST).map(v -> new Object[]{ v }).collect(Collectors.toList());
+    }
 
     @Parameterized.Parameter
-    public List<String> indexedColumns;
+    public Version version;
 
-    @Parameterized.Parameters(name = "indexes={0}")
-    public static Collection<Object[]> data()
+    @Before
+    public void setup() throws Throwable
     {
-        return Arrays.asList(new Object[]{ List.of() },
-                             new Object[]{ List.of("pk1") },
-                             new Object[]{ List.of("pk1", "v") },
-                             new Object[]{ List.of("v", "st") },
-                             new Object[]{ List.of("pk1", "v", "st") });
+        SAIUtil.setCurrentVersion(version);
     }
 
     @Test
-    public void testDisjunctionOfStaticAndRegularColumns() throws Throwable
+    public void testStaticColumns() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk1 int, pk2 int, ck int, st int static, v int, PRIMARY KEY ((pk1, pk2), ck))");
-        for (String column : indexedColumns)
-            createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex'");
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, PRIMARY KEY(pk, ck))");
+        createIndex(String.format(SAI, "s"));
+        createIndex(String.format(SAI, "v"));
 
-        execute("INSERT INTO %s (pk1, pk2, ck, st, v) VALUES (3, 1, 1, 2, 1)");
-        execute("INSERT INTO %s (pk1, pk2, ck, v) VALUES (3, 1, 2, 0)");
-        execute("INSERT INTO %s (pk1, pk2, ck, st, v) VALUES (3, 2, 1, 0, 1)");
-        execute("INSERT INTO %s (pk1, pk2, ck, v) VALUES (3, 2, 2, 0)");
-        // no static row
-        execute("INSERT INTO %s (pk1, pk2, ck, v) VALUES (3, 3, 1, 1)");
-        execute("INSERT INTO %s (pk1, pk2, ck, v) VALUES (3, 3, 2, 0)");
-        // static rows only
-        execute("INSERT INTO %s (pk1, pk2, st) VALUES (3, 4, 2)");
-        execute("INSERT INTO %s (pk1, pk2, st) VALUES (3, 5, 0)");
-        // another value of pk1
-        execute("INSERT INTO %s (pk1, pk2, ck, st, v) VALUES (4, 1, 1, 2, 0)");
+        execute("INSERT INTO %s (pk, s) VALUES (1, 1)");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 10)");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 20)");
+        execute("INSERT INTO %s (pk, s) VALUES (2, 2)");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (2, 1, 10)");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (2, 2, 20)");
+        execute("INSERT INTO %s (pk, s) VALUES (3, 3)");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (4, 1, 30)");
 
         beforeAndAfterFlush(() -> {
-            verify("pk1 = 3 AND (v = 1 OR st = 2)",
-                   "3,1,1,2,1", "3,1,2,2,0", "3,2,1,0,1", "3,3,1,null,1", "3,4,null,2,null");
-            verify("pk1 = 3 AND (v = 9 OR st = 2)",
-                   "3,1,1,2,1", "3,1,2,2,0", "3,4,null,2,null");
-            verify("(v = 1 OR st = 2)",
-                   "3,1,1,2,1", "3,1,2,2,0", "3,2,1,0,1", "3,3,1,null,1", "3,4,null,2,null", "4,1,1,2,0");
-            verify("pk1 = 3 AND v = 1 AND st = 2",
-                   "3,1,1,2,1");
-            // a disjunction on regular columns only: a partition without matching rows doesn't match
-            verify("pk1 = 3 AND st = 2 AND (v = 1 OR v = 0)",
-                   "3,1,1,2,1", "3,1,2,2,0");
-            // a disjunction on static columns only
-            verify("pk1 = 3 AND (st = 2 OR st = 0)",
-                   "3,1,1,2,1", "3,1,2,2,0", "3,2,1,0,1", "3,2,2,0,0", "3,4,null,2,null", "3,5,null,0,null");
+            // a row can match without a match of its static row, and all the rows of a matching static row match
+            assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE s = 1 OR v = 20"), row(1, 1), row(1, 2), row(2, 2));
+            assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE s = 9 OR v = 30"), row(4, 1));
+            // both conditions of a branch must match
+            assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE (s = 1 AND v = 10) OR v = 30"), row(1, 1), row(4, 1));
+            assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE (s = 1 AND v = 10) OR (s = 2 AND v = 20)"), row(1, 1), row(2, 2));
+            // a partition that only has a static row
+            assertRowsIgnoringOrder(execute("SELECT pk, s FROM %s WHERE s = 3 OR v = 30"), row(3, 3), row(4, null));
+            assertRowsIgnoringOrder(execute("SELECT pk, s FROM %s WHERE s = 3 OR s = 9"), row(3, 3));
+            assertRows(execute("SELECT pk, s FROM %s WHERE s = 9 OR v = 99"));
+            // the partition key is checked with the rest of the tree
+            assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE pk = 1 AND (s = 2 OR v = 20)"), row(1, 2));
         });
     }
 
     /**
-     * In a disjunction with a static column, an expression on a clustering column, a map entry or NOT CONTAINS is
-     * never satisfied by the static row of a partition without other rows, and doesn't fail the query.
+     * Compares random trees of AND and OR over indexed columns with a model of the expected results.
+     * The same test without indexes is in {@link org.apache.cassandra.cql3.validation.operations.SelectDisjunctionWithStaticColumnsTest}.
      */
     @Test
-    public void testDisjunctionOfStaticAndClusteringOrCollectionColumns() throws Throwable
+    public void testRandomTrees() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk1 int, pk2 int, ck1 int, ck2 int, st int static, v int, m map<int, int>, s set<int>, " +
-                    "PRIMARY KEY ((pk1, pk2), ck1, ck2))");
-        for (String column : indexedColumns)
-            createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex'");
-        columns = List.of("pk1", "pk2", "ck1", "ck2", "st", "v");
+        createTable(RandomStaticDisjunctions.TABLE);
+        for (String target : RandomStaticDisjunctions.INDEX_TARGETS)
+            createIndex(String.format(SAI, target));
 
-        execute("INSERT INTO %s (pk1, pk2, ck1, ck2, st, v, m, s) VALUES (3, 1, 1, 1, 2, 1, {1: 1}, {1})");
-        execute("INSERT INTO %s (pk1, pk2, ck1, ck2, v, m, s) VALUES (3, 1, 1, 2, 0, {1: 0}, {2})");
-        execute("INSERT INTO %s (pk1, pk2, ck1, ck2, st, v, m, s) VALUES (3, 2, 2, 1, 0, 1, {1: 1}, {1})");
-        execute("INSERT INTO %s (pk1, pk2, ck1, ck2, v, m, s) VALUES (3, 2, 2, 2, 0, {1: 0}, {3})");
-        // static rows only
-        execute("INSERT INTO %s (pk1, pk2, st) VALUES (3, 4, 2)");
-        execute("INSERT INTO %s (pk1, pk2, st) VALUES (3, 5, 0)");
+        RandomStaticDisjunctions disjunctions = new RandomStaticDisjunctions(getRandom(), this::execute, this::executeNetWithPaging);
+        disjunctions.write();
+        disjunctions.check(50);
+        flush();
+        disjunctions.check(50);
+        // overwrite and delete some of the data in the sstable from the memtable
+        disjunctions.write();
+        disjunctions.check(50);
+        flush();
+        disjunctions.check(50);
+        compact();
+        disjunctions.check(50);
+    }
+
+    /**
+     * A deleted row still has the clustering that the query looks for. Its partition isn't a match if its static row
+     * doesn't match, nor counts for the limit and the paging.
+     */
+    @Test
+    public void testStaticRowWithoutMatchAndDeadRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, PRIMARY KEY(pk, ck))");
+        createIndex(String.format(SAI, "s"));
+        createIndex(String.format(SAI, "ck"));
+
+        for (int pk = 0; pk < 10; pk++)
+        {
+            execute("INSERT INTO %s (pk, ck, s, v) VALUES (?, 1, 6, 1) USING TIMESTAMP 1", pk);
+            execute("DELETE FROM %s USING TIMESTAMP 2 WHERE pk = ? AND ck = 1", pk);
+        }
+        for (int pk = 10; pk < 15; pk++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 1, 1)", pk);
 
         beforeAndAfterFlush(() -> {
-            verify("pk1 = 3 AND (ck1 = 1 OR st = 2)",
-                   "3,1,1,1,2,1", "3,1,1,2,2,0", "3,4,null,null,2,null");
-            verify("pk1 = 3 AND (ck2 = 1 OR st = 2)",
-                   "3,1,1,1,2,1", "3,1,1,2,2,0", "3,2,2,1,0,1", "3,4,null,null,2,null");
-            verify("pk1 = 3 AND (v = 1 OR st = 2) AND ck2 = 1",
-                   "3,1,1,1,2,1", "3,2,2,1,0,1");
-            verify("pk1 = 3 AND (m[1] = 1 OR st = 2)",
-                   "3,1,1,1,2,1", "3,1,1,2,2,0", "3,2,2,1,0,1", "3,4,null,null,2,null");
-            verify("pk1 = 3 AND (m[1] > 0 OR st = 2)",
-                   "3,1,1,1,2,1", "3,1,1,2,2,0", "3,2,2,1,0,1", "3,4,null,null,2,null");
-            verify("pk1 = 3 AND (s NOT CONTAINS 1 OR st = 2)",
-                   "3,1,1,1,2,1", "3,1,1,2,2,0", "3,2,2,2,0,0", "3,4,null,null,2,null");
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE ck = 1 OR s = 5"), row(10), row(11), row(12), row(13), row(14));
+            assertThat(execute("SELECT pk FROM %s WHERE ck = 1 OR s = 5 LIMIT 3")).hasSize(3).allMatch(r -> r.getInt("pk") >= 10);
+            for (int pageSize : new int[]{ 1, 3, 100 })
+                assertThat(executeNetWithPaging("SELECT pk FROM %s WHERE ck = 1 OR s = 5", pageSize).all()).hasSize(5);
         });
     }
 
     /**
-     * A partition whose static row doesn't satisfy the filter, and whose rows don't either, doesn't match, even if it
-     * has a range deletion. The table without range deletions gives the expected results, which are also given
-     * explicitly.
+     * An ANN ordering on a static column, with a disjunction of static and regular columns.
      */
     @Test
-    public void testPartitionsWithRangeDeletionsAndNoMatchingRows() throws Throwable
+    public void testOrderByStaticVector() throws Throwable
     {
-        String schema = "CREATE TABLE %s (pk1 int, pk2 int, ck int, st int static, u int static, v int, PRIMARY KEY ((pk1, pk2), ck))";
-        columns = List.of("pk1", "pk2", "ck", "st", "u", "v");
-        String control = createTable(schema);
-        String table = createTable(schema);
-        for (String column : indexedColumns)
-        {
-            createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex'");
-            if (column.equals("st"))
-                createIndex("CREATE CUSTOM INDEX ON %s(u) USING 'StorageAttachedIndex'");
-        }
+        Assume.assumeTrue(version.onOrAfter(Version.JVECTOR_EARLIEST));
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, sv vector<float, 2> static, v int, PRIMARY KEY(pk, ck))");
+        createIndex(String.format(SAI, "s"));
+        createIndex(String.format(SAI, "v"));
+        createIndex("CREATE CUSTOM INDEX ON %s(sv) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
 
-        for (String t : new String[]{ control, table })
-        {
-            String insert = "INSERT INTO " + KEYSPACE + '.' + t + " (pk1, pk2, ck, v) VALUES (3, ?, 0, ?) USING TIMESTAMP 10";
-            String update = "UPDATE " + KEYSPACE + '.' + t + " USING TIMESTAMP 10 SET st = ?, u = ? WHERE pk1 = 3 AND pk2 = ?";
-            // 1 and 2: u = 0, a row with v = 5
-            // 3: u = 0, no rows
-            // 4: u = 0, a deleted row
-            // 5 and 6: st = 0, u = 9, a row with v = 5
-            // 7: st = 0, u = 0, a row with v = 2
-            for (int pk2 = 1; pk2 <= 7; pk2++)
-            {
-                execute(update, pk2 >= 5 ? 0 : null, pk2 == 5 || pk2 == 6 ? 9 : 0, pk2);
-                if (pk2 != 3)
-                    execute(insert, pk2, pk2 == 7 ? 2 : 5);
-            }
-            execute("DELETE FROM " + KEYSPACE + '.' + t + " USING TIMESTAMP 11 WHERE pk1 = 3 AND pk2 = 4 AND ck = 0");
-        }
-        // range deletions that delete no rows, in partitions with and without matching rows
-        for (int pk2 : new int[]{ 2, 3, 5, 7 })
-            execute("DELETE FROM %s USING TIMESTAMP 11 WHERE pk1 = 3 AND pk2 = ? AND ck >= 5 AND ck <= 6", pk2);
+        execute("INSERT INTO %s (pk, ck, s, sv, v) VALUES (1, 1, 1, [1, 0], 1)");
+        execute("INSERT INTO %s (pk, ck, s, sv, v) VALUES (2, 1, 2, [1, 1], 3)");
+        execute("INSERT INTO %s (pk, ck, s, sv, v) VALUES (3, 1, 2, [1, 2], 1)");
 
-        String[][] restrictions = {
-            { "st = 0 AND (u = 0 OR v = 2)", "3,7,0,0,0,2" },
-            { "u = 0 AND (st = 0 OR v = 2)", "3,7,0,0,0,2" },
-            { "st = 0 AND (v = 9 OR v = 8)" },
-            { "st = 0 AND v = 9" },
-            { "(st = 0 AND v = 9) OR (u = 5 AND v = 8)" },
-            { "u = 5 OR v = 2", "3,7,0,0,0,2" },
-            { "u = 9 OR v = 2", "3,5,0,0,9,5", "3,6,0,0,9,5", "3,7,0,0,0,2" },
-        };
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT pk, ck FROM %s WHERE s = 1 OR v = 3 ORDER BY sv ANN OF [1, 0] LIMIT 10"),
+                                             row(1, 1), row(2, 1)));
+    }
+
+    /**
+     * A disjunction with a branch that intersects a static column and a negation on a regular collection, under an
+     * intersection, with every plan.
+     */
+    @Test
+    public void testNegationInDisjunctionUnderIntersection() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, a int, b int, r set<int>, PRIMARY KEY(pk, ck))");
+        createIndex(String.format(SAI, "s"));
+        createIndex(String.format(SAI, "a"));
+        createIndex(String.format(SAI, "b"));
+        createIndex(String.format(SAI, "r"));
+
+        execute("INSERT INTO %s (pk, ck, s, a, b, r) VALUES (1, 1, 1, 1, 1, {2})");
+        execute("INSERT INTO %s (pk, ck, s, a, b, r) VALUES (1, 2, 1, 2, 2, {2})");
+        for (int pk = 2; pk <= 19; pk++)
+            execute("INSERT INTO %s (pk, ck, s, a, b, r) VALUES (?, 1, 2, 3, 3, {2})", pk);
+        execute("INSERT INTO %s (pk, ck, s, a, b, r) VALUES (20, 1, 2, 3, 99, {2})");
+
+        String query = "SELECT pk, ck FROM %s WHERE a = 2 AND ((s = 1 AND r NOT CONTAINS 1) OR b = 99)";
         beforeAndAfterFlush(() -> {
-            for (String[] restriction : restrictions)
+            assertRows(execute(query), row(1, 2));
+            assertRows(execute(query + " WITH optimizer_options = {'query_optimization_level': '0'}"), row(1, 2));
+        });
+    }
+
+    /**
+     * The same with an equality on a regular column in place of the negation.
+     */
+    @Test
+    public void testEqualityInDisjunctionUnderIntersection() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, a int, b int, v int, PRIMARY KEY(pk, ck))");
+        createIndex(String.format(SAI, "s"));
+        createIndex(String.format(SAI, "a"));
+        createIndex(String.format(SAI, "b"));
+        createIndex(String.format(SAI, "v"));
+
+        execute("INSERT INTO %s (pk, ck, s, a, b, v) VALUES (1, 1, 1, 1, 1, 7)");
+        execute("INSERT INTO %s (pk, ck, s, a, b, v) VALUES (1, 2, 1, 2, 2, 7)");
+        for (int pk = 2; pk <= 19; pk++)
+            execute("INSERT INTO %s (pk, ck, s, a, b, v) VALUES (?, 1, 2, 3, 3, 7)", pk);
+        execute("INSERT INTO %s (pk, ck, s, a, b, v) VALUES (20, 1, 2, 3, 99, 7)");
+
+        String query = "SELECT pk, ck FROM %s WHERE a = 2 AND ((s = 1 AND v = 7) OR b = 99)";
+        beforeAndAfterFlush(() -> {
+            assertRows(execute(query), row(1, 2));
+            assertRows(execute(query + " WITH optimizer_options = {'query_optimization_level': '0'}"), row(1, 2));
+        });
+    }
+
+    @Test
+    public void testLimitWithPartitionsWithoutRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, PRIMARY KEY(pk, ck))");
+        createIndex(String.format(SAI, "s"));
+        createIndex(String.format(SAI, "v"));
+
+        for (int pk = 0; pk < 5; pk++)
+            execute("INSERT INTO %s (pk, s) VALUES (?, 3)", pk);
+        for (int pk = 5; pk < 15; pk++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 1, 30)", pk);
+
+        beforeAndAfterFlush(() -> {
+            for (int limit : new int[]{ 1, 4, 7, 12, 100 })
             {
-                String[] expected = Arrays.copyOfRange(restriction, 1, restriction.length);
-                for (String partition : new String[]{ "", "pk1 = 3 AND ", "pk1 = 3 AND pk2 = 2 AND ", "pk1 = 3 AND pk2 = 3 AND ",
-                                                      "pk1 = 3 AND pk2 = 5 AND ", "pk1 = 3 AND pk2 = 7 AND " })
+                int expected = Math.min(limit, 15);
+                assertThat(execute("SELECT pk, s FROM %s WHERE s = 3 OR v = 30 LIMIT " + limit).size()).isEqualTo(expected);
+                for (int pageSize : new int[]{ 1, 3, 6, 1000 })
                 {
-                    String where = partition + '(' + restriction[0] + ')';
-                    List<String> matching = new ArrayList<>();
-                    for (String row : expected)
-                        if (partition.isEmpty() || partition.equals("pk1 = 3 AND ") || partition.contains("pk2 = " + row.split(",")[1] + ' '))
-                            matching.add(row);
-                    verify(where, matching.toArray(new String[0]));
-
-                    String query = "SELECT " + String.join(", ", columns) + " FROM " + KEYSPACE + '.' + control + " WHERE " + where + " ALLOW FILTERING";
-                    assertEquals(where + " without range deletions", sorted(matching), sorted(rows(execute(query))));
+                    ResultSet result = executeNetWithPaging("SELECT pk, s FROM %s WHERE s = 3 OR v = 30 LIMIT " + limit, pageSize);
+                    assertThat(result.all()).hasSize(expected);
                 }
             }
-        });
-    }
 
-    private void verify(String restriction, String... expected)
-    {
-        String query = "SELECT " + String.join(", ", columns) + " FROM %s WHERE " + restriction + " ALLOW FILTERING";
-        List<String> all = rows(execute(query));
-        assertEquals(restriction, sorted(Arrays.asList(expected)), sorted(all));
-
-        for (int limit = 1; limit <= expected.length; limit++)
-        {
-            List<String> limited = rows(execute(query.replace(" ALLOW FILTERING", " LIMIT " + limit + " ALLOW FILTERING")));
-            assertEquals(restriction + " LIMIT " + limit, all.subList(0, limit), limited);
-        }
-
-        for (int pageSize : new int[]{ 1, 2, 3 })
-        {
-            List<String> paged = new ArrayList<>();
-            for (com.datastax.driver.core.Row row : executeNetWithPaging(query, pageSize))
+            for (int pageSize : new int[]{ 1, 3, 6, 1000 })
             {
-                List<String> values = new ArrayList<>();
-                for (String column : columns)
-                    values.add(String.valueOf(row.getObject(column)));
-                paged.add(String.join(",", values));
+                ResultSet result = executeNetWithPaging("SELECT pk, s FROM %s WHERE s = 3 OR v = 30 ALLOW FILTERING", pageSize);
+                assertThat(result.all()).hasSize(15);
             }
-            assertEquals(restriction + " page size " + pageSize, all, paged);
-        }
-    }
-
-    private List<String> rows(UntypedResultSet result)
-    {
-        List<String> rows = new ArrayList<>();
-        for (UntypedResultSet.Row row : result)
-        {
-            List<String> values = new ArrayList<>();
-            for (String column : columns)
-                values.add(String.valueOf(value(row, column)));
-            rows.add(String.join(",", values));
-        }
-        return rows;
-    }
-
-    private static Integer value(UntypedResultSet.Row row, String column)
-    {
-        return row.has(column) ? row.getInt(column) : null;
-    }
-
-    private static List<String> sorted(List<String> rows)
-    {
-        List<String> copy = new ArrayList<>(rows);
-        copy.sort(String::compareTo);
-        return copy;
+        });
     }
 }

@@ -854,6 +854,7 @@ The tool sees DSE's files, not the running process, and only one node at a time.
 | Not checked | Where the runbook covers it |
 |---|---|
 | The live state: every node `UN` (`nodetool status`), the schema versions P2 expects (`describecluster`) | P1, P2 |
+| A table compressed with a class HCD 2.0 loads but DSE does not ship (one of your own): the node refuses to start | Appendix B |
 | NodeSync stopped (`nodetool nodesyncservice status`), no compaction or repair running (`compactionstats`) | P4, P6 |
 | No streams (`nodetool netstats`), the DSE hints delivered (the hints directory) | P6, 3b step 0 |
 | DSE's JVM options overriding `storage_port`/`ssl_storage_port`, and the port DSE listens on | Appendix A.11 |

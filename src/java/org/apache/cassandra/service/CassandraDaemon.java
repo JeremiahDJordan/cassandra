@@ -88,7 +88,7 @@ import org.apache.cassandra.net.StartupClusterConnectivityChecker;
 import org.apache.cassandra.nodes.Dse6TruncationRecords;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.Dse51ColumnTypes;
-import org.apache.cassandra.schema.Dse51Compressors;
+import org.apache.cassandra.schema.DseCompressors;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.security.ThreadAwareSecurityManager;
@@ -713,7 +713,7 @@ public class CassandraDaemon
     public static void verifyDseSchemaAtStartup() throws StartupException
     {
         DseNonCoreTraces.verifyAtStartup();
-        Dse51Compressors.verifyAtStartup();
+        DseCompressors.verifyAtStartup();
         Dse51ColumnTypes.verifyAtStartup();
     }
 

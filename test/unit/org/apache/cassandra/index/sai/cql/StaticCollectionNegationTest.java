@@ -30,10 +30,10 @@ import org.apache.cassandra.index.sai.SAITester;
 import static org.junit.Assert.assertTrue;
 
 /**
- * The negations on an indexed static collection (NOT CONTAINS, NOT CONTAINS KEY and m[k] != v) can't subtract the
- * matches of the index (see IndexContext#canSubtractMatches), so the index returns every key and the filter decides.
- * Every key must include the partitions that only have a static row, which an expression on a static column matches as
- * a whole. Each query is checked against the same query filtered without indexes.
+ * The negations on an indexed static collection (NOT CONTAINS and NOT CONTAINS KEY) scan every key of each memtable and
+ * SSTable and, on row-aware versions, subtract the keys that match the negated value; the filter decides on the rest.
+ * The scanned keys must include the partitions with only a static row, which an expression on a static column matches
+ * as a whole. Each query is checked against the same query filtered without indexes.
  * A partition with rows matches through its static row alone only if no row-level restriction applies: when its rows
  * fail them, it isn't returned, by the replica either.
  */
@@ -120,6 +120,28 @@ public class StaticCollectionNegationTest extends SAITester.Versioned
         compact();
         check(failures, "compacted", second);
         assertTrue(String.format("%d failures:%n%s", failures.size(), String.join("\n", failures)), failures.isEmpty());
+    }
+
+    /**
+     * An intersection with a negation on a static collection, where the last update of the collection is in an SSTable
+     * with only static rows.
+     */
+    @Test
+    public void testIntersectionWithStaticUpdateInAnotherSSTable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, ss set<int> static, a int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(ss) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
+        disableCompaction();
+        execute("INSERT INTO %s (pk, ck, a, ss) VALUES (1, 4, 2, {1})");
+        flush();
+        for (int pk = 0; pk < 20; pk++)
+            execute("INSERT INTO %s (pk, ss) VALUES (?, {2})", pk);
+        flush();
+
+        assertRows(execute("SELECT pk, ck FROM %s WHERE a = 2 AND ss NOT CONTAINS 1 " +
+                           "WITH optimizer_options = {'query_optimization_level': '0'}"),
+                   row(1, 4));
     }
 
     /**

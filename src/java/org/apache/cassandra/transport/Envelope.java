@@ -668,7 +668,6 @@ public class Envelope
         private Compressor(){}
 
         public void encode(ChannelHandlerContext ctx, Envelope source, List<Object> results)
-        throws IOException
         {
             Connection connection = ctx.channel().attr(Connection.attributeKey).get();
 
@@ -686,7 +685,19 @@ public class Envelope
                 return;
             }
             source.header.addFlag(Header.Flag.COMPRESSED);
-            results.add(compressor.compress(source));
+            try
+            {
+                results.add(compressor.compress(source));
+            }
+            catch (Throwable t)
+            {
+                // Remember the streamId
+                throw ErrorMessage.wrap(t, source.header.streamId);
+            }
+            finally
+            {
+                source.release();
+            }
         }
     }
 }

@@ -623,6 +623,28 @@ public class ReplicaPlans
                                                 Predicate<Replica> isAlive,
                                                 Selector selector) throws UnavailableException
     {
+        return forWrite(metadata, keyspace, consistencyLevel, liveAndDownSupplier, isAlive, selector, true);
+    }
+
+    /**
+     * A write plan for a view update to every replica of the layout, without an availability check, so a down view
+     * replica is hinted instead of failing the base write.
+     */
+    public static ReplicaPlan.ForWrite forViewWrite(ClusterMetadata metadata,
+                                                    Keyspace keyspace,
+                                                    Function<ClusterMetadata, ReplicaLayout.ForTokenWrite> liveAndDownSupplier)
+    {
+        return forWrite(metadata, keyspace, ConsistencyLevel.ONE, liveAndDownSupplier, FailureDetector.isReplicaAlive, writeAll, false);
+    }
+
+    private static ReplicaPlan.ForWrite forWrite(ClusterMetadata metadata,
+                                                 Keyspace keyspace,
+                                                 ConsistencyLevel consistencyLevel,
+                                                 Function<ClusterMetadata, ReplicaLayout.ForTokenWrite> liveAndDownSupplier,
+                                                 Predicate<Replica> isAlive,
+                                                 Selector selector,
+                                                 boolean checkAvailability) throws UnavailableException
+    {
         ReplicaLayout.ForTokenWrite liveAndDown = liveAndDownSupplier.apply(metadata);
         ReplicaLayout.ForTokenWrite live = liveAndDown.filter(isAlive);
 
@@ -631,7 +653,8 @@ public class ReplicaPlans
         live = live.filter(r -> writeEndpointFilter.test(r.endpoint()));
         AbstractReplicationStrategy replicationStrategy = liveAndDown.replicationStrategy();
         EndpointsForToken contacts = selector.select(metadata.locator, consistencyLevel, liveAndDown, live);
-        assureSufficientLiveReplicasForWrite(metadata.locator, replicationStrategy, consistencyLevel, live.all(), liveAndDown.pending());
+        if (checkAvailability)
+            assureSufficientLiveReplicasForWrite(metadata.locator, replicationStrategy, consistencyLevel, live.all(), liveAndDown.pending());
 
         return new ReplicaPlan.ForWrite(keyspace,
                                         replicationStrategy,
@@ -640,35 +663,7 @@ public class ReplicaPlans
                                         liveAndDown.all(),
                                         live.all(),
                                         contacts,
-                                        (newClusterMetadata) -> forWrite(newClusterMetadata, keyspace, consistencyLevel, liveAndDownSupplier, isAlive, selector),
-                                        metadata);
-    }
-
-    /**
-     * A write plan for a view update, without an availability check, so a down view replica is hinted instead of
-     * failing the base write.
-     */
-    public static ReplicaPlan.ForWrite forViewWrite(ClusterMetadata metadata,
-                                                    Keyspace keyspace,
-                                                    ConsistencyLevel consistencyLevel,
-                                                    Function<ClusterMetadata, ReplicaLayout.ForTokenWrite> liveAndDownSupplier)
-    {
-        ReplicaLayout.ForTokenWrite liveAndDown = liveAndDownSupplier.apply(metadata);
-        ReplicaLayout.ForTokenWrite live = liveAndDown.filter(FailureDetector.isReplicaAlive);
-
-        // used by CNDB to filter out write replicas
-        Predicate<InetAddressAndPort> writeEndpointFilter = DatabaseDescriptor.getNodeProximity().filterByAffinityForWrites(keyspace.getName());
-        live = live.filter(r -> writeEndpointFilter.test(r.endpoint()));
-
-        EndpointsForToken contacts = writeAll.select(metadata.locator, consistencyLevel, liveAndDown, live);
-        return new ReplicaPlan.ForWrite(keyspace,
-                                        liveAndDown.replicationStrategy(),
-                                        consistencyLevel,
-                                        liveAndDown.pending(),
-                                        liveAndDown.all(),
-                                        live.all(),
-                                        contacts,
-                                        (newClusterMetadata) -> forViewWrite(newClusterMetadata, keyspace, consistencyLevel, liveAndDownSupplier),
+                                        (newClusterMetadata) -> forWrite(newClusterMetadata, keyspace, consistencyLevel, liveAndDownSupplier, isAlive, selector, checkAvailability),
                                         metadata);
     }
 

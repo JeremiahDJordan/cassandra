@@ -336,6 +336,10 @@ New features
       and uuid columns. Strings are ordered by their bytes (code points, no collation). Indexes with an analyzer
       ('case_sensitive': false, 'normalize', 'ascii', 'index_analyzer', 'query_analyzer') don't serve these
       restrictions. No index rebuild, new index version or messaging change is needed.
+    - SAI ORDER BY queries (ANN, BM25 and generic ORDER BY) accept restrictions on clustering columns without an index
+      when the partition key is fully restricted and the clustering restrictions are equalities, IN or slices that
+      don't need filtering, e.g. WHERE pk = 3 AND c > 4 ORDER BY v ANN OF [1, 1] LIMIT 1. Earlier releases rejected
+      them. Apache Cassandra 5.0 accepts such ANN queries (CASSANDRA-19544).
     - Query paging supports byte budgets for client fetch pages and internal replica reads (CASSANDRA-11745).
       Set a byte fetch size through a supporting client using native protocol v5 or later; replica reads inherit
       that budget. Specify client page sizes in rows for aggregation queries, including COUNT(*) and GROUP BY: they
@@ -549,13 +553,14 @@ Upgrading
       HCD_2 but the DSE upgrade marker ... exists"). -Dcassandra.storage_compatibility_mode.ignore_dse_peers=true skips
       this check alone. A start that can't search the metadata directory, or list the system directory of a data
       directory, is refused too ("Unable to check ...").
+      In every DSE mode a node requires the CRC32 sstable checksum type, and refuses to start with a table that has a
+      compressor other than LZ4, Snappy or Deflate, or is encrypted: change such tables on DSE before the first node.
       In DSE_5_1 a node writes big sstables at version "me" and hints files of version 1, and requires
-      sstable.selected_format big, paxos_variant v1 and the CRC32 sstable checksum type. Before the first node, on DSE
-      5.1: rewrite every sstable at "me" (nodetool upgradesstables), drop the materialized views, the SASI indexes and
-      COMPACT STORAGE, turn Thrift off, and change the tables with a compressor other than LZ4, Snappy or Deflate, or
-      with a column of a custom type. A node refuses to start in DSE_5_1 with a materialized view, such a compressor or
-      such a column type in the schema, and refuses TRUNCATE. DSE 5.1 doesn't read the commit log segments of this
-      release: drain a node before going back, and remove those segments.
+      sstable.selected_format big and paxos_variant v1. Before the first node, on DSE 5.1: rewrite every sstable at
+      "me" (nodetool upgradesstables), drop the materialized views, the SASI indexes and COMPACT STORAGE, turn Thrift
+      off, and change the tables with a column of a custom type. A node refuses to start in DSE_5_1 with a materialized
+      view or such a column type in the schema, and refuses TRUNCATE. DSE 5.1 doesn't read the commit log segments of
+      this release: drain a node before going back, and remove those segments.
       A cluster of DSE can also upgrade to DataStax 5.0 (HCD 2.0) first, and from there to this release as above, in
       HCD_2, once that upgrade is finished. A node that ran DSE 6.8 or 6.9 is then refused as above while its metadata
       directory still holds DSE's nodes directory. DataStax 5.0 renames that directory to nodes.migrated when the node
@@ -1291,11 +1296,6 @@ Upgrading
       WHERE clause. Queries whose index restrictions are in a disjunction with a branch that no index supports don't
       use an index, and are allowed, such as x = 1 OR a = 1 with x unindexed. With the guardrail enabled, its
       default, all these queries are allowed.
-    - A query that combines a static column and a regular column in an OR, e.g. WHERE v = 1 OR s = 2, now returns
-      the rows that satisfy either side, with or without indexes, including the static row of a partition without
-      other rows if it satisfies the OR. Before, it only returned rows that satisfied both sides without indexes,
-      and with SAI it could return fewer rows with LIMIT or paging than without. Run such queries only once every
-      node runs this release, because each replica filters the rows it returns.
     - SAI queries at consistency levels that need reconciliation (above ONE/LOCAL_ONE, with more than one replica)
       whose WHERE clause restricts more than one non-primary key column, or has several restrictions on one
       non-frozen collection column, can miss rows whose columns or elements were written to different replicas, as
@@ -1581,17 +1581,6 @@ Upgrading
       batches, and a decommission whose batchlog replay fails at such a batch reports the same error. As before, the
       mutations of a dropped table are left out of the replay of their batch, and a batch that fails with an I/O
       error, such as a truncated one, is skipped and deleted.
-    - ANN queries (ORDER BY v ANN OF [...]) on a storage-attached index on a vector in the partition key, e.g. v in
-      PRIMARY KEY ((k, v), c), of a table with static columns now return every live row of a matching partition, and a
-      partition left with its static row alone. An index flushed from a memtable by an earlier release kept, for each
-      partition, only the key of its static row or only the keys of its rows, whichever was written first: plain ANN
-      queries, and those the planner runs by sorting first, are right on such indexes without a rebuild, but queries
-      that filter first and then sort by the vector (e.g. WHERE s = 1 ORDER BY v ANN OF [...] with an index on s,
-      which the planner can choose, or WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}) miss the
-      rows of partitions whose static row was written before their rows, and partitions left with their static row
-      alone whose earlier rows were deleted or expired, until the sstable is compacted. Unless every sstable of the
-      table has been compacted since the upgrade, rebuild such indexes with nodetool rebuild_index once every node
-      runs this release, one node at a time.
     - Trie memtables read clustering keys, range tombstone bounds, set elements and map keys back from their
       byte-comparable form, which can differ from the form written by a skip-list memtable. An empty value of a
       fixed-length type (such as an int written as an empty blob) in a tuple or user type comes back as a null
@@ -1623,6 +1612,52 @@ Upgrading
       a refused partition, delete it, run nodetool flush and nodetool garbagecollect on the table (on a table with
       only_purge_repaired_tombstones, garbagecollect only collects repaired sstables), write its rows again, and run
       the rewrite again.
+    - Queries with OR over static columns, or over static and regular columns together, now return the right rows:
+      before, they could miss rows or return extra ones. Queries with OR over regular or clustering columns no longer
+      return the static row of a partition none of whose rows match, which they did when the partition had deleted
+      rows. Until all nodes are upgraded, such queries may still miss rows or return extra ones when the coordinator,
+      or any replica contacted, runs an older version.
+    - Filtering queries with an expression on a static column, at consistency levels that need reconciliation, no longer
+      return rows that a replica deleted, and miss fewer rows, when the replicas' static rows differ. They can make more
+      replica filtering protection reads: a whole partition from each replica whose static row fails a static expression
+      that the static row of the partition satisfies, where that can change which rows the filter selects, has different
+      data for a LIKE or analyzer match (:) expression, or is shadowed by a partition deletion that the replica missed;
+      the partitions whose first merge has no live data; and, by name, from the replicas that didn't return them, the
+      rows that the coordinator selects from every partition read whole. LIMIT and the page size don't bound these
+      reads. Their rows are held at the coordinator while the partition is merged, but don't count against
+      replica_filtering_protection.cached_rows_warn_threshold and cached_rows_fail_threshold. With PER PARTITION LIMIT,
+      the rows of a partition whose static row differs between replicas don't count towards the limits until the
+      partition is completed, so short read protection can ask the replicas for more rows.
+    - The intersect_filtering_query guardrail no longer takes the branches of an OR for an intersection on mutable
+      columns: at a consistency level that needs reconciliation, a = 1 OR b = 2 ALLOW FILTERING used to warn, or fail
+      with intersect_filtering_query_enabled: false, and now runs. A conjunction inside a branch, or around the OR,
+      still counts.
+    - SAI ORDER BY queries (ANN, BM25 and generic ORDER BY) with a predicate on an indexed static column or partition
+      key component return every matching row when they filter first; earlier releases failed or missed rows. Those
+      that filter first on another column no longer miss rows of a partition whose static row is the first row of an
+      index segment.
+    - SAI BM25 queries no longer fail with a ClassCastException on a row that was deleted and written again.
+    - SAI ORDER BY queries (ANN, BM25 and generic ORDER BY) with PER PARTITION LIMIT return the best ranked rows of
+      each partition, up to LIMIT rows. Earlier releases could return the first rows of a partition in clustering
+      order instead, or fewer rows than the limit.
+    - ANN queries on a storage-attached index on a static vector column return every row of a matching partition, in
+      clustering order, all with the score of the partition's vector, as Apache Cassandra does (CASSANDRA-20086).
+      Earlier releases returned the first row of each partition; PER PARTITION LIMIT 1 returns one row per partition.
+      A matching partition with its static row alone is returned as a row with null clustering columns.
+    - ANN queries on a storage-attached index on a vector in a primary key column no longer let rows deleted or expired
+      since the index was written take slots of the limit. With a vector in the partition key of a table with clustering
+      columns, e.g. v in PRIMARY KEY ((k, v), c), they return every live row of a matching partition, and a partition
+      with its static row alone as a row with null clustering columns; earlier releases could miss rows or return a row
+      several times. If the table also has static columns, or had some that were dropped, these queries always run as
+      sort-then-filter (the ordered scan of the vector index, post-filtered by the WHERE clause), whatever the planner
+      or the hybrid_sort_order option picks, so with a selective WHERE clause they can read many more partitions than
+      those that match. Indexes flushed by earlier releases need no rebuild as long as a posting of the partition
+      survives in them: with static columns, they kept, for a partition, the key of its static row or the keys of its
+      rows, whichever was written first, so they miss a partition whose rows were written before its static row and were
+      all removed by a range deletion before the flush, and a partition whose static row was written before its rows if
+      the static columns were dropped before the flush, until the sstable is compacted or its index rebuilt.
+    - Filter-then-sort ANN queries no longer skip a matching row when the lookup of an earlier key that an sstable
+      doesn't have lands on the static row of the matching row's partition.
     - Breaking change in CQL LIKE patterns: every '%' is now a wildcard wherever it appears (previously only the
       leading and trailing ones), '_' is now a single-character wildcard (previously a literal character), and a
       pattern without wildcards matches only equal values. Queries whose pattern contains '_' or an inner '%' may
@@ -1639,6 +1674,18 @@ Upgrading
       last row can be returned; BM25 on indexes before version ED averages document lengths over different documents. By
       default the cap is an eighth of the heap at 1 KiB per key divided by concurrent_reads (32768 keys for 8 GiB and 32
       reads); 0 or a negative value turns the switch off.
+    - A base write no longer fails on its replica when that replica's paired view replica is down: the view update is
+      hinted, where hints are allowed, and kept in the local batchlog, which the write's own send removes only once the
+      paired view replica and every pending view replica have acknowledged it.
+    - A materialized view's restrictions are prepared without indexes. A view whose filter has = or IN on a column with
+      an analyzed SAI index compares raw values; such a view failed every write to its base table. Creating an index
+      that could serve a view's key restrictions no longer fails the writes to its base table, and a view build no
+      longer reads the base table through an index. CREATE MATERIALIZED VIEW no longer warns about such an =, nor
+      rejects it as ambiguous when the column also has an index that is not analyzed. UPDATE and DELETE with = on such a
+      non-key column fail with "Non PRIMARY KEY columns found in where clause" without the analyzer warning or
+      ambiguity error they gave before.
+    - A materialized view's internal SELECT is prepared again when the view's definition changes: a view of every
+      column built after its base table gets a column has that column's cells.
     - When more than one index exists on a single column, the new flag `sai_options.prioritize_over_legacy_index` in
       `cassandra.yaml`, or `setPrioritizeSAIOverLegacyIndex(boolean)` in the JMX MBean
       `org.apache.cassandra.db:type=StorageService`, determines whether storage-attached indexes (SAI) or legacy

@@ -86,6 +86,25 @@ public class CQLSSTableWriterDse6ClientTest
     }
 
     @Test
+    public void testCompressorDse6DoesNotReadRefused() throws Exception
+    {
+        try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
+                                                             .set(CLIENT_STORAGE_COMPATIBILITY_MODE, "DSE_6_8"))
+        {
+            CQLSSTableWriter.Builder builder =
+                CQLSSTableWriter.builder()
+                                .inDirectory(tempFolder.newFolder().getAbsolutePath())
+                                .forTable("CREATE TABLE ks.zstd (k int PRIMARY KEY, v int) " +
+                                          "WITH compression = {'class': 'ZstdCompressor'}")
+                                .using("INSERT INTO ks.zstd (k, v) VALUES (?, ?)");
+            assertThatThrownBy(builder::build)
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessage("storage_compatibility_mode DSE_6_8 refuses compressors DSE 6 does not read: DSE could not " +
+                        "read what it writes after a rollback; found: [ks.zstd (ZstdCompressor)]");
+        }
+    }
+
+    @Test
     public void testBigFormatRefused() throws Exception
     {
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
@@ -101,25 +120,6 @@ public class CQLSSTableWriterDse6ClientTest
             .isInstanceOf(ConfigurationException.class)
             .hasMessage("storage_compatibility_mode DSE_6_8 requires the sstable format bti, found big: DSE 6 only " +
                         "reads its own trie format");
-        }
-    }
-
-    @Test
-    public void testDictionaryCompressionRefused() throws Exception
-    {
-        try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
-                                                             .set(CLIENT_STORAGE_COMPATIBILITY_MODE, "DSE_6_8"))
-        {
-            CQLSSTableWriter.Builder builder =
-                CQLSSTableWriter.builder()
-                                .inDirectory(tempFolder.newFolder().getAbsolutePath())
-                                .forTable("CREATE TABLE ks.dictionary (k int PRIMARY KEY, v int) " +
-                                          "WITH compression = {'class': 'ZstdDictionaryCompressor'}")
-                                .using("INSERT INTO ks.dictionary (k, v) VALUES (?, ?)");
-            assertThatThrownBy(builder::build)
-            .isInstanceOf(ConfigurationException.class)
-            .hasMessage("ZstdDictionaryCompressor is not supported while storage_compatibility_mode is DSE_6_8; " +
-                        "set storage_compatibility_mode to UPGRADING or NONE");
         }
     }
 

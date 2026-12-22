@@ -81,7 +81,6 @@ import org.apache.cassandra.db.rows.BaseRowIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
-import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.rows.UnfilteredSource;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -112,6 +111,7 @@ import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -159,16 +159,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private final PrimaryKey firstPrimaryKey;
 
     private final NavigableSet<Clustering<?>> nextClusterings;
-
-    /** The most candidate rows of a partition read by their clusterings; with more, it is read from its start. */
-    static final int MAX_CANDIDATE_CLUSTERINGS = 128;
-
-    /** The most keys of a partition looked at to find its candidate rows; with more, the partition is read whole. */
-    public static final int MAX_CANDIDATE_KEYS_SCANNED = 4 * MAX_CANDIDATE_CLUSTERINGS;
-
-    /** The keys filter-then-sort orders by a partition key column of a table with clustering columns, if any. */
-    @Nullable
-    private List<PrimaryKey> filterThenSortKeys;
 
     final Plan.Factory planFactory;
 
@@ -429,31 +419,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (key == null)
             throw new IllegalArgumentException("non-null key required");
 
-        return getPartition(getPartitionReadCommand(key, executionController), view, executionController);
-    }
+        SinglePartitionReadCommand partition = getPartitionReadCommand(key, executionController);
 
-    /**
-     * Get an iterator over the rows of the partition with the given clusterings (and its static row). Restrict the
-     * search to the specified view.
-     */
-    public UnfilteredRowIterator getPartition(DecoratedKey partitionKey,
-                                              NavigableSet<Clustering<?>> clusterings,
-                                              ColumnFamilyStore.ViewFragment view,
-                                              ReadExecutionController executionController)
-    {
-        boolean reversed = command.clusteringIndexFilter(partitionKey).isReversed();
-        SinglePartitionReadCommand partition = SinglePartitionReadCommand.create(cfs.metadata(),
-                                                                                 command.nowInSec(),
-                                                                                 command.columnFilter(),
-                                                                                 RowFilter.none(),
-                                                                                 DataLimits.NONE,
-                                                                                 partitionKey,
-                                                                                 new ClusteringIndexNamesFilter(clusterings, reversed));
-        return getPartition(partition, view, executionController);
-    }
-
-    private UnfilteredRowIterator getPartition(SinglePartitionReadCommand partition, ColumnFamilyStore.ViewFragment view, ReadExecutionController executionController)
-    {
         // Class to transform the row to include its source table.
         Function<CellSourceIdentifier, Transformation<BaseRowIterator<?>>> rowTransformer = (CellSourceIdentifier sourceTable) -> new Transformation<>()
         {
@@ -644,7 +611,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (orderer == null || whereKeysPlan == planFactory.everything)
             return plan;
 
-        switch (optimizerOptions.hybridSortOrder())
+        // A vector in the partition key of a table with clustering columns that has static columns, or had them when an
+        // sstable was written, is indexed under the key of the partition's static row, the keys of its rows, or both (an
+        // index flushed by an earlier release has one or the other), so sorting the keys of the predicate can miss the
+        // partition. The ordered scan finds any of its keys, and each gives the partition, but a selective predicate can
+        // make it read many more partitions.
+        boolean forceSortThenFilter = orderer.context.getDefinition().isPartitionKey()
+                                      && cfs.metadata().hasClustering()
+                                      && (cfs.metadata().hasStaticColumns() || hasDroppedStaticColumns());
+        OptimizerOptions.HybridSortOrder hybridSortOrder = forceSortThenFilter
+                                                           ? OptimizerOptions.HybridSortOrder.SORT_THEN_FILTER
+                                                           : optimizerOptions.hybridSortOrder();
+
+        switch (hybridSortOrder)
         {
             case SORT_THEN_FILTER:
             {
@@ -654,7 +633,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     return plan; // already sort-then-filter; nothing to do
                 Plan.KeysSort keysSort = keySorts.get(0);
                 Plan.RowsIteration overridden = (Plan.RowsIteration) plan.removeRestriction(keysSort.id);
-                Tracing.logAndTrace(logger, "sai_hybrid_sort_order=sort_then_filter: forcing sort-then-filter, replacing filter-then-sort plan");
+                Tracing.logAndTrace(logger, forceSortThenFilter
+                                            ? "ordering by a vector in the partition key of a table with current or dropped static columns: forcing sort-then-filter, replacing filter-then-sort plan"
+                                            : "sai_hybrid_sort_order=sort_then_filter: forcing sort-then-filter, replacing filter-then-sort plan");
                 return overridden;
             }
             case FILTER_THEN_SORT:
@@ -680,6 +661,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             default:
                 return plan;
         }
+    }
+
+    private boolean hasDroppedStaticColumns()
+    {
+        for (DroppedColumn dropped : cfs.metadata().droppedColumns.values())
+        {
+            if (dropped.column.isStatic())
+                return true;
+        }
+        return false;
     }
 
     private static boolean isOrderedScan(Plan.Leaf leaf)
@@ -1183,7 +1174,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 primaryKeys = expandPartitionKeys(primaryKeys, maxKeys);
             if (primaryKeys != null && !primaryKeys.isEmpty())
             {
-                keepFilterThenSortKeys(primaryKeys);
                 var result = getTopKRows(primaryKeys, softLimit);
                 // We cannot close the source iterator eagerly because it produces partially loaded PrimaryKeys
                 // that might not be needed until a deeper search into the ordering index, which happens after
@@ -1224,59 +1214,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         long keys = maxHeapBytes / FILTER_THEN_SORT_HEAP_SHARE / FILTER_THEN_SORT_BYTES_PER_KEY / max(1, concurrentReaders);
         return (int) Math.min(Integer.MAX_VALUE, max(1, keys));
-    }
-
-    /**
-     * Keeps the keys of filter-then-sort on a partition key column of a table with clustering columns, so that each
-     * partition can be read by the clusterings of its candidate rows (see {@link #candidateClusterings}), not whole.
-     */
-    private void keepFilterThenSortKeys(List<PrimaryKey> keys)
-    {
-        if (orderer.context.getDefinition().isPartitionKey() && cfs.metadata().hasClustering())
-            filterThenSortKeys = keys;
-    }
-
-    /**
-     * @return the clusterings of the partition's candidate rows that the command's clustering filter selects, or null
-     * if the partition must be read whole: another plan, a key without a clustering, no candidate, or more than
-     * {@link #MAX_CANDIDATE_CLUSTERINGS} rows or {@link #MAX_CANDIDATE_KEYS_SCANNED} keys
-     */
-    @Nullable
-    public NavigableSet<Clustering<?>> candidateClusterings(DecoratedKey partitionKey)
-    {
-        List<PrimaryKey> keys = filterThenSortKeys;
-        if (keys == null)
-            return null;
-
-        // the keys of a partition are adjacent: find the first of them
-        int low = 0, high = keys.size();
-        while (low < high)
-        {
-            int mid = (low + high) >>> 1;
-            if (keys.get(mid).partitionKey().compareTo(partitionKey) < 0)
-                low = mid + 1;
-            else
-                high = mid;
-        }
-
-        NavigableSet<Clustering<?>> clusterings = null;
-        for (int i = low; i < keys.size(); i++)
-        {
-            PrimaryKey key = keys.get(i);
-            if (!key.partitionKey().equals(partitionKey))
-                break;
-            if (i - low >= MAX_CANDIDATE_KEYS_SCANNED || !key.hasClustering())
-                return null;
-            // a row outside the command's clustering restriction isn't read (the ordering doesn't read its key)
-            if (!selects(key))
-                continue;
-            if (clusterings == null)
-                clusterings = new TreeSet<>(cfs.metadata().comparator);
-            clusterings.add(key.clustering().ensureAccessorFactorySupport());
-            if (clusterings.size() > MAX_CANDIDATE_CLUSTERINGS)
-                return null;
-        }
-        return clusterings;
     }
 
     /**
@@ -1339,24 +1276,24 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     /**
      * The ordering indexes need a key per row, but a key without a clustering (of a static row, from an index on a
      * static or partition key column) stands for its whole partition. This replaces the keys of every partition with
-     * such a key by the keys of its rows that have a value for the ordered column in the ordering index's memtables
-     * and sstables: for a primary key column, the keys of its live rows, or, for a partition key column and no live
-     * row, the clustering-less key, which the ordering answers with the static row. The keys of a partition are
-     * adjacent, since they are sorted by partition first. The rows count against the cap on the keys of a
-     * filter-then-sort: this stops reading them and returns null as soon as there are more than {@code maxKeys} keys, if
-     * it is positive.
+     * such a key by the keys of its rows that the command selects and that have a value for the ordered column in the
+     * ordering index's memtables and sstables. The keys of a partition are adjacent, since they are sorted by partition
+     * first. The rows count against the cap on the keys of a filter-then-sort: this stops reading them and returns null
+     * as soon as there are more than {@code maxKeys} keys, if it is positive.
      */
     @Nullable
     private List<PrimaryKey> expandPartitionKeys(List<PrimaryKey> keys, int maxKeys)
     {
         TableMetadata table = cfs.metadata();
         ColumnMetadata orderedColumn = orderer.context.getDefinition();
-        // Only row-aware keys of the static rows of a table with clustering columns lack a clustering. (An index on a
-        // static column orders static rows, so their keys are the ones it needs.)
+        // Only row-aware keys of the static rows of a table with clustering columns lack a clustering, and only an
+        // index on a static column or a partition key component gives them. (An index on a static column orders static
+        // rows, so their keys are the ones it needs.)
         if (!indexFeatureSet.isRowAware()
             || table.clusteringColumns().isEmpty()
             || !table.hasStaticColumns()
-            || orderedColumn.isStatic())
+            || orderedColumn.isStatic()
+            || !command.rowFilter().hasPartitionLevelExpression())
             return keys;
 
         List<PrimaryKey> expanded = null;
@@ -1368,7 +1305,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             boolean wholePartition = false;
             int end = start;
             while (end < keys.size() && keys.get(end).partitionKey().equals(partitionKey))
+            {
+                queryContext.checkpointPeriodically(end);
                 wholePartition |= !keys.get(end++).hasClustering();
+            }
 
             if (wholePartition && expanded == null)
             {
@@ -1379,24 +1319,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                : ColumnFilter.selection(RegularAndStaticColumns.of(orderedColumn));
             }
 
-            if (wholePartition && orderedColumn.isPrimaryKeyColumn())
-            {
-                // Every row has a value for a primary key column, so the key of a dead row is never stale by its
-                // value: decide from the merged partition. The keys of its live rows, or, if no row is live, the key
-                // of the static row, which answers for a partition without live rows with a partition key column.
-                if (!addLiveRowKeys(partitionKey, columnFilter, expanded, maxKeys) && orderedColumn.isPartitionKey())
-                {
-                    for (int i = start; i < end; i++)
-                    {
-                        if (!keys.get(i).hasClustering())
-                        {
-                            expanded.add(keys.get(i));
-                            break;
-                        }
-                    }
-                }
-            }
-            else if (wholePartition)
+            if (wholePartition)
             {
                 if (!addRowKeys(partitionKey, orderedColumn, columnFilter, expanded, maxKeys))
                     return null;
@@ -1421,11 +1344,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         QueryView view = getQueryView(orderer.context);
         NavigableSet<Clustering<?>> clusterings = new TreeSet<>(cfs.metadata().comparator);
         int maxClusterings = maxKeys > 0 ? maxKeys - keys.size() : Integer.MAX_VALUE;
+        Slices slices = command.clusteringIndexFilter(partitionKey).getSlices(cfs.metadata());
         for (Memtable memtable : view.viewFragment.memtables)
-            if (!addClusterings(memtable, partitionKey, orderedColumn, columnFilter, clusterings, maxClusterings, queryContext))
+            if (!addClusterings(memtable, partitionKey, slices, orderedColumn, columnFilter, clusterings, maxClusterings, queryContext))
                 return false;
         for (SSTableReader sstable : view.viewFragment.sstables)
-            if (!addClusterings(sstable, partitionKey, orderedColumn, columnFilter, clusterings, maxClusterings, queryContext))
+            if (!addClusterings(sstable, partitionKey, slices, orderedColumn, columnFilter, clusterings, maxClusterings, queryContext))
                 return false;
 
         for (Clustering<?> clustering : clusterings)
@@ -1434,72 +1358,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Adds the keys of the live rows of the given partition, merged over the memtables and sstables of the ordering
-     * index's view. Stops once there are more than {@code maxKeys} keys, if it is positive.
-     *
-     * @return whether the partition has a live row
-     */
-    private boolean addLiveRowKeys(DecoratedKey partitionKey, ColumnFilter columnFilter, List<PrimaryKey> keys, int maxKeys)
-    {
-        QueryView view = getQueryView(orderer.context);
-        List<UnfilteredRowIterator> sources = new ArrayList<>();
-        try
-        {
-            for (Memtable memtable : view.viewFragment.memtables)
-                addSource(memtable, partitionKey, columnFilter, sources);
-            for (SSTableReader sstable : view.viewFragment.sstables)
-                addSource(sstable, partitionKey, columnFilter, sources);
-        }
-        catch (Throwable t)
-        {
-            // UnfilteredRowIterators.merge closes the sources itself if it fails
-            Throwables.closeAndAddSuppressed(t, sources.toArray(new AutoCloseable[0]));
-            throw t;
-        }
-        if (sources.isEmpty())
-            return false;
-
-        boolean enforceStrictLiveness = cfs.metadata().enforceStrictLiveness();
-        boolean anyLive = false;
-        try (UnfilteredRowIterator rows = UnfilteredRowIterators.merge(sources))
-        {
-            while (rows.hasNext())
-            {
-                // reading a wide partition can take a while, so stop if the query timed out or was aborted
-                queryContext.checkpoint();
-                Unfiltered unfiltered = rows.next();
-                if (unfiltered.isRow() && ((Row) unfiltered).hasLiveData(command.nowInSec(), enforceStrictLiveness))
-                {
-                    keys.add(primaryKeyFactory().create(partitionKey, ((Row) unfiltered).clustering()));
-                    anyLive = true;
-                    if (maxKeys > 0 && keys.size() > maxKeys)
-                        break;
-                }
-            }
-        }
-        return anyLive;
-    }
-
-    private static void addSource(UnfilteredSource source, DecoratedKey partitionKey, ColumnFilter columnFilter, List<UnfilteredRowIterator> sources)
-    {
-        UnfilteredRowIterator rows = source.rowIterator(partitionKey, Slices.ALL, columnFilter, false, SSTableReadsListener.NOOP_LISTENER);
-        // a memtable returns null for a partition it doesn't have
-        if (rows != null)
-            sources.add(rows);
-    }
-
-    /**
      * @return false if this made more than {@code maxClusterings} clusterings
      */
     private static boolean addClusterings(UnfilteredSource source,
                                           DecoratedKey partitionKey,
+                                          Slices slices,
                                           ColumnMetadata orderedColumn,
                                           ColumnFilter columnFilter,
                                           NavigableSet<Clustering<?>> clusterings,
                                           int maxClusterings,
                                           QueryContext queryContext)
     {
-        try (UnfilteredRowIterator rows = source.rowIterator(partitionKey, Slices.ALL, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
+        queryContext.checkpoint();
+        try (UnfilteredRowIterator rows = source.rowIterator(partitionKey, slices, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
         {
             // a memtable returns null for a partition it doesn't have
             while (rows != null && rows.hasNext())
@@ -1511,7 +1382,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     continue;
                 // Rows without a value for the ordered column in this source can't be ordered by it from this source.
                 Row row = (Row) unfiltered;
-                if (row.getCell(orderedColumn) != null && clusterings.add(row.clustering()) && clusterings.size() > maxClusterings)
+                if ((orderedColumn.isPrimaryKeyColumn() || row.getCell(orderedColumn) != null)
+                    && clusterings.add(row.clustering()) && clusterings.size() > maxClusterings)
                     return false;
             }
         }
@@ -1522,16 +1394,40 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         Tracing.logAndTrace(logger, "SAI predicates produced {} keys", sourceKeys.size());
 
+        List<PrimaryKey> keys = orderer.context.getDefinition().isStatic() ? toStaticRowKeys(sourceKeys) : sourceKeys;
         MemtableSearcher memtableSearcher = index -> List.of(index.orderResultsBy(queryContext,
-                                                                                  sourceKeys,
+                                                                                  keys,
                                                                                   orderer,
                                                                                   softLimit));
         SSTableSearcher ssTableSearcher = (index, totalRows) -> index.orderResultsBy(queryContext,
-                                                                                     sourceKeys,
+                                                                                     keys,
                                                                                      orderer,
                                                                                      softLimit,
                                                                                      totalRows);
         return searchTopKRows(memtableSearcher, ssTableSearcher);
+    }
+
+    /**
+     * An index on a static column only has the static rows, so it looks up the keys of the static rows of the
+     * partitions of the given sorted keys, without duplicates. The bounds of its sstable segments are static row keys
+     * too.
+     */
+    private List<PrimaryKey> toStaticRowKeys(List<PrimaryKey> keys)
+    {
+        List<PrimaryKey> staticKeys = new ArrayList<>(keys.size());
+        PrimaryKey last = null;
+        for (int i = 0; i < keys.size(); i++)
+        {
+            queryContext.checkpointPeriodically(i);
+            PrimaryKey key = keys.get(i);
+            // the keys of a partition are consecutive
+            if (last == null || !last.partitionKey().equals(key.partitionKey()))
+            {
+                last = key.forStaticRow();
+                staticKeys.add(last);
+            }
+        }
+        return staticKeys;
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> searchTopKRows(MemtableSearcher memtableSearcher, SSTableSearcher ssTableSearcher)

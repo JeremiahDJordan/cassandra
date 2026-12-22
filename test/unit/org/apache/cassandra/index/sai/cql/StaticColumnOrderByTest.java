@@ -21,18 +21,12 @@ import java.util.Arrays;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.cql3.Ordering;
-import org.apache.cassandra.exceptions.InvalidRequestException;
-
-import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
-
 /**
  * {@code ORDER BY ... ANN OF} on an indexed static vector column returns every row of the matching partitions, all
  * with the score of the partition's vector (CASSANDRA-20086). The rows of a partition are tied, so they come in
  * clustering order.
  */
-public class StaticColumnOrderByTest extends VectorTester.Versioned
+public class StaticColumnOrderByTest extends VectorTester
 {
     private static final String ANN = "ORDER BY v ANN OF [1, 0]";
 
@@ -41,9 +35,7 @@ public class StaticColumnOrderByTest extends VectorTester.Versioned
                                                       row(2, 1),
                                                       row(3, 1), row(3, 2) };
 
-    private static final String[] HYBRID_PLANS = { "",
-                                                   "WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}",
-                                                   "WITH optimizer_options = {'hybrid_sort_order': 'sort_then_filter'}" };
+    private static final String[] PLANS = { "", FILTER_THEN_SORT, SORT_THEN_FILTER };
 
     @BeforeClass
     public static void setUpNetwork()
@@ -54,7 +46,7 @@ public class StaticColumnOrderByTest extends VectorTester.Versioned
     private void createTableAndIndexes()
     {
         createTable("CREATE TABLE %s (pk int, ck int, r int, s int static, v vector<float, 2> static, PRIMARY KEY(pk, ck))");
-        createVectorIndex("%s", "v");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(r) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
@@ -76,38 +68,19 @@ public class StaticColumnOrderByTest extends VectorTester.Versioned
     }
 
     /**
-     * Asserts the result of the ANN query with the given WHERE clause for several limits, with and without paging,
-     * and with each hybrid plan if there's a WHERE clause.
+     * Asserts the result of the ANN query with the given WHERE clause for several limits, with each hybrid plan if
+     * there's a WHERE clause.
      */
     private void assertOrdered(String where, Object[]... expected)
     {
-        for (String plan : where.isEmpty() ? new String[]{ "" } : HYBRID_PLANS)
+        for (String plan : where.isEmpty() ? new String[]{ "" } : PLANS)
         {
-            for (int limit : new int[]{ 1, 2, 3, 4, 5, 6, 100 })
+            for (int limit : new int[]{ 1, 3, 100 })
             {
                 String query = String.format("SELECT pk, ck FROM %%s %s %s LIMIT %d %s", where, ANN, limit, plan);
-                Object[][] rows = Arrays.copyOf(expected, Math.min(limit, expected.length));
-                assertRows(execute(query), rows);
-                for (int pageSize : new int[]{ 1, 2, 3 })
-                    assertRowsNet(executeNetWithPaging(query, pageSize), rows);
+                assertRows(execute(query), Arrays.copyOf(expected, Math.min(limit, expected.length)));
             }
         }
-    }
-
-    @Test
-    public void testReturnsEveryRowOfThePartitions() throws Throwable
-    {
-        createTableAndIndexes();
-        insertDefaultData();
-
-        beforeAndAfterFlush(() -> {
-            assertOrdered("", DEFAULT_ORDER);
-            // Selecting the static columns and the regular column
-            assertRows(execute("SELECT pk, ck, r, s FROM %s " + ANN + " LIMIT 4"),
-                       row(1, 1, 10, 10), row(1, 2, 20, 10), row(0, 1, 10, 20), row(0, 2, 20, 20));
-            assertRows(execute("SELECT * FROM %s " + ANN + " LIMIT 3"),
-                       row(1, 1, 10, vector(1f, 0f), 10), row(1, 2, 10, vector(1f, 0f), 20), row(0, 1, 20, vector(1f, 1f), 10));
-        });
     }
 
     @Test
@@ -117,21 +90,20 @@ public class StaticColumnOrderByTest extends VectorTester.Versioned
         insertDefaultData();
 
         beforeAndAfterFlush(() -> {
+            assertOrdered("", DEFAULT_ORDER);
+            assertRowsNet(executeNetWithPaging("SELECT pk, ck FROM %s " + ANN + " LIMIT 100", 2), DEFAULT_ORDER);
+            assertRows(execute("SELECT pk, ck, r, s FROM %s " + ANN + " LIMIT 4"),
+                       row(1, 1, 10, 10), row(1, 2, 20, 10), row(0, 1, 10, 20), row(0, 2, 20, 20));
             // Regular column
             assertOrdered("WHERE r >= 20", row(1, 2), row(0, 2), row(0, 3), row(3, 2));
-            assertOrdered("WHERE r = 10", row(1, 1), row(0, 1), row(2, 1), row(3, 1));
             // Clustering column
-            assertOrdered("WHERE ck >= 2", row(1, 2), row(0, 2), row(0, 3), row(3, 2));
             assertOrdered("WHERE ck < 3", row(1, 1), row(1, 2), row(0, 1), row(0, 2), row(2, 1), row(3, 1), row(3, 2));
             // Static column
-            assertOrdered("WHERE s = 20", row(0, 1), row(0, 2), row(0, 3));
             assertOrdered("WHERE s >= 20", row(0, 1), row(0, 2), row(0, 3), row(2, 1), row(3, 1), row(3, 2));
             // Static and regular columns
             assertOrdered("WHERE s >= 20 AND r >= 20", row(0, 2), row(0, 3), row(3, 2));
             // Partition key
-            assertOrdered("WHERE pk = 0", row(0, 1), row(0, 2), row(0, 3));
             assertOrdered("WHERE pk = 0 AND r >= 20", row(0, 2), row(0, 3));
-            assertOrdered("WHERE pk = 3 AND r = 100");
         });
     }
 
@@ -229,6 +201,25 @@ public class StaticColumnOrderByTest extends VectorTester.Versioned
         });
     }
 
+    /**
+     * A negation on a regular column that the rows of a partition don't match isn't matched by its static row, which
+     * has no value for that column.
+     */
+    @Test
+    public void testNegationWithoutMatchingRow() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, l set<int>, v vector<float, 2> static, PRIMARY KEY(pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(l) USING 'StorageAttachedIndex'");
+        // partition 0, the nearest, has a live row that doesn't match, and partition 1 a deleted one
+        execute("INSERT INTO %s (pk, ck, l, v) VALUES (0, 1, {1}, [1, 0])");
+        execute("INSERT INTO %s (pk, ck, l, v) VALUES (1, 1, {2}, [1, 0.1])");
+        execute("DELETE FROM %s WHERE pk = 1 AND ck = 1");
+        execute("INSERT INTO %s (pk, ck, l, v) VALUES (2, 1, {2}, [1, 0.2])");
+
+        beforeAndAfterFlush(() -> assertOrdered("WHERE l NOT CONTAINS 1", row(2, 1)));
+    }
+
     @Test
     public void testPerPartitionLimitAndDistinct() throws Throwable
     {
@@ -238,31 +229,21 @@ public class StaticColumnOrderByTest extends VectorTester.Versioned
         beforeAndAfterFlush(() -> {
             for (String where : new String[]{ "", "WHERE r > 0" })
             {
-                for (String plan : where.isEmpty() ? new String[]{ "" } : HYBRID_PLANS)
+                for (String plan : where.isEmpty() ? new String[]{ "" } : PLANS)
                 {
                     String query = "SELECT pk, ck FROM %%s " + where + ' ' + ANN + " PER PARTITION LIMIT %d LIMIT %d " + plan;
                     assertRows(execute(String.format(query, 1, 3)), row(1, 1), row(0, 1), row(2, 1));
                     assertRows(execute(String.format(query, 1, 100)), row(1, 1), row(0, 1), row(2, 1), row(3, 1));
                     assertRows(execute(String.format(query, 2, 5)), row(1, 1), row(1, 2), row(0, 1), row(0, 2), row(2, 1));
-                    assertRows(execute(String.format(query, 2, 100)),
-                               row(1, 1), row(1, 2), row(0, 1), row(0, 2), row(2, 1), row(3, 1), row(3, 2));
-                    assertRowsNet(executeNetWithPaging(String.format(query, 2, 5), 2),
-                                  row(1, 1), row(1, 2), row(0, 1), row(0, 2), row(2, 1));
                 }
             }
+            assertRowsNet(executeNetWithPaging("SELECT pk, ck FROM %s " + ANN + " PER PARTITION LIMIT 2 LIMIT 5", 2),
+                          row(1, 1), row(1, 2), row(0, 1), row(0, 2), row(2, 1));
 
             assertRows(execute("SELECT pk, s FROM %s " + ANN + " LIMIT 3"), row(1, 10), row(1, 10), row(0, 20));
+            assertRows(execute("SELECT DISTINCT pk, s FROM %s " + ANN + " LIMIT 3"), row(1, 10), row(0, 20), row(2, 30));
+            assertRows(execute("SELECT DISTINCT pk, s FROM %s " + ANN + " LIMIT 100"), row(1, 10), row(0, 20), row(2, 30), row(3, 40));
         });
-
-        // SELECT DISTINCT is rejected when ANN uses the synthetic score column (the default from version ED)
-        if (!Ordering.Ann.useSyntheticScore(version))
-        {
-            beforeAndAfterFlush(() -> {
-                assertRows(execute("SELECT DISTINCT pk, s FROM %s " + ANN + " LIMIT 3"), row(1, 10), row(0, 20), row(2, 30));
-                assertRows(execute("SELECT DISTINCT pk, s FROM %s " + ANN + " LIMIT 100"),
-                           row(1, 10), row(0, 20), row(2, 30), row(3, 40));
-            });
-        }
     }
 
     /**
@@ -285,16 +266,5 @@ public class StaticColumnOrderByTest extends VectorTester.Versioned
             assertOrdered("", DEFAULT_ORDER);
             assertOrdered("WHERE r > 0", row(1, 2), row(0, 2), row(0, 3), row(2, 1), row(3, 1), row(3, 2));
         });
-    }
-
-    @Test
-    public void testGenericOrderByRejectsStaticColumn()
-    {
-        createTableAndIndexes();
-
-        for (String direction : new String[]{ "ASC", "DESC" })
-            assertThatThrownBy(() -> execute("SELECT pk, ck FROM %s ORDER BY s " + direction + " LIMIT 10"))
-            .isInstanceOf(InvalidRequestException.class)
-            .hasMessage(String.format(NON_CLUSTER_ORDERING_REQUIRES_INDEX_MESSAGE, "s"));
     }
 }

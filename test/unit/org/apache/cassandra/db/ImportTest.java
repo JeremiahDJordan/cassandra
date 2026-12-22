@@ -36,6 +36,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
@@ -293,19 +294,33 @@ public class ImportTest extends CQLTester
     @Test
     public void importDuringDiskBoundariesReloadTest() throws Throwable
     {
+        importDuringDiskBoundariesRefresh("SizeTieredCompactionStrategy", ColumnFamilyStore::getSSTableCountPerLevel);
+    }
+
+    /**
+     * The disk boundaries can be refreshed while an import adds its sstables, whatever the compaction strategy.
+     */
+    @Test
+    public void importDuringDiskBoundariesRefreshTest() throws Throwable
+    {
+        importDuringDiskBoundariesRefresh("UnifiedCompactionStrategy", ColumnFamilyStore::getDiskBoundaries);
+    }
+
+    private void importDuringDiskBoundariesRefresh(String compactionStrategy, Consumer<ColumnFamilyStore> refresh) throws Throwable
+    {
         File backupDir = prepareBasicImporting();
-        execute("ALTER TABLE %s WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        execute("ALTER TABLE %s WITH compaction = {'class': '" + compactionStrategy + "'}");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        AtomicBoolean reloaded = new AtomicBoolean();
+        AtomicBoolean refreshed = new AtomicBoolean();
         INotificationConsumer consumer = (notification, sender) -> {
             if (!(notification instanceof SSTableAddingNotification))
                 return;
 
             cfs.invalidateLocalRangesAndDiskBoundaries();
-            FutureTask<Void> reload = new FutureTask<>(cfs::getSSTableCountPerLevel, null);
-            new Thread(reload).start();
-            FBUtilities.waitOnFuture(reload, Duration.ofMinutes(1));
-            reloaded.set(true);
+            FutureTask<Void> task = new FutureTask<>(() -> refresh.accept(cfs), null);
+            new Thread(task).start();
+            FBUtilities.waitOnFuture(task, Duration.ofMinutes(1));
+            refreshed.set(true);
         };
         cfs.getTracker().subscribe(consumer);
         try
@@ -316,7 +331,7 @@ public class ImportTest extends CQLTester
         {
             cfs.getTracker().unsubscribe(consumer);
         }
-        assertTrue(reloaded.get());
+        assertTrue(refreshed.get());
         assertEquals(10, execute("select * from %s").size());
     }
 

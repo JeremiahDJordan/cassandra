@@ -40,7 +40,7 @@ import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.io.compress.ICompressor;
 import org.apache.cassandra.io.compress.ZstdCompressorBase;
 import org.apache.cassandra.schema.Dse51ColumnTypes;
-import org.apache.cassandra.schema.Dse51Compressors;
+import org.apache.cassandra.schema.DseCompressors;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
@@ -222,7 +222,7 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
 
         if (DseUpgradeGuards.schemaChangesFrozen())
             DseUpgradeGuards.refuseSchemaChange();
-        Dse51Compressors.checkSchemaChange(proposed);
+        DseCompressors.checkSchemaChange(proposed);
         Dse51ColumnTypes.checkSchemaChange(proposed);
 
         String refusal = SchemaCompatibility.refusal(metadata, localDiff);

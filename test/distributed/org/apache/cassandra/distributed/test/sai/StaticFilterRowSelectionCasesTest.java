@@ -158,6 +158,13 @@ public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
         { "H2o", "sr NOT CONTAINS 3 AND v = 1 AND w = 1", "3", "",
           "12: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + set("v = 1", 1, 3), "2: " + set("w = 1", 1, 3),
           "3: " + PARTITION_DELETION, "3: " + full(3, 3), "3: " + del(1, 4) },
+        // range deletions before and between the matches that a replica whose static row doesn't match missed, read
+        // with LIMIT 1 and small pages in batches of keys smaller than the deletions
+        { "X12", "st = 5 AND v = 1", "10,20", "10,20",
+          "123: " + st(0, 1), "123: " + row(1, 1, 1), "123: " + row(2, 1, 1), "123: " + row(3, 1, 1), "123: " + row(10, 1, 1),
+          "123: " + row(11, 1, 1), "123: " + row(12, 1, 1), "123: " + row(20, 1, 1),
+          "12: DELETE FROM %s USING TIMESTAMP 2 WHERE pk = $PK AND ck <= 3",
+          "12: DELETE FROM %s USING TIMESTAMP 2 WHERE pk = $PK AND ck > 10 AND ck < 20", "12: " + st(5, 3) },
         // a replica that lacks the matching rows, and static rows that differ, read in both orders
         { "X11", "st = 5 AND v = 1", "1,2", "1,2",
           ST5_ALL, "12: " + row(1, 1, 1), "12: " + row(2, 1, 1), "3: " + row(3, 2, 1), "3: " + row(4, 2, 1),

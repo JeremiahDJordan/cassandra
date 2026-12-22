@@ -586,8 +586,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
                     else
                     {
                         // Use a sublist to only search the remaining primary keys in range.
-                        // The PK at index i isn't in this sstable, so start after it.
-                        List<PrimaryKey> keysRemaining = keysInRange.subList(i + 1, keysInRange.size());
+                        List<PrimaryKey> keysRemaining = keysInRange.subList(i, keysInRange.size());
                         int nextIndexForCeiling = Collections.binarySearch(keysRemaining, ceilingPrimaryKey, PrimaryKey.STATIC_BEFORE_ROWS);
                         if (nextIndexForCeiling < 0)
                             // We got the inversion of the insertion point. Invert it to get the insertion point.
@@ -595,8 +594,8 @@ public class V2VectorIndexSearcher extends IndexSearcher
                         else
                             ceilingPrimaryKeyMatchesKeyInRange = true;
 
-                        comparisonsSavedByBsearch.update(nextIndexForCeiling + 1 - (int) ceil(logBase2(keysRemaining.size() + 1)));
-                        i += nextIndexForCeiling + 1;
+                        comparisonsSavedByBsearch.update(nextIndexForCeiling - (int) ceil(logBase2(keysRemaining.size())));
+                        i += nextIndexForCeiling;
                     }
 
                     // update our estimate

@@ -27,8 +27,7 @@ import org.apache.cassandra.index.sai.SAITester;
  */
 public class VectorOrderResultsByStaticRowTest extends SAITester
 {
-    private static final String QUERY = "SELECT pk1, pk2, ck FROM %s WHERE ck >= 0 ORDER BY vec ANN OF [1, 0] LIMIT 1000 " +
-                                        "WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}";
+    private static final String QUERY = "SELECT pk1, pk2, ck FROM %s WHERE ck >= 0 ORDER BY vec ANN OF [1, 0] LIMIT 1000" + FILTER_THEN_SORT;
 
     @Test
     public void testDeletedStaticCell() throws Throwable
@@ -86,7 +85,6 @@ public class VectorOrderResultsByStaticRowTest extends SAITester
         }
         flush();
 
-        assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE ck >= 0 ORDER BY vec ANN OF [1, 0] LIMIT 1000 " +
-                                        "WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}"), rows);
+        assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE ck >= 0 ORDER BY vec ANN OF [1, 0] LIMIT 1000" + FILTER_THEN_SORT), rows);
     }
 }

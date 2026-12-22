@@ -3036,8 +3036,8 @@ max_security_label_length: 48
 # ** DSE_6_8, DSE_6_9: Stay compatible with DataStax Enterprise 6.8 or 6.9 in formats and in the internode dialect, so
 #                that a node upgraded in place from that release runs next to DSE nodes and can go back to DSE. Use the
 #                one of the DSE release, on every node, until all run this version, then UPGRADING. They require
-#                selected_format bti and paxos_variant v1, and refuse settings that write what DSE can't read. See
-#                docs/dse-to-cc6/RUNBOOK-DSE6.md.
+#                selected_format bti, paxos_variant v1 and the CRC32 checksum type, and refuse settings and table
+#                compressors that write what DSE can't read. See docs/dse-to-cc6/RUNBOOK-DSE6.md.
 # ** DSE_5_1:    The same for DataStax Enterprise 5.1. Writes big sstables as me. Requires selected_format big,
 #                paxos_variant v1 and the CRC32 checksum type, and refuses the settings, compressors and column types
 #                DSE 5.1 can't read, and TRUNCATE. See docs/dse-to-cc6/RUNBOOK-DSE51.md.

@@ -756,7 +756,7 @@ public class TrieMemoryIndex extends MemoryIndex
         private SortedSet<PrimaryKey> primaryKeySet;
         private Iterator<PrimaryKey> iterator;
         private PrimaryKey lastComputedKey;
-        // the lower bound of primaryKeySet, set by the last skip
+        // the target of the last skip, which is the lower bound of primaryKeySet
         private PrimaryKey skippedTo;
         // whether keys are checked against the minimum: until the iterator returns its first key
         private boolean checkMinimum;
@@ -848,10 +848,11 @@ public class TrieMemoryIndex extends MemoryIndex
             if (mayHaveStaticKeys)
                 nextKey = maybeSkipToStaticKey(nextKey);
 
-            // A previous skip that wasn't followed by computeNext() may have gone further already, and tailSet()
-            // throws for a key below the lower bound of a previous tailSet(). Equal keys are not necessarily the same
-            // position: a token-only key compares equal to every key with the same token.
-            if (skippedTo != null && comparator().compare(nextKey, skippedTo) < 0)
+            // A skip can follow another one with no key computed in between: an intersection with an index on a static
+            // column skips to the static key of a partition after skipping to one of its rows. tailSet throws for a key
+            // below the lower bound of a previous tailSet, and returns the keys before it for a less specific equal key,
+            // such as its token.
+            if (skippedTo != null && (comparator().compare(nextKey, skippedTo) < 0 || !isPastSkipTarget(nextKey, skippedTo)))
                 return;
 
             skippedTo = nextKey;
@@ -860,10 +861,9 @@ public class TrieMemoryIndex extends MemoryIndex
         }
 
         /**
-         * tailSet(nextKey) would skip past the STATIC key of the target partition, which sorts first (see
-         * PrimaryKey#STATIC_BEFORE_ROWS) and matches the whole partition: skip to it if the set holds it and we
-         * haven't returned it. Not when the set has no STATIC key for that partition: an index on a partition key
-         * holds STATIC and WIDE keys.
+         * tailSet(nextKey) would skip past the STATIC key of the target partition, which matches the whole partition:
+         * skip to it if the set holds it and we haven't returned it. Not when the set has no STATIC key for that
+         * partition: an index on a partition key holds STATIC and WIDE keys.
          */
         private PrimaryKey maybeSkipToStaticKey(PrimaryKey nextKey)
         {

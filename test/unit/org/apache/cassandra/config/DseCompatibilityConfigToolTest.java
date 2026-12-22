@@ -50,6 +50,7 @@ import ch.qos.logback.core.read.ListAppender;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONFIG_ALLOW_SYSTEM_PROPERTIES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_CURRENT_VERSION;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.config.DseCompatibilityConfig.DSE_6_TRIE_INDEX_FORMAT_VERSION;
@@ -59,8 +60,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Offline tools (sstablescrub, sstableupgrade, sstablesplit, ...) reading a cassandra.yaml that says
  * {@code storage_compatibility_mode: DSE_6_8} run in that mode, but only its on-disk half applies to them: what they
- * write stays readable by DSE 6 (the compression selector and the trie version are checked when they write a data
- * file), and they accept any {@code paxos_variant}. In a class of its own:
+ * write stays readable by DSE 6 (the compression selector, the checksum type and the trie version are checked when they
+ * write a data file), and they accept any {@code paxos_variant}. In a class of its own:
  * {@code toolInitialization} and the trie version of {@code BtiFormat} happen once per JVM.
  */
 public class DseCompatibilityConfigToolTest
@@ -152,8 +153,9 @@ public class DseCompatibilityConfigToolTest
                 // refused before the uuid setting is forced
                 assertThat(config.uuid_sstable_identifiers_enabled).isTrue();
             }
-            // the selector and the trie version come from the tool's own JVM options: refused where it writes a data
-            // file, not at its initialization, which nodetool and the tools that only read sstables share
+            // the selector, the checksum type and the trie version come from the tool's own JVM options: refused where
+            // it writes a data file, not at its initialization, which nodetool and the tools that only read sstables
+            // share
             TableMetadata metadata = TableMetadata.builder("ks", "tbl")
                                                   .addPartitionKeyColumn("k", Int32Type.instance)
                                                   .build();
@@ -171,6 +173,17 @@ public class DseCompatibilityConfigToolTest
                                                                    OperationType.WRITE, null))
                 .isInstanceOf(ConfigurationException.class)
                 .hasMessage(DseCompatibilityConfigTest.compressionSelectorRefusal("org.example.CustomSelector"));
+            }
+            try (WithProperties checksum = new WithProperties().set(SSTABLE_CHECKSUM_TYPE, "CRC32C"))
+            {
+                Config dse6 = new Config();
+                dse6.storage_compatibility_mode = StorageCompatibilityMode.DSE_6_8;
+                DseCompatibilityConfig.apply(dse6);
+                assertThatThrownBy(() -> DataComponent.buildWriter(descriptor, metadata.params.compression, SequentialWriterOption.DEFAULT,
+                                                                   new MetadataCollector(metadata.comparator),
+                                                                   OperationType.WRITE, null))
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessage(DseCompatibilityConfigTest.checksumTypeRefusal("CRC32C"));
             }
             try (WithProperties trie = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, "cc"))
             {

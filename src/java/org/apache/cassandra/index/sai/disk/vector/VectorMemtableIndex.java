@@ -24,10 +24,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NavigableSet;
-import java.util.TreeSet;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.ToIntFunction;
@@ -386,7 +386,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
 
         assert orderer.isANN() : "Only ANN is supported for vector search, received " + orderer;
         // Compute the keys that exist in the current memtable and their corresponding graph ordinals
-        var keysInGraph = new TreeSet<PrimaryKey>(PrimaryKey.STATIC_BEFORE_ROWS);
+        var keysInGraph = new HashSet<PrimaryKey>();
         var relevantOrdinals = new IntHashSet();
 
         var keysInRange = PrimaryKeyListUtil.getKeysInRange(keys, bounds.minimum, bounds.maximum);

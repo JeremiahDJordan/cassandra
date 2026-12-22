@@ -255,7 +255,7 @@ public class VectorInvalidQueryTest extends SAITester
         // search skips the closer row num=1, which isn't selected.
         assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num > 3 ORDER BY v ANN OF [1,1] LIMIT 1"), row(4));
         assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num = 4 ORDER BY v ANN OF [1,1] LIMIT 1"), row(4));
-        assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num IN (4) ORDER BY v ANN OF [1,1] LIMIT 1"), row(4));
+        assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num IN (4, 5) ORDER BY v ANN OF [1,1] LIMIT 1"), row(4));
 
         // Without a restricted partition key, the clustering column restrictions need filtering
         assertThatThrownBy(() -> execute("SELECT num FROM %s WHERE num = 4 ORDER BY v ANN OF [1,1] LIMIT 1"))
@@ -265,6 +265,12 @@ public class VectorInvalidQueryTest extends SAITester
         createIndex("CREATE CUSTOM INDEX ON %s(num) USING 'StorageAttachedIndex'");
         assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num > 3 ORDER BY v ANN OF [1,1] LIMIT 1"), row(4));
         assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num = 4 ORDER BY v ANN OF [1,1] LIMIT 1"), row(4));
+
+        // A GEO_DISTANCE restriction on a clustering column isn't a bound of the clustering index filter
+        createTable("CREATE TABLE %s (pk int, c vector<float, 2>, v vector<float, 2>, PRIMARY KEY(pk, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        assertThatThrownBy(() -> execute("SELECT c FROM %s WHERE pk = 0 AND GEO_DISTANCE(c, [1, 1]) < 1000 ORDER BY v ANN OF [1,1] LIMIT 1"))
+        .isInstanceOf(InvalidRequestException.class);
     }
 
     @Test

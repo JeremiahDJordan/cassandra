@@ -1750,8 +1750,6 @@ public class StorageProxy implements StorageProxyMBean
                 Set<Mutation> nonLocalMutations = new HashSet<>(mutations);
                 Token baseToken = metadata.tokenMap.partitioner().getToken(dataKey);
 
-                ConsistencyLevel consistencyLevel = ConsistencyLevel.ONE;
-
                 //Since the base -> view replication is 1:1 we only need to store the BL locally
                 ReplicaPlan.ForWrite localReplicaPlan = ReplicaPlans.forLocalBatchlogWrite();
                 BatchlogCleanup cleanup = new BatchlogCleanup(mutations.size(),
@@ -1809,16 +1807,9 @@ public class StorageProxy implements StorageProxyMBean
                                                                pending.get());
                         };
 
-                        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forViewWrite(metadata, Keyspace.open(keyspaceName), consistencyLevel, computeReplicas);
+                        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forViewWrite(metadata, Keyspace.open(keyspaceName), computeReplicas);
 
-                        wrappers.add(wrapViewBatchResponseHandler(mutation,
-                                                                  consistencyLevel,
-                                                                  replicaPlan,
-                                                                  baseComplete,
-                                                                  WriteType.BATCH,
-                                                                  cleanup,
-                                                                  requestTime,
-                                                                  metrics));
+                        wrappers.add(wrapViewBatchResponseHandler(mutation, replicaPlan, baseComplete, cleanup, requestTime, metrics));
                     }
                 }
 
@@ -2270,13 +2261,11 @@ public class StorageProxy implements StorageProxyMBean
 
     /**
      * Same as performWrites except does not initiate writes.
-     * Keeps track of ViewWriteMetrics
+     * Keeps track of ViewWriteMetrics. The batchlog entry waits for every replica of the plan.
      */
     private static WriteResponseHandlerWrapper wrapViewBatchResponseHandler(Mutation mutation,
-                                                                            ConsistencyLevel batchConsistencyLevel,
                                                                             ReplicaPlan.ForWrite replicaPlan,
                                                                             AtomicLong baseComplete,
-                                                                            WriteType writeType,
                                                                             BatchlogResponseHandler.BatchlogCleanup cleanup,
                                                                             Dispatcher.RequestTime requestTime,
                                                                             ClientRequestsMetrics metrics)
@@ -2285,8 +2274,8 @@ public class StorageProxy implements StorageProxyMBean
         AbstractWriteResponseHandler<IMutation> writeHandler = replicationStrategy.getWriteResponseHandler(replicaPlan, () -> {
             long delay = Math.max(0, currentTimeMillis() - baseComplete.get());
             metrics.viewWriteMetrics.viewWriteLatency.update(delay, MILLISECONDS);
-        }, writeType, mutation, requestTime);
-        BatchlogResponseHandler<IMutation> batchHandler = new ViewWriteMetricsWrapped(writeHandler, batchConsistencyLevel.blockForWrite(replicationStrategy, replicaPlan.pending()), cleanup, requestTime, metrics);
+        }, WriteType.BATCH, mutation, requestTime);
+        BatchlogResponseHandler<IMutation> batchHandler = new ViewWriteMetricsWrapped(writeHandler, replicaPlan.liveAndDown().size(), cleanup, requestTime, metrics);
         return new WriteResponseHandlerWrapper(batchHandler, mutation);
     }
 

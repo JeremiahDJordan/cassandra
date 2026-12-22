@@ -30,7 +30,6 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongPredicate;
 import java.util.function.Supplier;
-import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -74,7 +73,6 @@ import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
-import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.transform.BasePartitions;
@@ -871,7 +869,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                 iterator = maybeRecordPurgeableTombstones(iterator, cfs);
                 iterator = withReadObserver(iterator);
                 iterator = RTBoundValidator.validate(withoutPurgeableTombstones(iterator, cfs, executionController), Stage.PURGED, false);
-                iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos, executionController);
+                iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos);
                 if (executionInfo != null)
                     iterator = executionInfo.countFetched(iterator, nowInSec());
 
@@ -886,6 +884,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                  * processing we do on it).
                  */
                 iterator = filter.filter(iterator, nowInSec(), returnsStaticCandidates());
+                iterator = rowFilter().withoutUnsatisfiedEmptyPartitions(iterator, nowInSec());
 
                 // GROUP BY limits can read a row that they don't return, RTBoundCloser needs to know about it
                 RTBoundCloser.LastReadRow lastReadRow = null;
@@ -1035,52 +1034,12 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     /**
-     * The number of tombstones that the read counts for a row, static or not, or a range tombstone marker
-     * ({@link #withMetricsRecording}): one for each cell of a row that isn't live, or, for a row without such cells and
-     * without live data, one for its deletion or expired primary key liveness; one for a marker.
-     */
-    public static int countedTombstones(Unfiltered unfiltered, long nowInSec, boolean enforceStrictLiveness)
-    {
-        if (!unfiltered.isRow())
-            return 1;
-
-        Row row = (Row) unfiltered;
-        return countedRowTombstones(row, nowInSec, row.hasLiveData(nowInSec, enforceStrictLiveness));
-    }
-
-    private static int countedRowTombstones(Row row, long nowInSec, boolean hasLiveData)
-    {
-        // a row without deletion has no tombstone cells and no deletion to count
-        if (!row.hasDeletion(nowInSec))
-            return 0;
-
-        int tombstones = 0;
-        for (Cell<?> cell : row.cells())
-            if (!cell.isLive(nowInSec))
-                tombstones++;
-
-        // a row without tombstone cells counts one for its primary key deletion
-        if (tombstones == 0
-            && !hasLiveData
-            && !row.primaryKeyLivenessInfo().isLive(nowInSec))
-            tombstones = 1;
-
-        return tombstones;
-    }
-
-    /**
      * Wraps the provided iterator so that metrics on what is scanned by the command are recorded.
      * This also log warning/trow TombstoneOverwhelmingException if appropriate.
-     * <p>
-     * It also counts the tombstones that an index searcher scans and doesn't return
-     * ({@link ReadExecutionController#scannedTombstones()}), so that the thresholds and metrics see one total.
      */
-    private UnfilteredPartitionIterator withMetricsRecording(UnfilteredPartitionIterator iter,
-                                                             final TableMetrics metric,
-                                                             final long startTimeNanos,
-                                                             ReadExecutionController executionController)
+    private UnfilteredPartitionIterator withMetricsRecording(UnfilteredPartitionIterator iter, final TableMetrics metric, final long startTimeNanos)
     {
-        class MetricRecording extends Transformation<UnfilteredRowIterator> implements ReadExecutionController.ScannedTombstones
+        class MetricRecording extends Transformation<UnfilteredRowIterator>
         {
             private final boolean enforceStrictLiveness = metadata().enforceStrictLiveness();
 
@@ -1090,12 +1049,6 @@ public abstract class ReadCommand extends AbstractReadQuery
             private long lastReportedTombstones = 0;
 
             private DecoratedKey currentKey;
-            private boolean inPartition;
-
-            // tombstones dropped by the searcher for a partition the read hasn't seen yet: reported with that
-            // partition if the searcher returns it, otherwise on their own
-            private DecoratedKey droppedKey;
-            private long droppedTombstones;
 
             private Threshold.GuardedCounter createTombstoneCounter()
             {
@@ -1108,27 +1061,12 @@ public abstract class ReadCommand extends AbstractReadQuery
             private MetricRecording()
             {
                 recordReadRequest(metric);
-                executionController.setScannedTombstones(this);
             }
 
             @Override
             public UnfilteredRowIterator applyToPartition(UnfilteredRowIterator iter)
             {
-                if (droppedKey != null)
-                {
-                    if (droppedKey.equals(iter.partitionKey()))
-                    {
-                        // dropped before the searcher returned the partition: reported with it
-                        droppedKey = null;
-                        droppedTombstones = 0;
-                    }
-                    else
-                    {
-                        reportDropped();
-                    }
-                }
                 currentKey = iter.partitionKey();
-                inPartition = true;
                 return Transformation.apply(iter, this);
             }
 
@@ -1141,13 +1079,30 @@ public abstract class ReadCommand extends AbstractReadQuery
             @Override
             public Row applyToRow(Row row)
             {
-                boolean hasLiveData = row.hasLiveData(ReadCommand.this.nowInSec(), enforceStrictLiveness);
-                int rowTombstones = countedRowTombstones(row, ReadCommand.this.nowInSec(), hasLiveData);
-                for (int i = 0; i < rowTombstones; i++)
-                    countTombstone(currentKey, row.clustering());
+                boolean hasTombstones = false;
+                final long nowInSec = ReadCommand.this.nowInSec();
+                final boolean rowHasDeletion = row.hasDeletion(nowInSec);
+                if (rowHasDeletion) // perf optimization, to avoid iteration if all cells are alive
+                {
+                    for (Cell<?> cell : row.cells())
+                    {
+                        if (!cell.isLive(nowInSec))
+                        {
+                            countTombstone(row.clustering());
+                            hasTombstones = true; // allows to avoid counting an extra tombstone if the whole row expired
+                        }
+                    }
+                }
 
-                if (hasLiveData)
+                if (row.hasLiveData(nowInSec, enforceStrictLiveness))
                     ++liveRows;
+                else if (!row.primaryKeyLivenessInfo().isLive(nowInSec)
+                        && rowHasDeletion
+                        && !hasTombstones)
+                {
+                    // We're counting primary key deletions only here.
+                    countTombstone(row.clustering());
+                }
 
                 return row;
             }
@@ -1155,42 +1110,11 @@ public abstract class ReadCommand extends AbstractReadQuery
             @Override
             public RangeTombstoneMarker applyToMarker(RangeTombstoneMarker marker)
             {
-                countTombstone(currentKey, marker.clustering());
+                countTombstone(marker.clustering());
                 return marker;
             }
 
-            @Override
-            public void countDropped(DecoratedKey partitionKey, Unfiltered dropped)
-            {
-                int droppedNow = countedTombstones(dropped, ReadCommand.this.nowInSec(), enforceStrictLiveness);
-                if (droppedNow == 0)
-                    return;
-
-                if (!inPartition || !partitionKey.equals(currentKey))
-                {
-                    if (droppedKey != null && !droppedKey.equals(partitionKey))
-                        reportDropped();
-                    droppedKey = partitionKey;
-                    droppedTombstones += droppedNow;
-                }
-                for (int i = 0; i < droppedNow; i++)
-                    countTombstone(partitionKey, dropped.clustering());
-            }
-
-            @Override
-            public void checkHeld(DecoratedKey partitionKey, Unfiltered held, long heldTombstones)
-            {
-                try
-                {
-                    tombstones.checkIncrement(heldTombstones);
-                }
-                catch (InvalidRequestException e)
-                {
-                    throw failOnTombstones(partitionKey, held.clustering());
-                }
-            }
-
-            private void countTombstone(DecoratedKey partitionKey, ClusteringPrefix<?> clustering)
+            private void countTombstone(ClusteringPrefix<?> clustering)
             {
                 try
                 {
@@ -1198,38 +1122,20 @@ public abstract class ReadCommand extends AbstractReadQuery
                 }
                 catch (InvalidRequestException e)
                 {
-                    throw failOnTombstones(partitionKey, clustering);
+                    metric.tombstoneFailures.inc();
+                    throw new TombstoneOverwhelmingException(tombstones.get(),
+                                                             ReadCommand.this.toCQLString(Redaction.REDACT),
+                                                             ReadCommand.this.metadata(),
+                                                             currentKey,
+                                                             clustering);
                 }
-            }
-
-            private TombstoneOverwhelmingException failOnTombstones(DecoratedKey partitionKey, ClusteringPrefix<?> clustering)
-            {
-                metric.tombstoneFailures.inc();
-                return new TombstoneOverwhelmingException(tombstones.get(),
-                                                          ReadCommand.this.toCQLString(Redaction.REDACT),
-                                                          ReadCommand.this.metadata(),
-                                                          partitionKey,
-                                                          clustering);
-            }
-
-            /**
-             * Reports the tombstones that the searcher dropped of a partition that it didn't return.
-             */
-            private void reportDropped()
-            {
-                if (droppedTombstones > 0)
-                    metric.topReadPartitionTombstoneCount.addSample(droppedKey.getKey(), droppedTombstones);
-                lastReportedTombstones += droppedTombstones;
-                droppedKey = null;
-                droppedTombstones = 0;
             }
 
             @Override
             protected void onPartitionClose()
             {
                 int lr = liveRows - lastReportedLiveRows;
-                // what was dropped of another partition meanwhile is that partition's
-                long ts = tombstones.get() - droppedTombstones - lastReportedTombstones;
+                long ts = tombstones.get() - lastReportedTombstones;
 
                 if (lr > 0)
                     metric.topReadPartitionRowCount.addSample(currentKey.getKey(), lr);
@@ -1238,16 +1144,12 @@ public abstract class ReadCommand extends AbstractReadQuery
                     metric.topReadPartitionTombstoneCount.addSample(currentKey.getKey(), ts);
 
                 lastReportedLiveRows = liveRows;
-                lastReportedTombstones = tombstones.get() - droppedTombstones;
-                inPartition = false;
+                lastReportedTombstones = tombstones.get();
             }
 
             @Override
             public void onClose()
             {
-                if (droppedKey != null)
-                    reportDropped();
-
                 recordReadLatency(metric, nanoTime() - startTimeNanos);
                 metric.totalRowsRead.inc(liveRows);
 
@@ -1664,50 +1566,28 @@ public abstract class ReadCommand extends AbstractReadQuery
         if (nowInSec() == 0)
             return iterator;
 
-        return Transformation.apply(iterator, new WithoutPurgeableTombstones(cfs, controller));
-    }
-
-    /**
-     * The purge of {@link #withoutPurgeableTombstones} for one partition at a time, for an index searcher that holds,
-     * drops or counts deletions before the read's own purge: a tombstone the read would purge isn't one it would count.
-     * It must be created before the read starts. The function returns {@code null}, after closing the partition, if
-     * nothing is left of it.
-     */
-    public UnaryOperator<UnfilteredRowIterator> partitionPurger(ColumnFamilyStore cfs, ReadExecutionController controller)
-    {
-        WithoutPurgeableTombstones purge = new WithoutPurgeableTombstones(cfs, controller);
-        return purge::applyToPartition;
-    }
-
-    private class WithoutPurgeableTombstones extends PurgeFunction
-    {
-        private final ReadExecutionController controller;
-
-        private WithoutPurgeableTombstones(ColumnFamilyStore cfs, ReadExecutionController controller)
+        class WithoutPurgeableTombstones extends PurgeFunction
         {
-            super(nowInSec(), cfs.gcBefore(nowInSec()), controller.oldestUnrepairedTombstone(),
-                  cfs.onlyPurgeRepairedTombstones(),
-                  metadata().enforceStrictLiveness());
-            this.controller = controller;
-        }
+            public WithoutPurgeableTombstones()
+            {
+                super(nowInSec(), cfs.gcBefore(nowInSec()), controller.oldestUnrepairedTombstone(),
+                      cfs.onlyPurgeRepairedTombstones(),
+                      iterator.metadata().enforceStrictLiveness());
+            }
 
-        // Index searches, and writes to the memtables the read opened, lower the controller's value after this is created
-        @Override
-        protected long oldestUnrepairedTombstone()
-        {
-            return controller.oldestUnrepairedTombstone();
-        }
+            // Index searches, and writes to the memtables the read opened, lower the controller's value after this is created
+            @Override
+            protected long oldestUnrepairedTombstone()
+            {
+                return controller.oldestUnrepairedTombstone();
+            }
 
-        protected LongPredicate getPurgeEvaluator()
-        {
-            return time -> true;
+            protected LongPredicate getPurgeEvaluator()
+            {
+                return time -> true;
+            }
         }
-
-        @Override
-        protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
-        {
-            return super.applyToPartition(partition);
-        }
+        return Transformation.apply(iterator, new WithoutPurgeableTombstones());
     }
 
 

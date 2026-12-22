@@ -66,9 +66,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 public class FilterThenSortBoundsTest extends SAITester
 {
-    private static final String FILTER_THEN_SORT = " WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}";
-    private static final String SORT_THEN_FILTER = " WITH optimizer_options = {'hybrid_sort_order': 'sort_then_filter'}";
-
     private static volatile Injections.Counter reads;
     private static volatile int readsToDeadline;
 

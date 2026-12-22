@@ -17,25 +17,31 @@
 package org.apache.cassandra.index.sai.cql;
 
 import java.util.Arrays;
-import java.util.Map;
 
+import org.junit.Before;
 import org.junit.Test;
 
 /**
- * Ordering by an index on a non-static column (ANN on a regular vector, generic {@code ORDER BY}, BM25) with a
- * predicate on an indexed static column. The index of the static column selects static rows, so when the ordering
- * index sorts the keys it selects (filter-then-sort), they have to be turned into the keys of the rows of their
- * partitions.
+ * Ordering by an index on a non-static column (ANN, generic {@code ORDER BY}, BM25) with a predicate on an index on a
+ * static column or on a partition key component, whose keys stand for their whole partition.
  */
-public class StaticPredicateOrderByTest extends VectorTester.Versioned
+public class StaticPredicateOrderByTest extends VectorTester
 {
-    private static final String[] HYBRID_PLANS = { "",
-                                                   "WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}",
-                                                   "WITH optimizer_options = {'hybrid_sort_order': 'sort_then_filter'}" };
+    private static final String[] PLANS = { "", FILTER_THEN_SORT, SORT_THEN_FILTER };
+
+    @Before
+    public void setExactSearch()
+    {
+        // the ANN results are checked exactly
+        setMaxBruteForceRows(Integer.MAX_VALUE);
+    }
+
+    // the orderings of the rows by v, n and t are the same
+    private static final String[] ORDERINGS = { "ORDER BY v ANN OF [1, 0]", "ORDER BY n ASC", "ORDER BY t BM25 OF 'apple'" };
 
     private void assertOrdered(String query, Object[]... expected)
     {
-        for (String plan : HYBRID_PLANS)
+        for (String plan : PLANS)
         {
             for (int limit : new int[]{ 1, 2, 3, 100 })
             {
@@ -45,54 +51,85 @@ public class StaticPredicateOrderByTest extends VectorTester.Versioned
         }
     }
 
-    /**
-     * The static values and the rows are in the same sstable, so its segment of the vector index starts at the static
-     * row of its first partition, partition 1.
-     */
-    @Test
-    public void testRegularVectorWithStaticRowsAndRowsInOneSSTable() throws Throwable
+    private void createOrderingIndexes()
     {
-        testRegularVector(false);
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
     }
 
     /**
-     * Partition 0 has s = 0, partitions 1 and 2 have s = 1 and s = 2. By the distance of v to [1, 0], the rows are
-     * (0, 2), (1, 2), (2, 1), (1, 1), (0, 1) and (2, 2).
+     * Inserts a row whose rank is the distance of v to [1, 0], n, and the number of words other than "apple" in t.
      */
-    private void testRegularVector(boolean flushStaticValues) throws Throwable
+    private void insertRow(String keyColumns, int rank, Object... key)
     {
-        createTable("CREATE TABLE %s (pk int, ck int, r int, s int static, v vector<float, 2>, PRIMARY KEY(pk, ck))");
-        createVectorIndex("%s", "v", Map.of("similarity_function", "euclidean"));
-        createIndex("CREATE CUSTOM INDEX ON %s(r) USING 'StorageAttachedIndex'");
+        Object[] values = Arrays.copyOf(key, key.length + 3);
+        values[key.length] = vector(1f, rank / 10f);
+        values[key.length + 1] = rank;
+        values[key.length + 2] = "pear ".repeat(rank) + "apple ".repeat(7 - rank);
+        execute("INSERT INTO %s (" + keyColumns + ", v, n, t) VALUES (" + "?, ".repeat(key.length) + "?, ?, ?)", values);
+    }
+
+    @Test
+    public void testStaticColumnPredicate() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v vector<float, 2>, n int, t text, PRIMARY KEY(pk, ck))");
+        createOrderingIndexes();
         createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
         disableCompaction();
 
+        // partitions 0, 1 and 2 have s = 0, 1 and 2; by rank, the rows are (0, 2), (1, 2), (2, 1), (1, 1), (0, 1), (2, 2)
         for (int pk = 0; pk < 3; pk++)
             execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, pk);
-        if (flushStaticValues)
-            flush();
-        double[][] data = { { 0, 1, 0.5 }, { 0, 2, 0.0 },
-                            { 1, 1, 0.3 }, { 1, 2, 0.1 },
-                            { 2, 1, 0.2 }, { 2, 2, 0.6 } };
-        for (double[] d : data)
-            execute("INSERT INTO %s (pk, ck, r, v) VALUES (?, ?, ?, [1, " + d[2] + "])", (int) d[0], (int) d[1], (int) d[1]);
+        int[][] rows = { { 0, 1, 5 }, { 0, 2, 0 }, { 1, 1, 3 }, { 1, 2, 1 }, { 2, 1, 2 }, { 2, 2, 6 } };
+        for (int[] row : rows)
+            insertRow("pk, ck", row[2], row[0], row[1]);
 
         runThenFlushThenCompact(() -> {
-            String ann = " ORDER BY v ANN OF [1, 0]";
-            assertOrdered("SELECT pk, ck FROM %s WHERE s >= 1" + ann, row(1, 2), row(2, 1), row(1, 1), row(2, 2));
-            assertOrdered("SELECT pk, ck FROM %s WHERE s = 2" + ann, row(2, 1), row(2, 2));
-            assertOrdered("SELECT pk, ck FROM %s WHERE s >= 1 AND r = 2" + ann, row(1, 2), row(2, 2));
-            assertOrdered("SELECT pk, ck FROM %s WHERE pk = 1 AND s = 1" + ann, row(1, 2), row(1, 1));
-            assertOrdered("SELECT pk, ck FROM %s WHERE s = 7" + ann);
-            assertRows(execute("SELECT pk, ck FROM %s WHERE s >= 1" + ann + " PER PARTITION LIMIT 1 LIMIT 10"), row(1, 2), row(2, 1));
+            for (String ordering : ORDERINGS)
+            {
+                assertOrdered("SELECT pk, ck FROM %s WHERE s >= 1 " + ordering, row(1, 2), row(2, 1), row(1, 1), row(2, 2));
+                assertOrdered("SELECT pk, ck FROM %s WHERE s = 2 " + ordering, row(2, 1), row(2, 2));
+                assertOrdered("SELECT pk, ck FROM %s WHERE pk = 1 AND s = 1 " + ordering, row(1, 2), row(1, 1));
+                assertOrdered("SELECT pk, ck FROM %s WHERE s = 7 " + ordering);
+                for (String plan : PLANS)
+                    assertRows(execute("SELECT pk, ck FROM %s WHERE s >= 1 " + ordering + " PER PARTITION LIMIT 1 LIMIT 10" + plan),
+                               row(1, 2), row(2, 1));
+            }
+            assertOrdered("SELECT pk, ck FROM %s WHERE s >= 1 ORDER BY n DESC", row(2, 2), row(1, 1), row(2, 1), row(1, 2));
         });
 
         // a partition whose rows are deleted, and one whose static value no longer matches
         execute("DELETE FROM %s WHERE pk = 1 AND ck >= 0");
         execute("UPDATE %s SET s = 0 WHERE pk = 2");
         execute("UPDATE %s SET s = 5 WHERE pk = 0");
-        runThenFlushThenCompact(() -> assertOrdered("SELECT pk, ck FROM %s WHERE s >= 1 ORDER BY v ANN OF [1, 0]",
-                                                    row(0, 2), row(0, 1)));
+        runThenFlushThenCompact(() -> {
+            for (String ordering : ORDERINGS)
+                assertOrdered("SELECT pk, ck FROM %s WHERE s >= 1 " + ordering, row(0, 2), row(0, 1));
+        });
+    }
+
+    @Test
+    public void testPartitionKeyComponentPredicate() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k1 int, k2 int, ck int, s int static, v vector<float, 2>, n int, t text, PRIMARY KEY((k1, k2), ck))");
+        createOrderingIndexes();
+        createIndex("CREATE CUSTOM INDEX ON %s(k1) USING 'StorageAttachedIndex'");
+        disableCompaction();
+
+        // (1, 1): a static row and rows; (1, 2): rows; (1, 3): a static row; (2, 1): rows of another k1
+        execute("INSERT INTO %s (k1, k2, s) VALUES (1, 1, 1)");
+        insertRow("k1, k2, ck", 1, 1, 1, 1);
+        insertRow("k1, k2, ck", 4, 1, 1, 2);
+        insertRow("k1, k2, ck", 2, 1, 2, 1);
+        insertRow("k1, k2, ck", 3, 1, 2, 2);
+        execute("INSERT INTO %s (k1, k2, s) VALUES (1, 3, 1)");
+        insertRow("k1, k2, ck", 0, 2, 1, 1);
+
+        runThenFlushThenCompact(() -> {
+            for (String ordering : ORDERINGS)
+                assertOrdered("SELECT k1, k2, ck FROM %s WHERE k1 = 1 " + ordering, row(1, 1, 1), row(1, 2, 1), row(1, 2, 2), row(1, 1, 2));
+        });
     }
 
     /**
@@ -102,44 +139,42 @@ public class StaticPredicateOrderByTest extends VectorTester.Versioned
     @Test
     public void testRegularPredicate() throws Throwable
     {
-        // values of (0,1) (0,2) (1,1) (1,2) (2,1) (2,2): the rows with q = 1 are, in order, (1,2), (2,2), (1,1), (2,1)
-        String[] vectors = { "[1, 0.5]", "[1, 0.0]", "[1, 0.3]", "[1, 0.1]", "[1, 0.4]", "[1, 0.2]" };
-        String[] ints = { "50", "0", "30", "10", "40", "20" };
-        for (boolean[] statics : new boolean[][]{ { true, true }, { true, false }, { false, false } })
-        {
-            testRegularPredicate(statics[0], statics[1], "vector<float, 2>", "ORDER BY v ANN OF [1, 0]", vectors);
-            testRegularPredicate(statics[0], statics[1], "int", "ORDER BY v ASC", ints);
-        }
-    }
-
-    private void testRegularPredicate(boolean withStaticColumn, boolean withStaticValues, String type, String orderBy,
-                                      String[] values) throws Throwable
-    {
-        createTable("CREATE TABLE %s (pk int, ck int, r int, q int, " + (withStaticColumn ? "s int static, " : "") +
-                    "v " + type + ", PRIMARY KEY(pk, ck))");
-        if (type.startsWith("vector"))
-            createVectorIndex("%s", "v", Map.of("similarity_function", "euclidean"));
-        else
-            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(r) USING 'StorageAttachedIndex'");
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, q int, v vector<float, 2>, n int, t text, PRIMARY KEY(pk, ck))");
+        createOrderingIndexes();
         createIndex("CREATE CUSTOM INDEX ON %s(q) USING 'StorageAttachedIndex'");
         disableCompaction();
 
-        // the static values and the rows in the same memtable
-        if (withStaticValues)
-            for (int pk = 0; pk < 3; pk++)
-                execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, pk);
-        int[][] keys = { { 0, 1 }, { 0, 2 }, { 1, 1 }, { 1, 2 }, { 2, 1 }, { 2, 2 } };
-        for (int i = 0; i < keys.length; i++)
-            execute("INSERT INTO %s (pk, ck, r, q, v) VALUES (?, ?, ?, ?, " + values[i] + ')',
-                    keys[i][0], keys[i][1], keys[i][1], keys[i][0] >= 1 ? 1 : 0);
+        // the static values and the rows in the same memtable; the rows with q = 1 are, by rank, (1, 2), (2, 2), (1, 1), (2, 1)
+        for (int pk = 0; pk < 3; pk++)
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, pk);
+        int[][] rows = { { 0, 1, 5 }, { 0, 2, 0 }, { 1, 1, 3 }, { 1, 2, 1 }, { 2, 1, 4 }, { 2, 2, 2 } };
+        for (int[] row : rows)
+        {
+            insertRow("pk, ck", row[2], row[0], row[1]);
+            execute("UPDATE %s SET q = ? WHERE pk = ? AND ck = ?", row[0] >= 1 ? 1 : 0, row[0], row[1]);
+        }
 
         runThenFlushThenCompact(() -> {
-            assertOrdered("SELECT pk, ck FROM %s WHERE q = 1 " + orderBy, row(1, 2), row(2, 2), row(1, 1), row(2, 1));
-            assertOrdered("SELECT pk, ck FROM %s WHERE q = 1 AND r = 2 " + orderBy, row(1, 2), row(2, 2));
-            for (String plan : HYBRID_PLANS)
-                assertRows(execute("SELECT pk, ck FROM %s WHERE q = 1 " + orderBy + " PER PARTITION LIMIT 1 LIMIT 100 " + plan),
-                           row(1, 2), row(2, 2));
+            for (String ordering : ORDERINGS)
+                assertOrdered("SELECT pk, ck FROM %s WHERE q = 1 " + ordering, row(1, 2), row(2, 2), row(1, 1), row(2, 1));
         });
+    }
+
+    /**
+     * A vector in a clustering column has a value in every row, but no cell holds it.
+     */
+    @Test
+    public void testClusteringVector() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c vector<float, 2>, s int static, r int, PRIMARY KEY (k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(c) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        disableCompaction();
+        execute("INSERT INTO %s (k, c, s, r) VALUES (1, [1, 0], 1, 1)");
+        execute("INSERT INTO %s (k, c, r) VALUES (1, [1, 0.5], 2)");
+        execute("INSERT INTO %s (k, c, s, r) VALUES (2, [1, 0.1], 2, 1)");
+        execute("INSERT INTO %s (k, s) VALUES (3, 1)");
+
+        beforeAndAfterFlush(() -> assertOrdered("SELECT k, r FROM %s WHERE s = 1 ORDER BY c ANN OF [1, 0]", row(1, 1), row(1, 2)));
     }
 }

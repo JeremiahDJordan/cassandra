@@ -73,6 +73,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.DseCompressors;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
@@ -746,7 +747,8 @@ public class CQLSSTableWriter implements Closeable
                     tableMetadata = createTable(types, ksm.userFunctions);
                 }
 
-                if (StorageCompatibilityMode.onDisk().writesApacheSSTables() || StorageCompatibilityMode.onDisk().isDse())
+                DseCompressors.checkTable(tableMetadata);
+                if (StorageCompatibilityMode.onDisk().writesApacheSSTables())
                     tableMetadata.params.compression.validateStorageCompatibility();
 
                 if (newTable)

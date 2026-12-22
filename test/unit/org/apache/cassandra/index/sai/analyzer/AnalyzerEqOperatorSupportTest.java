@@ -825,6 +825,35 @@ public class AnalyzerEqOperatorSupportTest extends SAITester
     }
 
     /**
+     * A materialized view whose restrictions an index on a clustering column could serve, IN on part of the partition
+     * key and = on that column, keeps its base writes and rows when the index is created after or before it.
+     */
+    @Test
+    public void testMaterializedViewWithIndexOnRestrictedClustering()
+    {
+        boolean enabled = DatabaseDescriptor.getMaterializedViewsEnabled();
+        DatabaseDescriptor.setMaterializedViewsEnabled(true);
+        try
+        {
+            createTable("CREATE TABLE %s (a int, b int, c int, v int, PRIMARY KEY ((a, b), c))");
+            String view = "CREATE MATERIALIZED VIEW %s AS SELECT a, b, c FROM %s WHERE a IN (1, 2) AND b IS NOT NULL AND c = 7 PRIMARY KEY (c, a, b)";
+            String before = createView(view);
+            execute("INSERT INTO %s (a, b, c, v) VALUES (1, 1, 7, 0)");
+            execute("INSERT INTO %s (a, b, c, v) VALUES (1, 1, 8, 0)");
+            createIndex("CREATE CUSTOM INDEX ON %s(c) USING 'StorageAttachedIndex'");
+            String after = createView(view);
+            execute("INSERT INTO %s (a, b, c, v) VALUES (2, 1, 7, 0)");
+            execute("INSERT INTO %s (a, b, c, v) VALUES (3, 1, 7, 0)");
+            for (String name : new String[]{ before, after })
+                assertRowsIgnoringOrder(execute(format("SELECT a, b FROM %s.%s", KEYSPACE, name)), row(1, 1), row(2, 1));
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaterializedViewsEnabled(enabled);
+        }
+    }
+
+    /**
      * A materialized view's build and its filter on a clustering column compare raw values, also values that an index
      * analyzer makes no terms of.
      */

@@ -56,6 +56,7 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
     // the partition we are positioned on; with staticKeys, one whose key we haven't returned yet
     private UnfilteredRowIterator rowIterator;
     private PrimaryKey lastKey;
+    private PrimaryKey skipTarget;
 
     public MemtableKeyRangeIterator(Memtable memtable,
                                     PrimaryKey.Factory pkFactory,
@@ -91,6 +92,11 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
         DataRange dataRange = new DataRange(keyRange, new ClusteringIndexSliceFilter(Slices.ALL, false));
         this.partitionIterator = memtable.partitionIterator(columns, dataRange, SSTableReadsListener.NOOP_LISTENER);
         this.rowIterator = null;
+        // the start of the range is the first skip, so that a skip below it doesn't reopen the memtable below the range
+        if (!keyRange.left.isMinimum())
+            this.skipTarget = keyRange.left instanceof DecoratedKey
+                              ? pkFactory.createPartitionKeyOnly((DecoratedKey) keyRange.left)
+                              : pkFactory.createTokenOnly(keyRange.left.getToken());
     }
 
     private static PrimaryKey minKey(Memtable memtable, PrimaryKey.Factory factory)
@@ -111,6 +117,10 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
         // Never go back: a key without clustering (e.g. a static key) compares equal to every key of its partition.
         if (lastKey != null && lastKey.compareTo(nextKey) >= 0)
             return;
+        // Nor back from the target of a previous skip, which can be more specific than an equal key.
+        if (skipTarget != null && !isPastSkipTarget(nextKey, skipTarget))
+            return;
+        skipTarget = nextKey;
 
         PartitionPosition start = nextKey.isTokenOnly()
                                   ? nextKey.token().minKeyBound()
