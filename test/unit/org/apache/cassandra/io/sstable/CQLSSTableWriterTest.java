@@ -1906,12 +1906,13 @@ public abstract class CQLSSTableWriterTest
                                                           .forTable(schema)
                                                           .using("INSERT INTO " + keyspace + '.' + table + " (k, v1) VALUES (?, ?)")
                                                           .withCompressionDictionary(dictionary);
-        if (StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.CASSANDRA_5)
+        StorageCompatibilityMode mode = StorageCompatibilityMode.onDisk();
+        if (mode == StorageCompatibilityMode.CASSANDRA_5 || mode.isDse())
         {
             assertThatThrownBy(builder::build)
             .isInstanceOf(ConfigurationException.class)
             .hasMessageContaining("ZstdDictionaryCompressor")
-            .hasMessageContaining("CASSANDRA_5");
+            .hasMessageContaining(mode.name());
             return;
         }
 

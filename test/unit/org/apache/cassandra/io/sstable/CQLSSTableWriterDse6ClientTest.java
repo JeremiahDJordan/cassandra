@@ -109,6 +109,26 @@ public class CQLSSTableWriterDse6ClientTest
         }
     }
 
+    @Test
+    public void testDictionaryCompressionRefused() throws Exception
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
+                                                             .set(CLIENT_STORAGE_COMPATIBILITY_MODE, "DSE_6_8"))
+        {
+            CQLSSTableWriter.Builder builder =
+                CQLSSTableWriter.builder()
+                                .inDirectory(tempFolder.newFolder().getAbsolutePath())
+                                .forTable("CREATE TABLE ks.dictionary (k int PRIMARY KEY, v int) " +
+                                          "WITH compression = {'class': 'ZstdDictionaryCompressor'}")
+                                .using("INSERT INTO ks.dictionary (k, v) VALUES (?, ?)");
+            assertThatThrownBy(builder::build)
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessage("ZstdDictionaryCompressor is not supported while storage_compatibility_mode is DSE_6_8; " +
+                        "set storage_compatibility_mode to UPGRADING or NONE");
+        }
+    }
+
     public static class CustomSelector extends DefaultCompressionSelector
     {
     }

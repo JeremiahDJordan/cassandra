@@ -746,7 +746,7 @@ public class CQLSSTableWriter implements Closeable
                     tableMetadata = createTable(types, ksm.userFunctions);
                 }
 
-                if (StorageCompatibilityMode.onDisk().writesApacheSSTables())
+                if (StorageCompatibilityMode.onDisk().writesApacheSSTables() || StorageCompatibilityMode.onDisk().isDse())
                     tableMetadata.params.compression.validateStorageCompatibility();
 
                 if (newTable)
