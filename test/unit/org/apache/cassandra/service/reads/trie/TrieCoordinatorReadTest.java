@@ -128,6 +128,27 @@ public class TrieCoordinatorReadTest extends CQLTester
     }
 
     @Test
+    public void testScannedTombstonesAreCounted() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, m map<text, int>, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, v, m) VALUES (1, 100, 'live', {'a': 1, 'b': 2})");
+        flush();
+        for (int ck = 0; ck < 10; ck++)
+            execute("DELETE FROM %s WHERE pk = 1 AND ck = ?", ck);
+        flush();
+        for (int ck = 10; ck < 20; ck++)
+            execute("DELETE v FROM %s WHERE pk = 1 AND ck = ?", ck);
+        execute("DELETE m['a'] FROM %s WHERE pk = 1 AND ck = 100");
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        for (String query : new String[]{ "SELECT ck, v, m FROM %s WHERE pk = 1", "SELECT ck, v, m FROM %s" })
+        {
+            assertRowsNet(executeNet(query), row(100, "live", map("b", 2)));
+            assertTrue(getCurrentColumnFamilyStore().metric.tombstoneScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax() >= 21L);
+        }
+    }
+
+    @Test
     public void testReadsOverManyTombstonesInMemtableAndTrieTable() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck))");

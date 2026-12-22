@@ -131,6 +131,8 @@ final class TrieReadRequest
     private final int blockFor;
     private final int required;
     private final boolean requireData;
+    /// Whether the first response is used as it is, instead of being compared or merged with others.
+    private final boolean singleResponse;
     @Nullable
     private final ColumnFamilyStore cfs;
     @Nullable
@@ -161,6 +163,7 @@ final class TrieReadRequest
                     ConsistencyLevel cl,
                     int blockFor,
                     boolean requireData,
+                    boolean singleResponse,
                     @Nullable ColumnFamilyStore cfs,
                     @Nullable ReplicaPlan.ForTokenRead tokenPlan,
                     ReadCommand baseCommand,
@@ -179,6 +182,7 @@ final class TrieReadRequest
         this.blockFor = blockFor;
         this.required = Math.min(maxSlots, Math.max(1, blockFor));
         this.requireData = requireData;
+        this.singleResponse = singleResponse;
         this.cfs = cfs;
         this.tokenPlan = tokenPlan;
         this.baseCommand = baseCommand;
@@ -194,11 +198,12 @@ final class TrieReadRequest
                                   Verb verb,
                                   ConsistencyLevel cl,
                                   int blockFor,
+                                  boolean singleResponse,
                                   ReadCommand baseCommand,
                                   Dispatcher.RequestTime requestTime,
                                   long deadlineNanos)
     {
-        return new TrieReadRequest(replicas, commands, verb, cl, blockFor, true,
+        return new TrieReadRequest(replicas, commands, verb, cl, blockFor, true, singleResponse,
                                    null, null, baseCommand, SpeculationMode.NONE, requestTime, deadlineNanos);
     }
 
@@ -496,7 +501,7 @@ final class TrieReadRequest
         boolean stored = false;
         try
         {
-            localRsp = executeLocally(cmd, requestTime, deadlineNanos);
+            localRsp = executeLocally(cmd, singleResponse, requestTime, deadlineNanos);
             if (Clock.Global.nanoTime() >= deadlineNanos)
             {
                 recordFailure(self, RequestFailureReason.TIMEOUT, null);
@@ -602,7 +607,7 @@ final class TrieReadRequest
         return warningContext;
     }
 
-    static TrieReadResponse executeLocally(ReadCommand cmd, Dispatcher.RequestTime requestTime, long deadlineNanos)
+    private static TrieReadResponse executeLocally(ReadCommand cmd, boolean singleResponse, Dispatcher.RequestTime requestTime, long deadlineNanos)
     {
         long timeoutNanos = Math.max(1L, deadlineNanos - requestTime.startedAtNanos());
         cmd.setMonitoringTime(requestTime.startedAtNanos(), false, timeoutNanos, DatabaseDescriptor.getSlowQueryTimeout(NANOSECONDS));
@@ -612,7 +617,8 @@ final class TrieReadRequest
         {
             try (ReadExecutionController controller = cmd.executionController(false))
             {
-                response = TrieLocalReadExecutor.execute(cmd, cfs, controller);
+                response = singleResponse ? TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller)
+                                          : TrieLocalReadExecutor.execute(cmd, cfs, controller);
             }
             return response;
         }

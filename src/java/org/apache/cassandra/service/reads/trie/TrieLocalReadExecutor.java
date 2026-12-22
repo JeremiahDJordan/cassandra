@@ -101,7 +101,15 @@ public final class TrieLocalReadExecutor
                                            ColumnFamilyStore cfs,
                                            ReadExecutionController controller)
     {
-        return execute(command, cfs, controller, command.isDigestQuery());
+        return execute(command, cfs, controller, command.isDigestQuery(), true);
+    }
+
+    /// Like [#execute], for a response that is not compared or merged with others. It does not tell what is deleted.
+    static TrieReadResponse executeForSingleResponse(ReadCommand command,
+                                                     ColumnFamilyStore cfs,
+                                                     ReadExecutionController controller)
+    {
+        return execute(command, cfs, controller, false, false);
     }
 
     /// Test convenience returning an unpooled heap-backed data response that requires no release.
@@ -109,7 +117,7 @@ public final class TrieLocalReadExecutor
                                                                 ColumnFamilyStore cfs,
                                                                 ReadExecutionController controller)
     {
-        TrieReadResponse.TrieDataResponse pooled = (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, false);
+        TrieReadResponse.TrieDataResponse pooled = (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, false, true);
         try
         {
             byte[] copy = pooled.liveTrieBytesCopy();
@@ -139,7 +147,8 @@ public final class TrieLocalReadExecutor
     private static TrieReadResponse execute(ReadCommand command,
                                             ColumnFamilyStore cfs,
                                             ReadExecutionController controller,
-                                            boolean digestOnly)
+                                            boolean digestOnly,
+                                            boolean describesDeletions)
     {
         assert controller != null;
         if (command.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan)
@@ -157,16 +166,17 @@ public final class TrieLocalReadExecutor
             }
         }
         if (command instanceof SinglePartitionReadCommand)
-            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly);
+            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, describesDeletions);
         if (command instanceof PartitionRangeReadCommand)
-            return executeRange((PartitionRangeReadCommand) command, cfs, controller, digestOnly);
+            return executeRange((PartitionRangeReadCommand) command, cfs, controller, digestOnly, describesDeletions);
         throw new UnsupportedOperationException("Unsupported read command for trie read path: " + command.getClass().getName());
     }
 
     private static TrieReadResponse executeSinglePartition(SinglePartitionReadCommand command,
                                                            ColumnFamilyStore cfs,
                                                            ReadExecutionController controller,
-                                                           boolean digestOnly)
+                                                           boolean digestOnly,
+                                                           boolean describesDeletions)
     {
         DecoratedKey key = command.partitionKey();
         TableMetadata currentMeta = cfs.metadata();
@@ -174,18 +184,18 @@ public final class TrieLocalReadExecutor
 
         try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(View.select(SSTableSet.LIVE, key)))
         {
-            long tokenBefore = TrieReadMergeResolver.computeViewToken(cfs, view, key);
+            long tokenBefore = viewToken(cfs, view, key, describesDeletions);
             long truncGen = cfs.getTrieTruncateGeneration();
             List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
                 key, forwardSlices, command.columnFilter(), command, view, currentMeta, !command.isReversed(), false);
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             true, key, view, sources, digestOnly, true))
+                                                             true, key, view, sources, digestOnly, true, describesDeletions))
             {
                 try
                 {
                     if (!sources.isEmpty())
                         ctx.processPartition(key, EMPTY_BYTES, command.clusteringIndexFilter(), sources);
-                    long tokenAfter = TrieReadMergeResolver.computeViewToken(cfs, view, key);
+                    long tokenAfter = viewToken(cfs, view, key, describesDeletions);
                     if (tokenBefore == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
                         || tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
                         || tokenBefore != tokenAfter)
@@ -206,10 +216,21 @@ public final class TrieLocalReadExecutor
         }
     }
 
+    /// The token that shows whether a later read sees the same data (see [TrieReadMergeResolver#computeViewToken]). It is
+    /// only of use together with the deletions.
+    private static long viewToken(ColumnFamilyStore cfs,
+                                  ColumnFamilyStore.ViewFragment view,
+                                  @Nullable DecoratedKey key,
+                                  boolean describesDeletions)
+    {
+        return describesDeletions ? TrieReadMergeResolver.computeViewToken(cfs, view, key) : TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN;
+    }
+
     private static TrieReadResponse executeRange(PartitionRangeReadCommand command,
                                                  ColumnFamilyStore cfs,
                                                  ReadExecutionController controller,
-                                                 boolean digestOnly)
+                                                 boolean digestOnly,
+                                                 boolean describesDeletions)
     {
         DataRange dataRange = command.dataRange();
         AbstractBounds<PartitionPosition> keyRange = dataRange.keyRange();
@@ -217,10 +238,10 @@ public final class TrieLocalReadExecutor
 
         try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(View.selectLive(keyRange)))
         {
-            long tokenBefore = TrieReadMergeResolver.computeViewToken(cfs, view, null);
+            long tokenBefore = viewToken(cfs, view, null, describesDeletions);
             long truncGen = cfs.getTrieTruncateGeneration();
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             false, null, view, null, digestOnly, true))
+                                                             false, null, view, null, digestOnly, true, describesDeletions))
             {
                 List<TrieSourceCollector.RangeSourceCursor> cursors = TrieSourceCollector.openRangeSourceCursors(command, keyRange, view, currentMeta);
                 Throwable closeError = null;
@@ -276,7 +297,7 @@ public final class TrieLocalReadExecutor
                         }
                     }
 
-                    long tokenAfter = TrieReadMergeResolver.computeViewToken(cfs, view, null);
+                    long tokenAfter = viewToken(cfs, view, null, describesDeletions);
                     if (tokenBefore == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
                         || tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
                         || tokenBefore != tokenAfter)
@@ -397,7 +418,8 @@ public final class TrieLocalReadExecutor
                          ColumnFamilyStore.ViewFragment view,
                          @Nullable List<TrieSourceCollector.PartitionSource> singlePartitionSources,
                          boolean digestOnly,
-                         boolean allowStreaming)
+                         boolean allowStreaming,
+                         boolean describesDeletions)
         {
             this.command = command;
             this.cfs = cfs;
@@ -484,7 +506,7 @@ public final class TrieLocalReadExecutor
             this.sink = TrieLiveSink.create(command, currentMeta, singlePartition, digestOnly, allowStreaming, streamStats);
             this.deletionSummaryBuilder = new TrieDeletionSummaryBuilder(currentMeta, singlePartition, purgeBefore,
                                                                          fetchedStatics, this::isPathFetched,
-                                                                         limitTracker);
+                                                                         limitTracker, describesDeletions);
         }
 
         @Override

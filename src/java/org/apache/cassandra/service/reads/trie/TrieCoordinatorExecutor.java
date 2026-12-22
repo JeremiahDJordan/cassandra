@@ -409,6 +409,7 @@ public final class TrieCoordinatorExecutor
                                                          Verb.TRIE_READ_REQ,
                                                          plan.consistencyLevel,
                                                          1,
+                                                         true,
                                                          plan.command,
                                                          requestTime,
                                                          deadlineNanos);
@@ -438,6 +439,7 @@ public final class TrieCoordinatorExecutor
                                                   plan.consistencyLevel,
                                                   blockFor,
                                                   true,
+                                                  blockFor == 1,
                                                   plan.cfs,
                                                   plan.replicaPlan,
                                                   plan.command,
@@ -471,8 +473,11 @@ public final class TrieCoordinatorExecutor
         }
 
         assert dataRsp != null : "Parallel single-partition read completed without a data response";
-        if (respondingPayloads.size() == 1)
+        if (respondingPayloads.size() == 1 || plan.replicaPlan.readQuorum() == 1)
+        {
+            releaseAllBut(dataRsp, respondingPayloads);
             return new TrieDataResolver.ResolvedRead(dataRsp, null);
+        }
 
         boolean allMatch = true;
         try
@@ -496,12 +501,7 @@ public final class TrieCoordinatorExecutor
 
         if (allMatch)
         {
-            for (int i = 0; i < respondingPayloads.size(); i++)
-            {
-                TrieReadResponse rsp = respondingPayloads.get(i);
-                if (rsp != dataRsp)
-                    rsp.release();
-            }
+            releaseAllBut(dataRsp, respondingPayloads);
             return new TrieDataResolver.ResolvedRead(dataRsp, null);
         }
 
@@ -533,6 +533,7 @@ public final class TrieCoordinatorExecutor
                                                                  Verb.TRIE_READ_REQ,
                                                                  plan.consistencyLevel,
                                                                  needDataReplicas.size(),
+                                                                 false,
                                                                  plan.command,
                                                                  requestTime,
                                                                  deadlineNanos);
@@ -576,6 +577,15 @@ public final class TrieCoordinatorExecutor
         }
     }
 
+    private static void releaseAllBut(TrieReadResponse used, List<TrieReadResponse> responses)
+    {
+        for (int i = 0; i < responses.size(); i++)
+        {
+            if (responses.get(i) != used)
+                responses.get(i).release();
+        }
+    }
+
     private static TrieReadRequest startRangeRequest(TrieReadPlan.RangeSubQueryPlan plan,
                                                      Dispatcher.RequestTime requestTime,
                                                      long deadlineNanos,
@@ -595,6 +605,7 @@ public final class TrieCoordinatorExecutor
 
         TrieReadRequest req = TrieReadRequest.simple(queried, cmds, Verb.TRIE_RANGE_REQ, cl,
                                                      contacts.size() == 1 ? 1 : blockFor,
+                                                     contacts.size() == 1,
                                                      plan.command, requestTime, deadlineNanos);
         req.start(allowInlineLocal);
         return req;
@@ -665,7 +676,7 @@ public final class TrieCoordinatorExecutor
                                               Dispatcher.RequestTime requestTime,
                                               long deadlineNanos)
     {
-        TrieReadRequest req = TrieReadRequest.simple(contacts, commands, verb, cl, blockFor, command, requestTime, deadlineNanos);
+        TrieReadRequest req = TrieReadRequest.simple(contacts, commands, verb, cl, blockFor, false, command, requestTime, deadlineNanos);
         req.start(true);
         TrieReadRequest.ParallelReadResult result = req.await();
         List<TrieDataResolver.ReplicaResponse> responses = new ArrayList<>(result.responses.length);
@@ -688,7 +699,7 @@ public final class TrieCoordinatorExecutor
     {
         TrieReadRequest req = TrieReadRequest.simple(Collections.singletonList(target),
                                                      Collections.singletonList(command),
-                                                     verb, cl, blockFor, command, requestTime, deadlineNanos);
+                                                     verb, cl, blockFor, false, command, requestTime, deadlineNanos);
         req.start(true);
         return (TrieReadResponse.TrieDataResponse) req.await().responses[0];
     }

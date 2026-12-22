@@ -369,6 +369,7 @@ public class TrieDataResolverTest extends CQLTester
                 Verb.TRIE_READ_REQ,
                 ConsistencyLevel.ALL,
                 2,
+                false,
                 cmd,
                 Dispatcher.RequestTime.forImmediateExecution(),
                 Clock.Global.nanoTime() + 10_000_000_000L);

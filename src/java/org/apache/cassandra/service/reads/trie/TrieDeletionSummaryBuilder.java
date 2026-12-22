@@ -60,6 +60,8 @@ final class TrieDeletionSummaryBuilder
     private final int exactMaxEntries;
     private final int exactMaxBytes;
     private final TrieReadLimitTracker limitTracker;
+    /// False if nobody uses the summary. Tombstones are only counted then.
+    private final boolean describesDeletions;
 
     private boolean exactMode = true;
     private int exactEntryCount;
@@ -74,7 +76,8 @@ final class TrieDeletionSummaryBuilder
                                long purgeBefore,
                                Columns fetchedStatics,
                                Predicate<byte[]> isPathFetched,
-                               TrieReadLimitTracker limitTracker)
+                               TrieReadLimitTracker limitTracker,
+                               boolean describesDeletions)
     {
         this.currentMeta = currentMeta;
         this.singlePartition = singlePartition;
@@ -84,6 +87,7 @@ final class TrieDeletionSummaryBuilder
         this.exactMaxEntries = DatabaseDescriptor.getTrieReadExactTombstoneBudget();
         this.exactMaxBytes = DatabaseDescriptor.getTrieReadExactDeletionByteBudget();
         this.limitTracker = limitTracker;
+        this.describesDeletions = describesDeletions;
     }
 
     void recordOmittedCell(byte[] fullCellPath, CellData<?, ?> cell)
@@ -94,7 +98,7 @@ final class TrieDeletionSummaryBuilder
             return;
         }
         limitTracker.countVisitedTombstone();
-        if (cell.localDeletionTime() < purgeBefore)
+        if (cell.localDeletionTime() < purgeBefore || !describesDeletions)
             return;
         recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
             fullCellPath,
@@ -110,7 +114,7 @@ final class TrieDeletionSummaryBuilder
     private void recordCellDeletion(byte[] fullCellPath, long timestamp, long localDeletionTime)
     {
         limitTracker.countVisitedTombstone();
-        if (localDeletionTime < purgeBefore)
+        if (localDeletionTime < purgeBefore || !describesDeletions)
             return;
         recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
             fullCellPath,
@@ -124,7 +128,7 @@ final class TrieDeletionSummaryBuilder
     void recordOmittedLiveness(byte[] rowFullPrefix, LivenessInfo liveness)
     {
         limitTracker.countVisitedTombstone();
-        if (liveness.localExpirationTime() < purgeBefore)
+        if (liveness.localExpirationTime() < purgeBefore || !describesDeletions)
             return;
         recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
             rowFullPrefix,
@@ -194,13 +198,16 @@ final class TrieDeletionSummaryBuilder
                                   List<TrieSourceCollector.PartitionSource> sources,
                                   @Nullable PartitionDeletions deletions)
     {
-        recordPartitionSpan(pkPrefix, sources);
-        if (!exactMode)
-            return;
+        if (describesDeletions)
+        {
+            recordPartitionSpan(pkPrefix, sources);
+            if (!exactMode)
+                return;
+        }
         byte[][] bounds = bounds(slices);
         if (deletions == null)
             deletions = readDeletions(sources, bounds);
-        if (deletions == null)
+        if (deletions == null && describesDeletions)
             switchToSummarized();
         if (deletions == null || deletions.size() == 0)
             return;
@@ -352,7 +359,7 @@ final class TrieDeletionSummaryBuilder
             if (Arrays.compareUnsigned(from, to) >= 0)
                 continue;
             limitTracker.countVisitedTombstone();
-            if (deletion.localDeletionTime() < purgeBefore)
+            if (!describesDeletions || deletion.localDeletionTime() < purgeBefore)
                 continue;
             if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + from.length + to.length))
                 return false;
@@ -370,7 +377,7 @@ final class TrieDeletionSummaryBuilder
     private boolean recordExactDeletion(TrieTombstoneMarker.Covering deletion, byte[] path)
     {
         limitTracker.countVisitedTombstone();
-        if (deletion.localDeletionTime() < purgeBefore)
+        if (!describesDeletions || deletion.localDeletionTime() < purgeBefore)
             return true;
         if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + path.length))
             return false;
