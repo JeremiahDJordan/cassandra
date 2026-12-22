@@ -890,9 +890,9 @@ DSE 6 mode refuses `adaptive` and `none`). `commitlog_compression` and `hints_co
 `LZ4Compressor`, `SnappyCompressor` or `DeflateCompressor` with options DSE supports (appendix A.1). Nothing to add in
 `conf/jvm-server.options`: no `-Dcassandra.trie_index_format_version` line (the DSE 6 mode sets `bb` itself and refuses
 another value; a line `=bb` is harmless in the mode and is removed at the switch to `UPGRADING`, section 5), no SAI line
-(section 2), and no `-Dcassandra.sstable.compression.selector.class` (refused in the mode, appendix A.1). Do not change
-the seed list. With several data centers the node keeps the data center and rack DSE recorded (DSE's
-`cassandra-rackdc.properties`, `prefer_local` included, with `GossipingPropertyFileSnitch`); with
+(section 2), and no `-Dcassandra.sstable.compression.selector.class` or `-Dcassandra.sstable.checksums.type` (refused in
+the mode, appendix A.1). Do not change the seed list. With several data centers the node keeps the data center and rack
+DSE recorded (DSE's `cassandra-rackdc.properties`, `prefer_local` included, with `GossipingPropertyFileSnitch`); with
 `Ec2MultiRegionSnitch`, the private and broadcast addresses as DSE had them.
 
    **Internode TLS** (the same settings on every node of every data center): carry the keys DSE sets in
@@ -1977,6 +1977,9 @@ under `Requests refused (upgrade)` by `<what>`. Override properties go into `con
   cassandra.sstable.compression.selector.class=<class>: …` — remove that `-D` option from the JVM options.
 * `storage_compatibility_mode <mode> requires flush_compression fast or table, found <value>: …` — set
   `flush_compression: fast`, or remove the line (section 3b step 3).
+* `storage_compatibility_mode <mode> requires the sstable checksum type CRC32, found <type>: DSE 6 only reads the digest
+  Digest.crc32; remove -Dcassandra.sstable.checksums.type …` — remove `-Dcassandra.sstable.checksums.type` from the JVM
+  options. An offline tool or a client (`CQLSSTableWriter`) refuses it where it writes an sstable, not at its own start.
 * `storage_compatibility_mode <mode> requires trie index format version bb, but
   cassandra.trie_index_format_version=<value>: DSE 6 cannot read newer trie indexes` — remove the property: the mode
   sets `bb` itself. `… requires trie index format version bb, but the format was already initialised with <version>;
