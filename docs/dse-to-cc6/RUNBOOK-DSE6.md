@@ -773,7 +773,9 @@ unpacked elsewhere only for a preflight run, such as `/tmp/hcd`, does not count)
 - `<metadata_directory>/dse-upgrade-in-progress` is absent, empty, holds only the line `DSE 6 upgrade in progress` (made
   by hand, appendix A.2), or says `since <timestamp>` earlier than the drain.
 
-If one of these shows a start, copy nothing for way back 3: go to the paragraph after it.
+If one of these shows a start, copy nothing for way back 3: go to the paragraph after it. A start refused with
+`nodes/local in the metadata directory names DSE release …` (appendix A.2) changed no file: if `system.log` shows no
+other, go on with way back 3.
 
 **Way back 3.** On the stopped node, `dsepreflight` as in section 1 item 0 but with `--json
 /tmp/preflight-wayback-$(hostname).json`, run from a scratch copy (the staged tarball file unpacked into
@@ -908,10 +910,9 @@ section 2):
    metadata_directory: <DSE's metadata directory, the one holding nodes/local and nodes/peers>
    ```
 Set the storage mode of the DSE release before the first start: the shipped file sets `HCD_2`. A start outside the DSE 6
-mode is refused (`system.local names DSE release <release>: …`, appendix A.2) and changes none of DSE's files, but it
-writes commit log segments, which the DSE 6 mode then refuses: delete those segments, and only those, as appendix A.2
-says, set the mode, and start again. Leave `flush_compression` unset, or set it to `fast` or `table` (the DSE 6 mode
-refuses `adaptive` and `none`). `commitlog_compression` and `hints_compression`, if set, name `LZ4Compressor`,
+mode is refused before it changes any file (`nodes/local in the metadata directory names DSE release <release>: …`,
+appendix A.2): set the mode, and start again. Leave `flush_compression` unset, or set it to `fast` or `table` (the DSE 6
+mode refuses `adaptive` and `none`). `commitlog_compression` and `hints_compression`, if set, name `LZ4Compressor`,
 `SnappyCompressor` or `DeflateCompressor` with options DSE supports (appendix A.1). Nothing to add in
 `conf/jvm-server.options`: no `-Dcassandra.trie_index_format_version` line (the DSE 6 mode sets `bb` itself and refuses
 another value; a line `=bb` is harmless in the mode and is removed at the switch to `UPGRADING`, section 5), no SAI line
@@ -1755,34 +1756,37 @@ A node's first start in `UPGRADING` is its point of no return: from then on it r
   sets `bb` itself; outside it the line would apply again); nothing else to change; `nodetool disablebinary`, wait 15 s;
   `nodetool drain`, check it (exit 0 and `DRAINED`); `systemctl stop hcd`. If the drain fails: set
   `storage_compatibility_mode` back to `DSE_6_8` or `DSE_6_9`, delete nothing, start the node, wait for `UN`, report,
-  then F2 again (the node has not started outside the mode). Then `find <data directories> -name '*_txn_*.log'` must
-  print nothing; if it prints a log, set the DSE 6 mode back and start the node (the DSE 6 mode completes the logs it
-  wrote), then F2 again from the drain. Then, with the upgrade owner's go-ahead of F1, move out of the hints directory
-  each DSE hints file for a host not in the ring with every other file whose name starts with that host id (its `.crc32`
-  and `-Statistics.hints` companions). Then delete `<metadata_directory>/dse-upgrade-in-progress` (not
-  `upgrade_source_mode`, without which the start is refused); `systemctl start hcd`. `compatstatus` must say `Storage
-  compatibility mode   : UPGRADING`, every node `UN`, `nodetool describecluster` every node under one schema version and
-  no `UNREACHABLE` line (P2), table counts at ALL equal as at section 3b step 7, monitoring green, before the next node.
-  At this first start the node writes commit log segments of version 120 and new sstables of the default versions (trie
-  `ea`), and adds to the replicated system keyspaces the tables and columns DSE lacks (in `system_auth`, empty:
-  `resource_role_permissons_index` when DSE's schema lacks it, `network_permissions`, `cidr_permissions`, `cidr_groups`,
-  `identity_to_role`; in `system_distributed`: `partition_denylist`, `auto_repair_history`, `auto_repair_priority`,
-  `compression_dictionaries` and new columns of the repair history; in `system_traces`: the port columns). DSE's
-  compaction, replication and own tables stay. The tables of `system_schema` keep DSE's layout until F7. Several schema
-  versions are expected after the first of these starts: once gossip has settled, the node sends the new definitions to
-  the nodes that are up, which then agree within seconds. A node they did not reach fetches them itself, by default no
-  earlier than 60 s after it learns of the new version. Until a node has them, a trace written to it by a coordinator in
-  `UPGRADING` is lost, with an unknown-column error in its log, and a client that reads a trace can get `ReadFailure`;
-  the traced request itself is not affected. Trace nothing until that check of `describecluster` passes. Also expected
-  are the WARN `Found a legacy log record … with updateTime based on the stats file, ignoring to allow startup to
-  continue`, once per such record left from the DSE 6 mode, and the WARN `No DSE6 peer metadata found to migrate,
-  falling back to system tables`, which may appear on every node, harmless. A counter write whose counter leader has
-  just started in `UPGRADING` can fail with `UnavailableException` at `QUORUM`: a client retry covers it. If the start
-  fails: look its text up in appendix A, fix the cause and start the node again in `UPGRADING`. A start refused next to
-  nodes of the cluster names them (`DSE nodes are in the cluster: …`: F1 did not hold; appendix A.2). Never set the DSE
-  6 mode back: only a start that ends on its configuration, or because the marker is still there (appendix A.2), leaves
-  the node as it was; any later failure comes after the node wrote files DSE cannot read, and a start in the DSE 6 mode
-  is then refused (appendix A.2).
+  then F2 again (the node has not started outside the mode). If the node logged the WARN `… could not rewrite the import
+  marker …` since its last start, at the drain included, do the same once its cause is fixed (appendix A.10): the start
+  in `UPGRADING` would be refused. Then `find <data directories> -name '*_txn_*.log'` must print nothing; if it prints a
+  log, set the DSE 6 mode back and start the node (the DSE 6 mode completes the logs it wrote), then F2 again from the
+  drain. Then, with the upgrade owner's go-ahead of F1, move out of the hints directory each DSE hints file for a host
+  not in the ring with every other file whose name starts with that host id (its `.crc32` and `-Statistics.hints`
+  companions). Then delete `<metadata_directory>/dse-upgrade-in-progress` (not `upgrade_source_mode`, without which the
+  start is refused); `systemctl start hcd`. `compatstatus` must say `Storage compatibility mode   : UPGRADING`, every
+  node `UN`, `nodetool describecluster` every node under one schema version and no `UNREACHABLE` line (P2), table counts
+  at ALL equal as at section 3b step 7, monitoring green, before the next node. At this first start the node writes
+  commit log segments of version 120 and new sstables of the default versions (trie `ea`), and adds to the replicated
+  system keyspaces the tables and columns DSE lacks (in `system_auth`, empty: `resource_role_permissons_index` when
+  DSE's schema lacks it, `network_permissions`, `cidr_permissions`, `cidr_groups`, `identity_to_role`; in
+  `system_distributed`: `partition_denylist`, `auto_repair_history`, `auto_repair_priority`, `compression_dictionaries`
+  and new columns of the repair history; in `system_traces`: the port columns). DSE's compaction, replication and own
+  tables stay. The tables of `system_schema` keep DSE's layout until F7. Several schema versions are expected after the
+  first of these starts: once gossip has settled, the node sends the new definitions to the nodes that are up, which
+  then agree within seconds. A node they did not reach fetches them itself, by default no earlier than 60 s after it
+  learns of the new version. Until a node has them, a trace written to it by a coordinator in `UPGRADING` is lost, with
+  an unknown-column error in its log, and a client that reads a trace can get `ReadFailure`; the traced request itself
+  is not affected. Trace nothing until that check of `describecluster` passes. Also expected are the WARN `Found a
+  legacy log record … with updateTime based on the stats file, ignoring to allow startup to continue`, once per such
+  record left from the DSE 6 mode, and the WARN `No DSE6 peer metadata found to migrate, falling back to system tables`,
+  which may appear on every node, harmless. A counter write whose counter leader has just started in `UPGRADING` can
+  fail with `UnavailableException` at `QUORUM`: a client retry covers it. If the start fails: look its text up in
+  appendix A, fix the cause and start the node again in `UPGRADING`. A start refused next to nodes of the cluster names
+  them (`DSE nodes are in the cluster: …`: F1 did not hold; appendix A.2). Never set the DSE 6 mode back but after a
+  start that ended on its configuration, because the marker is still there, or with `nodes/local in the metadata
+  directory names …` or `Unable to check the node metadata files …` (appendix A.2), which leaves the node as it was.
+  After the refusal on `nodes/local`, start it once in the DSE 6 mode, then F2 again from the drain. Any later failure
+  comes after the node wrote files DSE cannot read, and a start in the DSE 6 mode is then refused (appendix A.2).
 
   **During this rolling restart.** Set `stream_entire_sstables: false` in `cassandra.yaml` on each node as it leaves
   `DSE_6_8` or `DSE_6_9`, while other nodes are still in the mode; set it back (or remove it) once no node runs a DSE
@@ -2101,9 +2105,7 @@ expected only with the fallback of section 3b step 6b. With `partition_denylist_
 ### <a id="a2"></a>A.2 Startup checks, refused at startup
 
 * `cannot enter storage_compatibility_mode <mode>: the node already ran without it; DSE 6 could not read these files
-  after a rollback: <files>. Restore the node from its pre-upgrade snapshot` — if the list holds only `CommitLog-110-…`
-  segments (or `CommitLog-120-…`) and the node's log since its drain on DSE shows no other start than one refused with
-  `system.local names DSE release …`, do what that text's entry below says. Otherwise the node ran DataStax 6.0, or an
+  after a rollback: <files>. Restore the node from its pre-upgrade snapshot` — the node ran DataStax 6.0, or an
   offline tool, outside the mode and wrote the files listed, which DSE cannot read and section 4 does not remove
   (section 4 step 5's check stops on them): stop and report. The upgrade owner chooses between a rollback of the node
   from its snapshot (section 4, which restores only `system` and `system_schema`: the tables holding the files listed
@@ -2121,10 +2123,14 @@ expected only with the fallback of section 3b step 6b. With `partition_denylist_
   on the upgrade owner's decision, and only once F1 holds.
 * `Unable to verify commit log segments on disk: cannot list <directory>` or `Unable to verify sstable files on disk` —
   make the commit log and data directories readable by DataStax 6.0's user.
-* `system.local names DSE release <release>: …` — the node was started on DSE's data outside the DSE 6 modes, with the
-  `HCD_2` of the shipped `cassandra.yaml` for example. DSE's files are as they were, `nodes/` included; the start wrote
-  commit log segments of the version the text names (`CommitLog-110-<id>.log` in `HCD_2`). Delete those segments and no
-  other (DSE's `CommitLog-680-<id>.log` hold writes not replayed yet), set the DSE 6 mode, and start again.
+* `nodes/local in the metadata directory names DSE release <release>: …` — the node was started on DSE's data outside
+  the DSE 6 modes, with the `HCD_2` of the shipped `cassandra.yaml` for example. The node refuses before it changes any
+  file: set the DSE 6 mode the text names, and start again, also when an earlier first start in that mode failed, or in
+  `UPGRADING` when the import marker does not match the files (appendix A.10; then F2 again from the drain).
+* `Unable to check the node metadata files for a DSE release: <reason>` — outside the DSE 6 modes, the metadata
+  directory cannot be searched, or `nodes/` in it or the file the reason names cannot be read, so the node cannot tell
+  whether it holds DSE's data: give DataStax 6.0's user access to it and start again, before F2 in the DSE 6 mode. No
+  file was changed.
 * `This node upgrades from <mode>; start it in …` — the node first started in another mode than the one now set, as
   `<metadata_directory>/upgrade_source_mode` records. Set the mode of the first start back. Never take the text's
   `UPGRADING` or `NONE` before F2.
@@ -2150,18 +2156,19 @@ Logged: INFO `Wrote the DSE 6 upgrade marker <path>` at the first start, expecte
 the DSE 6 upgrade marker <path>: write the line 'DSE 6 upgrade in progress' into it, or a start in the mode of the other
 DSE release is not refused` — write that line into the file. ERROR `Unable to write the DSE 6 upgrade marker <path>:
 create it by hand, or a later start without the DSE 6 mode is not refused` — create the file by hand with the line `DSE
-6 upgrade in progress` (the release the check of appendix A.1 reads), owned by DataStax 6.0's user. WARN `Unable to check for
-the DSE upgrade marker <path>: the start with storage_compatibility_mode <value> is not refused by it` — the metadata
-directory cannot be searched, so a start outside the mode went ahead without the check of the marker: make the directory
-searchable by DataStax 6.0's user. If a DSE node still runs, the node has started outside the mode, the point of no return:
-stop it and report to the upgrade owner. WARN `The DSE node metadata files in <dir> changed since the import recorded by
-<marker>: importing DSE's files again. …` — DSE's node metadata changed while the import marker stayed (a rollback
-without section 4's cleanup, or a crash of DataStax 6.0 between its copy of a truncation record into `nodes/local` and the
-rewrite of the marker, appendix A.10): the files are imported again, nothing to do. A node upgraded again after a
+6 upgrade in progress` (the release the check of appendix A.1 reads), owned by DataStax 6.0's user. WARN `Unable to
+check for the DSE upgrade marker <path>: the start with storage_compatibility_mode <value> is not refused by it` — the
+metadata directory cannot be searched, and the start is then refused with `Unable to check the node metadata files …`
+(above). WARN `The DSE node metadata files in <dir> changed since the import recorded by <marker>: importing DSE's files
+again. …` — DSE's node metadata changed while the import marker stayed (a rollback without section 4's cleanup, or a
+crash of DataStax 6.0 between its copy of a truncation record into `nodes/local` and the rewrite of the marker, appendix
+A.10): the files are imported again at this start in the DSE 6 mode, nothing to do. A node upgraded again after a
 rollback with the cleanup, which removes the marker, logs instead the INFO `Wrote the DSE node metadata import marker
 <path>; the nodes/ files stay in place for a rollback`, as at its first upgrade. WARN `Failed to archive CC4 nodes
 directory from <dir> to <dir>; migration will be attempted again on next restart but is idempotent` at a start outside
-the mode — make the metadata directory writable by DataStax 6.0's user; the move is tried again at the next start.
+the mode — make the metadata directory writable by DataStax 6.0's user; the move is tried again at the next start. After
+F5 such a start is refused (`nodes/local in the metadata directory names DSE release …`, above): move `nodes/` out of
+the metadata directory.
 
 ### <a id="a3"></a>A.3 DSE access controls, refused at startup
 
@@ -2412,8 +2419,11 @@ differently. Read the rows by their key, or wait until no DSE node remains.
   `local.old`, an unexpected layout of the file: report the last two). A node rolled back without a drain gets the
   records from `dsepreflight --truncation-records` (section 4), which completes a write DSE left (`local.old`) first.
 * WARN `Wrote the truncation records into <file> but could not rewrite the import marker: the next start imports DSE's
-  node metadata files again` — nothing to do: the next start logs the WARN `… changed since the import …` of appendix
-  A.2. WARN `Not writing the truncation records into <file>: an interrupted write left local.old` — report it. WARN
+  node metadata files again` — fix the cause logged with it (the permissions of `<metadata_directory>/nodes`, a full
+  disk) and restart the node in its DSE 6 mode before F2: that start logs the WARN `… changed since the import …` of
+  appendix A.2, imports the files and writes the marker. Until then a start outside the mode is refused, with no file
+  changed (`nodes/local in the metadata directory names DSE release …`, appendix A.2): set the DSE 6 mode back for that
+  restart. WARN `Not writing the truncation records into <file>: an interrupted write left local.old` — report it. WARN
   `DSE 6 compatibility mode: no <file>, so DSE does not see this node's truncation records after a rollback` — the node
   has no `nodes/local`: its rollback is the rollback from the snapshot (section 4, "Two ways back").
 * WARN `Skipped batch replay of <id> due to <reason>` — the batch is deleted and its writes are dropped. A table DataStax

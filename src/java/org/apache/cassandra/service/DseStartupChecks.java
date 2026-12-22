@@ -63,16 +63,21 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.nodes.Dse6UpgradeNodesPersistence;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.tcm.migration.StartupAdmission;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.SyncUtil;
 
 /**
  * The startup checks of the upgrade from DSE, in the order the daemon runs them:
  * <ol>
- *     <li>before the commit log starts ({@link #beforeCommitLogStart}): outside the DSE modes, refuse the start while
+ *     <li>before the node writes anything ({@link #beforeCommitLogStart}): outside the DSE modes, refuse the start while
  *     DSE peers may remain, and in a DSE mode with the marker of the other release
- *     ({@link #checkDsePeersWithoutFlag});</li>
+ *     ({@link #checkDsePeersWithoutFlag}); outside the DSE modes, refuse the data of a DSE 6 node
+ *     ({@link #checkDse6DataWithoutFlag});</li>
  *     <li>in the default list of {@link StartupChecks}, before the sstables are checked: in a DSE mode, refuse files
  *     the node wrote without it and write the upgrade marker ({@link #checkDseArtefacts}).</li>
  * </ol>
@@ -92,12 +97,14 @@ public final class DseStartupChecks
     }
 
     /**
-     * Runs {@link #checkDsePeersWithoutFlag} before {@code CommitLog.start}: segments written by a refused start would
-     * in turn refuse the start in a DSE mode and could not be replayed by DSE after a rollback.
+     * Runs {@link #checkDsePeersWithoutFlag} and {@link #checkDse6DataWithoutFlag}, which only read, before the daemon
+     * moves system tables between data directories and before {@code CommitLog.start}: segments and sstables written by a
+     * refused start would in turn refuse the start in a DSE mode and could not be read by DSE after a rollback.
      */
     public static void beforeCommitLogStart(StartupChecksConfiguration configuration) throws StartupException
     {
         checkDsePeersWithoutFlag.execute(configuration);
+        checkDse6DataWithoutFlag();
     }
 
     /**
@@ -173,6 +180,40 @@ public final class DseStartupChecks
                                        String.format("The DSE upgrade marker %s is not of %s: set the " +
                                                      "storage_compatibility_mode of the release it names",
                                                      DseUpgradeMarker.path(), release));
+    }
+
+    /**
+     * Outside the DSE 6 modes, refuses to start on the node metadata files of DSE 6, or on ones that cannot be read,
+     * unless a start in a DSE 6 mode imported them and was admitted, which {@link UpgradeSourceRecord} shows. The data of
+     * DSE 5.1, which has no such files, is left to {@link StartupAdmission#checkLocal}.
+     */
+    private static void checkDse6DataWithoutFlag() throws StartupException
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (mode.isDse6())
+            return;
+        CassandraVersion release;
+        boolean admitted;
+        try
+        {
+            release = Dse6UpgradeNodesPersistence.releaseVersionInNodesDirectory();
+            admitted = Dse6UpgradeNodesPersistence.isImported() && UpgradeSourceRecord.read() != null;
+        }
+        catch (RuntimeException e)
+        {
+            throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
+                                       "Unable to check the node metadata files for a DSE release: " + e.getMessage(), e);
+        }
+        if (admitted)
+            return;
+        if (DseCompat.isDse6ReleaseVersion(release))
+            throw new StartupException(StartupException.ERR_WRONG_CONFIG,
+                                       String.format("nodes/local in the metadata directory names DSE release %s: this " +
+                                                     "release doesn't start on the data of a DSE node in " +
+                                                     "storage_compatibility_mode %s. DSE clusters upgrade to HCD 2.0 " +
+                                                     "(DataStax 5.0) first, and from there to this release in " +
+                                                     "storage_compatibility_mode HCD_2",
+                                                     release, mode));
     }
 
     /** In a DSE mode, refuses a DSE version this node may not gossip ({@link DseCompat#gossipedDseVersion}). */

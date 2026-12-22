@@ -16,38 +16,52 @@
 package org.apache.cassandra.service;
 
 import java.io.IOException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Stream;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.StartupChecksConfiguration;
 import org.apache.cassandra.db.commitlog.CommitLogDescriptor;
+import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.nodes.CC4NodesFileReader;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.dsecompat.DseFixtures.DseVersion.DSE_6_9_26;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_8;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_1;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_2;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * A start outside the DSE 6 compatibility mode that the DSE 6 upgrade marker refuses, run through
+ * A start outside the DSE 6 compatibility mode that the DSE 6 upgrade marker or DSE's node metadata refuses, run through
  * {@link CassandraDaemon#setup}: the refusal comes before the commit log starts, so the start leaves the node's
- * directories as they were (before the check, setup touches them only to migrate the local system data across several
- * data directories, which the start in {@code DSE_6} that wrote the marker already did), and the start in
- * {@code DSE_6} that the refusal names as its remedy is not refused by anything the refused start left.
+ * directories as they were, and the start in {@code DSE_6} that the refusal names as its remedy is not refused by anything the refused start left.
  * <p>
  * A class of its own: the daemon's setup installs process-wide state (the security manager, the file system error
  * handler) that the other tests of the startup checks do not expect. It works in the directories of the test
@@ -144,6 +158,139 @@ public class Dse6StartupRefusalTest
 
         assertThat(content()).isEqualTo(before);
         assertThat(DatabaseDescriptor.getCommitLogLocation().toPath()).isEmptyDirectory();
+    }
+
+    /**
+     * A start on DSE 6 data in another mode is refused with nothing written, nor moved from the second data directory, so
+     * that the DSE mode then accepts it.
+     */
+    @Test
+    public void aStartOnDse6DataOutsideTheModeLeavesTheDirectoriesAsTheyWere() throws Exception
+    {
+        DseFixtures.assumeSupported(DSE_6_8);
+        File[] dataDirectories = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations();
+        File second = new File(Files.createTempDirectory("second"));
+        try
+        {
+            DatabaseDescriptor.setDataDirectories(new File[]{ dataDirectories[0], second });
+            for (DseFixtures.DseVersion version : DseFixtures.DseVersion.values())
+            {
+                emptyDirectories();
+                Path table = Files.createDirectories(second.toPath().resolve("system_schema/tables-afddfb9dbc1e30688056eed6c302ba09"));
+                Files.write(table.resolve("bb-1-bti-Data.db"), new byte[]{ 1 });
+                DseFixtures.installNodesDirectory(DatabaseDescriptor.getMetadataDirectory().toPath(), version, false);
+
+                assertRefusedWithNothingWritten("nodes/local in the metadata directory names DSE release " + version.releaseVersion);
+
+                DatabaseDescriptor.setStorageCompatibilityMode(DSE_6_8);
+                DseStartupChecks.beforeCommitLogStart(OPTIONS);
+                DseStartupChecks.checkDseArtefacts.execute(OPTIONS);
+            }
+        }
+        finally
+        {
+            emptyDirectories();
+            DatabaseDescriptor.setDataDirectories(dataDirectories);
+            second.deleteRecursive();
+        }
+    }
+
+    /** A crash of DSE while it wrote nodes/local leaves the last complete content in its backup. */
+    @Test
+    public void anInterruptedWriteOfDseIsReadFromItsBackup() throws Exception
+    {
+        String refusal = "nodes/local in the metadata directory names DSE release 4.0.0.6926";
+        emptyDirectories();
+        Path nodes = DseFixtures.installNodesDirectory(DatabaseDescriptor.getMetadataDirectory().toPath(), DSE_6_9_26, false);
+        Files.move(nodes.resolve("local"), nodes.resolve("local.old"));
+        assertRefusedWithNothingWritten(refusal);
+
+        Files.write(nodes.resolve("local"), new byte[]{ 1 });
+        assertRefusedWithNothingWritten(refusal);
+        emptyDirectories();
+    }
+
+    /** The release is read whatever the other fields hold, such as tokens the configured partitioner cannot read. */
+    @Test
+    public void theTokensOfAnotherPartitionerDontHideTheRelease() throws Exception
+    {
+        emptyDirectories();
+        Path nodes = DseFixtures.installNodesDirectory(DatabaseDescriptor.getMetadataDirectory().toPath(), DSE_6_9_26, false);
+        ObjectMapper mapper = CC4NodesFileReader.createCC4ObjectMapper();
+        Map<String, Object> local = mapper.readValue(Files.readAllBytes(nodes.resolve("local")), new TypeReference<Map<String, Object>>() {});
+        local.put("tokens", Arrays.asList(new byte[]{ 1 }));
+        Files.write(nodes.resolve("local"), mapper.writeValueAsBytes(local));
+        IPartitioner partitioner = DatabaseDescriptor.setPartitionerUnsafe(Murmur3Partitioner.instance);
+        try
+        {
+            assertRefusedWithNothingWritten("nodes/local in the metadata directory names DSE release 4.0.0.6926");
+        }
+        finally
+        {
+            DatabaseDescriptor.setPartitionerUnsafe(partitioner);
+        }
+        emptyDirectories();
+    }
+
+    @Test
+    public void nodeMetadataThatCannotBeReadRefusesTheStart() throws Exception
+    {
+        emptyDirectories();
+        Path nodes = Files.createDirectories(DatabaseDescriptor.getMetadataDirectory().toPath().resolve("nodes"));
+        DatabaseDescriptor.setStorageCompatibilityMode(HCD_2);
+        DseStartupChecks.beforeCommitLogStart(OPTIONS);
+
+        Files.write(nodes.resolve("local"), new byte[]{ 1 });
+        assertRefusedWithNothingWritten("Unable to check the node metadata files for a DSE release: Failed to read the " +
+                                        "release version from the node metadata file " + nodes.resolve("local"));
+        emptyDirectories();
+    }
+
+    /** As when the directory still belongs to DSE's user: what it holds can't be told, so it doesn't count as absent. */
+    @Test
+    public void aMetadataDirectoryThatCannotBeSearchedRefusesTheStart() throws Exception
+    {
+        Assume.assumeTrue("POSIX permissions", FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
+        emptyDirectories();
+        Path metadata = DatabaseDescriptor.getMetadataDirectory().toPath();
+        DseFixtures.installNodesDirectory(metadata, DSE_6_9_26, false);
+        Map<String, String> before = content();
+        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(metadata);
+        Files.setPosixFilePermissions(metadata, PosixFilePermissions.fromString("---------"));
+        try
+        {
+            Assume.assumeFalse("the directory stays searchable (run as root?)", Files.isExecutable(metadata));
+            assertRefused("Unable to check the node metadata files for a DSE release: Failed to read the release version " +
+                          "from the node metadata file " + metadata.resolve("nodes").resolve("local.old"));
+        }
+        finally
+        {
+            Files.setPosixFilePermissions(metadata, permissions);
+        }
+        assertThat(content()).isEqualTo(before);
+        emptyDirectories();
+    }
+
+    private static void assertRefusedWithNothingWritten(String refusal) throws IOException
+    {
+        Map<String, String> before = content();
+        assertRefused(refusal);
+        assertThat(content()).isEqualTo(before);
+    }
+
+    /** Outside the DSE modes, both the check and the daemon's setup refuse the start. */
+    private static void assertRefused(String refusal)
+    {
+        for (StorageCompatibilityMode mode : Arrays.asList(HCD_2, HCD_1, UPGRADING, NONE))
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            assertThatThrownBy(() -> DseStartupChecks.beforeCommitLogStart(OPTIONS))
+            .isInstanceOf(StartupException.class)
+            .hasMessageStartingWith(refusal);
+            assertThatThrownBy(() -> new CassandraDaemon(true).setup())
+            .isExactlyInstanceOf(RuntimeException.class)
+            .hasMessageStartingWith(refusal);
+        }
     }
 
     /** What the refused start leaves, the marker in otherwise empty directories, doesn't refuse a start in DSE 6. */

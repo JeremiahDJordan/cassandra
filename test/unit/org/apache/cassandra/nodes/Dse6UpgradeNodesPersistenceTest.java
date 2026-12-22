@@ -20,8 +20,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.HashMap;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -32,13 +35,23 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.StartupChecksConfiguration;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
+import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.nodes.Dse6UpgradeNodesPersistence.ImportState;
+import org.apache.cassandra.service.DseStartupChecks;
+import org.apache.cassandra.service.StartupChecks;
+import org.apache.cassandra.tcm.migration.Admission;
+import org.apache.cassandra.tcm.migration.StartupAdmission;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
+import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -84,6 +97,7 @@ public class Dse6UpgradeNodesPersistenceTest extends CQLTester
         {
             CC4UpgradeNodesPersistence.resetForTesting();
             DatabaseDescriptor.setMetadataDirectory(originalMetadataDir);
+            UpgradeSourceRecord.resetForTesting();
             DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
             new File(tempDir).deleteRecursive();
         }
@@ -228,6 +242,64 @@ public class Dse6UpgradeNodesPersistenceTest extends CQLTester
             .containsExactly(address("127.0.0.2", 7000));
         assertThat(Files.isDirectory(nodes)).isTrue();
         assertArchivedOnceAdmitted(nodes);
+    }
+
+    /**
+     * Outside the mode a start is refused on DSE's files, also once the mode imported them, until a start in the mode was
+     * admitted; the start in UPGRADING is then admitted too. DSE's files are refused again if DSE ran since.
+     */
+    @Test
+    public void aNodeThatLeftTheModeStartsOutsideIt() throws Exception
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_9);
+        StartupChecksConfiguration options = new StartupChecksConfiguration(new StartupChecks(), new HashMap<>());
+        Path nodes = DseFixtures.installNodesDirectory(tempDir, DseVersion.DSE_6_9_26, true);
+        assertRefusedOutsideTheMode(options);
+
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
+        Dse6UpgradeNodesPersistence persistence = new Dse6UpgradeNodesPersistence();
+        persistence.loadLocal();
+        persistence.loadPeers().close();
+        Dse6UpgradeNodesPersistence.awaitPendingCompletion();
+        assertRefusedOutsideTheMode(options);
+
+        // what the start in the mode writes once it is admitted
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
+        Nodes.getInstance().reload();
+        assertThat(admit()).isEqualTo(StartupAdmission.Outcome.UPGRADE);
+        UpgradeSourceRecord.record(StorageCompatibilityMode.DSE_6_9);
+        SystemKeyspace.persistLocalMetadata();
+
+        byte[] imported = Files.readAllBytes(nodes.resolve("local"));
+        FileTime modified = Files.getLastModifiedTime(nodes.resolve("local"));
+        Files.copy(DseFixtures.nodesLocalAfterTruncate(), nodes.resolve("local"), StandardCopyOption.REPLACE_EXISTING);
+        assertRefusedOutsideTheMode(options);
+        Files.write(nodes.resolve("local"), imported);
+        Files.setLastModifiedTime(nodes.resolve("local"), modified);
+
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
+        DseStartupChecks.beforeCommitLogStart(options);
+        assertThat(persistence.loadLocal().getReleaseVersion()).isEqualTo(new CassandraVersion(FBUtilities.getReleaseVersionString()));
+        persistence.loadPeers().close();
+        Nodes.getInstance().reload();
+        assertThat(admit()).isEqualTo(StartupAdmission.Outcome.UPGRADE);
+        assertArchivedOnceAdmitted(nodes);
+        DseStartupChecks.beforeCommitLogStart(options);
+    }
+
+    private static void assertRefusedOutsideTheMode(StartupChecksConfiguration options)
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
+        assertThatThrownBy(() -> DseStartupChecks.beforeCommitLogStart(options))
+        .isInstanceOf(StartupException.class)
+        .hasMessageStartingWith("nodes/local in the metadata directory names DSE release 4.0.0.6926");
+    }
+
+    /** Admits a start in the current mode, with the record of the source mode as it is on disk. */
+    private static StartupAdmission.Outcome admit() throws StartupException
+    {
+        UpgradeSourceRecord.resetForTesting();
+        return Admission.admit(Admission.admission(), Admission.localState(StartupAdmission.LocalLog.NONE)).decision.outcome;
     }
 
     /** The directory is archived once the start is admitted. */

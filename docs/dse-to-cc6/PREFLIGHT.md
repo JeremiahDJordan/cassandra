@@ -545,8 +545,8 @@ settings is checked by the aggregate (section 4).
   count): {...}`, or `cannot list the commit log directory <dir>: <error>`. DSE writes version 680; DataStax 6.0 writes
   version 6 in the DSE 6 mode, which DSE replays after a rollback (and then deletes). Another version (110 in `HCD_2`,
   the mode of the shipped `cassandra.yaml`, 120 in `UPGRADING` and `NONE`) comes from a run of DataStax 6.0 outside the
-  DSE 6 mode, a refused start included, and DSE fails at its start on it: find out what wrote them; before the upgrade,
-  drain DSE (section 3b step 2); in the file check of a rollback, section 4 says what to do.
+  DSE 6 mode, and DSE fails at its start on it: find out what wrote them; before the upgrade, drain DSE (section 3b
+  step 2); in the file check of a rollback, section 4 says what to do.
 - **`COMMITLOG`**, info: `no commit log directory at <dir>`. Nothing to do.
 
 ### Inputs and the run itself

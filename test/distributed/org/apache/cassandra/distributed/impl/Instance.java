@@ -817,9 +817,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         Config.log(DatabaseDescriptor.getRawConfig());
 
         DiskErrorsHandlerService.configure();
+        CassandraDaemon.getInstanceForTesting().runStartupChecksBeforeCommitLogStart();
         CassandraDaemon.getInstanceForTesting().migrateSystemDataIfNeeded();
 
-        CassandraDaemon.getInstanceForTesting().runStartupChecksBeforeCommitLogStart();
         CommitLog.instance.start();
 
         SnapshotManager.instance.start(false);

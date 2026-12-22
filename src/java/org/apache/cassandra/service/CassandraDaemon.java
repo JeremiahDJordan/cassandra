@@ -253,6 +253,8 @@ public class CassandraDaemon
     {
         DiskErrorsHandlerService.configure();
 
+        runStartupChecksBeforeCommitLogStart();
+
         // Since CASSANDRA-14793 the local system keyspaces data are not dispatched across the data directories
         // anymore to reduce the risks in case of disk failures. By consequence, the system need to ensure in case of
         // upgrade that the old data files have been migrated to the new directories before we start deleting
@@ -295,7 +297,6 @@ public class CassandraDaemon
 
         Keyspace.setInitialized();
 
-        runStartupChecksBeforeCommitLogStart();
         CommitLog.instance.start();
 
         runStartupChecks();
@@ -512,10 +513,9 @@ public class CassandraDaemon
      * Runs {@link DseStartupChecks#beforeCommitLogStart}; a refusal exits, or throws when the daemon runs managed,
      * as with {@link #runStartupChecks}.
      * <p>
-     * DSE compatibility: the refusal of a start while DSE peers may remain comes before the commit log starts and
-     * creates its first segments, which, written with {@code storage_compatibility_mode} {@code NONE} or
-     * {@code UPGRADING}, the start in the mode of the DSE upgrade would then refuse
-     * ({@link DseStartupChecks#beforeCommitLogStart}).
+     * DSE compatibility: the refusal of a start while DSE peers may remain, or on the data of a DSE 6 node, comes
+     * before system tables move between data directories and before the commit log creates its first segments, which the
+     * start in the mode of the DSE upgrade would then refuse ({@link DseStartupChecks#beforeCommitLogStart}).
      */
     public void runStartupChecksBeforeCommitLogStart()
     {
