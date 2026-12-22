@@ -259,6 +259,11 @@ public class ResultSet
             return new ResultMetadata(resultMetadataId, EnumSet.copyOf(flags), names, columnCount, pagingState);
         }
 
+        public ResultMetadata copyWithResultMetadataId(MD5Digest resultMetadataId)
+        {
+            return new ResultMetadata(resultMetadataId, EnumSet.copyOf(flags), names, columnCount, pagingState);
+        }
+
         /**
          * Return only the column names requested by the user, excluding those added for post-query re-orderings,
          * see definition of names and columnCount.

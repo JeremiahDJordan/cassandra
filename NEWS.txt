@@ -90,27 +90,29 @@ TRIE NATIVE PROTOCOL NOTICE
 ---------------------------
 An opt-in trie native protocol extension (`trie_native_protocol_enabled`,
 default `false`) is available on native protocol V5+ connections when clients
-negotiate `TRIE_FORMAT=1` in `STARTUP`. When enabled alongside
+negotiate `TRIE_FORMAT=1` in `STARTUP` (when enabled, other `TRIE_FORMAT`
+versions are rejected with a `ProtocolException`). When enabled alongside
 `trie_read_path_enabled: true`, eligible `SELECT` responses are returned as
-`ResultMessage.Kind.TRIE_ROWS` (kind 6) carrying inline layout metadata and
-live trie segments directly without coordinator row reserialization. Prepared
-eligible `INSERT`, `UPDATE`, and `DELETE` statements attach a `TrieWriteTemplate`
-(`PreparedMetadata` flag `0x10`) so clients may submit pre-encoded
-`TriePartitionUpdate` payloads via `TRIE_MUTATION` (opcode 17). Clients that do
-not negotiate `TRIE_FORMAT=1` or run older protocol versions continue to use
-standard `ROWS` and `EXECUTE`/`BATCH` framing unchanged.
+`ResultMessage.Kind.TRIE_ROWS` (kind `0x40`) carrying live trie segments
+directly without coordinator row reserialization. `TRIE_ROWS` includes a
+`TrieLayoutDescriptor` whenever column metadata is present and omits both
+when `SKIP_METADATA` matches a layout-inclusive `result_metadata_id` on
+prepared `EXECUTE` requests. Prepared eligible `INSERT`, `UPDATE`, and `DELETE`
+statements attach a `TrieWriteTemplate` (`PreparedMetadata` flag `0x10`) so
+clients may submit pre-encoded `TriePartitionUpdate` payloads via
+`TRIE_MUTATION` (opcode 17). Clients that do not negotiate `TRIE_FORMAT=1` or
+run older protocol versions continue to use standard `ROWS` and
+`EXECUTE`/`BATCH` framing unchanged.
 
 With `trie_read_path_enabled: true`, SAI queries on tables using trie memtables
 or `TrieTable` SSTables also run on the trie read path: vector `ANN`, `BM25` and
 `ORDER BY column` queries with a `LIMIT`, and filtering queries read from a
 single replica (for example at `ONE` or `LOCAL_ONE`). `ORDER BY` queries over
 several partitions selected with `IN`, and filtering queries read from several
-replicas, keep using the legacy path. Servers now advertise `TRIE_FORMAT` values
-`1` and `2`. Clients that negotiate `TRIE_FORMAT=2` also receive SAI `ORDER BY`
-results as `TRIE_ROWS`. Such a response is not paged and has a single segment
-with flag `0x08` set, followed after its trie bytes by one unsigned vint per
-row giving the row order. Clients on `TRIE_FORMAT=1` get these results as
-standard `ROWS`.
+replicas, keep using the legacy path. Clients that negotiate `TRIE_FORMAT=1`
+receive SAI `ORDER BY` results as `TRIE_ROWS`. Such a response is not paged and
+has a single segment with flag `0x08` set, followed after its trie bytes by one
+unsigned vint per row giving the row order.
 
 Snapshotting is fast (especially if you have JNA installed) and takes
 effectively zero disk space until you start compacting the live data

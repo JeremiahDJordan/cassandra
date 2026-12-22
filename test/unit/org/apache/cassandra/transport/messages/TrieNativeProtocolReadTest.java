@@ -49,7 +49,6 @@ import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.UTF8Type;
-import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
@@ -62,6 +61,7 @@ import org.apache.cassandra.transport.Message;
 import org.apache.cassandra.transport.ProtocolException;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -125,7 +125,8 @@ public class TrieNativeProtocolReadTest extends CQLTester
         SupportedMessage onSupported = (SupportedMessage) new OptionsMessage()
             .execute(QueryState.forInternalCalls(), Dispatcher.RequestTime.forImmediateExecution())
             .syncUninterruptibly().getNow();
-        assertEquals(Arrays.asList("1", "2"), onSupported.supported.get(StartupMessage.TRIE_FORMAT));
+        assertEquals(Collections.singletonList("1"), onSupported.supported.get(StartupMessage.TRIE_FORMAT));
+        assertEquals(0x40, ResultMessage.Kind.TRIE_ROWS.id);
 
         // StartupMessage V5 negotiation when enabled vs disabled vs bad version vs V4 rejection.
         Connection.Tracker noopTracker = new Connection.Tracker()
@@ -158,16 +159,21 @@ public class TrieNativeProtocolReadTest extends CQLTester
         startupOn.attach(new Connection(new EmbeddedChannel(), ProtocolVersion.V5, noopTracker));
         startupOn.execute(new QueryState(csOn), Dispatcher.RequestTime.forImmediateExecution()).syncUninterruptibly().getNow();
         assertTrue("TRIE_FORMAT=1 must negotiate on enabled server", csOn.isTrieFormatEnabled());
-        assertFalse(csOn.supportsOrderedTrieRows());
+        assertTrue(csOn.cloneWithKeyspaceIfSet(KEYSPACE).isTrieFormatEnabled());
 
         startupOpts.put(StartupMessage.TRIE_FORMAT, "2");
-        ClientState csOrdered = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
-        StartupMessage startupOrdered = new StartupMessage(startupOpts);
-        startupOrdered.attach(new Connection(new EmbeddedChannel(), ProtocolVersion.V5, noopTracker));
-        startupOrdered.execute(new QueryState(csOrdered), Dispatcher.RequestTime.forImmediateExecution()).syncUninterruptibly().getNow();
-        assertTrue(csOrdered.isTrieFormatEnabled());
-        assertTrue(csOrdered.supportsOrderedTrieRows());
-        assertTrue(csOrdered.cloneWithKeyspaceIfSet(KEYSPACE).supportsOrderedTrieRows());
+        ClientState csV2 = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
+        StartupMessage startupV2 = new StartupMessage(startupOpts);
+        startupV2.attach(new Connection(new EmbeddedChannel(), ProtocolVersion.V5, noopTracker));
+        try
+        {
+            startupV2.execute(new QueryState(csV2), Dispatcher.RequestTime.forImmediateExecution()).syncUninterruptibly().getNow();
+            fail("TRIE_FORMAT=2 must be rejected now that version 1 includes rowOrder");
+        }
+        catch (ProtocolException expected)
+        {
+            // expected
+        }
         startupOpts.put(StartupMessage.TRIE_FORMAT, "1");
 
         ClientState csV4 = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
@@ -207,7 +213,6 @@ public class TrieNativeProtocolReadTest extends CQLTester
         TableMetadata meta = currentTableMetadata();
 
         TrieLayoutDescriptor layout = new TrieLayoutDescriptor(
-            TrieLayoutDescriptor.LAYOUT_VERSION_1,
             TrieLayoutDescriptor.PARTITIONER_MURMUR3,
             Arrays.asList(Int32Type.instance, UTF8Type.instance),
             Arrays.asList(new TrieLayoutDescriptor.ClusteringComponent(Int32Type.instance, false),
@@ -215,12 +220,12 @@ public class TrieNativeProtocolReadTest extends CQLTester
             Arrays.asList(
                 new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_PK_COMP, 0, TrieLayoutDescriptor.COMPLEX_NONE, null),
                 new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_CK_COMP, 1, TrieLayoutDescriptor.COMPLEX_NONE, null),
-                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_STATIC_SIMPLE, 0, TrieLayoutDescriptor.COMPLEX_NONE, null),
-                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE, 0, TrieLayoutDescriptor.COMPLEX_NONE, null),
-                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE, 0, TrieLayoutDescriptor.COMPLEX_NONE, null),
-                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX, 1, TrieLayoutDescriptor.COMPLEX_MAP, UTF8Type.instance),
-                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX, 2, TrieLayoutDescriptor.COMPLEX_LIST, TimeUUIDType.instance),
-                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX, 3, TrieLayoutDescriptor.COMPLEX_SET, UTF8Type.instance)));
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_STATIC_SIMPLE, -1, TrieLayoutDescriptor.COMPLEX_NONE, null),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE, -1, TrieLayoutDescriptor.COMPLEX_NONE, null),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE, -1, TrieLayoutDescriptor.COMPLEX_NONE, null),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX, -1, TrieLayoutDescriptor.COMPLEX_MAP, UTF8Type.instance),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX, -1, TrieLayoutDescriptor.COMPLEX_LIST, TimeUUIDType.instance),
+                new TrieLayoutDescriptor.ProjectionSlot(TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX, -1, TrieLayoutDescriptor.COMPLEX_SET, UTF8Type.instance)));
 
         ByteBuf layoutBuf = Unpooled.buffer();
         try
@@ -240,21 +245,20 @@ public class TrieNativeProtocolReadTest extends CQLTester
             layoutBuf.release();
         }
 
-        EncodingStats stats = new EncodingStats(1_000_000L, 1_700_000_000L, 60);
         ResultMessage.TrieRows.Segment seg1 = ResultMessage.TrieRows.Segment.builder()
-            .flags((byte) (ResultMessage.TrieRows.SEGMENT_FLAG_SINGLE_PARTITION | ResultMessage.TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW))
+            .flags((byte) (ResultMessage.TrieRows.SEGMENT_FLAG_SINGLE_PARTITION
+                           | ResultMessage.TrieRows.SEGMENT_FLAG_HAS_STATIC_ROW
+                           | ResultMessage.TrieRows.SEGMENT_FLAG_HAS_COLUMN_REMAP))
             .rowCount(3)
             .singlePartitionKey(ByteBufferUtil.bytes(42))
-            .encodingStats(stats)
-            .staticColumnMap(new int[]{ 0 }, new int[]{ 0 })
-            .regularColumnMap(new int[]{ 0, 2 }, new int[]{ 0, 1 })
-            .liveTrie(new byte[]{ 1, 2, 3, 4, 5 }, 128L)
+            .staticColumnMap(new int[]{ 0 }, new int[]{ 2 })
+            .regularColumnMap(new int[]{ 0, 2 }, new int[]{ 3, 5 })
+            .liveTrie(new byte[]{ 1, 2, 3, 4, 5 })
             .build();
         ResultMessage.TrieRows.Segment seg2 = ResultMessage.TrieRows.Segment.builder()
             .flags(ResultMessage.TrieRows.SEGMENT_FLAG_REVERSED)
             .rowCount(2)
-            .regularColumnMap(new int[]{ 1 }, new int[]{ 3 })
-            .liveTrie(new byte[]{ 9, 8, 7 }, 64L)
+            .liveTrie(new byte[]{ 9, 8, 7 })
             .build();
 
         ResultSet.ResultMetadata rsMeta = new ResultSet.ResultMetadata(Arrays.asList(
@@ -282,25 +286,48 @@ public class TrieNativeProtocolReadTest extends CQLTester
             ResultMessage.TrieRows.Segment d1 = decoded.segments.get(0);
             assertTrue(d1.isSinglePartition());
             assertTrue(d1.hasStaticRow());
+            assertTrue(d1.hasColumnRemap());
             assertFalse(d1.isReversed());
             assertEquals(3, d1.segmentRowCount);
             assertEquals(ByteBufferUtil.bytes(42), d1.singlePartitionKey);
-            assertEquals(stats, d1.encodingStats);
             assertArrayEquals(new int[]{ 0 }, d1.staticTrieColIds);
+            assertArrayEquals(new int[]{ 2 }, d1.staticResultSlots);
             assertArrayEquals(new int[]{ 0, 2 }, d1.regularTrieColIds);
-            assertEquals(128L, d1.liveTrieRootPos);
+            assertArrayEquals(new int[]{ 3, 5 }, d1.regularResultSlots);
+            assertEquals(5L, d1.liveTrieRootPos());
             assertArrayEquals(new byte[]{ 1, 2, 3, 4, 5 }, d1.liveTrieBytesCopy());
 
             ResultMessage.TrieRows.Segment d2 = decoded.segments.get(1);
             assertFalse(d2.isSinglePartition());
+            assertFalse(d2.hasColumnRemap());
             assertTrue(d2.isReversed());
             assertNull(d2.singlePartitionKey);
-            assertEquals(64L, d2.liveTrieRootPos);
+            assertEquals(3L, d2.liveTrieRootPos());
             assertArrayEquals(new byte[]{ 9, 8, 7 }, d2.liveTrieBytesCopy());
         }
         finally
         {
             msgBuf.release();
+        }
+
+        // SKIP_METADATA (Flag.NO_METADATA) must omit TrieLayoutDescriptor on the wire as well.
+        ResultSet.ResultMetadata skipMeta = rsMeta.copy();
+        skipMeta.setSkipMetadata();
+        ResultMessage.TrieRows skipMsg = new ResultMessage.TrieRows(skipMeta, layout, Collections.singletonList(seg2));
+        ByteBuf skipBuf = Unpooled.buffer();
+        try
+        {
+            int expectedSkipSize = ResultMessage.codec.encodedSize(skipMsg, ProtocolVersion.V5);
+            ResultMessage.codec.encode(skipMsg, skipBuf, ProtocolVersion.V5);
+            assertEquals(expectedSkipSize, skipBuf.readableBytes());
+            ResultMessage.TrieRows decodedSkip = (ResultMessage.TrieRows) ResultMessage.codec.decode(skipBuf, ProtocolVersion.V5);
+            assertEquals(0, skipBuf.readableBytes());
+            assertNull("Layout descriptor must be omitted when NO_METADATA is set", decodedSkip.layout);
+            assertEquals(1, decodedSkip.segments.size());
+        }
+        finally
+        {
+            skipBuf.release();
         }
 
         // Truncated trie payload must throw ProtocolException.
@@ -357,12 +384,17 @@ public class TrieNativeProtocolReadTest extends CQLTester
         assertTrue("Negotiated client must receive ResultMessage.TrieRows", trieRes instanceof ResultMessage.TrieRows);
         ResultMessage.TrieRows trieRows = (ResultMessage.TrieRows) trieRes;
         assertEquals(5, trieRows.totalRowCount());
+        assertTrue("Duplicate/reordered projection must carry explicit column remap", trieRows.segments.get(0).hasColumnRemap());
+
+        ResultMessage<?> identityRes = executeCql(trieState, formatQuery("SELECT pk, ck, s, v, m FROM %s WHERE pk = 1"), PageSize.NONE, null);
+        assertTrue(identityRes instanceof ResultMessage.TrieRows);
+        assertFalse("Simple-before-complex identity projection must omit column remap", ((ResultMessage.TrieRows) identityRes).segments.get(0).hasColumnRemap());
         assertEquals(1, trieRows.segments.size());
         assertTrue(trieRows.segments.get(0).isSinglePartition());
         assertTrue(trieRows.segments.get(0).hasStaticRow());
         assertEquals(6, trieRows.layout.projectionSlots.size());
 
-        // QueryMessage SKIP_METADATA must strip column metadata on TrieRows too.
+        // Ad-hoc QueryMessage SKIP_METADATA must not strip TrieLayoutDescriptor since no layout is cached.
         QueryOptions skipMetaOpts = QueryOptions.create(ConsistencyLevel.ONE,
                                                         Collections.emptyList(),
                                                         true,
@@ -376,7 +408,7 @@ public class TrieNativeProtocolReadTest extends CQLTester
                                   .syncUninterruptibly().getNow();
         responsesToRelease.add(qmResp);
         assertTrue(qmResp instanceof ResultMessage.TrieRows);
-        assertTrue(((ResultMessage.TrieRows) qmResp).metadata.getFlags().contains(ResultSet.Flag.NO_METADATA));
+        assertFalse(((ResultMessage.TrieRows) qmResp).metadata.getFlags().contains(ResultSet.Flag.NO_METADATA));
 
         // SERIAL consistency must fall back cleanly to Paxos ResultMessage.Rows (never TrieRows).
         ResultMessage<?> serialRes = executeCql(trieState, formatQuery("SELECT pk, ck, v FROM %s WHERE pk = 1"),
@@ -520,6 +552,76 @@ public class TrieNativeProtocolReadTest extends CQLTester
         {
             DatabaseDescriptor.setLocalReadSizeFailThreshold(prevLocalFail);
         }
+    }
+
+    @Test
+    public void testExecuteSkipMetadataUsesLayoutInclusiveResultMetadataId() throws Throwable
+    {
+        String table = createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH CLUSTERING ORDER BY (ck ASC)");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 10)");
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+
+        QueryState trieState = trieQueryState();
+        // Omit ck from the projection so plain ResultMetadata (which hashes projected names/types only)
+        // stays identical across the clustering-order change while TrieLayoutDescriptor changes.
+        String cql = "SELECT pk, v FROM " + keyspace() + '.' + table + " WHERE pk = ?";
+        ResultMessage.Prepared prep = (ResultMessage.Prepared) new PrepareMessage(cql, null)
+                                                               .execute(trieState, Dispatcher.RequestTime.forImmediateExecution())
+                                                               .syncUninterruptibly().getNow();
+        MD5Digest preparedId = prep.resultMetadataId;
+
+        QueryOptions skipOpts = QueryOptions.create(ConsistencyLevel.ONE,
+                                                    Collections.singletonList(Int32Type.instance.decompose(1)),
+                                                    true,
+                                                    PageSize.NONE,
+                                                    null,
+                                                    null,
+                                                    ProtocolVersion.V5,
+                                                    null);
+
+        // First EXECUTE with SKIP_METADATA + plain prepared ID must signal METADATA_CHANGED and include layout.
+        Message.Response firstResp = new ExecuteMessage(prep.statementId, preparedId, skipOpts)
+                                     .execute(trieState, Dispatcher.RequestTime.forImmediateExecution())
+                                     .syncUninterruptibly().getNow();
+        responsesToRelease.add(firstResp);
+        assertTrue(firstResp instanceof ResultMessage.TrieRows);
+        ResultMessage.TrieRows firstTrie = (ResultMessage.TrieRows) firstResp;
+        assertTrue(firstTrie.metadata.getFlags().contains(ResultSet.Flag.METADATA_CHANGED));
+        assertFalse(firstTrie.metadata.getFlags().contains(ResultSet.Flag.NO_METADATA));
+        MD5Digest trieId1 = firstTrie.metadata.getResultMetadataId();
+        assertFalse("TRIE_ROWS resultMetadataId must differ from plain PREPARED ID", preparedId.equals(trieId1));
+        assertFalse(firstTrie.layout.clusteringComponents.get(0).reversed);
+
+        // Second EXECUTE echoing the layout-inclusive ID with SKIP_METADATA gets NO_METADATA.
+        Message.Response secondResp = new ExecuteMessage(prep.statementId, trieId1, skipOpts)
+                                      .execute(trieState, Dispatcher.RequestTime.forImmediateExecution())
+                                      .syncUninterruptibly().getNow();
+        responsesToRelease.add(secondResp);
+        assertTrue(secondResp instanceof ResultMessage.TrieRows);
+        assertTrue(((ResultMessage.TrieRows) secondResp).metadata.getFlags().contains(ResultSet.Flag.NO_METADATA));
+
+        // Recreating the table with identical projected names/types but DESC clustering must change the layout ID.
+        execute("DROP TABLE " + keyspace() + '.' + table);
+        execute("CREATE TABLE " + keyspace() + '.' + table + " (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH CLUSTERING ORDER BY (ck DESC)");
+        execute("INSERT INTO " + keyspace() + '.' + table + " (pk, ck, v) VALUES (1, 1, 10)");
+
+        ResultMessage.Prepared prep2 = (ResultMessage.Prepared) new PrepareMessage(cql, null)
+                                                                .execute(trieState, Dispatcher.RequestTime.forImmediateExecution())
+                                                                .syncUninterruptibly().getNow();
+        assertEquals("Plain PREPARED resultMetadataId is unchanged by clustering order", preparedId, prep2.resultMetadataId);
+
+        Message.Response afterSchemaChange = new ExecuteMessage(prep2.statementId, trieId1, skipOpts)
+                                             .execute(trieState, Dispatcher.RequestTime.forImmediateExecution())
+                                             .syncUninterruptibly().getNow();
+        responsesToRelease.add(afterSchemaChange);
+        assertTrue(afterSchemaChange instanceof ResultMessage.TrieRows);
+        ResultMessage.TrieRows changedTrie = (ResultMessage.TrieRows) afterSchemaChange;
+        assertTrue(changedTrie.metadata.getFlags().contains(ResultSet.Flag.METADATA_CHANGED));
+        assertFalse(changedTrie.metadata.getFlags().contains(ResultSet.Flag.NO_METADATA));
+        assertFalse("Clustering direction change must change TRIE_ROWS resultMetadataId", trieId1.equals(changedTrie.metadata.getResultMetadataId()));
+        assertTrue(changedTrie.layout.clusteringComponents.get(0).reversed);
     }
 
     private static QueryState trieQueryState()

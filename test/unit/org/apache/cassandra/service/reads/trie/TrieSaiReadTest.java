@@ -53,6 +53,7 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.tries.BasicCursor;
@@ -205,8 +206,8 @@ public class TrieSaiReadTest extends SAITester
             DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
             releaseTrackedResponses();
             long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
-            ResultMessage.TrieRows noVecRes = (ResultMessage.TrieRows) executeCql(trieState(2), noVecQuery, PageSize.NONE, null);
-            ResultMessage.TrieRows withVecRes = (ResultMessage.TrieRows) executeCql(trieState(2), withVecQuery, PageSize.NONE, null);
+            ResultMessage.TrieRows noVecRes = (ResultMessage.TrieRows) executeCql(trieState(), noVecQuery, PageSize.NONE, null);
+            ResultMessage.TrieRows withVecRes = (ResultMessage.TrieRows) executeCql(trieState(), withVecQuery, PageSize.NONE, null);
             assertTrue("Expected pooled direct buffer for ANN TRIE_ROWS", withVecRes.segments.get(0).liveTrieBuffer().isDirect());
             int noVecBytes = noVecRes.segments.get(0).liveTrieLength();
             int withVecBytes = withVecRes.segments.get(0).liveTrieLength();
@@ -296,18 +297,15 @@ public class TrieSaiReadTest extends SAITester
             DatabaseDescriptor.setTrieReadPathEnabled(true);
             DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
             assertEquals(query, expected, netKeys(query));
-            for (int trieFormat = 1; trieFormat <= 2; trieFormat++)
-            {
-                ResultMessage<?> result = executeCql(trieState(trieFormat), query, PageSize.NONE, null);
-                assertTrue(query, result instanceof ResultMessage.TrieRows);
-                assertEquals(query, expected, trieRowsKeys((ResultMessage.TrieRows) result, query));
-            }
+            ResultMessage<?> result = executeCql(trieState(), query, PageSize.NONE, null);
+            assertTrue(query, result instanceof ResultMessage.TrieRows);
+            assertEquals(query, expected, trieRowsKeys((ResultMessage.TrieRows) result, query));
 
             List<List<Integer>> paged = new ArrayList<>();
             PagingState pagingState = null;
             do
             {
-                ResultMessage<?> page = executeCql(trieState(1), query, PageSize.inRows(2), pagingState);
+                ResultMessage<?> page = executeCql(trieState(), query, PageSize.inRows(2), pagingState);
                 assertTrue(query, page instanceof ResultMessage.TrieRows);
                 paged.addAll(trieRowsKeys((ResultMessage.TrieRows) page, query));
                 pagingState = ((ResultMessage.TrieRows) page).metadata.getPagingState();
@@ -330,7 +328,7 @@ public class TrieSaiReadTest extends SAITester
         assertEquals(Arrays.asList(Arrays.asList(1, 25), Arrays.asList(1, 19)), expectedDesc);
         DatabaseDescriptor.setTrieReadPathEnabled(true);
         DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
-        ResultMessage<?> descResult = executeCql(trieState(2), descQuery, PageSize.NONE, null);
+        ResultMessage<?> descResult = executeCql(trieState(), descQuery, PageSize.NONE, null);
         assertTrue(descResult instanceof ResultMessage.TrieRows);
         assertEquals(expectedDesc, trieRowsKeys((ResultMessage.TrieRows) descResult, descQuery));
         DatabaseDescriptor.setTrieReadPathEnabled(false);
@@ -462,7 +460,7 @@ public class TrieSaiReadTest extends SAITester
         assertRejected(new ResultMessage.TrieRows(metadata, layout, Collections.singletonList(segment(3, new int[]{ 0, 1, 3 }))));
         assertRejected(new ResultMessage.TrieRows(metadata, layout, Arrays.asList(segment(2, new int[]{ 1, 0 }), segment(1, null))));
         assertRejected(new ResultMessage.TrieRows(metadata, layout, Collections.singletonList(
-            ResultMessage.TrieRows.Segment.builder().flags((byte) 0x10).rowCount(1).liveTrie(new byte[]{ 0 }, 1L).build())));
+            ResultMessage.TrieRows.Segment.builder().flags((byte) 0x20).rowCount(1).liveTrie(new byte[]{ 0 }).build())));
 
         ByteBuf truncated = Unpooled.buffer();
         try
@@ -488,8 +486,8 @@ public class TrieSaiReadTest extends SAITester
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
     }
 
-    /// Runs `query` on the legacy path and checks that legacy clients, `TRIE_FORMAT=1` clients and `TRIE_FORMAT=2`
-    /// clients get the same rows in the same order with the trie read path enabled.
+    /// Runs `query` on the legacy path and checks that legacy clients and `TRIE_FORMAT=1` clients get the same rows
+    /// in the same order with the trie read path enabled.
     private void assertTopKParity(String query, int limit) throws Throwable
     {
         List<List<Integer>> expected = legacyKeys(query);
@@ -510,7 +508,7 @@ public class TrieSaiReadTest extends SAITester
 
             assertEquals(query, expected, netKeys(query));
 
-            ResultMessage<?> ordered = executeCql(trieState(2), query, PageSize.NONE, null);
+            ResultMessage<?> ordered = executeCql(trieState(), query, PageSize.NONE, null);
             assertTrue(query, ordered instanceof ResultMessage.TrieRows);
             ResultMessage.TrieRows trieRows = (ResultMessage.TrieRows) ordered;
             assertEquals(1, trieRows.segments.size());
@@ -519,14 +517,10 @@ public class TrieSaiReadTest extends SAITester
             assertWireProjectedRowsMatchLegacy(trieRows, query);
 
             // Top-k reads are not paged, whatever the page size.
-            ResultMessage<?> smallPages = executeCql(trieState(2), query, PageSize.inRows(2), null);
+            ResultMessage<?> smallPages = executeCql(trieState(), query, PageSize.inRows(2), null);
             assertTrue(query, smallPages instanceof ResultMessage.TrieRows);
             assertEquals(query, expected, trieRowsKeys((ResultMessage.TrieRows) smallPages, query));
             assertNull(((ResultMessage.TrieRows) smallPages).metadata.getPagingState());
-
-            ResultMessage<?> unordered = executeCql(trieState(1), query, PageSize.NONE, null);
-            assertTrue("TRIE_FORMAT=1 clients get top-k rows as ROWS: " + query, unordered instanceof ResultMessage.Rows);
-            assertEquals(query, expected, rowsKeys((ResultMessage.Rows) unordered));
         }
         finally
         {
@@ -552,14 +546,6 @@ public class TrieSaiReadTest extends SAITester
         return keys;
     }
 
-    private static List<List<Integer>> rowsKeys(ResultMessage.Rows rows)
-    {
-        List<List<Integer>> keys = new ArrayList<>();
-        for (List<ByteBuffer> row : rows.result.rows)
-            keys.add(Arrays.asList(Int32Type.instance.compose(row.get(0)), Int32Type.instance.compose(row.get(1))));
-        return keys;
-    }
-
     /// Decodes the rows of a `TRIE_ROWS` response as a client would, in their row order if they have one.
     private List<List<Integer>> trieRowsKeys(ResultMessage.TrieRows rows, String query)
     {
@@ -570,15 +556,21 @@ public class TrieSaiReadTest extends SAITester
         List<List<Integer>> keys = new ArrayList<>();
         for (ResultMessage.TrieRows.Segment segment : rows.segments)
         {
+            int[] staticIds = new int[statics.length];
+            for (int i = 0; i < statics.length; i++)
+                staticIds[i] = i;
+            int[] regularIds = new int[regulars.length];
+            for (int i = 0; i < regulars.length; i++)
+                regularIds[i] = i;
             TrieReadResponse.TrieDataResponse response = TrieReadResponse.TrieDataResponse.builder()
                 .flags(segment.isSinglePartition() ? TrieReadResponse.FLAG_SINGLE_PARTITION : 0)
                 .tableSchemaVersion(UUID.randomUUID())
                 .rowCount(segment.segmentRowCount)
                 .singlePartitionKey(segment.singlePartitionKey)
-                .liveEncodingStats(segment.encodingStats)
-                .staticColumns(names(statics, segment.staticTrieColIds), segment.staticTrieColIds)
-                .regularColumns(names(regulars, segment.regularTrieColIds), segment.regularTrieColIds)
-                .liveTrie(segment.liveTrieBytesCopy(), segment.liveTrieRootPos)
+                .liveEncodingStats(EncodingStats.NO_STATS)
+                .staticColumns(names(statics, staticIds), staticIds)
+                .regularColumns(names(regulars, regularIds), regularIds)
+                .liveTrie(segment.liveTrieBytesCopy(), segment.liveTrieRootPos())
                 .build();
             TrieReadResult result = new TrieReadResult(command, table, Collections.singletonList(response), segment.rowOrder);
             try (PartitionIterator partitions = result.toPartitionIterator())
@@ -626,13 +618,20 @@ public class TrieSaiReadTest extends SAITester
             if (seg.segmentRowCount == 0)
                 continue;
             org.apache.cassandra.db.SerializationHeader hdr =
-                new org.apache.cassandra.db.SerializationHeader(false, table, table.regularAndStaticColumns(), seg.encodingStats);
+                new org.apache.cassandra.db.SerializationHeader(false, table, table.regularAndStaticColumns(), EncodingStats.NO_STATS);
             DeserializationHelper des = new DeserializationHelper(table, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
             Trie<Object> trie = OnDiskTrie.open(seg.liveTrieBuffer(),
                                                 new TrieTableSerDe.ContentSerDe(hdr, des, false),
                                                 TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                                 false,
-                                                seg.liveTrieRootPos);
+                                                seg.liveTrieRootPos());
+            List<Integer> identityRegularSlots = new ArrayList<>();
+            for (int s = 0; s < layout.projectionSlots.size(); s++)
+            {
+                byte sk = layout.projectionSlots.get(s).sourceKind;
+                if (sk == TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE || sk == TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX)
+                    identityRegularSlots.add(s);
+            }
             List<List<ByteBuffer>> segRows = new ArrayList<>(seg.segmentRowCount);
             int[] colEnd = new int[1];
             try (Cursor<Object> cursor = trie.cursor(Direction.FORWARD))
@@ -643,7 +642,7 @@ public class TrieSaiReadTest extends SAITester
                 ByteBuffer[] curPk = seg.isSinglePartition() ? new ByteBuffer[]{ seg.singlePartitionKey } : null;
                 int rowDepth = -1;
                 ByteBuffer[] curCk = null;
-                ByteBuffer[] curRegulars = null;
+                ByteBuffer[] curSlotValues = null;
                 boolean rowLive = false;
                 while (true)
                 {
@@ -651,7 +650,7 @@ public class TrieSaiReadTest extends SAITester
                     if (rowDepth >= 0 && depth <= rowDepth)
                     {
                         if (rowLive)
-                            segRows.add(projectWireRow(layout, curPk, curCk, curRegulars));
+                            segRows.add(projectWireRow(layout, curPk, curCk, curSlotValues));
                         rowDepth = -1;
                         rowLive = false;
                     }
@@ -684,21 +683,25 @@ public class TrieSaiReadTest extends SAITester
                                 curCk = new ByteBuffer[ck.size()];
                                 for (int c = 0; c < ck.size(); c++)
                                     curCk[c] = ck.bufferAt(c);
-                                curRegulars = new ByteBuffer[table.regularAndStaticColumns().regulars.size()];
+                                curSlotValues = new ByteBuffer[layout.projectionSlots.size()];
                                 rowLive = !((org.apache.cassandra.db.LivenessInfo) content).isEmpty();
                             }
                         }
-                        else if (content instanceof CellData && rowDepth >= 0 && curRegulars != null)
+                        else if (content instanceof CellData && rowDepth >= 0 && curSlotValues != null)
                         {
                             rowLive = true;
                             int trieColId = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, rowDepth, depth, colEnd);
-                            for (int m = 0; m < seg.regularTrieColIds.length; m++)
+                            if (seg.hasColumnRemap())
                             {
-                                if (seg.regularTrieColIds[m] == trieColId)
+                                for (int m = 0; m < seg.regularTrieColIds.length; m++)
                                 {
-                                    curRegulars[seg.regularLayoutColIds[m]] = ((CellData<?, ?>) content).buffer();
-                                    break;
+                                    if (seg.regularTrieColIds[m] == trieColId)
+                                        curSlotValues[seg.regularResultSlots[m]] = ((CellData<?, ?>) content).buffer();
                                 }
+                            }
+                            else if (trieColId >= 0 && trieColId < identityRegularSlots.size())
+                            {
+                                curSlotValues[identityRegularSlots.get(trieColId)] = ((CellData<?, ?>) content).buffer();
                             }
                         }
                     }
@@ -709,7 +712,7 @@ public class TrieSaiReadTest extends SAITester
                     pos = next;
                 }
                 if (rowDepth >= 0 && rowLive)
-                    segRows.add(projectWireRow(layout, curPk, curCk, curRegulars));
+                    segRows.add(projectWireRow(layout, curPk, curCk, curSlotValues));
             }
             assertEquals("Wire segment row count mismatch", seg.segmentRowCount, segRows.size());
             if (seg.hasRowOrder())
@@ -733,7 +736,7 @@ public class TrieSaiReadTest extends SAITester
     private static List<ByteBuffer> projectWireRow(TrieLayoutDescriptor layout,
                                                    ByteBuffer[] pk,
                                                    ByteBuffer[] ck,
-                                                   ByteBuffer[] regulars)
+                                                   ByteBuffer[] slotValues)
     {
         List<ByteBuffer> row = new ArrayList<>(layout.projectionSlots.size());
         for (int i = 0; i < layout.projectionSlots.size(); i++)
@@ -744,7 +747,7 @@ public class TrieSaiReadTest extends SAITester
             else if (slot.sourceKind == TrieLayoutDescriptor.SOURCE_CK_COMP)
                 row.add(ck[slot.index]);
             else if (slot.sourceKind == TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE)
-                row.add(regulars[slot.index]);
+                row.add(slotValues[i]);
             else
                 row.add(null);
         }
@@ -768,10 +771,10 @@ public class TrieSaiReadTest extends SAITester
         return (ReadCommand) readQuery;
     }
 
-    private static QueryState trieState(int trieFormat)
+    private static QueryState trieState()
     {
         ClientState state = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
-        state.setTrieFormatVersion(trieFormat);
+        state.setTrieFormatEnabled(true);
         return new QueryState(state);
     }
 
@@ -798,7 +801,7 @@ public class TrieSaiReadTest extends SAITester
         return ResultMessage.TrieRows.Segment.builder()
                                              .flags(flags)
                                              .rowCount(rowCount)
-                                             .liveTrie(new byte[]{ 0 }, 1L)
+                                             .liveTrie(new byte[]{ 0 })
                                              .rowOrder(rowOrder)
                                              .build();
     }
@@ -880,7 +883,7 @@ public class TrieSaiReadTest extends SAITester
                 actual.add(Arrays.asList(r.getInt("pk"), r.getInt("ck"), r.getString("meta"), r.getMap("tags", String.class, Integer.class)));
             assertEquals(query, expected, actual);
 
-            ResultMessage<?> ordered = executeCql(trieState(2), query, PageSize.NONE, null);
+            ResultMessage<?> ordered = executeCql(trieState(), query, PageSize.NONE, null);
             assertTrue(query, ordered instanceof ResultMessage.TrieRows);
             ResultMessage.TrieRows trieRows = (ResultMessage.TrieRows) ordered;
             assertEquals(1, trieRows.segments.size());
