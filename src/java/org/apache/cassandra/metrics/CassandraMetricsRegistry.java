@@ -32,6 +32,7 @@ import com.google.common.annotations.VisibleForTesting;
 
 import com.codahale.metrics.*;
 import org.apache.cassandra.utils.MBeanWrapper;
+import org.apache.cassandra.utils.MonotonicClock;
 
 /**
  * Makes integrating 3.0 metrics API with 2.0.
@@ -43,6 +44,16 @@ public class CassandraMetricsRegistry extends MetricRegistry
 {
     public static final CassandraMetricsRegistry Metrics = new CassandraMetricsRegistry();
     private final Map<String, ThreadPoolMetrics> threadPoolMetrics = new ConcurrentHashMap<>();
+
+    /** The clock of the meters. They read it on every mark, but only to see if 5 seconds have passed. */
+    static final Clock RATE_CLOCK = new Clock()
+    {
+        @Override
+        public long getTick()
+        {
+            return MonotonicClock.Global.approxTime.now();
+        }
+    };
 
     private final MBeanWrapper mBeanServer = MBeanWrapper.instance;
     public final static TimeUnit DEFAULT_TIMER_UNIT = TimeUnit.MICROSECONDS;
@@ -74,7 +85,7 @@ public class CassandraMetricsRegistry extends MetricRegistry
 
     public Meter meter(MetricName name, boolean gaugeCompatible)
     {
-        Meter meter = meter(name.getMetricName());
+        Meter meter = meter(name.getMetricName(), () -> new Meter(RATE_CLOCK));
         registerMBean(meter, name.getMBeanName(), gaugeCompatible);
 
         return meter;
