@@ -383,7 +383,7 @@ public final class TrieNativeReadExecutor
                     {
                         TrieReadPlan.SinglePartitionPlan sp = updateSingleLimitIfNeeded(
                             spPlans.get(idx + b), remainingRows, plan.effectiveLimits.perPartitionCount(), (idx + b) == 0 && plan.incomingPaging != null);
-                        batch[b] = TrieCoordinatorExecutor.startSinglePartition(sp, requestTime, readTracker, false);
+                        batch[b] = TrieCoordinatorExecutor.startSinglePartition(sp, requestTime, readTracker, b == batchSize - 1);
                     }
                     for (int b = 0; b < batchSize; b++)
                         batch[b].maybeSpeculate();

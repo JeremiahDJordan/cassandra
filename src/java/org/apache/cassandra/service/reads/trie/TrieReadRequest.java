@@ -202,13 +202,11 @@ final class TrieReadRequest
                                    null, null, baseCommand, SpeculationMode.NONE, requestTime, deadlineNanos);
     }
 
-    /// Dispatches remote replicas first, then local replicas. Pass `allowInlineLocal = false` when starting
-    /// several concurrent requests so a local read does not delay dispatching sibling requests.
+    /// Dispatches remote replicas first, then local replicas. A local read runs on the calling thread if the read stage
+    /// has room for it, as in [org.apache.cassandra.service.reads.AbstractReadExecutor]. Pass `allowInlineLocal = false`
+    /// when starting several concurrent requests so a local read does not delay dispatching sibling requests.
     void start(boolean allowInlineLocal)
     {
-        boolean inlineLocal = allowInlineLocal
-                              && speculationMode != SpeculationMode.DYNAMIC
-                              && speculationMode != SpeculationMode.LOG_INSUFFICIENT;
         int initialCount = initialCommands.size();
         try
         {
@@ -222,7 +220,7 @@ final class TrieReadRequest
             {
                 Replica replica = replicas.get(i);
                 if (replica.isSelf())
-                    dispatchSlot(i, replica, initialCommands.get(i), inlineLocal);
+                    dispatchSlot(i, replica, initialCommands.get(i), allowInlineLocal);
             }
         }
         catch (Throwable t)

@@ -251,7 +251,7 @@ public final class TrieCoordinatorExecutor
         try
         {
             for (int i = 0; i < cmdCount; i++)
-                inFlight[i] = startSinglePartition(plans.get(i), requestTime, readTracker, false);
+                inFlight[i] = startSinglePartition(plans.get(i), requestTime, readTracker, i == cmdCount - 1);
 
             for (int i = 0; i < cmdCount; i++)
                 inFlight[i].maybeSpeculate();
