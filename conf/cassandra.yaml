@@ -2531,8 +2531,9 @@ storage_compatibility_mode: HCD_1
 # deletions. The default, 0, derives it from tombstone_warn_threshold: a sixteenth of it, or 64 if that is disabled.
 # trie_read_exact_tombstone_budget: 0
 
-# Enable native protocol v5 TRIE_FORMAT=1 negotiation (TRIE_ROWS responses). Requires trie_read_path_enabled: true
-# for TRIE_ROWS. Defaults to false.
+# Enable native protocol v5 TRIE_FORMAT=1 negotiation (TRIE_ROWS responses), and write INSERT and UPDATE statements on
+# tables using trie memtables directly in the trie encoding of their partition updates. Requires
+# trie_read_path_enabled: true for TRIE_ROWS. Defaults to false.
 # trie_native_protocol_enabled: false
 
 

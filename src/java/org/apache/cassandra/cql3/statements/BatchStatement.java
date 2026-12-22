@@ -314,10 +314,25 @@ public class BatchStatement implements CQLStatement
                                                   long nowInSeconds,
                                                   Dispatcher.RequestTime requestTime)
     {
+        return getMutations(state, options, local, batchTimestamp, nowInSeconds, requestTime, false);
+    }
+
+    /// With `recordRows`, the rows are recorded and written by [org.apache.cassandra.db.partitions.TrieWriteEncoder],
+    /// which needs no count of the rows of each partition.
+    @VisibleForTesting
+    List<? extends IMutation> getMutations(ClientState state,
+                                           BatchQueryOptions options,
+                                           boolean local,
+                                           long batchTimestamp,
+                                           long nowInSeconds,
+                                           Dispatcher.RequestTime requestTime,
+                                           boolean recordRows)
+    {
         if (statements.isEmpty())
             return Collections.emptyList();
         List<List<ByteBuffer>> partitionKeys = new ArrayList<>(statements.size());
-        Map<TableId, HashMultiset<ByteBuffer>> partitionCounts = new HashMap<>(updatedColumns.size());
+        Map<TableId, HashMultiset<ByteBuffer>> partitionCounts = recordRows ? null : new HashMap<>(updatedColumns.size());
+        int keyCount = 0;
         TableMetadata metadata = statements.get(0).metadata;
         for (int i = 0, isize = statements.size(); i < isize; i++)
         {
@@ -326,6 +341,9 @@ public class BatchStatement implements CQLStatement
                 metadata = null;
             List<ByteBuffer> stmtPartitionKeys = stmt.buildPartitionKeyNames(options.forStatement(i), state);
             partitionKeys.add(stmtPartitionKeys);
+            keyCount += stmtPartitionKeys.size();
+            if (recordRows)
+                continue;
             HashMultiset<ByteBuffer> perKeyCountsForTable = partitionCounts.computeIfAbsent(stmt.metadata.id, k -> HashMultiset.create());
             for (int stmtIdx = 0, stmtSize = stmtPartitionKeys.size(); stmtIdx < stmtSize; stmtIdx++)
                 perKeyCountsForTable.add(stmtPartitionKeys.get(stmtIdx));
@@ -333,7 +351,11 @@ public class BatchStatement implements CQLStatement
 
         Set<String> tablesWithZeroGcGs = null;
         UpdatesCollector collector;
-        if (metadata != null)
+        if (recordRows)
+            collector = metadata != null
+                        ? new SingleTableUpdatesCollector(metadata, updatedColumns.get(metadata.id), keyCount)
+                        : new BatchUpdatesCollector(updatedColumns);
+        else if (metadata != null)
             collector = new SingleTableUpdatesCollector(metadata, updatedColumns.get(metadata.id), partitionCounts.get(metadata.id));
         else
             collector = new BatchUpdatesCollector(updatedColumns, partitionCounts);
@@ -361,6 +383,17 @@ public class BatchStatement implements CQLStatement
                                                      .getMessage());
         }
         return collector.toMutations(state);
+    }
+
+    /// Whether the rows of every statement are recorded and written as tries (see [ModificationStatement#recordsRows]).
+    private boolean recordsRows()
+    {
+        for (int i = 0, isize = statements.size(); i < isize; i++)
+        {
+            if (!statements.get(i).recordsRows())
+                return false;
+        }
+        return true;
     }
 
     /**
@@ -452,7 +485,7 @@ public class BatchStatement implements CQLStatement
             if (updatesVirtualTables)
                 executeInternalWithoutCondition(queryState, options, requestTime);
             else
-                executeWithoutConditions(getMutations(clientState, options, false, timestamp, nowInSeconds, requestTime),
+                executeWithoutConditions(getMutations(clientState, options, false, timestamp, nowInSeconds, requestTime, recordsRows()),
                                          clientState, options.getConsistency(), requestTime);
             result = new ResultMessage.Void();
         }

@@ -39,6 +39,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.TriePartitionUpdate;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -131,6 +132,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
         this.cdcEnabled = cdcEnabled;
         this.approxCreatedAtNanos = approxCreatedAtNanos;
         this.requestTracker = RequestTracker.instance;
+        cacheSerializationOfSingleUpdate();
     }
 
     private static boolean cdcEnabled(Iterable<PartitionUpdate> modifications)
@@ -173,6 +175,22 @@ public class Mutation implements IMutation, Supplier<Mutation>
     {
         this.origin = origin == null ? WriteOrigin.LOCAL : origin;
         return this;
+    }
+
+    /// Takes the [TriePartitionUpdate#serializedAsMutation] of a single update as this mutation's serialization at the
+    /// versions it is for, whatever its size: the update reads its trie from it, so it is kept in memory anyway.
+    private void cacheSerializationOfSingleUpdate()
+    {
+        if (modifications.size() != 1)
+            return;
+        PartitionUpdate update = modifications.values().iterator().next();
+        if (!(update instanceof TriePartitionUpdate))
+            return;
+        byte[] serialized = ((TriePartitionUpdate) update).serializedAsMutation();
+        if (serialized == null)
+            return;
+        // VERSION_DS_23 shares the cached serialization of VERSION_DS_21.
+        cachedSerializations[MutationSerializer.cachedSerializationOrdinal(MessagingService.VERSION_DS_21)] = new CachedSerialization(serialized);
     }
 
     /** Never null; {@link WriteOrigin#LOCAL} for a mutation that did not arrive over the wire. */

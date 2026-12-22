@@ -33,6 +33,7 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.commitlog.CommitLogSegment;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.TrieWriteEncoder;
 import org.apache.cassandra.db.virtual.VirtualMutation;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
@@ -54,7 +55,7 @@ final class SingleTableUpdatesCollector implements UpdatesCollector
     private final RegularAndStaticColumns updatedColumns;
 
     /**
-     * The number of updated rows per key.
+     * The number of updated rows per key, or null if the rows are recorded.
      */
     private final HashMultiset<ByteBuffer> perPartitionKeyCounts;
 
@@ -76,6 +77,21 @@ final class SingleTableUpdatesCollector implements UpdatesCollector
         this.puBuilders = Maps.newHashMapWithExpectedSize(perPartitionKeyCounts.size());
     }
 
+    /// A collector whose update builders are [TrieWriteEncoder.UpdateBuilder]s, for the given number of keys.
+    SingleTableUpdatesCollector(TableMetadata metadata, RegularAndStaticColumns updatedColumns, int keyCount)
+    {
+        this.metadata = metadata;
+        this.updatedColumns = updatedColumns;
+        this.perPartitionKeyCounts = null;
+        this.puBuilders = Maps.newHashMapWithExpectedSize(keyCount);
+    }
+
+    @Override
+    public boolean recordsRows()
+    {
+        return perPartitionKeyCounts == null;
+    }
+
     public PartitionUpdate.Builder getPartitionUpdateBuilder(TableMetadata metadata, DecoratedKey dk, ConsistencyLevel consistency)
     {
         if (metadata.isCounter())
@@ -83,7 +99,9 @@ final class SingleTableUpdatesCollector implements UpdatesCollector
         PartitionUpdate.Builder builder = puBuilders.get(dk.getKey());
         if (builder == null)
         {
-            builder = PartitionUpdate.builder(metadata, dk, updatedColumns, perPartitionKeyCounts.count(dk.getKey()));
+            builder = perPartitionKeyCounts == null
+                      ? new TrieWriteEncoder.UpdateBuilder(metadata, dk, updatedColumns)
+                      : PartitionUpdate.builder(metadata, dk, updatedColumns, perPartitionKeyCounts.count(dk.getKey()));
             puBuilders.put(dk.getKey(), builder);
         }
         return builder;

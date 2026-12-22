@@ -505,6 +505,12 @@ public interface PartitionUpdate extends Partition
         {
             Preconditions.checkArgument(version != MessagingService.VERSION_DSE_68,
                                         "Can't serialize to version " + version);
+            byte[] serialized = TrieWriteEncoder.serializedAsMutation(update, version);
+            if (serialized != null)
+            {
+                out.write(serialized, TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET, serialized.length - TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET);
+                return;
+            }
             update.metadata().id.serialize(out);
 
             if (!hasFormatByte(version))
@@ -616,6 +622,9 @@ public interface PartitionUpdate extends Partition
 
         public long serializedSize(PartitionUpdate update, int version)
         {
+            byte[] serialized = TrieWriteEncoder.serializedAsMutation(update, version);
+            if (serialized != null)
+                return serialized.length - TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET;
             long size = update.metadata().id.serializedSize();
 
             if (!hasFormatByte(version))

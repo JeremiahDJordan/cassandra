@@ -90,6 +90,9 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         EnumSet.of(TrieTombstoneMarker.Kind.ROW, TrieTombstoneMarker.Kind.RANGE, TrieTombstoneMarker.Kind.PARTITION);
 
     final int dataSize;
+    /// The serialization of a mutation of only this update at the versions [TrieWriteEncoder#hasEncoding] accepts,
+    /// whose end this update's trie is read from, or null.
+    private final byte[] serializedAsMutation;
 
     /**
      * Package-private constructor used by {@link TriePartitionUpdateSerializer} and {@link TrieBuilder}
@@ -106,6 +109,32 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     {
         super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, metadata);
         this.dataSize = dataSize;
+        this.serializedAsMutation = null;
+    }
+
+    /// Used by [TrieWriteEncoder], which gives the partition deletion and whether there is a static row.
+    TriePartitionUpdate(TableMetadata metadata,
+                        DecoratedKey key,
+                        RegularAndStaticColumns columns,
+                        EncodingStats stats,
+                        int rowCountIncludingStatic,
+                        int tombstoneCount,
+                        int dataSize,
+                        DeletionTime partitionLevelDeletion,
+                        boolean hasStaticRow,
+                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                        byte[] serializedAsMutation)
+    {
+        super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, partitionLevelDeletion, hasStaticRow, trie, metadata);
+        this.dataSize = dataSize;
+        this.serializedAsMutation = serializedAsMutation;
+    }
+
+    /// The serialization of a mutation of only this update at the versions [TrieWriteEncoder#hasEncoding] accepts, or
+    /// null if it was not built with one. It must not be modified.
+    public byte[] serializedAsMutation()
+    {
+        return serializedAsMutation;
     }
 
     /// This is extremely inefficient and is to be used by tests only.

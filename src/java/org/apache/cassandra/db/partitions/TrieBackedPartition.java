@@ -170,6 +170,39 @@ public class TrieBackedPartition implements Partition
         assert stats != null;
     }
 
+    /// Constructor for a [TriePartitionUpdate] whose partition deletion and static-row presence are known, which
+    /// saves probing the trie for them.
+    TrieBackedPartition(DecoratedKey partitionKey,
+                        RegularAndStaticColumns columns,
+                        EncodingStats stats,
+                        int rowCountIncludingStatic,
+                        int tombstoneCount,
+                        DeletionTime partitionLevelDeletion,
+                        boolean hasStaticRow,
+                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                        TableMetadata metadata)
+    {
+        this.partitionKey = partitionKey;
+        this.trie = trie;
+        this.metadata = metadata;
+        this.columns = columns;
+        this.stats = stats;
+        this.rowCountIncludingStatic = rowCountIncludingStatic;
+        if (hasStaticRow && !columns.statics.isEmpty())
+        {
+            this.staticRowTrie = trie.tailTrie(STATIC_CLUSTERING_PATH, false);
+            this.rowCount = rowCountIncludingStatic - (staticRowTrie != null && staticRowTrie.get(ByteComparable.EMPTY) != null ? 1 : 0);
+        }
+        else
+        {
+            this.staticRowTrie = null;
+            this.rowCount = rowCountIncludingStatic;
+        }
+        this.tombstoneCount = tombstoneCount;
+        this.partitionLevelDeletion = partitionLevelDeletion;
+        assert stats != null;
+    }
+
     public static TrieBackedPartition fromIterator(UnfilteredRowIterator iterator)
     {
         ContentBuilder builder = build(iterator, false);
