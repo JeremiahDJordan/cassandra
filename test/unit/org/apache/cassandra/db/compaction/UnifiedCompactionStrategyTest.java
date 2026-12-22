@@ -597,7 +597,16 @@ public class UnifiedCompactionStrategyTest extends BaseCompactionStrategyTest
                                         ? Math.min((maxCount + numBuckets - 1) / numBuckets, numArenas)
                                         : Math.min(maxCount, numArenas);
         // TODO: Check that a warning was issued if space overhead limit was too low.
-        assertEquals(expectedCompactionTasks, strategy.getNextBackgroundTasks(FBUtilities.nowInSeconds()).size());
+        Collection<AbstractCompactionTask> tasks = strategy.getNextBackgroundTasks(FBUtilities.nowInSeconds());
+        assertEquals(expectedCompactionTasks, tasks.size());
+        Set<Integer> selectedDisks = new HashSet<>();
+        for (AbstractCompactionTask task : tasks)
+        {
+            Set<Integer> disks = task.transaction.originals().stream().map(diskIndexMap::get).collect(Collectors.toSet());
+            assertEquals(1, disks.size());
+            if (topLevelOnly)
+                assertTrue(selectedDisks.addAll(disks));
+        }
     }
 
     @Test
@@ -830,6 +839,7 @@ public class UnifiedCompactionStrategyTest extends BaseCompactionStrategyTest
         int F = 4;
         final long minSstableSizeBytes = 2L << 20; // 2 MB
         final int numShards = 5;
+        makeBoundaries(1, numShards);
 
         Controller controller = mockController();
         when(controller.getMinSstableSizeBytes()).thenReturn(minSstableSizeBytes);
@@ -1571,8 +1581,9 @@ public class UnifiedCompactionStrategyTest extends BaseCompactionStrategyTest
     @Test
     public void testPrioritizeLocallyAvailableSSTables()
     {
-        Set<SSTableReader> sstables0 = new HashSet<>(createSSTalesWithDiskIndex(realm.getPartitioner(), 0));
-        Set<SSTableReader> sstables1 = new HashSet<>(createSSTalesWithDiskIndex(realm.getPartitioner(), 1));
+        makeBoundaries(1, 2);
+        Set<SSTableReader> sstables0 = new HashSet<>(createSSTablesWithDiskIndex(0));
+        Set<SSTableReader> sstables1 = new HashSet<>(createSSTablesWithDiskIndex(1));
         Set<SSTableReader> sstables = Sets.union(sstables0, sstables1);
         dataTracker.addInitialSSTables(sstables);
 
@@ -1618,12 +1629,12 @@ public class UnifiedCompactionStrategyTest extends BaseCompactionStrategyTest
         assertEquals(new HashSet<>(sstables1), compacting);
     }
 
-    private Set<SSTableReader> createSSTalesWithDiskIndex(IPartitioner partitioner, int diskIndex)
+    private Set<SSTableReader> createSSTablesWithDiskIndex(int diskIndex)
     {
         Set<SSTableReader> mockSSTables = new HashSet<>();
         Map<Long, Integer> sstablesMap = mapFromPair(Pair.create(4 * ONE_MB, 2));
-        Token min = partitioner.getMinimumToken();
-        Token max = partitioner.getMaximumToken();
+        Token min = diskStart(diskIndex);
+        Token max = diskEnd(diskIndex);
         ByteBuffer bb = ByteBuffer.allocate(0);
         int ttl = 0;
         TimeUUID pendingRepair = null;
