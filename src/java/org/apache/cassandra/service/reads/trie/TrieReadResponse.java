@@ -17,6 +17,7 @@
 package org.apache.cassandra.service.reads.trie;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -29,6 +30,8 @@ import javax.annotation.Nullable;
 import com.dynatrace.hash4j.hashing.ByteAccess;
 import com.dynatrace.hash4j.hashing.HashStream128;
 import com.dynatrace.hash4j.hashing.Hashing;
+import com.google.common.base.Predicates;
+
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
@@ -42,14 +45,15 @@ import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
-import org.apache.cassandra.db.tries.OnDiskRangeTrie;
+import org.apache.cassandra.db.tries.InMemoryRangeTrie;
 import org.apache.cassandra.db.tries.OnDiskTrie;
-import org.apache.cassandra.db.tries.RangeCursor;
+import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
+import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.IVersionedSerializer;
-import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
+import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -59,6 +63,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.UUIDSerializer;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 /// Wire response for `TRIE_READ_REQ` and `TRIE_RANGE_REQ`, carrying either a [TrieDigestResponse] or a
@@ -81,6 +86,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
     public static final int SPAN_FLAG_HAS_CELL_OR_EXPIRING = 1 << 1;
 
     private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final TrieTombstoneMarker.Kind[] KINDS = TrieTombstoneMarker.Kind.values();
 
     public static final IVersionedSerializer<TrieReadResponse> serializer = new Serializer();
 
@@ -198,108 +204,258 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             this.valueBytes = valueBytes;
         }
 
-        public static byte[] encodeAll(List<OmittedLiveEntry> entries, EncodingStats stats) throws IOException
+        private void serialize(EncodingStats stats, DataOutputPlus out) throws IOException
         {
-            if (entries.isEmpty())
-                return EMPTY_BYTES;
-            try (DataOutputBuffer out = new DataOutputBuffer())
-            {
-                out.writeUnsignedVInt32(entries.size());
-                for (int i = 0; i < entries.size(); i++)
-                {
-                    OmittedLiveEntry e = entries.get(i);
-                    out.writeUnsignedVInt32(e.keyPath.length);
-                    out.write(e.keyPath);
-                    out.writeByte(e.kind);
-                    out.writeUnsignedVInt(e.timestamp - stats.minTimestamp);
-                    out.writeUnsignedVInt(e.localDeletionTime - stats.minLocalDeletionTime);
-                    if (e.kind == OMITTED_EXPIRED_CELL || e.kind == OMITTED_EXPIRED_LIVENESS)
-                        out.writeUnsignedVInt32(e.ttl - stats.minTTL);
-                    if (e.kind == OMITTED_EXPIRED_CELL)
-                    {
-                        ByteBuffer v = e.valueBytes != null ? e.valueBytes : ByteBufferUtil.EMPTY_BYTE_BUFFER;
-                        ByteBufferUtil.writeWithVIntLength(v, out);
-                    }
-                }
-                return out.toByteArray();
-            }
+            Serializer.writeByteArray(keyPath, out);
+            out.writeByte(kind);
+            out.writeUnsignedVInt(timestamp - stats.minTimestamp);
+            out.writeUnsignedVInt(localDeletionTime - stats.minLocalDeletionTime);
+            if (hasTtl())
+                out.writeUnsignedVInt32(ttl - stats.minTTL);
+            if (kind == OMITTED_EXPIRED_CELL)
+                ByteBufferUtil.writeWithVIntLength(valueBytes != null ? valueBytes : ByteBufferUtil.EMPTY_BYTE_BUFFER, out);
         }
 
-        public static List<OmittedLiveEntry> decodeAll(byte[] encoded, EncodingStats stats) throws IOException
+        private static OmittedLiveEntry deserialize(EncodingStats stats, DataInputPlus in) throws IOException
         {
-            if (encoded == null || encoded.length == 0)
-                return Collections.emptyList();
-            try (DataInputBuffer in = new DataInputBuffer(encoded))
+            byte[] path = Serializer.readByteArray(in);
+            byte kind = in.readByte();
+            long ts = in.readUnsignedVInt() + stats.minTimestamp;
+            long ldt = in.readUnsignedVInt() + stats.minLocalDeletionTime;
+            int ttl = 0;
+            if (kind == OMITTED_EXPIRED_CELL || kind == OMITTED_EXPIRED_LIVENESS)
+                ttl = in.readUnsignedVInt32() + stats.minTTL;
+            ByteBuffer val = kind == OMITTED_EXPIRED_CELL ? ByteBufferUtil.readWithVIntLength(in) : null;
+            return new OmittedLiveEntry(path, kind, ts, ldt, ttl, val);
+        }
+
+        private boolean hasTtl()
+        {
+            return kind == OMITTED_EXPIRED_CELL || kind == OMITTED_EXPIRED_LIVENESS;
+        }
+
+        private void updateDigest(HashStream128 h)
+        {
+            putPath(h, keyPath);
+            h.putByte(kind);
+            h.putLong(timestamp);
+            if (hasTtl())
             {
-                int count = in.readUnsignedVInt32();
-                List<OmittedLiveEntry> list = new ArrayList<>(count);
-                for (int i = 0; i < count; i++)
-                {
-                    int pathLen = in.readUnsignedVInt32();
-                    byte[] path = new byte[pathLen];
-                    in.readFully(path);
-                    byte kind = in.readByte();
-                    long ts = in.readUnsignedVInt() + stats.minTimestamp;
-                    long ldt = in.readUnsignedVInt() + stats.minLocalDeletionTime;
-                    int ttl = 0;
-                    if (kind == OMITTED_EXPIRED_CELL || kind == OMITTED_EXPIRED_LIVENESS)
-                        ttl = in.readUnsignedVInt32() + stats.minTTL;
-                    ByteBuffer val = null;
-                    if (kind == OMITTED_EXPIRED_CELL)
-                        val = ByteBufferUtil.readWithVIntLength(in);
-                    list.add(new OmittedLiveEntry(path, kind, ts, ldt, ttl, val));
-                }
-                return list;
+                h.putInt(ttl);
+                h.putLong(localDeletionTime);
+            }
+            if (kind == OMITTED_EXPIRED_CELL && valueBytes != null)
+                LiveDigestAccumulator.putBufferWithLength(h, valueBytes);
+        }
+    }
+
+    /// A deletion of all that is at and below a path or of a range of rows. Deletions of cells are [OmittedLiveEntry]s.
+    public static final class ExactDeletion
+    {
+        public final TrieTombstoneMarker.Covering deletion;
+        public final byte[] path;
+        /// The end of the range that starts at `path` if this deletes one, otherwise null.
+        @Nullable
+        public final byte[] rangeEnd;
+
+        public ExactDeletion(TrieTombstoneMarker.Covering deletion, byte[] path, @Nullable byte[] rangeEnd)
+        {
+            assert deletion.deletionKind() != TrieTombstoneMarker.Kind.CELL;
+            assert (rangeEnd != null) == (deletion.deletionKind() == TrieTombstoneMarker.Kind.RANGE);
+            this.deletion = deletion;
+            this.path = path;
+            this.rangeEnd = rangeEnd;
+        }
+
+        private void serialize(EncodingStats stats, DataOutputPlus out) throws IOException
+        {
+            out.writeByte(deletion.deletionKind().ordinal());
+            out.writeUnsignedVInt(deletion.markedForDeleteAt() - stats.minTimestamp);
+            out.writeUnsignedVInt(deletion.localDeletionTime() - stats.minLocalDeletionTime);
+            Serializer.writeByteArray(path, out);
+            if (rangeEnd != null)
+                Serializer.writeByteArray(rangeEnd, out);
+        }
+
+        private static ExactDeletion deserialize(EncodingStats stats, DataInputPlus in) throws IOException
+        {
+            int kindCode = in.readUnsignedByte();
+            if (kindCode >= KINDS.length || KINDS[kindCode] == TrieTombstoneMarker.Kind.CELL)
+                throw new IOException("Unknown kind of deletion " + kindCode);
+            TrieTombstoneMarker.Kind kind = KINDS[kindCode];
+            long timestamp = in.readUnsignedVInt() + stats.minTimestamp;
+            long localDeletionTime = in.readUnsignedVInt() + stats.minLocalDeletionTime;
+            byte[] path = Serializer.readByteArray(in);
+            byte[] rangeEnd = kind == TrieTombstoneMarker.Kind.RANGE ? Serializer.readByteArray(in) : null;
+            return new ExactDeletion(TrieTombstoneMarker.covering(timestamp, localDeletionTime, kind), path, rangeEnd);
+        }
+
+        private void updateDigest(HashStream128 h)
+        {
+            h.putByte((byte) deletion.deletionKind().ordinal());
+            // Deliberately omit localDeletionTime to match legacy DeletionTime.digest semantics.
+            h.putLong(deletion.markedForDeleteAt());
+            putPath(h, path);
+            if (rangeEnd != null)
+                putPath(h, rangeEnd);
+        }
+
+        /// The given deletions as a trie, or null if there are none.
+        @Nullable
+        static RangeTrie<TrieTombstoneMarker> toTrie(List<ExactDeletion> deletions)
+        {
+            if (deletions.isEmpty())
+                return null;
+            InMemoryRangeTrie<TrieTombstoneMarker> trie = InMemoryRangeTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+            InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> mutator =
+                trie.mutator(TrieBackedPartition.mergeTombstoneRanges(), Predicates.alwaysFalse());
+            try
+            {
+                for (int i = 0; i < deletions.size(); i++)
+                    deletions.get(i).applyTo(mutator);
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new IllegalStateException("Too many deletions in a trie read response", e);
+            }
+            return trie;
+        }
+
+        private void applyTo(InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> mutator) throws TrieSpaceExhaustedException
+        {
+            ByteComparable.Version version = TrieBackedPartition.BYTE_COMPARABLE_VERSION;
+            ByteComparable start = ByteComparable.preencoded(version, path);
+            switch (deletion.deletionKind())
+            {
+                case RANGE:
+                    mutator.apply(RangeTrie.range(start, true, ByteComparable.preencoded(version, rangeEnd), false, version, deletion));
+                    break;
+                case PARTITION:
+                    mutator.apply(RangeTrie.branch(start, version, deletion));
+                    break;
+                case ROW:
+                    mutator.apply(RangeTrie.branch(start, version, deletion));
+                    TrieSchemaNormalizer.applyLevelMarkerBothSides(mutator, path, TrieTombstoneMarker.LevelMarker.ROW);
+                    break;
+                case COLUMN:
+                    mutator.apply(RangeTrie.branch(start, version, deletion));
+                    TrieSchemaNormalizer.applyLevelMarkerBothSides(mutator, path, TrieTombstoneMarker.LevelMarker.COLUMN);
+                    break;
+                default:
+                    throw new AssertionError(deletion);
             }
         }
     }
 
+    private static void putPath(HashStream128 h, byte[] path)
+    {
+        h.putInt(path.length);
+        if (path.length > 0)
+            h.putBytes(path);
+    }
+
     public static final class DeletionSummary
     {
+        public static final DeletionSummary NONE = exact(Collections.emptyList(), Collections.emptyList());
+
         public final TrieSummaryMode mode;
-        @Nullable
-        public final EncodingStats deletionEncodingStats;
-        public final byte[] exactDeletionTrieBytes;
-        public final long exactDeletionRootPos;
-        public final byte[] exactOmittedLiveEntriesBytes;
+        public final List<ExactDeletion> exactDeletions;
+        public final List<OmittedLiveEntry> exactOmittedEntries;
         public final List<PotentiallyDeletedSpan> spans;
+        /// The serialized form of an exact summary.
+        @Nullable
+        private volatile byte[] encoded;
 
         private DeletionSummary(TrieSummaryMode mode,
-                                @Nullable EncodingStats deletionEncodingStats,
-                                byte[] exactDeletionTrieBytes,
-                                long exactDeletionRootPos,
-                                byte[] exactOmittedLiveEntriesBytes,
+                                List<ExactDeletion> exactDeletions,
+                                List<OmittedLiveEntry> exactOmittedEntries,
                                 List<PotentiallyDeletedSpan> spans)
         {
             this.mode = mode;
-            this.deletionEncodingStats = deletionEncodingStats;
-            this.exactDeletionTrieBytes = exactDeletionTrieBytes;
-            this.exactDeletionRootPos = exactDeletionRootPos;
-            this.exactOmittedLiveEntriesBytes = exactOmittedLiveEntriesBytes;
+            this.exactDeletions = exactDeletions;
+            this.exactOmittedEntries = exactOmittedEntries;
             this.spans = spans;
         }
 
-        public static DeletionSummary exact(EncodingStats deletionEncodingStats,
-                                            byte[] exactDeletionTrieBytes,
-                                            long exactDeletionRootPos,
-                                            byte[] exactOmittedLiveEntriesBytes)
+        public static DeletionSummary exact(List<ExactDeletion> deletions, List<OmittedLiveEntry> omittedEntries)
         {
-            return new DeletionSummary(TrieSummaryMode.EXACT,
-                                       deletionEncodingStats,
-                                       exactDeletionTrieBytes != null ? exactDeletionTrieBytes : EMPTY_BYTES,
-                                       exactDeletionRootPos,
-                                       exactOmittedLiveEntriesBytes != null ? exactOmittedLiveEntriesBytes : EMPTY_BYTES,
-                                       Collections.emptyList());
+            return new DeletionSummary(TrieSummaryMode.EXACT, deletions, omittedEntries, Collections.emptyList());
         }
 
         public static DeletionSummary summarized(List<PotentiallyDeletedSpan> spans)
         {
             return new DeletionSummary(TrieSummaryMode.SUMMARIZED,
-                                       null,
-                                       EMPTY_BYTES,
-                                       0L,
-                                       EMPTY_BYTES,
+                                       Collections.emptyList(),
+                                       Collections.emptyList(),
                                        spans != null ? spans : Collections.emptyList());
+        }
+
+        /// Whether this has no deletions at all.
+        public boolean isEmpty()
+        {
+            return exactDeletions.isEmpty() && exactOmittedEntries.isEmpty() && spans.isEmpty();
+        }
+
+        private byte[] encoded()
+        {
+            assert mode == TrieSummaryMode.EXACT;
+            byte[] bytes = encoded;
+            if (bytes != null)
+                return bytes;
+            try
+            {
+                return encoded = isEmpty() ? EMPTY_BYTES : encode();
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        private byte[] encode() throws IOException
+        {
+            EncodingStats.Collector collector = new EncodingStats.Collector();
+            for (int i = 0; i < exactDeletions.size(); i++)
+                collector.update(exactDeletions.get(i).deletion);
+            for (int i = 0; i < exactOmittedEntries.size(); i++)
+            {
+                OmittedLiveEntry e = exactOmittedEntries.get(i);
+                collector.updateTimestamp(e.timestamp);
+                collector.updateLocalDeletionTime(e.localDeletionTime);
+                if (e.hasTtl())
+                    collector.updateTTL(e.ttl);
+            }
+            EncodingStats stats = collector.get();
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                EncodingStats.serializer.serialize(stats, out);
+                out.writeUnsignedVInt32(exactDeletions.size());
+                for (int i = 0; i < exactDeletions.size(); i++)
+                    exactDeletions.get(i).serialize(stats, out);
+                out.writeUnsignedVInt32(exactOmittedEntries.size());
+                for (int i = 0; i < exactOmittedEntries.size(); i++)
+                    exactOmittedEntries.get(i).serialize(stats, out);
+                return out.toByteArray();
+            }
+        }
+
+        private static DeletionSummary decode(byte[] encoded) throws IOException
+        {
+            if (encoded.length == 0)
+                return NONE;
+            try (DataInputBuffer in = new DataInputBuffer(encoded))
+            {
+                EncodingStats stats = EncodingStats.serializer.deserialize(in);
+                int deletionCount = in.readUnsignedVInt32();
+                List<ExactDeletion> deletions = new ArrayList<>();
+                for (int i = 0; i < deletionCount; i++)
+                    deletions.add(ExactDeletion.deserialize(stats, in));
+                int omittedCount = in.readUnsignedVInt32();
+                List<OmittedLiveEntry> omitted = new ArrayList<>();
+                for (int i = 0; i < omittedCount; i++)
+                    omitted.add(OmittedLiveEntry.deserialize(stats, in));
+                return exact(deletions, omitted);
+            }
         }
     }
 
@@ -388,7 +544,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             private int[] regularColumnIndexes = new int[0];
             private RefCountedTrieBuffer liveTrieBuffer = RefCountedTrieBuffer.EMPTY;
             private long liveTrieRootPos;
-            private DeletionSummary deletionSummary = DeletionSummary.exact(EncodingStats.NO_STATS, EMPTY_BYTES, 0L, EMPTY_BYTES);
+            private DeletionSummary deletionSummary = DeletionSummary.NONE;
             @Nullable
             private float[] rowScores;
             @Nullable
@@ -828,102 +984,12 @@ public abstract class TrieReadResponse implements SharedMessagePayload
 
     private static void updateExactDeletionDigest(HashStream128 h, DeletionSummary summary)
     {
-        EncodingStats delStats = summary.deletionEncodingStats != null
-                                 ? summary.deletionEncodingStats
-                                 : EncodingStats.NO_STATS;
-        if (summary.exactDeletionTrieBytes.length > 0 && summary.exactDeletionRootPos > 0)
-        {
-            TrieTableSerDe.MarkerSerDe markerSerDe = new TrieTableSerDe.MarkerSerDe(delStats);
-            OnDiskRangeTrie<TrieTombstoneMarker> delTrie = OnDiskRangeTrie.open(ByteBuffer.wrap(summary.exactDeletionTrieBytes),
-                                                                                markerSerDe,
-                                                                                TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                                                summary.exactDeletionRootPos);
-            try (RangeCursor<TrieTombstoneMarker> cursor = delTrie.cursor(Direction.FORWARD))
-            {
-                TriePathReconstructor path = new TriePathReconstructor();
-                long pos = cursor.getPositionAndAssertFresh();
-                while (true)
-                {
-                    TrieTombstoneMarker marker = BasicCursor.content(cursor, pos);
-                    if (marker != null)
-                    {
-                        h.putByte((byte) 1);
-                        h.putInt(path.keyPos);
-                        if (path.keyPos > 0)
-                            h.putBytes(path.keyBytes, 0, path.keyPos);
-                        h.putByte((byte) (Cursor.isOnReturnPath(pos) ? 1 : 0));
-                        updateCoveringDigest(h, marker.leftDeletion());
-                        updateCoveringDigest(h, marker.rightDeletion());
-                        updateCoveringDigest(h, marker.pointDeletion());
-                        h.putByte((byte) (marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW) ? 1 : 0));
-                        h.putByte((byte) (marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN) ? 1 : 0));
-                    }
-                    long next = cursor.advanceMultiple(path);
-                    if (Cursor.isExhausted(next))
-                        break;
-                    if (Cursor.ascended(next, pos))
-                    {
-                        int depth = Cursor.depth(next);
-                        if (depth > 0)
-                        {
-                            path.resetPathLength(depth - 1);
-                            path.addPathByte(Cursor.incomingTransition(next));
-                        }
-                        else
-                        {
-                            path.resetPathLength(0);
-                        }
-                    }
-                    else
-                    {
-                        path.addPathByte(Cursor.incomingTransition(next));
-                    }
-                    pos = next;
-                }
-            }
-        }
-        h.putByte((byte) 0xFF);
-
-        if (summary.exactOmittedLiveEntriesBytes.length > 0)
-        {
-            try
-            {
-                List<OmittedLiveEntry> omitted = OmittedLiveEntry.decodeAll(summary.exactOmittedLiveEntriesBytes, delStats);
-                h.putInt(omitted.size());
-                for (int i = 0; i < omitted.size(); i++)
-                {
-                    OmittedLiveEntry e = omitted.get(i);
-                    h.putInt(e.keyPath.length);
-                    if (e.keyPath.length > 0)
-                        h.putBytes(e.keyPath);
-                    h.putByte(e.kind);
-                    h.putLong(e.timestamp);
-                    if (e.kind == OMITTED_EXPIRED_CELL || e.kind == OMITTED_EXPIRED_LIVENESS)
-                    {
-                        h.putInt(e.ttl);
-                        h.putLong(e.localDeletionTime);
-                    }
-                    if (e.kind == OMITTED_EXPIRED_CELL && e.valueBytes != null)
-                        LiveDigestAccumulator.putBufferWithLength(h, e.valueBytes);
-                }
-            }
-            catch (IOException e)
-            {
-                throw new AssertionError("Failed decoding exact omitted live entries for digest", e);
-            }
-        }
-    }
-
-    private static void updateCoveringDigest(HashStream128 h, @Nullable TrieTombstoneMarker.Covering cov)
-    {
-        if (cov == null)
-        {
-            h.putByte((byte) 0);
-            return;
-        }
-        h.putByte((byte) (cov.deletionKind().ordinal() + 1));
-        // Deliberately omit localDeletionTime to match legacy DeletionTime.digest semantics.
-        h.putLong(cov.markedForDeleteAt());
+        h.putInt(summary.exactDeletions.size());
+        for (int i = 0; i < summary.exactDeletions.size(); i++)
+            summary.exactDeletions.get(i).updateDigest(h);
+        h.putInt(summary.exactOmittedEntries.size());
+        for (int i = 0; i < summary.exactOmittedEntries.size(); i++)
+            summary.exactOmittedEntries.get(i).updateDigest(h);
     }
 
     private static final class Serializer implements IVersionedSerializer<TrieReadResponse>
@@ -982,11 +1048,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             DeletionSummary ds = data.deletionSummary;
             if (ds.mode == TrieSummaryMode.EXACT)
             {
-                EncodingStats.serializer.serialize(ds.deletionEncodingStats, out);
-                writeByteArray(ds.exactDeletionTrieBytes, out);
-                if (ds.exactDeletionTrieBytes.length > 0)
-                    out.writeUnsignedVInt(ds.exactDeletionRootPos);
-                writeByteArray(ds.exactOmittedLiveEntriesBytes, out);
+                writeByteArray(ds.encoded(), out);
             }
             else
             {
@@ -1082,11 +1144,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                 DeletionSummary ds;
                 if ((flags & FLAG_SUMMARY_IS_EXACT) != 0)
                 {
-                    EncodingStats delStats = EncodingStats.serializer.deserialize(in);
-                    byte[] delTrieBytes = readByteArray(in);
-                    long delRootPos = delTrieBytes.length > 0 ? in.readUnsignedVInt() : 0L;
-                    byte[] omittedBytes = readByteArray(in);
-                    ds = DeletionSummary.exact(delStats, delTrieBytes, delRootPos, omittedBytes);
+                    ds = DeletionSummary.decode(readByteArray(in));
                 }
                 else
                 {
@@ -1189,11 +1247,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             DeletionSummary ds = data.deletionSummary;
             if (ds.mode == TrieSummaryMode.EXACT)
             {
-                size += EncodingStats.serializer.serializedSize(ds.deletionEncodingStats);
-                size += byteArraySize(ds.exactDeletionTrieBytes);
-                if (ds.exactDeletionTrieBytes.length > 0)
-                    size += VIntCoding.computeUnsignedVIntSize(ds.exactDeletionRootPos);
-                size += byteArraySize(ds.exactOmittedLiveEntriesBytes);
+                size += byteArraySize(ds.encoded());
             }
             else
             {

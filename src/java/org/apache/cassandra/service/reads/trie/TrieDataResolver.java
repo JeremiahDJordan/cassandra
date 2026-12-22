@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.service.reads.trie;
 
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -41,7 +40,6 @@ import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
-import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.DataLimits;
@@ -54,7 +52,6 @@ import org.apache.cassandra.db.rows.Cells;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
-import org.apache.cassandra.db.tries.OnDiskRangeTrie;
 import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
@@ -65,7 +62,6 @@ import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
-import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.net.Message;
@@ -654,35 +650,10 @@ public final class TrieDataResolver
                 singlePkOss50 = null;
             }
 
-            RangeTrie<TrieTombstoneMarker> delTrie = null;
-            List<TrieReadResponse.OmittedLiveEntry> omitted = Collections.emptyList();
-            if (isExact())
-            {
-                TrieReadResponse.DeletionSummary sum = response.deletionSummary;
-                if (sum.exactDeletionTrieBytes.length > 0 && sum.exactDeletionRootPos > 0)
-                {
-                    SerializationHeader delHeader = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), sum.deletionEncodingStats);
-                    delTrie = OnDiskRangeTrie.open(ByteBuffer.wrap(sum.exactDeletionTrieBytes),
-                                                   new TrieTableSerDe.MarkerSerDe(delHeader),
-                                                   TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                   sum.exactDeletionRootPos);
-                }
-                if (sum.exactOmittedLiveEntriesBytes.length > 0)
-                {
-                    try
-                    {
-                        omitted = TrieReadResponse.OmittedLiveEntry.decodeAll(sum.exactOmittedLiveEntriesBytes, sum.deletionEncodingStats);
-                    }
-                    catch (IOException e)
-                    {
-                        throw new IllegalStateException("Failed decoding exact omitted entries", e);
-                    }
-                }
-            }
-            this.exactDelTrie = delTrie;
-            this.exactOmitted = omitted;
-            for (int i = 0; i < omitted.size(); i++)
-                indexOmitted(omitted.get(i), metadata, columns);
+            this.exactDelTrie = TrieReadResponse.ExactDeletion.toTrie(response.deletionSummary.exactDeletions);
+            this.exactOmitted = response.deletionSummary.exactOmittedEntries;
+            for (int i = 0; i < exactOmitted.size(); i++)
+                indexOmitted(exactOmitted.get(i), metadata, columns);
         }
 
         boolean isExact()

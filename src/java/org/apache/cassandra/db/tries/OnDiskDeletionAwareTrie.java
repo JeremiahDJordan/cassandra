@@ -266,6 +266,13 @@ implements DeletionAwareTrie<T, D>
             return cursor;
         }
 
+        /// A forward cursor over the deletion branch of the root, which the caller must close.
+        public RangeCursor<D> deletions()
+        {
+            RangeCursor<D> branch = cursor.deletionBranchCursor(Direction.FORWARD);
+            return branch != null ? branch : RangeCursor.empty(Direction.FORWARD, cursor.byteComparableVersion());
+        }
+
         /// Transfers ownership of the open cursor repositioned at depth 0 for a forward walk, or `null` if unavailable.
         @Nullable
         public DeletionAwareCursor<T, D> claimForwardCursor()

@@ -16,58 +16,47 @@
 
 package org.apache.cassandra.service.reads.trie;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
-import com.google.common.base.Predicates;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.Columns;
-import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
-import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
-import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
-import org.apache.cassandra.db.tries.BasicCursor;
-import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
-import org.apache.cassandra.db.tries.InMemoryRangeTrie;
-import org.apache.cassandra.db.tries.OnDiskTrieWriter;
-import org.apache.cassandra.db.tries.RangeCursor;
-import org.apache.cassandra.db.tries.RangeTrie;
-import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.db.tries.TrieSet;
-import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
-import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
-import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
-import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// Builds the [TrieReadResponse.DeletionSummary] for a local trie read, starting in `EXACT` mode and switching
 /// losslessly to `SUMMARIZED` spans when hard entry or byte budgets are exceeded.
-final class TrieDeletionSummaryBuilder implements AutoCloseable
+final class TrieDeletionSummaryBuilder
 {
     private static final byte[] EMPTY_BYTES = new byte[0];
     private static final byte[] MAX_SUFFIX_BYTE = new byte[]{ (byte) 0xFF };
+    private static final byte[] STATIC_ROW_START = TrieReadMergeResolver.toOss50Bytes(TrieBackedPartition.STATIC_CLUSTERING_PATH);
+    private static final byte[] STATIC_ROW_END = TrieReadMergeResolver.toOss50Bytes(TrieBackedPartition.BOTTOM_PATH);
     private static final int ESTIMATED_MARKER_WIRE_BYTES = 32;
+    /// Listing more markers than this costs more than it saves when the sources of a partition are merged.
+    private static final int MAX_LISTED_MARKERS = 256;
 
     private final TableMetadata currentMeta;
     private final boolean singlePartition;
     private final long purgeBefore;
     private final Columns fetchedStatics;
-    private final boolean[] fetchedStaticIdx;
-    private final boolean[] fetchedRegularIdx;
+    /// Whether the column or cell at a path in a partition is fetched.
+    private final Predicate<byte[]> isPathFetched;
     private final int exactMaxEntries;
     private final int exactMaxBytes;
     private final TrieReadLimitTracker limitTracker;
@@ -75,8 +64,7 @@ final class TrieDeletionSummaryBuilder implements AutoCloseable
     private boolean exactMode = true;
     private int exactEntryCount;
     private int exactEstimatedBytes;
-    @Nullable
-    private InMemoryRangeTrie<TrieTombstoneMarker> exactDelTrie;
+    private final List<TrieReadResponse.ExactDeletion> exactDeletions = new ArrayList<>();
     private final List<TrieReadResponse.OmittedLiveEntry> exactOmittedEntries = new ArrayList<>();
     private final List<TrieReadResponse.PotentiallyDeletedSpan> summarizedSpans = new ArrayList<>();
     private int summarizedSpanBytes;
@@ -85,16 +73,14 @@ final class TrieDeletionSummaryBuilder implements AutoCloseable
                                boolean singlePartition,
                                long purgeBefore,
                                Columns fetchedStatics,
-                               boolean[] fetchedStaticIdx,
-                               boolean[] fetchedRegularIdx,
+                               Predicate<byte[]> isPathFetched,
                                TrieReadLimitTracker limitTracker)
     {
         this.currentMeta = currentMeta;
         this.singlePartition = singlePartition;
         this.purgeBefore = purgeBefore;
         this.fetchedStatics = fetchedStatics;
-        this.fetchedStaticIdx = fetchedStaticIdx;
-        this.fetchedRegularIdx = fetchedRegularIdx;
+        this.isPathFetched = isPathFetched;
         this.exactMaxEntries = DatabaseDescriptor.getTrieReadExactTombstoneBudget();
         this.exactMaxBytes = DatabaseDescriptor.getTrieReadExactDeletionByteBudget();
         this.limitTracker = limitTracker;
@@ -102,30 +88,37 @@ final class TrieDeletionSummaryBuilder implements AutoCloseable
 
     void recordOmittedCell(byte[] fullCellPath, CellData<?, ?> cell)
     {
-        limitTracker.countVisitedTombstone();
-        long ldt = cell.localDeletionTime();
-        if (ldt < purgeBefore)
-            return;
         if (cell.isTombstone())
         {
-            recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
-                fullCellPath,
-                TrieReadResponse.OMITTED_CELL_TOMBSTONE,
-                cell.timestamp(),
-                ldt,
-                CellData.NO_TTL,
-                null));
+            recordCellDeletion(fullCellPath, cell.timestamp(), cell.localDeletionTime());
+            return;
         }
-        else
-        {
-            recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
-                fullCellPath,
-                TrieReadResponse.OMITTED_EXPIRED_CELL,
-                cell.timestamp(),
-                ldt,
-                cell.ttl(),
-                ByteBufferUtil.clone(cell.buffer())));
-        }
+        limitTracker.countVisitedTombstone();
+        if (cell.localDeletionTime() < purgeBefore)
+            return;
+        recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
+            fullCellPath,
+            TrieReadResponse.OMITTED_EXPIRED_CELL,
+            cell.timestamp(),
+            cell.localDeletionTime(),
+            cell.ttl(),
+            ByteBufferUtil.clone(cell.buffer())));
+    }
+
+    /// Records the deletion of a cell. Compacted sstables have it in the deletion branch, others and memtables as a cell,
+    /// so it must not show in the summary where it is from.
+    private void recordCellDeletion(byte[] fullCellPath, long timestamp, long localDeletionTime)
+    {
+        limitTracker.countVisitedTombstone();
+        if (localDeletionTime < purgeBefore)
+            return;
+        recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
+            fullCellPath,
+            TrieReadResponse.OMITTED_CELL_TOMBSTONE,
+            timestamp,
+            localDeletionTime,
+            CellData.NO_TTL,
+            null));
     }
 
     void recordOmittedLiveness(byte[] rowFullPrefix, LivenessInfo liveness)
@@ -157,14 +150,74 @@ final class TrieDeletionSummaryBuilder implements AutoCloseable
         exactEstimatedBytes += estBytes;
     }
 
-    void recordPartitionDeletions(byte[] pkPrefix, Slices slices, List<TrieSourceCollector.PartitionSource> sources)
+    /// Whether the partition with the given sources has few enough deletion markers to list them all. A deletion has up to
+    /// two markers in each source, and may be replaced by one in another source. The limit leaves room for that, so that it
+    /// is the number of deletions that decides whether they fit into the summary, and not how they are spread over sources.
+    boolean admitsListOfDeletions(List<TrieSourceCollector.PartitionSource> sources)
+    {
+        return estimatedDeletionMarkers(sources) <= Math.min(4L * exactMaxEntries, MAX_LISTED_MARKERS);
+    }
+
+    private static long estimatedDeletionMarkers(List<TrieSourceCollector.PartitionSource> sources)
+    {
+        long markers = 0L;
+        for (int i = 0; i < sources.size(); i++)
+            markers += sources.get(i).estimatedDeletionBranchMarkers;
+        return markers;
+    }
+
+    /// The deletions in the given bounds of a partition whose deletions were not listed, or null if there are too many.
+    @Nullable
+    private PartitionDeletions readDeletions(List<TrieSourceCollector.PartitionSource> sources, byte[][] bounds)
+    {
+        if (estimatedDeletionMarkers(sources) > exactMaxEntries)
+            return null;
+        ByteComparable[] boundaries = new ByteComparable[bounds.length];
+        for (int i = 0; i < bounds.length; i++)
+            boundaries[i] = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, bounds[i]);
+        TrieSet requested = TrieSet.ranges(TrieBackedPartition.BYTE_COMPARABLE_VERSION, boundaries);
+        List<PartitionDeletions> deletions = new ArrayList<>(sources.size() + 1);
+        for (int i = 0; i < sources.size(); i++)
+        {
+            TrieTombstoneMarker.Covering partitionDeletion = TrieTombstoneMarker.applicableDeletionAtRoot(sources.get(i).trie);
+            if (partitionDeletion != null)
+                deletions.add(PartitionDeletions.ofPartition(partitionDeletion));
+            deletions.add(PartitionDeletions.read(sources.get(i).trie.deletionBranchAtRoot().intersect(requested).cursor(Direction.FORWARD)));
+        }
+        return PartitionDeletions.merge(deletions);
+    }
+
+    /// Records the deletions in the given slices of a partition. `deletions` has the ones of all its sources, or is null
+    /// if they were not listed (see [#admitsListOfDeletions]).
+    void recordPartitionDeletions(byte[] pkPrefix,
+                                  Slices slices,
+                                  List<TrieSourceCollector.PartitionSource> sources,
+                                  @Nullable PartitionDeletions deletions)
+    {
+        recordPartitionSpan(pkPrefix, sources);
+        if (!exactMode)
+            return;
+        byte[][] bounds = bounds(slices);
+        if (deletions == null)
+            deletions = readDeletions(sources, bounds);
+        if (deletions == null)
+            switchToSummarized();
+        if (deletions == null || deletions.size() == 0)
+            return;
+
+        TrieTombstoneMarker.Covering partitionDeletion = deletions.partitionDeletion();
+        if (partitionDeletion != null
+            && !recordExactDeletion(TrieTombstoneMarker.covering(partitionDeletion, TrieTombstoneMarker.Kind.PARTITION), pkPrefix))
+            return;
+        recordMarkers(pkPrefix, deletions, bounds);
+    }
+
+    private void recordPartitionSpan(byte[] pkPrefix, List<TrieSourceCollector.PartitionSource> sources)
     {
         // Read volatile PartitionData deletion metadata AFTER live walk (acquire fence).
         boolean anyHasDel = false;
         long maxDelTs = Long.MIN_VALUE;
         int unionFlags = 0;
-        long totalEstBranchMarkers = 0L;
-
         for (int i = 0; i < sources.size(); i++)
         {
             TrieSourceCollector.PartitionSource ps = sources.get(i);
@@ -176,312 +229,153 @@ final class TrieDeletionSummaryBuilder implements AutoCloseable
                 anyHasDel = true;
             }
             unionFlags |= ps.currentDeletionFlags();
-            if (ps.estimatedDeletionBranchMarkers == Integer.MAX_VALUE)
-                totalEstBranchMarkers = Long.MAX_VALUE;
-            else if (totalEstBranchMarkers != Long.MAX_VALUE)
-                totalEstBranchMarkers += ps.estimatedDeletionBranchMarkers;
         }
-
-        if (anyHasDel)
-        {
-            byte spanFlags = 0;
-            if (!fetchedStatics.isEmpty()
-                && (unionFlags & (TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION
-                                  | TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING)) != 0)
-            {
-                spanFlags |= TrieReadResponse.SPAN_FLAG_STATIC_OR_PARTITION;
-            }
-            if ((unionFlags & TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING) != 0)
-                spanFlags |= TrieReadResponse.SPAN_FLAG_HAS_CELL_OR_EXPIRING;
-
-            byte[] spanStart = singlePartition ? EMPTY_BYTES : pkPrefix;
-            byte[] spanEnd = singlePartition ? MAX_SUFFIX_BYTE : TrieReadMergeResolver.concat(pkPrefix, MAX_SUFFIX_BYTE);
-            addSummarizedSpan(new TrieReadResponse.PotentiallyDeletedSpan(spanStart, spanEnd, maxDelTs, spanFlags));
-        }
-
-        if (!exactMode)
+        if (!anyHasDel)
             return;
 
-        if (totalEstBranchMarkers > exactMaxEntries || exactEntryCount + totalEstBranchMarkers > exactMaxEntries)
+        byte spanFlags = 0;
+        if (!fetchedStatics.isEmpty()
+            && (unionFlags & (TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION
+                              | TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING)) != 0)
         {
-            switchToSummarized();
-            return;
+            spanFlags |= TrieReadResponse.SPAN_FLAG_STATIC_OR_PARTITION;
         }
+        if ((unionFlags & TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING) != 0)
+            spanFlags |= TrieReadResponse.SPAN_FLAG_HAS_CELL_OR_EXPIRING;
 
-        RangeTrie<TrieTombstoneMarker> combinedDel = mergePartitionDeletionBranches(sources);
-        if (combinedDel == null)
-            return;
-
-        TrieTombstoneMarker.Covering rootPartDel = null;
-        for (int i = 0; i < sources.size(); i++)
-        {
-            DeletionTime dt = TrieTombstoneMarker.applicableDeletionOrLiveAtRoot(sources.get(i).trie);
-            if (!dt.isLive() && dt.localDeletionTime() >= purgeBefore)
-            {
-                if (rootPartDel == null || dt.supersedes(rootPartDel))
-                    rootPartDel = TrieTombstoneMarker.covering(dt.markedForDeleteAt(), dt.localDeletionTime(), TrieTombstoneMarker.Kind.PARTITION);
-            }
-        }
-        if (rootPartDel != null)
-        {
-            limitTracker.countVisitedTombstone();
-            if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + pkPrefix.length))
-                return;
-            if (exactDelTrie == null)
-                exactDelTrie = InMemoryRangeTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-            try
-            {
-                exactDelTrie.mutator(TrieBackedPartition.mergeTombstoneRanges(), Predicates.alwaysFalse())
-                            .apply(RangeTrie.branch(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkPrefix),
-                                                    TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                    rootPartDel));
-            }
-            catch (TrieSpaceExhaustedException e)
-            {
-                switchToSummarized();
-                return;
-            }
-        }
-
-        ByteComparable[] delBounds = buildDeletionSliceBounds(slices);
-        RangeTrie<TrieTombstoneMarker> slicedDel = delBounds == null
-                                                   ? combinedDel
-                                                   : combinedDel.intersect(TrieSet.ranges(TrieBackedPartition.BYTE_COMPARABLE_VERSION, delBounds));
-
-        collectExactDeletionMarkers(pkPrefix, slicedDel);
+        byte[] spanStart = singlePartition ? EMPTY_BYTES : pkPrefix;
+        byte[] spanEnd = singlePartition ? MAX_SUFFIX_BYTE : TrieReadMergeResolver.concat(pkPrefix, MAX_SUFFIX_BYTE);
+        addSummarizedSpan(new TrieReadResponse.PotentiallyDeletedSpan(spanStart, spanEnd, maxDelTs, spanFlags));
     }
 
-    @Nullable
-    private static RangeTrie<TrieTombstoneMarker> mergePartitionDeletionBranches(List<TrieSourceCollector.PartitionSource> sources)
+    /// The starts and ends of the parts of the partition whose deletions are to be recorded.
+    private byte[][] bounds(Slices slices)
     {
-        List<RangeTrie<TrieTombstoneMarker>> delBranches = null;
-        for (int i = 0; i < sources.size(); i++)
-        {
-            TrieSourceCollector.PartitionSource ps = sources.get(i);
-            if (!ps.trie.hasDeletionBranchAtRoot())
-                continue;
-            RangeTrie<TrieTombstoneMarker> del = ps.trie.deletionBranchAtRoot();
-            if (del != null)
-            {
-                if (delBranches == null)
-                    delBranches = new ArrayList<>(sources.size());
-                delBranches.add(del);
-            }
-        }
-        if (delBranches == null || delBranches.isEmpty())
-            return null;
-        return delBranches.size() == 1
-               ? delBranches.get(0)
-               : RangeTrie.merge(delBranches, TrieTombstoneMarker::merge);
-    }
-
-    @Nullable
-    private ByteComparable[] buildDeletionSliceBounds(Slices slices)
-    {
-        if (slices.isEmpty() && fetchedStatics.isEmpty())
-            return new ByteComparable[0];
-        if (!fetchedStatics.isEmpty() && !slices.hasLowerBound() && !slices.hasUpperBound() && slices.size() == 1)
-            return null;
-
         int extra = fetchedStatics.isEmpty() ? 0 : 2;
-        ByteComparable[] bounds = new ByteComparable[extra + slices.size() * 2];
+        byte[][] bounds = new byte[extra + slices.size() * 2][];
         int idx = 0;
         if (!fetchedStatics.isEmpty())
         {
-            bounds[idx++] = TrieBackedPartition.STATIC_CLUSTERING_PATH;
-            bounds[idx++] = TrieBackedPartition.BOTTOM_PATH;
+            bounds[idx++] = STATIC_ROW_START;
+            bounds[idx++] = STATIC_ROW_END;
         }
         for (int i = 0; i < slices.size(); i++)
         {
-            bounds[idx++] = currentMeta.comparator.asByteComparable(slices.get(i).start());
-            bounds[idx++] = currentMeta.comparator.asByteComparable(slices.get(i).end());
+            bounds[idx++] = TrieReadMergeResolver.toOss50Bytes(currentMeta.comparator.asByteComparable(slices.get(i).start()));
+            bounds[idx++] = TrieReadMergeResolver.toOss50Bytes(currentMeta.comparator.asByteComparable(slices.get(i).end()));
         }
         return bounds;
     }
 
-    private void collectExactDeletionMarkers(byte[] pkPrefix, RangeTrie<TrieTombstoneMarker> slicedDel)
+    private static boolean isInBounds(byte[] path, byte[][] bounds)
     {
-        if (exactDelTrie == null)
-            exactDelTrie = InMemoryRangeTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+        for (int i = 0; i < bounds.length; i += 2)
+        {
+            if (Arrays.compareUnsigned(bounds[i], path) <= 0 && Arrays.compareUnsigned(path, bounds[i + 1]) < 0)
+                return true;
+        }
+        return false;
+    }
 
-        InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> delMutator =
-            exactDelTrie.mutator(TrieBackedPartition.mergeTombstoneRanges(), Predicates.alwaysFalse());
-
+    /// Records the deletions below the level of the partition.
+    private void recordMarkers(byte[] pkPrefix, PartitionDeletions deletions, byte[][] bounds)
+    {
         TrieTombstoneMarker.Covering activeRange = null;
         byte[] activeRangeStart = null;
-        List<byte[]> cellPointPaths = new ArrayList<>();
-        List<TrieTombstoneMarker.Covering> cellPointCoverings = new ArrayList<>();
-
-        try (RangeCursor<TrieTombstoneMarker> cursor = slicedDel.cursor(Direction.FORWARD))
+        for (int i = 0; i < deletions.size(); i++)
         {
-            TriePathReconstructor path = new TriePathReconstructor();
-            long pos = cursor.getPositionAndAssertFresh();
-            while (true)
+            TrieTombstoneMarker marker = deletions.marker(i);
+            byte[] path = deletions.path(i);
+            if (marker == null || path.length == 0)
+                continue;
+
+            TrieTombstoneMarker.Covering right = marker.rightDeletion();
+            if (!TrieReadMergeResolver.isTrueRangeBoundary(marker, path.length))
             {
-                TrieTombstoneMarker marker = BasicCursor.content(cursor, pos);
-                if (marker != null)
-                {
-                    boolean isReturn = Cursor.isOnReturnPath(pos);
-                    byte[] relPath = Arrays.copyOf(path.keyBytes, path.keyPos);
-                    byte[] fullPath = singlePartition ? relPath : TrieReadMergeResolver.concat(pkPrefix, relPath);
-
-                    TrieTombstoneMarker.Covering pt = marker.pointDeletion();
-                    if (pt != null && !isReturn)
-                    {
-                        boolean fetchedTarget = pt.deletionKind() != TrieTombstoneMarker.Kind.CELL || isColumnPathFetched(relPath);
-                        if (fetchedTarget)
-                        {
-                            limitTracker.countVisitedTombstone();
-                            if (pt.localDeletionTime() >= purgeBefore)
-                            {
-                                if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + fullPath.length))
-                                    return;
-                                if (pt.deletionKind() == TrieTombstoneMarker.Kind.CELL)
-                                {
-                                    cellPointPaths.add(fullPath);
-                                    cellPointCoverings.add(pt);
-                                }
-                                else
-                                {
-                                    delMutator.apply(RangeTrie.branch(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, fullPath),
-                                                                      TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                                      pt));
-                                }
-                            }
-                        }
-                    }
-
-                    TrieTombstoneMarker.Covering rawRight = marker.rightDeletion();
-                    TrieTombstoneMarker.Covering rawLeft = marker.leftDeletion();
-                    TrieTombstoneMarker.Covering right = purgeCovering(rawRight);
-                    TrieTombstoneMarker.Covering left = purgeCovering(rawLeft);
-
-                    if (!isReturn && rawRight != null)
-                    {
-                        TrieTombstoneMarker.Kind rk = rawRight.deletionKind();
-                        if (rk == TrieTombstoneMarker.Kind.PARTITION && path.keyPos == 0)
-                        {
-                            limitTracker.countVisitedTombstone();
-                            if (right != null)
-                            {
-                                if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + pkPrefix.length))
-                                    return;
-                                delMutator.apply(RangeTrie.branch(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkPrefix),
-                                                                  TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                                  right));
-                            }
-                        }
-                        else if (rk == TrieTombstoneMarker.Kind.ROW
-                                 && pt == null
-                                 && !Objects.equals(rawLeft, rawRight)
-                                 && !marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN))
-                        {
-                            limitTracker.countVisitedTombstone();
-                            if (right != null)
-                            {
-                                if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + fullPath.length))
-                                    return;
-                                delMutator.apply(RangeTrie.branch(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, fullPath),
-                                                                  TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                                  right));
-                                TrieSchemaNormalizer.applyLevelMarkerBothSides(delMutator, fullPath, TrieTombstoneMarker.LevelMarker.ROW);
-                            }
-                        }
-                        else if (rk == TrieTombstoneMarker.Kind.COLUMN
-                                 && pt == null
-                                 && !Objects.equals(rawLeft, rawRight))
-                        {
-                            if (isColumnPathFetched(relPath))
-                            {
-                                limitTracker.countVisitedTombstone();
-                                if (right != null)
-                                {
-                                    if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + fullPath.length))
-                                        return;
-                                    delMutator.apply(RangeTrie.branch(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, fullPath),
-                                                                      TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                                      right));
-                                    TrieSchemaNormalizer.applyLevelMarkerBothSides(delMutator, fullPath, TrieTombstoneMarker.LevelMarker.COLUMN);
-                                }
-                            }
-                        }
-                        else if (rk == TrieTombstoneMarker.Kind.RANGE && TrieReadMergeResolver.isTrueRangeBoundary(marker, path.keyPos))
-                        {
-                            limitTracker.countVisitedTombstone();
-                        }
-                    }
-
-                    if (TrieReadMergeResolver.isTrueRangeBoundary(marker, path.keyPos))
-                    {
-                        TrieTombstoneMarker.Covering rangeBefore = (left != null && left.deletionKind() == TrieTombstoneMarker.Kind.RANGE) ? left : null;
-                        TrieTombstoneMarker.Covering rangeAfter = (right != null && right.deletionKind() == TrieTombstoneMarker.Kind.RANGE) ? right : null;
-                        if (activeRange != null && !Objects.equals(activeRange, rangeAfter))
-                        {
-                            if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + activeRangeStart.length + fullPath.length))
-                                return;
-                            delMutator.apply(RangeTrie.range(
-                                ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, activeRangeStart), true,
-                                ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, fullPath), false,
-                                TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                activeRange));
-                            activeRange = null;
-                            activeRangeStart = null;
-                        }
-                        if (rangeAfter != null && activeRange == null)
-                        {
-                            activeRange = rangeAfter;
-                            activeRangeStart = fullPath;
-                        }
-                        else if (rangeBefore != null && rangeAfter == null && activeRange != null)
-                        {
-                            if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + activeRangeStart.length + fullPath.length))
-                                return;
-                            delMutator.apply(RangeTrie.range(
-                                ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, activeRangeStart), true,
-                                ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, fullPath), false,
-                                TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                activeRange));
-                            activeRange = null;
-                            activeRangeStart = null;
-                        }
-                    }
-                }
-
-                long next = cursor.advanceMultiple(path);
-                if (Cursor.isExhausted(next))
-                    break;
-                TrieReadMergeResolver.advancePath(path, pos, next);
-                pos = next;
-            }
-
-            if (activeRange != null && activeRangeStart != null)
-            {
-                byte[] topRel = TrieReadMergeResolver.toOss50Bytes(currentMeta.comparator.asByteComparable(ClusteringBound.TOP));
-                byte[] endBound = singlePartition ? topRel : TrieReadMergeResolver.concat(pkPrefix, topRel);
-                if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + activeRangeStart.length + endBound.length))
+                if (!deletions.isOnReturnPath(i) && isInBounds(path, bounds) && !recordRowOrCellDeletion(pkPrefix, path, marker))
                     return;
-                delMutator.apply(RangeTrie.range(
-                    ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, activeRangeStart), true,
-                    ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, endBound), false,
-                    TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                    activeRange));
+                continue;
             }
 
-            for (int i = 0; i < cellPointPaths.size(); i++)
-            {
-                byte[] cellPath = cellPointPaths.get(i);
-                TrieTombstoneMarker.Covering cov = cellPointCoverings.get(i);
-                delMutator.apply(RangeTrie.point(
-                    ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, cellPath),
-                    TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                    true,
-                    TrieTombstoneMarker.point(cov.markedForDeleteAt(), cov.localDeletionTime(), TrieTombstoneMarker.Kind.CELL)));
-            }
+            TrieTombstoneMarker.Covering range = right != null && right.deletionKind() == TrieTombstoneMarker.Kind.RANGE ? right : null;
+            if (Objects.equals(activeRange, range))
+                continue;
+            if (activeRange != null && !recordRange(pkPrefix, activeRange, activeRangeStart, path, bounds))
+                return;
+            activeRange = range;
+            activeRangeStart = path;
         }
-        catch (TrieSpaceExhaustedException e)
+        if (activeRange != null)
         {
-            switchToSummarized();
+            byte[] top = TrieReadMergeResolver.toOss50Bytes(currentMeta.comparator.asByteComparable(ClusteringBound.TOP));
+            recordRange(pkPrefix, activeRange, activeRangeStart, top, bounds);
         }
+    }
+
+    /// Records the deletion that the marker at `path` starts, if it is one of a row or of something in it.
+    private boolean recordRowOrCellDeletion(byte[] pkPrefix, byte[] path, TrieTombstoneMarker marker)
+    {
+        TrieTombstoneMarker.Covering point = marker.pointDeletion();
+        if (point != null && point.deletionKind() == TrieTombstoneMarker.Kind.CELL)
+        {
+            if (isPathFetched.test(path))
+                recordCellDeletion(fullPath(pkPrefix, path), point.markedForDeleteAt(), point.localDeletionTime());
+            return exactMode;
+        }
+
+        TrieTombstoneMarker.Covering deletion = point != null ? point : marker.rightDeletion();
+        if (deletion == null || (point == null && Objects.equals(marker.leftDeletion(), deletion)))
+            return true;
+        switch (deletion.deletionKind())
+        {
+            case ROW:
+                if (point == null && marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN))
+                    return true;
+                break;
+            case COLUMN:
+                if (!isPathFetched.test(path))
+                    return true;
+                break;
+            default:
+                return true;
+        }
+        return recordExactDeletion(deletion, fullPath(pkPrefix, path));
+    }
+
+    /// Records the parts of a range deletion that are inside the bounds.
+    private boolean recordRange(byte[] pkPrefix, TrieTombstoneMarker.Covering deletion, byte[] start, byte[] end, byte[][] bounds)
+    {
+        for (int i = 0; i < bounds.length; i += 2)
+        {
+            byte[] from = Arrays.compareUnsigned(start, bounds[i]) > 0 ? start : bounds[i];
+            byte[] to = Arrays.compareUnsigned(end, bounds[i + 1]) < 0 ? end : bounds[i + 1];
+            if (Arrays.compareUnsigned(from, to) >= 0)
+                continue;
+            limitTracker.countVisitedTombstone();
+            if (deletion.localDeletionTime() < purgeBefore)
+                continue;
+            if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + from.length + to.length))
+                return false;
+            exactDeletions.add(new TrieReadResponse.ExactDeletion(deletion, fullPath(pkPrefix, from), fullPath(pkPrefix, to)));
+        }
+        return true;
+    }
+
+    private byte[] fullPath(byte[] pkPrefix, byte[] path)
+    {
+        return singlePartition ? path : TrieReadMergeResolver.concat(pkPrefix, path);
+    }
+
+    /// Counts a deletion, and adds it to the summary if it cannot be purged. Returns false if there is no room for it.
+    private boolean recordExactDeletion(TrieTombstoneMarker.Covering deletion, byte[] path)
+    {
+        limitTracker.countVisitedTombstone();
+        if (deletion.localDeletionTime() < purgeBefore)
+            return true;
+        if (!consumeExactBudget(ESTIMATED_MARKER_WIRE_BYTES + path.length))
+            return false;
+        exactDeletions.add(new TrieReadResponse.ExactDeletion(deletion, path, null));
+        return true;
     }
 
     private boolean consumeExactBudget(int estBytes)
@@ -499,24 +393,8 @@ final class TrieDeletionSummaryBuilder implements AutoCloseable
     private void switchToSummarized()
     {
         exactMode = false;
-        if (exactDelTrie != null)
-        {
-            exactDelTrie.discardBuffers();
-            exactDelTrie = null;
-        }
+        exactDeletions.clear();
         exactOmittedEntries.clear();
-    }
-
-    private boolean isColumnPathFetched(byte[] relPath)
-    {
-        boolean isStatic = TrieBackedPartition.isStaticClusteringPath(relPath, 0, relPath.length);
-        int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(relPath, relPath.length, currentMeta);
-        if (rowEnd <= 0 || rowEnd >= relPath.length)
-            return true;
-        int[] colEnd = new int[1];
-        int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(relPath, rowEnd, relPath.length, colEnd);
-        boolean[] fetched = isStatic ? fetchedStaticIdx : fetchedRegularIdx;
-        return colIdx >= 0 && colIdx < fetched.length && fetched[colIdx];
     }
 
     private void addSummarizedSpan(TrieReadResponse.PotentiallyDeletedSpan span)
@@ -561,104 +439,11 @@ final class TrieDeletionSummaryBuilder implements AutoCloseable
         summarizedSpanBytes = 16 + MAX_SUFFIX_BYTE.length;
     }
 
-    @Nullable
-    private TrieTombstoneMarker.Covering purgeCovering(@Nullable TrieTombstoneMarker.Covering c)
-    {
-        if (c == null)
-            return null;
-        return c.localDeletionTime() < purgeBefore ? null : c;
-    }
-
     TrieReadResponse.DeletionSummary build()
     {
         if (!exactMode)
             return TrieReadResponse.DeletionSummary.summarized(summarizedSpans);
-
-        EncodingStats.Collector delStatsCollector = new EncodingStats.Collector();
-        boolean hasDelMarkers = false;
-        if (exactDelTrie != null && !exactDelTrie.isEmpty())
-        {
-            try (RangeCursor<TrieTombstoneMarker> c = exactDelTrie.cursor(Direction.FORWARD))
-            {
-                long pos = c.getPositionAndAssertFresh();
-                while (true)
-                {
-                    TrieTombstoneMarker m = BasicCursor.content(c, pos);
-                    if (m != null)
-                    {
-                        hasDelMarkers = true;
-                        updateDelStats(delStatsCollector, m.leftDeletion());
-                        updateDelStats(delStatsCollector, m.rightDeletion());
-                        updateDelStats(delStatsCollector, m.pointDeletion());
-                    }
-                    long next = c.advance();
-                    if (Cursor.isExhausted(next))
-                        break;
-                    pos = next;
-                }
-            }
-        }
-        for (int i = 0; i < exactOmittedEntries.size(); i++)
-        {
-            TrieReadResponse.OmittedLiveEntry e = exactOmittedEntries.get(i);
-            delStatsCollector.updateTimestamp(e.timestamp);
-            if (e.localDeletionTime != CellData.NO_DELETION_TIME)
-                delStatsCollector.updateLocalDeletionTime(e.localDeletionTime);
-            if (e.ttl != CellData.NO_TTL)
-                delStatsCollector.updateTTL(e.ttl);
-        }
-
-        EncodingStats delStats = delStatsCollector.get();
-        byte[] delTrieBytes = EMPTY_BYTES;
-        long delTrieRoot = 0L;
-        if (hasDelMarkers)
-        {
-            SerializationHeader delHeader = new SerializationHeader(false,
-                                                                    currentMeta,
-                                                                    currentMeta.regularAndStaticColumns(),
-                                                                    delStats);
-            try (DataOutputBuffer out = new DataOutputBuffer())
-            {
-                delTrieRoot = OnDiskTrieWriter.write(exactDelTrie, new TrieTableSerDe.MarkerSerDe(delHeader), out);
-                delTrieBytes = out.toByteArray();
-            }
-            catch (IOException e)
-            {
-                throw new IllegalStateException("Failed to serialize exact deletion trie", e);
-            }
-        }
-
-        byte[] omittedBytes;
-        try
-        {
-            omittedBytes = TrieReadResponse.OmittedLiveEntry.encodeAll(exactOmittedEntries, delStats);
-        }
-        catch (IOException e)
-        {
-            throw new IllegalStateException("Failed to serialize omitted live entries", e);
-        }
-
-        if (delTrieBytes.length + omittedBytes.length > exactMaxBytes)
-            return TrieReadResponse.DeletionSummary.summarized(summarizedSpans);
-
-        return TrieReadResponse.DeletionSummary.exact(delStats, delTrieBytes, delTrieRoot, omittedBytes);
-    }
-
-    private static void updateDelStats(EncodingStats.Collector collector, @Nullable TrieTombstoneMarker.Covering c)
-    {
-        if (c == null)
-            return;
-        collector.updateTimestamp(c.markedForDeleteAt());
-        collector.updateLocalDeletionTime(c.localDeletionTime());
-    }
-
-    @Override
-    public void close()
-    {
-        if (exactDelTrie != null)
-        {
-            exactDelTrie.discardBuffers();
-            exactDelTrie = null;
-        }
+        exactOmittedEntries.sort((a, b) -> Arrays.compareUnsigned(a.keyPath, b.keyPath));
+        return TrieReadResponse.DeletionSummary.exact(exactDeletions, exactOmittedEntries);
     }
 }

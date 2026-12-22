@@ -18,8 +18,10 @@ package org.apache.cassandra.service.reads.trie;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.UUID;
 
@@ -31,16 +33,12 @@ import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
-import org.apache.cassandra.db.tries.InMemoryRangeTrie;
-import org.apache.cassandra.db.tries.OnDiskTrieWriter;
-import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -59,48 +57,26 @@ public class TrieReadMessagesTest
         LIVE_TRIE = partitionMarkerTrie();
     }
 
+    private static List<TrieReadResponse.ExactDeletion> exactDeletions(long localDeletionTime)
+    {
+        List<TrieReadResponse.ExactDeletion> deletions = new ArrayList<>();
+        for (TrieTombstoneMarker.Kind kind : EnumSet.complementOf(EnumSet.of(TrieTombstoneMarker.Kind.CELL)))
+            deletions.add(new TrieReadResponse.ExactDeletion(TrieTombstoneMarker.covering(700L + kind.ordinal(), localDeletionTime, kind),
+                                                             kind == TrieTombstoneMarker.Kind.PARTITION ? new byte[0] : new byte[]{ 0x40, (byte) kind.ordinal() },
+                                                             kind == TrieTombstoneMarker.Kind.RANGE ? new byte[]{ 0x41 } : null));
+        return deletions;
+    }
+
     @Test
     public void testTrieReadResponseExactAndSummarizedAndDigestRoundTrip() throws Exception
     {
         int ver = MessagingService.VERSION_DS_23;
         UUID schemaVer = UUID.randomUUID();
         EncodingStats liveStats = new EncodingStats(1000L, 2000L, 60);
-        EncodingStats delStats = new EncodingStats(500L, 1500L, 10);
-
-        byte[] delTrieBytes1;
-        long delRoot1;
-        byte[] delTrieBytes2;
-        long delRoot2;
         {
-            // Build two exact deletion tries with identical timestamps (ts=700) but different localDeletionTimes (1600 vs 1700)
-            // and different EncodingStats bases (500 vs 600); their canonical digests must match!
-            InMemoryRangeTrie<TrieTombstoneMarker> t1 = InMemoryRangeTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-            t1.mutator(TrieBackedPartition.mergeTombstoneRanges(), x -> false)
-              .apply(RangeTrie.branch(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, new byte[]{ 0x40, 0x01 }),
-                                      TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                      TrieTombstoneMarker.covering(700L, 1600L, TrieTombstoneMarker.Kind.ROW)));
-            try (DataOutputBuffer out = new DataOutputBuffer())
-            {
-                delRoot1 = OnDiskTrieWriter.write(t1,
-                                                  new TrieTableSerDe.MarkerSerDe(delStats),
-                                                  out);
-                delTrieBytes1 = out.toByteArray();
-            }
-
-            EncodingStats delStats2 = new EncodingStats(600L, 1650L, 10);
-            InMemoryRangeTrie<TrieTombstoneMarker> t2 = InMemoryRangeTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-            t2.mutator(TrieBackedPartition.mergeTombstoneRanges(), x -> false)
-              .apply(RangeTrie.branch(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, new byte[]{ 0x40, 0x01 }),
-                                      TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                      TrieTombstoneMarker.covering(700L, 1700L, TrieTombstoneMarker.Kind.ROW)));
-            try (DataOutputBuffer out = new DataOutputBuffer())
-            {
-                delRoot2 = OnDiskTrieWriter.write(t2,
-                                                  new TrieTableSerDe.MarkerSerDe(delStats2),
-                                                  out);
-                delTrieBytes2 = out.toByteArray();
-            }
-
+            // The local deletion time of a deletion is not part of the digest.
+            List<TrieReadResponse.ExactDeletion> deletions1 = exactDeletions(1600L);
+            List<TrieReadResponse.ExactDeletion> deletions2 = exactDeletions(1700L);
             List<TrieReadResponse.OmittedLiveEntry> omitted = Collections.singletonList(
                 new TrieReadResponse.OmittedLiveEntry(new byte[]{ 0x40, 0x02, 0x00 },
                                                       TrieReadResponse.OMITTED_EXPIRED_CELL,
@@ -108,8 +84,6 @@ public class TrieReadMessagesTest
                                                       1800L,
                                                       30,
                                                       ByteBufferUtil.bytes("val")));
-            byte[] omittedBytes1 = TrieReadResponse.OmittedLiveEntry.encodeAll(omitted, delStats);
-            byte[] omittedBytes2 = TrieReadResponse.OmittedLiveEntry.encodeAll(omitted, delStats2);
 
             TrieReadResponse.TrieDataResponse rsp1 = TrieReadResponse.TrieDataResponse.builder()
                 .flags(TrieReadResponse.FLAG_SINGLE_PARTITION | TrieReadResponse.FLAG_SUMMARY_IS_EXACT)
@@ -122,7 +96,7 @@ public class TrieReadMessagesTest
                 .liveEncodingStats(liveStats)
                 .regularColumns(new ByteBuffer[]{ ByteBufferUtil.bytes("v") }, new int[]{ 0 })
                 .liveTrie(LIVE_TRIE, LIVE_TRIE.length)
-                .deletionSummary(TrieReadResponse.DeletionSummary.exact(delStats, delTrieBytes1, delRoot1, omittedBytes1))
+                .deletionSummary(TrieReadResponse.DeletionSummary.exact(deletions1, omitted))
                 .build();
 
             TrieReadResponse.TrieDataResponse rsp2 = TrieReadResponse.TrieDataResponse.builder()
@@ -136,10 +110,10 @@ public class TrieReadMessagesTest
                 .liveEncodingStats(liveStats)
                 .regularColumns(new ByteBuffer[]{ ByteBufferUtil.bytes("v") }, new int[]{ 0 })
                 .liveTrie(LIVE_TRIE, LIVE_TRIE.length)
-                .deletionSummary(TrieReadResponse.DeletionSummary.exact(delStats2, delTrieBytes2, delRoot2, omittedBytes2))
+                .deletionSummary(TrieReadResponse.DeletionSummary.exact(deletions2, omitted))
                 .build();
 
-            assertEquals("Canonical digests must match across differing tombstone localDeletionTime and deletion EncodingStats",
+            assertEquals("Canonical digests must match across differing tombstone localDeletionTime",
                          rsp1.digest(), rsp2.digest());
 
             // Differing tableSchemaVersion must force a digest mismatch so coordinator reconciles under its schema.
@@ -154,7 +128,7 @@ public class TrieReadMessagesTest
                 .liveEncodingStats(liveStats)
                 .regularColumns(new ByteBuffer[]{ ByteBufferUtil.bytes("v") }, new int[]{ 0 })
                 .liveTrie(LIVE_TRIE, LIVE_TRIE.length)
-                .deletionSummary(TrieReadResponse.DeletionSummary.exact(delStats, delTrieBytes1, delRoot1, omittedBytes1))
+                .deletionSummary(TrieReadResponse.DeletionSummary.exact(deletions1, omitted))
                 .build();
             assertNotEquals("Differing schema version must change canonical digest", rsp1.digest(), rspDiffSchema.digest());
 
@@ -169,6 +143,18 @@ public class TrieReadMessagesTest
                 assertEquals(11L, decoded.viewGeneration);
                 assertEquals(2L, decoded.truncateGeneration);
                 assertArrayEquals(new byte[]{ 0x40, 0x01 }, decoded.lastClusteringPath);
+                assertEquals(deletions1.size(), decoded.deletionSummary.exactDeletions.size());
+                for (int i = 0; i < deletions1.size(); i++)
+                {
+                    TrieReadResponse.ExactDeletion expected = deletions1.get(i);
+                    TrieReadResponse.ExactDeletion actual = decoded.deletionSummary.exactDeletions.get(i);
+                    assertEquals(expected.deletion, actual.deletion);
+                    assertEquals(expected.deletion.deletionKind(), actual.deletion.deletionKind());
+                    assertArrayEquals(expected.path, actual.path);
+                    assertArrayEquals(expected.rangeEnd, actual.rangeEnd);
+                }
+                assertEquals(1, decoded.deletionSummary.exactOmittedEntries.size());
+                assertEquals(1800L, decoded.deletionSummary.exactOmittedEntries.get(0).localDeletionTime);
             }
             finally
             {

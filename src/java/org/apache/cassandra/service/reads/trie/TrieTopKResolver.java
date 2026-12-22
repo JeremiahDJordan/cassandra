@@ -32,7 +32,6 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
-import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
@@ -153,20 +152,13 @@ public final class TrieTopKResolver
         for (int i = 0; i < responses.size(); i++)
         {
             TrieReadResponse.TrieDataResponse rsp = responses.get(i).response;
-            if (rsp.rowCount == 0 && hasNoDeletions(rsp.deletionSummary))
+            if (rsp.rowCount == 0 && rsp.deletionSummary.isEmpty())
                 continue;
             if (found != null)
                 return null;
             found = rsp;
         }
         return found != null ? found : responses.get(0).response;
-    }
-
-    private static boolean hasNoDeletions(TrieReadResponse.DeletionSummary summary)
-    {
-        if (summary.mode == TrieSummaryMode.EXACT)
-            return summary.exactDeletionTrieBytes.length == 0 && summary.exactOmittedLiveEntriesBytes.length == 0;
-        return summary.spans.isEmpty();
     }
 
     /// Orders the rows of a single response without copying it.
@@ -424,7 +416,7 @@ public final class TrieTopKResolver
                                                                                          .staticColumns(merged.staticColumnNames, merged.staticColumnIndexes)
                                                                                          .regularColumns(merged.regularColumnNames, merged.regularColumnIndexes)
                                                                                          .liveTrie(liveTrieBuf, liveTrieRoot)
-                                                                                         .deletionSummary(TrieReadResponse.DeletionSummary.exact(EncodingStats.NO_STATS, EMPTY_BYTES, 0L, EMPTY_BYTES))
+                                                                                         .deletionSummary(TrieReadResponse.DeletionSummary.NONE)
                                                                                          .build();
             return new TrieReadResult(command, metadata, Collections.singletonList(compact), rowOrder);
         }

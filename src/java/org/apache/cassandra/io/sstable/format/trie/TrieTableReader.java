@@ -63,6 +63,7 @@ import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskTrie;
+import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.IPartitioner;
@@ -553,6 +554,12 @@ public class TrieTableReader extends SSTableReaderWithFilter
         OnDiskCursor<Object> rootCursor()
         {
             return positionedTail != null ? positionedTail.cursor() : null;
+        }
+
+        /// A forward cursor over the deletions of the partition, which the caller must close.
+        public RangeCursor<TrieTombstoneMarker> deletions()
+        {
+            return positionedTail != null ? positionedTail.deletions() : trie.deletionBranchAtRoot().cursor(Direction.FORWARD);
         }
 
         @Override

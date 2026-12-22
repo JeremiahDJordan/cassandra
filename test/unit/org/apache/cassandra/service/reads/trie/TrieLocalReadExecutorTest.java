@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Random;
 import java.util.UUID;
 
 import org.junit.AfterClass;
@@ -163,7 +164,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
             assertEquals(5, exactRsp.rowCount);
             assertFalse(exactRsp.hasMoreData());
             assertEquals(TrieSummaryMode.EXACT, exactRsp.summaryMode());
-            assertTrue(exactRsp.deletionSummary.exactDeletionTrieBytes.length > 0);
+            assertEquals(1, exactRsp.deletionSummary.exactDeletions.size());
 
             // Now add 300 individual row tombstones in memtable so budget=16 switches to SUMMARIZED.
             for (int ck = 1000; ck < 1300; ck++)
@@ -950,6 +951,149 @@ public class TrieLocalReadExecutorTest extends CQLTester
         compact();
         assertEquals(1, cfs.getLiveSSTables().size());
         assertEquals(expected, readAll(commands, cfs));
+    }
+
+    @Test
+    public void testReadsOfSeveralSourcesMatchCompactedSstable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, s text static, sm map<text, int> static, a text, b int, m map<text, int>, l list<int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        Random random = new Random(20261222);
+        List<ReadCommand> commands = new ArrayList<>();
+        long now = FBUtilities.nowInSeconds();
+        for (long nowInSec : new long[]{ now, now + 20000 })
+            for (DataLimits limits : new DataLimits[]{ DataLimits.NONE, DataLimits.cqlLimits(3), DataLimits.cqlLimits(DataLimits.NO_LIMIT, 2) })
+                for (ClusteringIndexFilter filter : new ClusteringIndexFilter[]{ new ClusteringIndexSliceFilter(Slices.ALL, false),
+                                                                                 new ClusteringIndexSliceFilter(slices(meta, "row2", "row4", "row6", "row8"), false),
+                                                                                 new ClusteringIndexSliceFilter(Slices.ALL, true),
+                                                                                 new ClusteringIndexNamesFilter(FBUtilities.singleton(clustering("row5"), meta.comparator), false) })
+                    addCommands(commands, meta, nowInSec, ColumnFilter.all(meta), limits, filter);
+        ColumnFilter oneElement = ColumnFilter.allRegularColumnsBuilder(meta, false)
+                                              .add(meta.getColumn(ByteBufferUtil.bytes("a")))
+                                              .select(meta.getColumn(ByteBufferUtil.bytes("m")), CellPath.create(UTF8Type.instance.decompose("k1")))
+                                              .build();
+        addCommands(commands, meta, now, oneElement, DataLimits.NONE, new ClusteringIndexSliceFilter(Slices.ALL, false));
+
+        long timestamp = 1000;
+        for (int round = 0; round < 10; round++)
+        {
+            for (int source = 0; source < 4; source++)
+            {
+                if (source > 0)
+                    flush();
+                for (int i = 0; i < 40; i++)
+                    writeAtRandom(random, ++timestamp);
+            }
+            List<List<String>> expected = readAll(commands, cfs);
+            flush();
+            assertEquals(expected, readAll(commands, cfs));
+            compact();
+            assertEquals(1, cfs.getLiveSSTables().size());
+            assertEquals(expected, readAll(commands, cfs));
+        }
+    }
+
+    @Test
+    public void testDeletionsAreExactUpToBudget() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, a text, m map<text, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        execute("DELETE FROM %s USING TIMESTAMP 1 WHERE pk = 1");
+        for (int i = 0; i < 300; i++)
+            execute("INSERT INTO %s (pk, ck, a) VALUES (1, ?, 'a') USING TIMESTAMP 10", "row" + i);
+        flush();
+        for (int i = 0; i < 200; i++)
+            execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = 1 AND ck = ?", 20L + i, "row" + i);
+        flush();
+        execute("DELETE FROM %s USING TIMESTAMP 1000 WHERE pk = 1 AND ck > 'row290' AND ck < 'row295'");
+        execute("DELETE a FROM %s USING TIMESTAMP 1001 WHERE pk = 1 AND ck = 'row280'");
+
+        List<ReadCommand> commands = new ArrayList<>();
+        for (DataLimits limits : new DataLimits[]{ DataLimits.NONE, DataLimits.cqlLimits(10) })
+            for (ClusteringIndexFilter filter : new ClusteringIndexFilter[]{ new ClusteringIndexSliceFilter(Slices.ALL, false),
+                                                                             new ClusteringIndexSliceFilter(slices(meta, "row1", "row15", "row29", "row3"), false),
+                                                                             new ClusteringIndexSliceFilter(Slices.ALL, true) })
+                addCommands(commands, meta, FBUtilities.nowInSeconds(), ColumnFilter.all(meta), limits, filter);
+        int previousBudget = DatabaseDescriptor.getTrieReadExactTombstoneBudget();
+        try
+        {
+            DatabaseDescriptor.setTrieReadExactTombstoneBudget(1000);
+            TrieReadResponse.TrieDataResponse response;
+            try (ReadExecutionController controller = commands.get(0).executionController(false))
+            {
+                response = TrieLocalReadExecutor.executeData(commands.get(0), cfs, controller);
+            }
+            assertEquals(TrieSummaryMode.EXACT, response.summaryMode());
+            // The partition, the rows and the range.
+            assertEquals(202, response.deletionSummary.exactDeletions.size());
+            assertEquals(1, response.deletionSummary.exactOmittedEntries.size());
+
+            List<List<String>> expected = readAll(commands, cfs);
+            flush();
+            assertEquals(expected, readAll(commands, cfs));
+            compact();
+            assertEquals(1, cfs.getLiveSSTables().size());
+            assertEquals(expected, readAll(commands, cfs));
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadExactTombstoneBudget(previousBudget);
+        }
+    }
+
+    private void writeAtRandom(Random random, long timestamp) throws Throwable
+    {
+        int pk = 1 + random.nextInt(6);
+        String ck = "row" + random.nextInt(10);
+        String key = "k" + random.nextInt(5);
+        switch (random.nextInt(14))
+        {
+            case 0:
+                execute("INSERT INTO %s (pk, ck, a, b, m) VALUES (?, ?, ?, 1, {'k1': 1, 'k2': 2, 'k3': 3}) USING TIMESTAMP ?", pk, ck, "a" + timestamp, timestamp);
+                break;
+            case 1:
+                execute("INSERT INTO %s (pk, ck, s, a) VALUES (?, ?, ?, 'a') USING TIMESTAMP ? AND TTL 10000", pk, ck, "s" + timestamp, timestamp);
+                break;
+            case 2:
+                execute("UPDATE %s USING TIMESTAMP ? SET b = ? WHERE pk = ? AND ck = ?", timestamp, (int) timestamp, pk, ck);
+                break;
+            case 3:
+            case 4:
+                execute("UPDATE %s USING TIMESTAMP ? SET m[?] = ? WHERE pk = ? AND ck = ?", timestamp, key, (int) timestamp, pk, ck);
+                break;
+            case 5:
+                execute("UPDATE %s USING TIMESTAMP ? SET sm[?] = ? WHERE pk = ?", timestamp, key, (int) timestamp, pk);
+                break;
+            case 6:
+                execute("UPDATE %s USING TIMESTAMP ? SET l = [1, 2] WHERE pk = ? AND ck = ?", timestamp, pk, ck);
+                break;
+            case 7:
+                execute("DELETE a FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", timestamp, pk, ck);
+                break;
+            case 8:
+                execute("DELETE m[?] FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", key, timestamp, pk, ck);
+                break;
+            case 9:
+                execute("DELETE m FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", timestamp, pk, ck);
+                break;
+            case 10:
+                execute("DELETE sm FROM %s USING TIMESTAMP ? WHERE pk = ?", timestamp, pk);
+                break;
+            case 11:
+                execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", timestamp, pk, ck);
+                break;
+            case 12:
+                execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck > ? AND ck <= ?", timestamp, pk, ck, "row" + random.nextInt(10));
+                break;
+            case 13:
+                if (random.nextInt(4) == 0)
+                    execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ?", timestamp, pk);
+                break;
+        }
     }
 
     @Test

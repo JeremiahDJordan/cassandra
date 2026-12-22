@@ -386,6 +386,15 @@ final class TrieSourceCollector
             return deletionFlags;
         }
 
+        PartitionDeletions readDeletions()
+        {
+            // The flags of a partition in a memtable can change after its trie was taken.
+            if (!fromMemtable && (deletionFlags & TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH) == 0)
+                return PartitionDeletions.NONE;
+            return PartitionDeletions.read(openedPartition != null ? openedPartition.deletions()
+                                                                   : trie.deletionBranchAtRoot().cursor(Direction.FORWARD));
+        }
+
         @Nullable
         DeletionAwareCursor<Object, TrieTombstoneMarker> claimForwardCursor()
         {
