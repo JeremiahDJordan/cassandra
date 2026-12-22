@@ -64,7 +64,7 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
         long root = alternateBranch();
         if (root == NO_CHILD)
             return null;
-        return new OnDiskRangeCursor<>(deletionDeserializer, rebuffererFactory, byteComparableVersion, direction, root);
+        return new OnDiskRangeCursor<>(deletionDeserializer.forBranchOf(content()), rebuffererFactory, byteComparableVersion, direction, root);
     }
 
     @Override

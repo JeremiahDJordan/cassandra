@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.io.util.ByteBufferRebufferer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -206,6 +207,12 @@ public class OnDiskCursor<T> implements Cursor<T>
     public interface DataDeserializer<T>
     {
         T deserialize(DataInputPlus rdr, int length) throws IOException;
+
+        /// If this is for deletions, the deserializer for the deletion branch of a node with the given live content.
+        default DataDeserializer<T> forBranchOf(@Nullable Object nodeContent)
+        {
+            return this;
+        }
     }
 
     /// The position in the trie of the next byte the reader handed to a [DataDeserializer] reads, for a deserializer

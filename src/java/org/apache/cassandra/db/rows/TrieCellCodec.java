@@ -41,7 +41,6 @@ public final class TrieCellCodec
 {
     public static final int TYPE_COMPLEX_MARKER = 5;
     public static final int TYPE_PARTITION_MARKER = 6;
-    public static final int TYPE_TRIE_TOMBSTONE_MARKER = 7;
     public static final int TYPE_EMPTY_LIVENESS = 8;
     /// The root of a partition whose live content is encoded against [EncodingStats] of its own, which come first in the
     /// payload. What follows them is only for the reader of the sstable the partition is from.

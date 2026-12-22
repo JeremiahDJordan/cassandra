@@ -172,8 +172,10 @@ public class TrieTableWriter extends SSTableWriter
     private final LiveStats liveStats = new LiveStats();
     private final LiveSummary.Collector liveSummary = new LiveSummary.Collector();
     private final TrieTableSerDe.ContentSerDe contentSerDe;
-    /// The one for the partition being written, which has stats of its own.
+    private final TrieTableSerDe.MarkerSerDe markerSerDe;
+    /// The ones for the partition being written, which has stats of its own.
     private TrieTableSerDe.ContentSerDe partitionSerDe;
+    private TrieTableSerDe.MarkerSerDe partitionMarkerSerDe;
     /// The partition data [#writeTrie] gives the root of the partition it is writing.
     private TrieTablePartitionData flushedPartitionData;
     private IFilter bloomFilter;
@@ -291,10 +293,11 @@ public class TrieTableWriter extends SSTableWriter
             this.dataOut = new TrieTableOutput(dw, TrieTablePartitionIndex.PageLayout.PLAIN, 0, true);
             this.contentSerDe = new TrieTableSerDe.ContentSerDe(header);
             OnDiskTrieWriter.DataSerializer<Object> contentSerializer = (out, content) -> partitionSerDe.serialize(out, content);
-            TrieTableSerDe.MarkerSerDe markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
-            this.trieWriter = OnDiskDeletionAwareTrieWriter.create(contentSerializer, markerSerDe, dataOut, OnDiskNodeWriter.Type.IMMEDIATE,
+            this.markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
+            OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> markerSerializer = (out, marker) -> partitionMarkerSerDe.serialize(out, marker);
+            this.trieWriter = OnDiskDeletionAwareTrieWriter.create(contentSerializer, markerSerializer, dataOut, OnDiskNodeWriter.Type.IMMEDIATE,
                                                                    (content, path, length) -> length == 0 ? flushedPartitionData : content);
-            partWriter = new TrieTablePartitionWriter(dataOut, contentSerializer, markerSerDe, liveSummary);
+            partWriter = new TrieTablePartitionWriter(dataOut, contentSerializer, markerSerializer, liveSummary);
             this.partitionWriter = partWriter;
             dw.setPostFlushListener(position -> {
                 dataFlushedTo = position;
@@ -307,6 +310,12 @@ public class TrieTableWriter extends SSTableWriter
             handleConstructionFailure(ex);
             throw ex;
         }
+    }
+
+    private void encodeAgainst(DecoratedKey key, EncodingStats encodingStats)
+    {
+        partitionSerDe = contentSerDe.forPartition(key.getKey(), encodingStats);
+        partitionMarkerSerDe = markerSerDe.forPartition(encodingStats);
     }
 
     public void setHasOnDiskCellMarkers()
@@ -388,7 +397,7 @@ public class TrieTableWriter extends SSTableWriter
                 long frameStart = beginFrame();
                 collectPartitionStats(partition.trie, sourceMetadata.comparator);
                 flushedPartitionData = TrieTablePartitionData.of(partition.content).withLiveSummary(liveSummary.finish());
-                partitionSerDe = contentSerDe.forPartition(key.getKey(), liveSummary.encodingStats());
+                encodeAgainst(key, liveSummary.encodingStats());
                 long root = trieWriter.writeFrom(partition.trie);
                 endFrame(key, frameStart, root, flushedPartitionData);
                 if (!observers.isEmpty())
@@ -741,7 +750,7 @@ public class TrieTableWriter extends SSTableWriter
             activeFrameMark = dataWriter.mark();
             activeKey = key;
             activeFrameStart = beginFrame();
-            partitionSerDe = contentSerDe.forPartition(key.getKey(), encodingStats);
+            encodeAgainst(key, encodingStats);
         }
         catch (IOException e)
         {
@@ -1029,7 +1038,7 @@ public class TrieTableWriter extends SSTableWriter
         activeFrameMark = dataWriter.mark();
         activeKey = key;
         activeFrameStart = beginFrame();
-        partitionSerDe = contentSerDe.forPartition(key.getKey(), encodingStats);
+        encodeAgainst(key, encodingStats);
         activeFlags = 0;
         activeHasMaxDelTs = false;
         activeMaxDelTs = Long.MIN_VALUE;

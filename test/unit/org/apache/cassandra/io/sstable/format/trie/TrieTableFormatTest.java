@@ -60,9 +60,13 @@ import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.tries.InMemoryRangeTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskNodeWriter;
+import org.apache.cassandra.db.tries.OnDiskRangeTrie;
+import org.apache.cassandra.db.tries.OnDiskTrieWriter;
+import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
@@ -1042,6 +1046,43 @@ public class TrieTableFormatTest extends CQLTester
         finally
         {
             DatabaseDescriptor.setSelectedSSTableFormat(prev);
+        }
+    }
+
+    @Test
+    public void testDeletionMarkersRoundTrip() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck))");
+        TableMetadata metadata = currentTableMetadata();
+        SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), new EncodingStats(1000L, 1_500_000_000L, 0));
+        ByteComparable.Version version = TrieBackedPartition.BYTE_COMPARABLE_VERSION;
+        for (EncodingStats partitionStats : new EncodingStats[]{ EncodingStats.NO_STATS, header.stats(), new EncodingStats(1_000_000L, 1_600_000_000L, 0) })
+        {
+            TrieTableSerDe.MarkerSerDe serDe = new TrieTableSerDe.MarkerSerDe(header).forPartition(partitionStats);
+            for (long timestamp : new long[]{ Long.MIN_VALUE + 1, -1L, 1000L, 999_999L, 1_000_000L, Long.MAX_VALUE })
+            {
+                InMemoryRangeTrie<TrieTombstoneMarker> deletions = InMemoryRangeTrie.shortLived(version);
+                InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> mutator = deletions.mutator(TrieBackedPartition.mergeTombstoneRanges(), x -> false);
+                for (TrieTombstoneMarker.Kind kind : TrieTombstoneMarker.Kind.values())
+                {
+                    byte[] path = { 0x40, (byte) kind.ordinal() };
+                    mutator.apply(RangeTrie.branch(ByteComparable.preencoded(version, path), version, TrieTombstoneMarker.covering(timestamp, 1_700_000_000L, kind)));
+                    path[0] = 0x41;
+                    mutator.apply(RangeTrie.point(ByteComparable.preencoded(version, path), version, true, TrieTombstoneMarker.point(timestamp, 1_700_000_000L, kind)));
+                }
+                TrieSchemaNormalizer.applyLevelMarkerBothSides(mutator, new byte[]{ 0x40, 0x02 }, TrieTombstoneMarker.LevelMarker.ROW);
+                TrieSchemaNormalizer.applyLevelMarkerBothSides(mutator, new byte[]{ 0x42 }, TrieTombstoneMarker.LevelMarker.COLUMN);
+                // Points inside a wider deletion.
+                mutator.apply(RangeTrie.branch(ByteComparable.preencoded(version, new byte[]{ 0x41 }), version, TrieTombstoneMarker.covering(Long.MIN_VALUE + 1, 1_600_000_000L, TrieTombstoneMarker.Kind.ROW)));
+
+                try (DataOutputBuffer out = new DataOutputBuffer())
+                {
+                    long root = OnDiskTrieWriter.write(deletions, serDe, out);
+                    // Without the types of the in-memory nodes, which the trie adds to its own dump.
+                    RangeTrie<TrieTombstoneMarker> expected = deletions::cursor;
+                    assertEquals(expected.dump(), OnDiskRangeTrie.open(out.asNewBuffer(), serDe, version, root).dump());
+                }
+            }
         }
     }
 

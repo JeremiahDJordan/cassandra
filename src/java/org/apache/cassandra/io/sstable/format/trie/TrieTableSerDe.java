@@ -51,7 +51,6 @@ public final class TrieTableSerDe
 {
     public static final int TYPE_COMPLEX_MARKER = TrieCellCodec.TYPE_COMPLEX_MARKER;
     public static final int TYPE_PARTITION_MARKER = TrieCellCodec.TYPE_PARTITION_MARKER;
-    public static final int TYPE_TRIE_TOMBSTONE_MARKER = TrieCellCodec.TYPE_TRIE_TOMBSTONE_MARKER;
     public static final int TYPE_PARTITION_DATA = TrieCellCodec.TYPE_PARTITION_DATA;
 
     // Flags of the partition data besides the ones of TrieMemtable.PartitionData, which take the lowest four bits.
@@ -255,7 +254,7 @@ public final class TrieTableSerDe
                 out.writeUnsignedVInt32(pd.totalDeletionBranchMarkers);
             }
             if (pd.hasMaxDeletionOrExpiringTimestamp())
-                out.writeLong(pd.maxDeletionOrExpiringTimestamp);
+                out.writeVInt(pd.maxDeletionOrExpiringTimestamp - header.stats().minTimestamp);
         }
 
         private TrieTablePartitionData deserializePartitionData(DataInputPlus in, long end) throws IOException
@@ -290,7 +289,7 @@ public final class TrieTableSerDe
                 delMarkerCount = in.readUnsignedVInt32();
             }
             long maxDelTs = (flags & TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS) != 0
-                            ? in.readLong()
+                            ? in.readVInt() + stats.minTimestamp
                             : Long.MIN_VALUE;
             return new TrieTablePartitionData(key, flags, rowCount, tombstoneCount, delMarkerCount, maxDelTs, live, stats);
         }
@@ -302,99 +301,125 @@ public final class TrieTableSerDe
         }
     }
 
+    /// The payload of a marker starts with a byte that has the codes of the deletions on its left and right, and of its
+    /// level marker or that it has a point deletion. The deletions follow in that order. Their timestamps are encoded
+    /// against the minimum timestamp of the partition's live content, which most of them are close to.
     public static final class MarkerSerDe implements OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker>, OnDiskCursor.DataDeserializer<TrieTombstoneMarker>
     {
+        private static final int RIGHT_SHIFT = 3;
+        private static final int LEVEL_SHIFT = 6;
+        private static final int DELETION_MASK = 7;
+        private static final int HAS_POINT_DELETION = 3;
+
         private final EncodingStats stats;
+        private final long baseTimestamp;
 
         public MarkerSerDe(SerializationHeader header)
         {
-            this(header.stats());
+            this(header.stats(), header.stats().minTimestamp);
         }
 
-        public MarkerSerDe(EncodingStats stats)
+        private MarkerSerDe(EncodingStats stats, long baseTimestamp)
         {
             this.stats = stats;
+            this.baseTimestamp = baseTimestamp;
+        }
+
+        /// The one for the deletions of a partition whose live content is encoded against `partitionStats`.
+        MarkerSerDe forPartition(EncodingStats partitionStats)
+        {
+            boolean hasTimestamps = partitionStats.minTimestamp != EncodingStats.NO_STATS.minTimestamp;
+            return new MarkerSerDe(stats, hasTimestamps ? partitionStats.minTimestamp : stats.minTimestamp);
+        }
+
+        @Override
+        public MarkerSerDe forBranchOf(@Nullable Object nodeContent)
+        {
+            return nodeContent instanceof TrieTablePartitionData ? forPartition(((TrieTablePartitionData) nodeContent).encodingStats) : this;
         }
 
         @Override
         public void serialize(DataOutputPlus out, TrieTombstoneMarker marker) throws IOException
         {
-            out.writeByte(TYPE_TRIE_TOMBSTONE_MARKER);
-            serializeCovering(marker.leftDeletion(), out);
-            serializeCovering(marker.rightDeletion(), out);
-            serializeCovering(marker.pointDeletion(), out);
-            TrieTombstoneMarker.LevelMarker lm = marker.levelMarker();
-            assert marker.pointDeletion() == null || lm == null : "Point deletion with a level marker: " + marker;
-            out.writeByte(levelCode(lm));
+            TrieTombstoneMarker.Covering left = marker.leftDeletion();
+            TrieTombstoneMarker.Covering right = marker.rightDeletion();
+            TrieTombstoneMarker.Covering point = marker.pointDeletion();
+            TrieTombstoneMarker.LevelMarker level = marker.levelMarker();
+            assert point == null || level == null : "Point deletion with a level marker: " + marker;
+            out.writeByte(deletionCode(left)
+                          | deletionCode(right) << RIGHT_SHIFT
+                          | (point != null ? HAS_POINT_DELETION : levelCode(level)) << LEVEL_SHIFT);
+            if (left != null)
+                serializeTimes(left, out);
+            if (right != null)
+                serializeTimes(right, out);
+            if (point != null)
+            {
+                out.writeByte(deletionCode(point));
+                serializeTimes(point, out);
+            }
         }
 
         @Override
         public TrieTombstoneMarker deserialize(DataInputPlus in, int length) throws IOException
         {
             long start = OnDiskCursor.position(in);
-            int type = in.readByte();
-            if (type != TYPE_TRIE_TOMBSTONE_MARKER)
-                throw new IOException("Unexpected content type tag " + type + " in a TrieTable deletion branch");
-            TrieTombstoneMarker.Covering left = deserializeCovering(in);
-            TrieTombstoneMarker.Covering right = deserializeCovering(in);
-            TrieTombstoneMarker.Covering point = deserializeCovering(in);
-            int levelCode = in.readUnsignedByte();
-            checkReadToEnd(in, start, length);
-
-            TrieTombstoneMarker.LevelMarker levelMarker = levelMarker(levelCode);
-
-            if (point != null)
+            int header = in.readUnsignedByte();
+            TrieTombstoneMarker.Covering left = deserializeDeletion(header & DELETION_MASK, in);
+            TrieTombstoneMarker.Covering right = deserializeDeletion((header >> RIGHT_SHIFT) & DELETION_MASK, in);
+            int level = header >> LEVEL_SHIFT;
+            if (level == HAS_POINT_DELETION)
             {
+                TrieTombstoneMarker.Covering point = deserializeDeletion(in.readUnsignedByte(), in);
+                checkReadToEnd(in, start, length);
+                if (point == null)
+                    throw new IOException("Missing point deletion in a deletion marker");
                 if (left != null && left.equals(right))
                     return new TrieTombstoneMarker.Point(point, left);
                 return new TrieTombstoneMarker.Point(point, left, right);
             }
+            checkReadToEnd(in, start, length);
+            TrieTombstoneMarker.LevelMarker levelMarker = levelMarker(level);
             if (levelMarker == null && Objects.equals(left, right))
                 throw new IOException("Deletion marker with identical left and right deletions and no level marker: " + left);
             return TrieTombstoneMarker.make(left, right, levelMarker);
         }
 
-        private void serializeCovering(TrieTombstoneMarker.Covering covering, DataOutputPlus out) throws IOException
+        private void serializeTimes(TrieTombstoneMarker.Covering deletion, DataOutputPlus out) throws IOException
         {
-            if (covering == null)
-            {
-                out.writeBoolean(false);
-            }
-            else
-            {
-                out.writeBoolean(true);
-                out.writeUnsignedVInt(covering.markedForDeleteAt() - stats.minTimestamp);
-                out.writeUnsignedVInt32((int) (covering.localDeletionTime() - stats.minLocalDeletionTime));
-                out.writeByte(kindCode(covering.deletionKind()));
-            }
+            out.writeVInt(deletion.markedForDeleteAt() - baseTimestamp);
+            out.writeUnsignedVInt32((int) (deletion.localDeletionTime() - stats.minLocalDeletionTime));
         }
 
-        private TrieTombstoneMarker.Covering deserializeCovering(DataInputPlus in) throws IOException
+        @Nullable
+        private TrieTombstoneMarker.Covering deserializeDeletion(int code, DataInputPlus in) throws IOException
         {
-            if (!in.readBoolean())
+            if (code == 0)
                 return null;
-            long markedAt = in.readUnsignedVInt() + stats.minTimestamp;
+            TrieTombstoneMarker.Kind kind = kind(code);
+            long markedAt = in.readVInt() + baseTimestamp;
             long localDeletionTime = in.readUnsignedVInt32() + stats.minLocalDeletionTime;
             if (markedAt == Long.MIN_VALUE)
                 throw new IOException("Live deletion time in a deletion marker");
             if (localDeletionTime < 0)
                 localDeletionTime = CellData.deletionTimeUnsignedIntegerToLong((int) localDeletionTime);
-            DeletionTime dt = DeletionTime.build(markedAt, localDeletionTime);
-            return TrieTombstoneMarker.covering(dt, kind(in.readByte() & 0xFF));
+            return TrieTombstoneMarker.covering(DeletionTime.build(markedAt, localDeletionTime), kind);
         }
 
         // The codes of the deletion kinds and level markers are part of the format and must not change.
 
-        private static int kindCode(TrieTombstoneMarker.Kind kind)
+        private static int deletionCode(@Nullable TrieTombstoneMarker.Covering deletion)
         {
-            switch (kind)
+            if (deletion == null)
+                return 0;
+            switch (deletion.deletionKind())
             {
-                case PARTITION: return 0;
-                case RANGE:     return 1;
-                case ROW:       return 2;
-                case COLUMN:    return 3;
-                case CELL:      return 4;
-                default:        throw new AssertionError(kind);
+                case PARTITION: return 1;
+                case RANGE:     return 2;
+                case ROW:       return 3;
+                case COLUMN:    return 4;
+                case CELL:      return 5;
+                default:        throw new AssertionError(deletion);
             }
         }
 
@@ -402,11 +427,11 @@ public final class TrieTableSerDe
         {
             switch (code)
             {
-                case 0:  return TrieTombstoneMarker.Kind.PARTITION;
-                case 1:  return TrieTombstoneMarker.Kind.RANGE;
-                case 2:  return TrieTombstoneMarker.Kind.ROW;
-                case 3:  return TrieTombstoneMarker.Kind.COLUMN;
-                case 4:  return TrieTombstoneMarker.Kind.CELL;
+                case 1:  return TrieTombstoneMarker.Kind.PARTITION;
+                case 2:  return TrieTombstoneMarker.Kind.RANGE;
+                case 3:  return TrieTombstoneMarker.Kind.ROW;
+                case 4:  return TrieTombstoneMarker.Kind.COLUMN;
+                case 5:  return TrieTombstoneMarker.Kind.CELL;
                 default: throw new IOException("Invalid TrieTombstoneMarker.Kind code: " + code);
             }
         }

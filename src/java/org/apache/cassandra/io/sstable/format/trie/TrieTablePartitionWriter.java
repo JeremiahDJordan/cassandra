@@ -48,7 +48,7 @@ final class TrieTablePartitionWriter implements AutoCloseable
 {
     private final DataOutputPlus out;
     private final OnDiskTrieWriter.DataSerializer<Object> contentSerializer;
-    private final TrieTableSerDe.MarkerSerDe markerSerDe;
+    private final OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> markerSerializer;
     /// Given the live content as it is added.
     private final LiveSummary.Collector liveSummary;
 
@@ -62,13 +62,13 @@ final class TrieTablePartitionWriter implements AutoCloseable
 
     TrieTablePartitionWriter(DataOutputPlus out,
                              OnDiskTrieWriter.DataSerializer<Object> contentSerializer,
-                             TrieTableSerDe.MarkerSerDe markerSerDe,
+                             OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> markerSerializer,
                              LiveSummary.Collector liveSummary)
     {
         this.liveSummary = liveSummary;
         this.out = out;
         this.contentSerializer = contentSerializer;
-        this.markerSerDe = markerSerDe;
+        this.markerSerializer = markerSerializer;
         this.live = new ForwardOnDiskTrieWriter<>(out, contentSerializer);
     }
 
@@ -160,7 +160,7 @@ final class TrieTablePartitionWriter implements AutoCloseable
         RangeTrie<TrieTombstoneMarker> branch = deletionBranch != null ? deletionBranch : deletions;
         long branchRoot = 0;
         if (branch != null)
-            branchRoot = OnDiskTrieWriter.write(branch, markerSerDe, out, OnDiskNodeWriter.Type.IMMEDIATE);
+            branchRoot = OnDiskTrieWriter.write(branch, markerSerializer, out, OnDiskNodeWriter.Type.IMMEDIATE);
         long root = live.finish(rootContent, branchRoot);
         deletions = null;
         deletionMutator = null;
