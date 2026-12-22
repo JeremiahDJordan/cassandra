@@ -29,6 +29,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.RejectException;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
@@ -48,6 +49,9 @@ import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.exceptions.QueryCancelledException;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.LiveSummary;
@@ -171,7 +175,27 @@ final class TrieSourceCollector
         catch (Throwable t)
         {
             closeSources(sources);
+            throwIfDamaged(key, view, t);
             throw t;
+        }
+    }
+
+    /// Throws a [CorruptSSTableException] if a read of the partition `key` ended with `failure` because one of the
+    /// sstables it reads is damaged.
+    static void throwIfDamaged(DecoratedKey key, ColumnFamilyStore.ViewFragment view, Throwable failure)
+    {
+        if (!(failure instanceof RuntimeException || failure instanceof AssertionError)
+            || failure instanceof RejectException
+            || failure instanceof QueryCancelledException
+            || failure instanceof AbortedOperationException)
+        {
+            return;
+        }
+        for (SSTableReader sstable : view.sstables)
+        {
+            CorruptSSTableException damage = sstable instanceof TrieTableReader ? ((TrieTableReader) sstable).findDamage(key, failure) : null;
+            if (damage != null)
+                throw damage;
         }
     }
 
@@ -651,7 +675,14 @@ final class TrieSourceCollector
         @Override
         public boolean advanceToNext()
         {
-            return partitions.advance();
+            try
+            {
+                return partitions.advance();
+            }
+            catch (RuntimeException | AssertionError e)
+            {
+                throw reader.corrupt(e);
+            }
         }
 
         @Override

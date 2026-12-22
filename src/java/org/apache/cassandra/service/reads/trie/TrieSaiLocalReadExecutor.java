@@ -125,6 +125,12 @@ final class TrieSaiLocalReadExecutor
             return new CandidatePartition(this, key, pkPrefix, sources);
         }
 
+        /// See [TrieSourceCollector#throwIfDamaged].
+        void throwIfDamaged(DecoratedKey key, Throwable failure)
+        {
+            TrieSourceCollector.throwIfDamaged(key, view, failure);
+        }
+
         boolean isRegularColumnQueried(int colIdx)
         {
             return colIdx >= 0 && colIdx < ctx.queriedRegularIdx.length && ctx.queriedRegularIdx[colIdx];

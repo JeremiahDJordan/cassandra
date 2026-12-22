@@ -365,6 +365,11 @@ public final class TrieSaiReadExecutor
                 if (partition.emit(new ClusteringIndexNamesFilter(accepted.build(), filter.isReversed())) > 0)
                     queryContext.addPartitionsReturned(1);
             }
+            catch (Throwable t)
+            {
+                session.throwIfDamaged(key, t);
+                throw t;
+            }
         }
 
         /// Top-k read whose plan returns keys in primary key order: every matching row is scored and the best are
@@ -434,6 +439,11 @@ public final class TrieSaiReadExecutor
                     }
                     if (!isNamesFilter && !anyChecked)
                         partition.emitDeletions(filter);
+                }
+                catch (Throwable t)
+                {
+                    session.throwIfDamaged(key, t);
+                    throw t;
                 }
                 finally
                 {
@@ -690,6 +700,11 @@ public final class TrieSaiReadExecutor
                         fillKeys(groupedKeys, 1, keyQueue);
                 }
                 return totalEmitted;
+            }
+            catch (Throwable t)
+            {
+                session.throwIfDamaged(partitionKey, t);
+                throw t;
             }
         }
 

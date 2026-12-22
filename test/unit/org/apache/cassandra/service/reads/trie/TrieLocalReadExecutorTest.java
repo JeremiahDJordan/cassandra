@@ -87,6 +87,7 @@ import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitions;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -1378,11 +1379,16 @@ public class TrieLocalReadExecutorTest extends CQLTester
     /// Makes every read of the partitions of the sstable fail.
     private static void overwriteData(TrieTableReader sstable) throws IOException
     {
+        overwriteData(sstable, 0, sstable.uncompressedLength());
+    }
+
+    private static void overwriteData(TrieTableReader sstable, long start, long end) throws IOException
+    {
         try (FileChannel channel = FileChannel.open(sstable.descriptor.fileFor(SSTableFormat.Components.DATA).toPath(), StandardOpenOption.WRITE))
         {
-            byte[] data = new byte[(int) channel.size()];
+            byte[] data = new byte[(int) (end - start)];
             Arrays.fill(data, (byte) 0xFF);
-            channel.write(ByteBuffer.wrap(data), 0);
+            channel.write(ByteBuffer.wrap(data), start);
         }
         if (ChunkCache.instance != null)
             ChunkCache.instance.invalidateFileNow(sstable.descriptor.fileFor(SSTableFormat.Components.DATA));
@@ -1697,6 +1703,51 @@ public class TrieLocalReadExecutorTest extends CQLTester
                 else
                     assertThrows(CorruptSSTableException.class, () -> TrieLocalReadExecutor.executeData(cmd, cfs, controller));
             }
+        }
+    }
+
+    @Test
+    public void testReadReportsWhichSSTableIsDamaged() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, n int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        createIndex("CREATE CUSTOM INDEX ON %s (n) USING 'StorageAttachedIndex'");
+        disableCompaction();
+        for (int i = 0; i < 2; i++)
+        {
+            for (int ck = 0; ck < 20; ck++)
+                execute("INSERT INTO %s (pk, ck, v, n) VALUES (1, ?, 'some value', ?) USING TIMESTAMP ?", ck, ck, 10L + i);
+            flush();
+        }
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        List<SSTableReader> sstables = new ArrayList<>(cfs.getLiveSSTables());
+        sstables.sort(SSTableReader.maxTimestampDescending);
+        TrieTableReader damaged = (TrieTableReader) sstables.get(0);
+        TrieTableReader intact = (TrieTableReader) sstables.get(1);
+        try (TrieTablePartitions partitions = damaged.partitions(null, false))
+        {
+            assertTrue(partitions.advance());
+            // The rows at the end of the partition, which come first, but not its root with the key.
+            long start = damaged.frameStart(partitions.root());
+            overwriteData(damaged, start, (start + partitions.root()) / 2);
+        }
+
+        for (String query : new String[]{ "SELECT * FROM %s WHERE pk = 1",
+                                          "SELECT * FROM %s WHERE pk = 1 AND ck = 17",
+                                          "SELECT * FROM %s WHERE pk = 1 AND ck IN (3, 17)",
+                                          "SELECT * FROM %s WHERE pk = 1 ORDER BY ck DESC",
+                                          "SELECT * FROM %s",
+                                          "SELECT * FROM %s WHERE n > 1",
+                                          "SELECT * FROM %s ORDER BY n DESC LIMIT 5" })
+        {
+            ReadCommand cmd = parseReadCommand(query);
+            try (ReadExecutionController controller = cmd.executionController(false))
+            {
+                CorruptSSTableException e = assertThrows(query, CorruptSSTableException.class, () -> TrieLocalReadExecutor.executeData(cmd, cfs, controller));
+                assertEquals(query, damaged.getDataFile(), e.file);
+            }
+            assertTrue(query, damaged.isMarkedSuspect());
+            assertFalse(query, intact.isMarkedSuspect());
+            damaged.unmarkSuspect();
         }
     }
 

@@ -177,181 +177,207 @@ public final class TrieDeletionCheckExecutor
     {
         try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(View.select(SSTableSet.LIVE, dk)))
         {
-            DecoratedKey tokenKey = isSinglePartition ? dk : null;
-            long tokenBefore = TrieReadMergeResolver.computeViewToken(cfs, view, tokenKey);
-            if (tokenBefore == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenBefore != expectedViewToken)
+            try
+            {
+                return checkPartitionGroup(cfs, view, currentMeta, dk, isSinglePartition, expectedViewToken, candidates,
+                                           nowInSec, gcBefore, includeRepair, staticMap, regularMap, results);
+            }
+            catch (Throwable t)
+            {
+                TrieSourceCollector.throwIfDamaged(dk, view, t);
+                throw t;
+            }
+        }
+    }
+
+    private static TrieDeletionCheckResponse.Status checkPartitionGroup(ColumnFamilyStore cfs,
+                                                                        ColumnFamilyStore.ViewFragment view,
+                                                                        TableMetadata currentMeta,
+                                                                        DecoratedKey dk,
+                                                                        boolean isSinglePartition,
+                                                                        long expectedViewToken,
+                                                                        List<PartitionCandidate> candidates,
+                                                                        long nowInSec,
+                                                                        long gcBefore,
+                                                                        boolean includeRepair,
+                                                                        @Nullable Int2IntHashMap staticMap,
+                                                                        @Nullable Int2IntHashMap regularMap,
+                                                                        List<TrieDeletionCheckResponse.Result> results)
+    {
+        DecoratedKey tokenKey = isSinglePartition ? dk : null;
+        long tokenBefore = TrieReadMergeResolver.computeViewToken(cfs, view, tokenKey);
+        if (tokenBefore == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenBefore != expectedViewToken)
+            return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
+
+        long purgeBefore = computePurgeBefore(cfs, gcBefore, view);
+        List<DeletionAwareTrie<Object, TrieTombstoneMarker>> sources = collectSources(dk, view, currentMeta, candidates);
+        if (sources.isEmpty())
+        {
+            long tokenAfter = TrieReadMergeResolver.computeViewToken(cfs, view, tokenKey);
+            if (tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenAfter != expectedViewToken)
                 return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
+            return TrieDeletionCheckResponse.Status.OK;
+        }
 
-            long purgeBefore = computePurgeBefore(cfs, gcBefore, view);
-            List<DeletionAwareTrie<Object, TrieTombstoneMarker>> sources = collectSources(dk, view, currentMeta, candidates);
-            if (sources.isEmpty())
+        List<RangeTrie<TrieTombstoneMarker>> delBranches = new ArrayList<>(sources.size());
+        for (int i = 0; i < sources.size(); i++)
+        {
+            RangeTrie<TrieTombstoneMarker> branch = TrieReadMergeResolver.partitionDeletionBranch(sources.get(i));
+            if (branch != null)
+                delBranches.add(branch);
+        }
+
+        for (int i = 0; i < candidates.size(); i++)
+        {
+            PartitionCandidate cand = candidates.get(i);
+            byte[] remappedPath = cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL
+                                  ? TrieReadMergeResolver.remapCellPath(cand.relPath, currentMeta, staticMap, regularMap)
+                                  : cand.relPath;
+            if (remappedPath == null)
+                return TrieDeletionCheckResponse.Status.SCHEMA_CHANGED_RETRY;
+
+            ByteComparable keyBc = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, remappedPath);
+
+            // 1. Find winning live/tombstone/expired entry at remappedPath across all sources.
+            CellData<?, ?> bestCell = null;
+            LivenessInfo bestLiveness = null;
+            for (int s = 0; s < sources.size(); s++)
             {
-                long tokenAfter = TrieReadMergeResolver.computeViewToken(cfs, view, tokenKey);
-                if (tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenAfter != expectedViewToken)
+                Object obj = sources.get(s).get(keyBc);
+                if (obj == null)
+                    continue;
+                if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL && obj instanceof CellData)
+                {
+                    CellData<?, ?> cell = (CellData<?, ?>) obj;
+                    bestCell = bestCell == null ? cell : Cells.<CellData>reconcile(bestCell, cell);
+                }
+                else if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS && obj instanceof LivenessInfo)
+                {
+                    LivenessInfo info = (LivenessInfo) obj;
+                    if (!info.isEmpty())
+                        bestLiveness = bestLiveness == null ? info : LivenessInfo.merge(bestLiveness, info);
+                }
+            }
+
+            // 2. Find winning covering deletion (or on-disk Kind.CELL point) across all deletion branches.
+            TrieTombstoneMarker.Covering bestCovering = null;
+            RangeTrie<TrieTombstoneMarker> bestCoveringBranch = null;
+            for (int b = 0; b < delBranches.size(); b++)
+            {
+                RangeTrie<TrieTombstoneMarker> branch = delBranches.get(b);
+                TrieTombstoneMarker state = branch.applicableRange(keyBc);
+                TrieTombstoneMarker.Covering cov = state != null ? state.applicableToPointForward() : null;
+                if (cov != null && (bestCovering == null || cov.supersedes(bestCovering)))
+                {
+                    bestCovering = cov;
+                    bestCoveringBranch = branch;
+                }
+            }
+
+            // 3. Apply covering deletion to live entry and detect concurrent live writes between Step 1 and Step 2.
+            if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL && bestCell != null)
+            {
+                if (bestCovering != null && bestCovering.deletes(bestCell))
+                    bestCell = null;
+                else if (bestCell.isLive(nowInSec) && bestCell.timestamp() >= cand.minTimestampOfInterest)
                     return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
-                return TrieDeletionCheckResponse.Status.OK;
+            }
+            else if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS && bestLiveness != null)
+            {
+                if (bestCovering != null && bestCovering.deletes(bestLiveness))
+                    bestLiveness = null;
+                else if (bestLiveness.isLive(nowInSec) && bestLiveness.timestamp() >= cand.minTimestampOfInterest)
+                    return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
             }
 
-            List<RangeTrie<TrieTombstoneMarker>> delBranches = new ArrayList<>(sources.size());
-            for (int i = 0; i < sources.size(); i++)
+            // 4. Filter by purgeBefore and minTimestampOfInterest, then pick the winning sparse result.
+            TrieTombstoneMarker.Covering reportableCov =
+                (bestCovering != null
+                 && bestCovering.localDeletionTime() >= purgeBefore
+                 && bestCovering.markedForDeleteAt() >= cand.minTimestampOfInterest)
+                ? bestCovering
+                : null;
+
+            TrieDeletionCheckResponse.Result liveOmittedResult = null;
+            if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL && bestCell != null && !bestCell.isLive(nowInSec))
             {
-                RangeTrie<TrieTombstoneMarker> branch = TrieReadMergeResolver.partitionDeletionBranch(sources.get(i));
-                if (branch != null)
-                    delBranches.add(branch);
-            }
-
-            for (int i = 0; i < candidates.size(); i++)
-            {
-                PartitionCandidate cand = candidates.get(i);
-                byte[] remappedPath = cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL
-                                      ? TrieReadMergeResolver.remapCellPath(cand.relPath, currentMeta, staticMap, regularMap)
-                                      : cand.relPath;
-                if (remappedPath == null)
-                    return TrieDeletionCheckResponse.Status.SCHEMA_CHANGED_RETRY;
-
-                ByteComparable keyBc = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, remappedPath);
-
-                // 1. Find winning live/tombstone/expired entry at remappedPath across all sources.
-                CellData<?, ?> bestCell = null;
-                LivenessInfo bestLiveness = null;
-                for (int s = 0; s < sources.size(); s++)
+                long ldt = bestCell.localDeletionTime();
+                if (ldt >= purgeBefore && bestCell.timestamp() >= cand.minTimestampOfInterest)
                 {
-                    Object obj = sources.get(s).get(keyBc);
-                    if (obj == null)
-                        continue;
-                    if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL && obj instanceof CellData)
-                    {
-                        CellData<?, ?> cell = (CellData<?, ?>) obj;
-                        bestCell = bestCell == null ? cell : Cells.<CellData>reconcile(bestCell, cell);
-                    }
-                    else if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS && obj instanceof LivenessInfo)
-                    {
-                        LivenessInfo info = (LivenessInfo) obj;
-                        if (!info.isEmpty())
-                            bestLiveness = bestLiveness == null ? info : LivenessInfo.merge(bestLiveness, info);
-                    }
-                }
-
-                // 2. Find winning covering deletion (or on-disk Kind.CELL point) across all deletion branches.
-                TrieTombstoneMarker.Covering bestCovering = null;
-                RangeTrie<TrieTombstoneMarker> bestCoveringBranch = null;
-                for (int b = 0; b < delBranches.size(); b++)
-                {
-                    RangeTrie<TrieTombstoneMarker> branch = delBranches.get(b);
-                    TrieTombstoneMarker state = branch.applicableRange(keyBc);
-                    TrieTombstoneMarker.Covering cov = state != null ? state.applicableToPointForward() : null;
-                    if (cov != null && (bestCovering == null || cov.supersedes(bestCovering)))
-                    {
-                        bestCovering = cov;
-                        bestCoveringBranch = branch;
-                    }
-                }
-
-                // 3. Apply covering deletion to live entry and detect concurrent live writes between Step 1 and Step 2.
-                if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL && bestCell != null)
-                {
-                    if (bestCovering != null && bestCovering.deletes(bestCell))
-                        bestCell = null;
-                    else if (bestCell.isLive(nowInSec) && bestCell.timestamp() >= cand.minTimestampOfInterest)
-                        return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
-                }
-                else if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS && bestLiveness != null)
-                {
-                    if (bestCovering != null && bestCovering.deletes(bestLiveness))
-                        bestLiveness = null;
-                    else if (bestLiveness.isLive(nowInSec) && bestLiveness.timestamp() >= cand.minTimestampOfInterest)
-                        return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
-                }
-
-                // 4. Filter by purgeBefore and minTimestampOfInterest, then pick the winning sparse result.
-                TrieTombstoneMarker.Covering reportableCov =
-                    (bestCovering != null
-                     && bestCovering.localDeletionTime() >= purgeBefore
-                     && bestCovering.markedForDeleteAt() >= cand.minTimestampOfInterest)
-                    ? bestCovering
-                    : null;
-
-                TrieDeletionCheckResponse.Result liveOmittedResult = null;
-                if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_CELL && bestCell != null && !bestCell.isLive(nowInSec))
-                {
-                    long ldt = bestCell.localDeletionTime();
-                    if (ldt >= purgeBefore && bestCell.timestamp() >= cand.minTimestampOfInterest)
-                    {
-                        if (bestCell.isTombstone())
-                        {
-                            liveOmittedResult = new TrieDeletionCheckResponse.Result(
-                                cand.candidateIndex,
-                                TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE,
-                                bestCell.timestamp(),
-                                ldt,
-                                CellData.NO_TTL,
-                                null,
-                                null,
-                                null);
-                        }
-                        else
-                        {
-                            liveOmittedResult = new TrieDeletionCheckResponse.Result(
-                                cand.candidateIndex,
-                                TrieDeletionCheckResponse.KIND_EXPIRED_CELL,
-                                bestCell.timestamp(),
-                                ldt,
-                                bestCell.ttl(),
-                                includeRepair ? ByteBufferUtil.clone(bestCell.buffer()) : null,
-                                null,
-                                null);
-                        }
-                    }
-                }
-                else if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS && bestLiveness != null && !bestLiveness.isLive(nowInSec))
-                {
-                    long ldt = bestLiveness.localExpirationTime();
-                    if (ldt >= purgeBefore && bestLiveness.timestamp() >= cand.minTimestampOfInterest)
+                    if (bestCell.isTombstone())
                     {
                         liveOmittedResult = new TrieDeletionCheckResponse.Result(
                             cand.candidateIndex,
-                            TrieDeletionCheckResponse.KIND_EXPIRED_LIVENESS,
-                            bestLiveness.timestamp(),
+                            TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE,
+                            bestCell.timestamp(),
                             ldt,
-                            bestLiveness.ttl(),
+                            CellData.NO_TTL,
                             null,
                             null,
                             null);
                     }
-                }
-
-                if (reportableCov != null
-                    && (liveOmittedResult == null || reportableCov.markedForDeleteAt() >= liveOmittedResult.timestamp))
-                {
-                    byte kind = mapCoveringKind(reportableCov.deletionKind());
-                    byte[] rangeStart = null;
-                    byte[] rangeEnd = null;
-                    if (includeRepair && kind == TrieDeletionCheckResponse.KIND_RANGE_DELETION && bestCoveringBranch != null)
+                    else
                     {
-                        byte[][] bounds = findRangeBounds(bestCoveringBranch, remappedPath, reportableCov);
-                        rangeStart = bounds[0];
-                        rangeEnd = bounds[1];
+                        liveOmittedResult = new TrieDeletionCheckResponse.Result(
+                            cand.candidateIndex,
+                            TrieDeletionCheckResponse.KIND_EXPIRED_CELL,
+                            bestCell.timestamp(),
+                            ldt,
+                            bestCell.ttl(),
+                            includeRepair ? ByteBufferUtil.clone(bestCell.buffer()) : null,
+                            null,
+                            null);
                     }
-                    results.add(new TrieDeletionCheckResponse.Result(
-                        cand.candidateIndex,
-                        kind,
-                        reportableCov.markedForDeleteAt(),
-                        reportableCov.localDeletionTime(),
-                        CellData.NO_TTL,
-                        null,
-                        rangeStart,
-                        rangeEnd));
-                }
-                else if (liveOmittedResult != null)
-                {
-                    results.add(liveOmittedResult);
                 }
             }
-            // Post-probe view-and-write stability check inside the same view snapshot.
-            long tokenAfter = TrieReadMergeResolver.computeViewToken(cfs, view, tokenKey);
-            if (tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenAfter != expectedViewToken)
-                return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
+            else if (cand.entryKind == TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS && bestLiveness != null && !bestLiveness.isLive(nowInSec))
+            {
+                long ldt = bestLiveness.localExpirationTime();
+                if (ldt >= purgeBefore && bestLiveness.timestamp() >= cand.minTimestampOfInterest)
+                {
+                    liveOmittedResult = new TrieDeletionCheckResponse.Result(
+                        cand.candidateIndex,
+                        TrieDeletionCheckResponse.KIND_EXPIRED_LIVENESS,
+                        bestLiveness.timestamp(),
+                        ldt,
+                        bestLiveness.ttl(),
+                        null,
+                        null,
+                        null);
+                }
+            }
+
+            if (reportableCov != null
+                && (liveOmittedResult == null || reportableCov.markedForDeleteAt() >= liveOmittedResult.timestamp))
+            {
+                byte kind = mapCoveringKind(reportableCov.deletionKind());
+                byte[] rangeStart = null;
+                byte[] rangeEnd = null;
+                if (includeRepair && kind == TrieDeletionCheckResponse.KIND_RANGE_DELETION && bestCoveringBranch != null)
+                {
+                    byte[][] bounds = findRangeBounds(bestCoveringBranch, remappedPath, reportableCov);
+                    rangeStart = bounds[0];
+                    rangeEnd = bounds[1];
+                }
+                results.add(new TrieDeletionCheckResponse.Result(
+                    cand.candidateIndex,
+                    kind,
+                    reportableCov.markedForDeleteAt(),
+                    reportableCov.localDeletionTime(),
+                    CellData.NO_TTL,
+                    null,
+                    rangeStart,
+                    rangeEnd));
+            }
+            else if (liveOmittedResult != null)
+            {
+                results.add(liveOmittedResult);
+            }
         }
+        // Post-probe view-and-write stability check inside the same view snapshot.
+        long tokenAfter = TrieReadMergeResolver.computeViewToken(cfs, view, tokenKey);
+        if (tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenAfter != expectedViewToken)
+            return TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY;
         return TrieDeletionCheckResponse.Status.OK;
     }
 

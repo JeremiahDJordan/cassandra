@@ -193,6 +193,10 @@ public class OnDiskCursor<T> implements Cursor<T>
                 }
                 return deserializer.deserialize(this, len);
             }
+            catch (VIntCoding.VIntOutOfRangeException e)
+            {
+                throw new UncheckedIOException(new IOException(e));
+            }
             catch (IOException e)
             {
                 // A rebuffering failure arrives already wrapped, so this is the deserializer rejecting the

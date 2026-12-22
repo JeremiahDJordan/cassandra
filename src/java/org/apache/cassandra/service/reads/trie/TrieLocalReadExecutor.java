@@ -401,6 +401,7 @@ public final class TrieLocalReadExecutor
         final ColumnFamilyStore cfs;
         final ReadExecutionController controller;
         final TableMetadata currentMeta;
+        private final ColumnFamilyStore.ViewFragment view;
         long viewGen;
         final long truncGen;
         final boolean singlePartition;
@@ -461,6 +462,7 @@ public final class TrieLocalReadExecutor
             this.cfs = cfs;
             this.controller = controller;
             this.currentMeta = currentMeta;
+            this.view = view;
             this.viewGen = viewGen;
             this.truncGen = truncGen;
             this.singlePartition = singlePartition;
@@ -588,7 +590,15 @@ public final class TrieLocalReadExecutor
         {
             int rowsBefore = limitTracker.rowCount;
             int tombstonesBefore = limitTracker.visitedTombstones;
-            readPartition(dk, pkPrefix, clusteringFilter, sources);
+            try
+            {
+                readPartition(dk, pkPrefix, clusteringFilter, sources);
+            }
+            catch (Throwable t)
+            {
+                TrieSourceCollector.throwIfDamaged(dk, view, t);
+                throw t;
+            }
             if (limitTracker.rowCount > rowsBefore)
                 cfs.metric.topReadPartitionRowCount.addSample(dk.getKey(), limitTracker.rowCount - rowsBefore);
             if (limitTracker.visitedTombstones > tombstonesBefore)

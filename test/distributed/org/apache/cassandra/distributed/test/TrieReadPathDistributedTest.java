@@ -16,15 +16,22 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import com.google.common.collect.Iterables;
 import org.junit.Test;
 
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -35,9 +42,15 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.shared.AssertUtils;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
+import org.apache.cassandra.io.FSError;
+import org.apache.cassandra.io.FSErrorHandler;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.metrics.ReadCoordinationMetrics;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.awaitility.Awaitility;
 
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.KIBIBYTES;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -295,6 +308,54 @@ public class TrieReadPathDistributedTest extends TestBaseImpl
             long nonReplicaAfter = cluster.get(1).callOnInstance(() -> ReadCoordinationMetrics.nonreplicaRequests.getCount());
             assertTrue("Expected nonreplicaRequests metric to increment (before=" + nonReplicaBefore + ", after=" + nonReplicaAfter + ")",
                        nonReplicaAfter > nonReplicaBefore);
+        }
+    }
+
+    @Test
+    public void testDamagedSSTableOfCoordinatorReachesErrorHandler() throws Throwable
+    {
+        try (Cluster cluster = buildTrieCluster(3, true, 16))
+        {
+            cluster.setUncaughtExceptionsFilter(t -> t.getClass().getName().equals(CorruptSSTableException.class.getName()));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_damaged (pk int, ck int, v text, PRIMARY KEY (pk, ck)) " +
+                                              "WITH compression = {'enabled': false} AND speculative_retry = 'ALWAYS'"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_damaged (pk, ck, v) VALUES (1, 1, 'a')"), ConsistencyLevel.ALL);
+            cluster.get(1).flush(KEYSPACE);
+            cluster.get(1).runOnInstance(() -> {
+                SSTableReader sstable = Iterables.getOnlyElement(Keyspace.open(KEYSPACE).getColumnFamilyStore("t_damaged").getLiveSSTables());
+                try
+                {
+                    Files.write(sstable.getDataFile().toPath(), new byte[(int) sstable.uncompressedLength()]);
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+                if (ChunkCache.instance != null)
+                    ChunkCache.instance.invalidateFileNow(sstable.getDataFile());
+                FileUtils.setFSErrorHandler(new CorruptionCounter());
+            });
+
+            // The other replicas are enough for the read.
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck, v FROM %s.t_damaged WHERE pk = 1"), ConsistencyLevel.QUORUM),
+                       row(1, 1, "a"));
+            Awaitility.await().atMost(1, TimeUnit.MINUTES).until(() -> cluster.get(1).callOnInstance(() -> CorruptionCounter.count.get()) > 0);
+        }
+    }
+
+    private static class CorruptionCounter implements FSErrorHandler
+    {
+        static final AtomicInteger count = new AtomicInteger();
+
+        @Override
+        public void handleCorruptSSTable(CorruptSSTableException e)
+        {
+            count.incrementAndGet();
+        }
+
+        @Override
+        public void handleFSError(FSError e)
+        {
         }
     }
 

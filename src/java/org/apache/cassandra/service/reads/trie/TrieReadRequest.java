@@ -540,6 +540,8 @@ final class TrieReadRequest
         catch (Throwable t)
         {
             recordFailure(self, RequestFailureReason.UNKNOWN, t);
+            // The stage logs it and applies the disk failure policy, also if the other replicas are enough for the read.
+            throw t;
         }
         finally
         {

@@ -170,6 +170,27 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return new CorruptSSTableException(cause, dfile.path());
     }
 
+    /// If what this sstable has for the partition `key` is damaged, marks it as suspect and returns the exception to
+    /// report for a read of the partition that ended with `failure`, otherwise returns null.
+    ///
+    /// Data without compression is not verified when it is read. A read can fail with any exception on what it makes of
+    /// damaged data, and one of several sstables does not learn from that which of them is damaged.
+    @Nullable
+    public CorruptSSTableException findDamage(DecoratedKey key, Throwable failure)
+    {
+        try
+        {
+            long root = TrieTablePartitionIndex.find(indexTrie, key);
+            if (root >= 0)
+                verifyFrame(root);
+            return null;
+        }
+        catch (RuntimeException | AssertionError e)
+        {
+            return corrupt(failure);
+        }
+    }
+
     private static TrieTableSerDe.ContentSerDe contentSerDe(SerializationHeader header, TableMetadata metadata, Descriptor descriptor, boolean zeroCopyValueSlices)
     {
         DeserializationHelper helper = new DeserializationHelper(metadata, descriptor.version.correspondingMessagingVersion(), DeserializationHelper.Flag.LOCAL);
@@ -249,7 +270,14 @@ public class TrieTableReader extends SSTableReaderWithFilter
     /// values of their cells can only be used while the cursor that gives them is where they are.
     public TrieTablePartitions partitions(@Nullable AbstractBounds<PartitionPosition> bounds, boolean zeroCopyValueSlices)
     {
-        return partitions(indexTrie, dfile.rebuffererFactory(), bounds, zeroCopyValueSlices ? zeroCopyContentSerDe : contentSerDe);
+        try
+        {
+            return partitions(indexTrie, dfile.rebuffererFactory(), bounds, zeroCopyValueSlices ? zeroCopyContentSerDe : contentSerDe);
+        }
+        catch (RuntimeException | AssertionError e)
+        {
+            throw corrupt(e);
+        }
     }
 
     private TrieTablePartitions partitions(OnDiskTrie<TrieTablePartitionIndex.Entry> index,
