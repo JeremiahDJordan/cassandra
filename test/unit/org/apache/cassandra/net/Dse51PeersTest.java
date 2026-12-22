@@ -18,6 +18,7 @@ package org.apache.cassandra.net;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -28,6 +29,8 @@ import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.dsecompat.Dse51Fixtures;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.GossipState;
@@ -37,8 +40,15 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.schema.DistributedSchema;
+import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.service.DseUpgradeMarker;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.compatibility.GossipHelper;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -113,6 +123,36 @@ public class Dse51PeersTest
         // an upgraded peer gossips 4.0 or later
         DseDialectVersions.recordGossipedNetVersion(node2, String.valueOf(MessagingService.current_version));
         assertThat(DsePeers.knownDsePeers()).containsExactly(node1);
+    }
+
+    @Test
+    public void theGossipOfDse51GivesJoinedNodesThatAreNotUpgraded() throws Exception
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
+        Map<InetAddressAndPort, EndpointState> states = new HashMap<>();
+        Map<InetAddressAndPort, Token> tokens = new HashMap<>();
+        for (InetAddressAndPort node : List.of(node1, node2))
+        {
+            EndpointState state = capturedState(node);
+            // the captured gossipinfo hides TOKENS, but shows the first token in STATUS
+            Token token = Murmur3Partitioner.instance.getTokenFactory().fromString(state.getApplicationState(ApplicationState.STATUS).value.split(",")[1]);
+            state.addApplicationState(ApplicationState.TOKENS,
+                                      new VersionedValue.VersionedValueFactory(Murmur3Partitioner.instance).tokens(List.of(token)));
+            states.put(node, state);
+            tokens.put(node, token);
+        }
+        ClusterMetadata metadata = GossipHelper.fromEndpointStates(states, Murmur3Partitioner.instance, new DistributedSchema(Keyspaces.NONE));
+        for (InetAddressAndPort node : List.of(node1, node2))
+        {
+            NodeId id = metadata.directory.peerId(node);
+            assertThat(metadata.directory.peerState(id)).isEqualTo(NodeState.JOINED);
+            assertThat(metadata.directory.hostId(id)).hasToString(states.get(node).getApplicationState(ApplicationState.HOST_ID).value);
+            assertThat(metadata.directory.version(id).serializationVersion()).isEqualTo(Version.OLD);
+            assertThat(metadata.directory.getNodeAddresses(id).nativeAddress)
+            .isEqualTo(InetAddressAndPort.getByNameOverrideDefaults(states.get(node).getApplicationState(ApplicationState.RPC_ADDRESS).value,
+                                                                    DatabaseDescriptor.getNativeTransportPort()));
+            assertThat(metadata.tokenMap.tokens(id)).containsExactly(tokens.get(node));
+        }
     }
 
     @Test
