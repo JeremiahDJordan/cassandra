@@ -23,6 +23,8 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
@@ -44,6 +46,8 @@ import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.streaming.StreamPlan;
+import org.apache.cassandra.streaming.StreamResultFuture;
 import org.apache.cassandra.utils.Shared;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
@@ -57,7 +61,6 @@ import static org.apache.cassandra.distributed.shared.ClusterUtils.awaitRingJoin
 import static org.apache.cassandra.distributed.shared.NetworkTopology.singleDcNetworkTopology;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -73,6 +76,7 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
         Hold.received = null;
         Hold.truncation = null;
         Hold.waiting = null;
+        Hold.plan = false;
     }
 
     @Test
@@ -139,9 +143,41 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
         {
             Hold.truncation = () -> {
                 completeStream();
-                assertFalse(Hold.operation.isDone());
+                assertPending();
             };
             truncateDuring(() -> truncate(cluster), () -> cluster.get(2).nodetoolResult("rebuild")).asserts().success();
+            assertNoRows(cluster, "tbl");
+        }
+    }
+
+    /**
+     * The streamed data is complete while one of two truncations has succeeded and the other one is still running.
+     */
+    @Test
+    public void testRebuildCompletingDuringOverlappingTruncates() throws Exception
+    {
+        try (Cluster cluster = startWithRows())
+        {
+            cluster.setUncaughtExceptionsFilter(throwable -> throwable.getMessage() != null && throwable.getMessage().contains("Failed for the test"));
+            IInvokableInstance node2 = cluster.get(2);
+            CountDownLatch firstEnded = new CountDownLatch(1);
+            AtomicReference<CompletableFuture<Void>> second = new AtomicReference<>();
+            truncateDuring(() -> {
+                Hold.truncation = () -> {
+                    Hold.truncation = () -> {
+                        assertTrue(Uninterruptibles.awaitUninterruptibly(firstEnded, 30, TimeUnit.SECONDS));
+                        completeStream();
+                        assertPending();
+                        throw new RuntimeException("Failed for the test");
+                    };
+                    second.set(CompletableFuture.runAsync(() -> truncateLocally(node2)));
+                    await().atMost(30, TimeUnit.SECONDS).until(() -> node2.logs().grep("Truncating " + KEYSPACE + ".tbl$").getResult().size() == 2);
+                };
+                truncateLocally(node2);
+                firstEnded.countDown();
+                assertThatThrownBy(() -> second.get().get(1, TimeUnit.MINUTES)).hasStackTraceContaining("Failed for the test");
+            }, () -> node2.nodetoolResult("rebuild")).asserts().success();
+            truncateLocally(cluster.get(1));
             assertNoRows(cluster, "tbl");
         }
     }
@@ -154,7 +190,7 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
             cluster.get(2).runOnInstance(() -> DatabaseDescriptor.setTruncateRpcTimeout(1000));
             Hold.truncation = () -> {
                 Hold.proceed.countDown();
-                Hold.operation.join();
+                awaitOperation();
             };
             truncateDuring(() -> truncate(cluster), () -> cluster.get(2).nodetoolResult("rebuild")).asserts().failure();
             assertNoRows(cluster, "tbl");
@@ -194,6 +230,22 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
         try (Cluster cluster = startWithRows(1))
         {
             truncateDuring(() -> truncate(cluster), () -> cluster.get(2).nodetoolResult("decommission", "--force")).asserts().success();
+            assertNoRows(cluster, "tbl");
+        }
+    }
+
+    /**
+     * The sender has chosen its data before the TRUNCATE, and connects to the receiver after it.
+     */
+    @Test
+    public void testDecommissionPlannedBeforeTruncate() throws Exception
+    {
+        try (Cluster cluster = startWithRows(1))
+        {
+            Hold.plan = true;
+            truncateDuring(() -> truncate(cluster), () -> cluster.get(2).nodetoolResult("decommission", "--force")).asserts().failure();
+            assertNoRows(cluster, "tbl");
+            cluster.get(2).nodetoolResult("decommission", "--force").asserts().success();
             assertNoRows(cluster, "tbl");
         }
     }
@@ -357,6 +409,23 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
         assertTrue(Uninterruptibles.awaitUninterruptibly(Hold.waiting, 30, TimeUnit.SECONDS));
     }
 
+    private static void assertPending()
+    {
+        assertThatThrownBy(() -> Hold.operation.get(2, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+    }
+
+    private static void awaitOperation()
+    {
+        try
+        {
+            Hold.operation.get(30, TimeUnit.SECONDS);
+        }
+        catch (Exception e)
+        {
+            throw new RuntimeException(e);
+        }
+    }
+
     private static void assertNoRows(Cluster cluster, String... tables)
     {
         for (String table : tables)
@@ -370,6 +439,7 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
         public static volatile CountDownLatch proceed;
         public static volatile CountDownLatch waiting;
         public static volatile Runnable truncation;
+        public static volatile boolean plan;
         public static volatile CompletableFuture<NodeToolResult> operation;
     }
 
@@ -384,6 +454,11 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
                            .load(cl, ClassLoadingStrategy.Default.INJECTION);
             if (nodeNumber != 2)
                 return;
+            new ByteBuddy().rebase(StreamPlan.class)
+                           .method(named("execute"))
+                           .intercept(MethodDelegation.to(BBHelper.class))
+                           .make()
+                           .load(cl, ClassLoadingStrategy.Default.INJECTION);
             new ByteBuddy().rebase(ColumnFamilyStore.class)
                            .method(named("discardSSTables").and(takesArguments(long.class)).or(named("awaitTruncation")))
                            .intercept(MethodDelegation.to(BBHelper.class))
@@ -395,6 +470,17 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
         {
             if (Hold.waiting != null)
                 Hold.waiting.countDown();
+            return zuper.call();
+        }
+
+        public static StreamResultFuture execute(@SuperCall Callable<StreamResultFuture> zuper) throws Exception
+        {
+            CountDownLatch received = Hold.received;
+            if (received != null && Hold.plan)
+            {
+                received.countDown();
+                Hold.proceed.await();
+            }
             return zuper.call();
         }
 
