@@ -221,6 +221,15 @@ public class ExecuteMessage extends Message.Request
                                                    }
                                                });
             }
+            else if (AsyncSelects.executesAsync(statement, traceRequest))
+            {
+                QueryHandler.Prepared finalPrepared = prepared;
+                return AsyncSelects.respond(handler.processPreparedAsync(statement, queryState, queryOptions, getCustomPayload(), requestTime),
+                                            response -> afterProcess(queryState, statement, finalPrepared, requestStartMillisTime, response),
+                                            e -> handleException(queryState, finalPrepared, e),
+                                            "Executing prepared message completed",
+                                            isTrackable());
+            }
             else
                 return ImmediateFuture.success(handleRequest(queryState, requestTime, handler, queryOptions, statement, prepared, requestStartMillisTime));
         }
@@ -236,41 +245,7 @@ public class ExecuteMessage extends Message.Request
         try
         {
             response = queryHandler.processPrepared(statement, queryState, queryOptions, getCustomPayload(), requestTime);
-
-            QueryEvents.instance.notifyExecuteSuccess(prepared.statement, options, queryState,
-                                                      requestStartMillisTime, response);
-
-            if (response instanceof ResultMessage.Rows || response instanceof ResultMessage.TrieRows)
-            {
-                ResultSet.ResultMetadata resultMetadata = response instanceof ResultMessage.Rows
-                                                          ? ((ResultMessage.Rows) response).result.metadata
-                                                          : ((ResultMessage.TrieRows) response).metadata;
-
-                if (options.getProtocolVersion().isGreaterOrEqualTo(ProtocolVersion.V5))
-                {
-                    // For LWTs, always send a resultset metadata but avoid setting a metadata changed flag. This way
-                    // Client will always receive fresh metadata, but will avoid caching and reusing it. See CASSANDRA-13992
-                    // for details.
-                    if (!statement.hasConditions())
-                    {
-                        // Starting with V5 we can rely on the result metadata id coming with execute message in order to
-                        // check if there was a change, comparing it with metadata that's about to be returned to client.
-                        if (!resultMetadata.getResultMetadataId().equals(resultMetadataId))
-                            resultMetadata.setMetadataChanged();
-                        else if (options.skipMetadata())
-                            resultMetadata.setSkipMetadata();
-                    }
-                }
-                else
-                {
-                    // Pre-V5 code has to rely on the difference between the metadata in the prepared message cache
-                    // and compare it with the metadata to be returned to client.
-                    if (options.skipMetadata() && prepared.resultMetadataId.equals(resultMetadata.getResultMetadataId()))
-                        resultMetadata.setSkipMetadata();
-                }
-            }
-
-            return response;
+            return afterProcess(queryState, statement, prepared, requestStartMillisTime, response);
         }
         catch (Exception e)
         {
@@ -288,6 +263,44 @@ public class ExecuteMessage extends Message.Request
         {
             Tracing.trace("Executing prepared message completed");
         }
+    }
+
+    private Response afterProcess(QueryState queryState, CQLStatement statement, QueryHandler.Prepared prepared, long requestStartMillisTime, Response response)
+    {
+        QueryEvents.instance.notifyExecuteSuccess(prepared.statement, options, queryState,
+                                                  requestStartMillisTime, response);
+
+        if (response instanceof ResultMessage.Rows || response instanceof ResultMessage.TrieRows)
+        {
+            ResultSet.ResultMetadata resultMetadata = response instanceof ResultMessage.Rows
+                                                      ? ((ResultMessage.Rows) response).result.metadata
+                                                      : ((ResultMessage.TrieRows) response).metadata;
+
+            if (options.getProtocolVersion().isGreaterOrEqualTo(ProtocolVersion.V5))
+            {
+                // For LWTs, always send a resultset metadata but avoid setting a metadata changed flag. This way
+                // Client will always receive fresh metadata, but will avoid caching and reusing it. See CASSANDRA-13992
+                // for details.
+                if (!statement.hasConditions())
+                {
+                    // Starting with V5 we can rely on the result metadata id coming with execute message in order to
+                    // check if there was a change, comparing it with metadata that's about to be returned to client.
+                    if (!resultMetadata.getResultMetadataId().equals(resultMetadataId))
+                        resultMetadata.setMetadataChanged();
+                    else if (options.skipMetadata())
+                        resultMetadata.setSkipMetadata();
+                }
+            }
+            else
+            {
+                // Pre-V5 code has to rely on the difference between the metadata in the prepared message cache
+                // and compare it with the metadata to be returned to client.
+                if (options.skipMetadata() && prepared.resultMetadataId.equals(resultMetadata.getResultMetadataId()))
+                    resultMetadata.setSkipMetadata();
+            }
+        }
+
+        return response;
     }
 
     private ErrorMessage handleException(QueryState queryState, QueryHandler.Prepared prepared, Exception e)

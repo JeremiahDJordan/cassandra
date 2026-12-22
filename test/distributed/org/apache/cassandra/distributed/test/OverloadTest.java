@@ -41,6 +41,7 @@ import com.datastax.driver.core.exceptions.ReadTimeoutException;
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.RuntimeType;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
@@ -48,7 +49,6 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.metrics.ClientMetrics;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
-import org.apache.cassandra.transport.messages.ResultMessage;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
@@ -229,13 +229,14 @@ public class OverloadTest extends TestBaseImpl
         static void install(ClassLoader cl, int nodeNumber)
         {
             new ByteBuddy().rebase(SelectStatement.class)
-                           .method(named("execute").and(takesArguments(QueryState.class, QueryOptions.class, Dispatcher.RequestTime.class)))
+                           .method(named("execute").or(named("executeAsync")).and(takesArguments(QueryState.class, QueryOptions.class, Dispatcher.RequestTime.class)))
                            .intercept(MethodDelegation.to(SlowSelect.class))
                            .make()
                            .load(cl, ClassLoadingStrategy.Default.INJECTION);
         }
 
-        public static ResultMessage.Rows execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime, @SuperCall Callable<ResultMessage.Rows> r) throws Exception
+        @RuntimeType
+        public static Object execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime, @SuperCall Callable<?> r) throws Exception
         {
             if (enabled.get() && !state.getClientState().isInternal)
             {

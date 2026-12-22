@@ -28,6 +28,8 @@ import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.MD5Digest;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 public interface QueryHandler
 {
@@ -38,6 +40,26 @@ public interface QueryHandler
                           QueryOptions options,
                           Map<String, ByteBuffer> customPayload,
                           Dispatcher.RequestTime requestTime) throws RequestExecutionException, RequestValidationException;
+
+    /**
+     * As {@link #process}, but the returned future may complete on another thread, with the calling thread's
+     * thread-local state.
+     */
+    default Future<ResultMessage> processAsync(CQLStatement statement,
+                                               QueryState state,
+                                               QueryOptions options,
+                                               Map<String, ByteBuffer> customPayload,
+                                               Dispatcher.RequestTime requestTime)
+    {
+        try
+        {
+            return ImmediateFuture.success(process(statement, state, options, customPayload, requestTime));
+        }
+        catch (Throwable t)
+        {
+            return ImmediateFuture.failure(t);
+        }
+    }
 
     ResultMessage.Prepared prepare(String query,
                                    ClientState clientState,
@@ -50,6 +72,26 @@ public interface QueryHandler
                                   QueryOptions options,
                                   Map<String, ByteBuffer> customPayload,
                                   Dispatcher.RequestTime requestTime) throws RequestExecutionException, RequestValidationException;
+
+    /**
+     * As {@link #processPrepared}, but the returned future may complete on another thread, with the calling thread's
+     * thread-local state.
+     */
+    default Future<ResultMessage> processPreparedAsync(CQLStatement statement,
+                                                       QueryState state,
+                                                       QueryOptions options,
+                                                       Map<String, ByteBuffer> customPayload,
+                                                       Dispatcher.RequestTime requestTime)
+    {
+        try
+        {
+            return ImmediateFuture.success(processPrepared(statement, state, options, customPayload, requestTime));
+        }
+        catch (Throwable t)
+        {
+            return ImmediateFuture.failure(t);
+        }
+    }
 
     ResultMessage processBatch(BatchStatement statement,
                                QueryState state,

@@ -103,6 +103,7 @@ import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ENABLE_NODELOCAL_QUERIES;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
@@ -301,6 +302,51 @@ public class QueryProcessor implements QueryHandler
     public ResultMessage processStatement(CQLStatement statement, QueryState queryState, QueryOptions options, Map<String, ByteBuffer> customPayload, Dispatcher.RequestTime requestTime)
     throws RequestExecutionException, RequestValidationException
     {
+        ResultMessage intercepted = beforeExecute(statement, queryState, options, customPayload, requestTime);
+        if (intercepted != null)
+            return intercepted;
+
+        ResultMessage result;
+        if (options.getConsistency() == ConsistencyLevel.NODE_LOCAL)
+        {
+            result = processNodeLocalStatement(statement, queryState, options, requestTime);
+        }
+        else if (statement instanceof SelectStatement && DatabaseDescriptor.isTrieReadPathEnabled())
+        {
+            result = ((SelectStatement) statement).executeForClient(queryState, options, requestTime);
+        }
+        else
+        {
+            result = statement.execute(queryState, options, requestTime);
+        }
+
+        return result == null ? new ResultMessage.Void() : result;
+    }
+
+    /**
+     * As {@link #processStatement}, but the returned future may complete on another thread.
+     */
+    private Future<ResultMessage> processStatementAsync(CQLStatement statement, QueryState queryState, QueryOptions options, Map<String, ByteBuffer> customPayload, Dispatcher.RequestTime requestTime)
+    {
+        ResultMessage intercepted = beforeExecute(statement, queryState, options, customPayload, requestTime);
+        if (intercepted != null)
+            return ImmediateFuture.success(intercepted);
+
+        if (options.getConsistency() == ConsistencyLevel.NODE_LOCAL)
+        {
+            ResultMessage result = processNodeLocalStatement(statement, queryState, options, requestTime);
+            return ImmediateFuture.success(result == null ? new ResultMessage.Void() : result);
+        }
+
+        return statement.executeAsync(queryState, options, requestTime)
+                        .map(result -> result == null ? new ResultMessage.Void() : result);
+    }
+
+    /**
+     * Authorizes and validates the statement, and returns the result of the first interceptor that has one.
+     */
+    private ResultMessage beforeExecute(CQLStatement statement, QueryState queryState, QueryOptions options, Map<String, ByteBuffer> customPayload, Dispatcher.RequestTime requestTime)
+    {
         if (logger.isTraceEnabled())
         {
             // the statement's toString() may include the raw query and sensitive data such as role passwords
@@ -326,21 +372,7 @@ public class QueryProcessor implements QueryHandler
         }
 
         Tracing.trace("Executing prepared statement");
-        ResultMessage result;
-        if (options.getConsistency() == ConsistencyLevel.NODE_LOCAL)
-        {
-            result = processNodeLocalStatement(statement, queryState, options, requestTime);
-        }
-        else if (statement instanceof SelectStatement && DatabaseDescriptor.isTrieReadPathEnabled())
-        {
-            result = ((SelectStatement) statement).executeForClient(queryState, options, requestTime);
-        }
-        else
-        {
-            result = statement.execute(queryState, options, requestTime);
-        }
-
-        return result == null ? new ResultMessage.Void() : result;
+        return null;
     }
 
     /**
@@ -443,14 +475,40 @@ public class QueryProcessor implements QueryHandler
                                  Map<String, ByteBuffer> customPayload,
                                  Dispatcher.RequestTime requestTime) throws RequestExecutionException, RequestValidationException
     {
+        beforeProcess(prepared, queryState, options);
+        return processStatement(prepared, queryState, options, customPayload, requestTime);
+    }
+
+    @Override
+    public Future<ResultMessage> processAsync(CQLStatement prepared,
+                                              QueryState queryState,
+                                              QueryOptions options,
+                                              Map<String, ByteBuffer> customPayload,
+                                              Dispatcher.RequestTime requestTime)
+    {
+        // a subclass may override process
+        if (getClass() != QueryProcessor.class)
+            return QueryHandler.super.processAsync(prepared, queryState, options, customPayload, requestTime);
+
+        try
+        {
+            beforeProcess(prepared, queryState, options);
+            return processStatementAsync(prepared, queryState, options, customPayload, requestTime);
+        }
+        catch (Throwable t)
+        {
+            return ImmediateFuture.failure(t);
+        }
+    }
+
+    private void beforeProcess(CQLStatement prepared, QueryState queryState, QueryOptions options)
+    {
         options.prepare(prepared.getBindVariables());
         if (prepared.getBindVariables().size() != options.getValues().size())
             throw new InvalidRequestException("Invalid amount of bind variables");
 
         if (!queryState.getClientState().isInternal)
             metrics.regularStatementsExecuted.inc();
-
-        return processStatement(prepared, queryState, options, customPayload, requestTime);
     }
 
     public ResultMessage process(CQLStatement prepared, QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
@@ -972,6 +1030,34 @@ public class QueryProcessor implements QueryHandler
                                          Dispatcher.RequestTime requestTime)
                                                  throws RequestExecutionException, RequestValidationException
     {
+        beforeProcessPrepared(statement, options);
+        return processStatement(statement, state, options, customPayload, requestTime);
+    }
+
+    @Override
+    public Future<ResultMessage> processPreparedAsync(CQLStatement statement,
+                                                      QueryState state,
+                                                      QueryOptions options,
+                                                      Map<String, ByteBuffer> customPayload,
+                                                      Dispatcher.RequestTime requestTime)
+    {
+        // a subclass may override processPrepared
+        if (getClass() != QueryProcessor.class)
+            return QueryHandler.super.processPreparedAsync(statement, state, options, customPayload, requestTime);
+
+        try
+        {
+            beforeProcessPrepared(statement, options);
+            return processStatementAsync(statement, state, options, customPayload, requestTime);
+        }
+        catch (Throwable t)
+        {
+            return ImmediateFuture.failure(t);
+        }
+    }
+
+    private void beforeProcessPrepared(CQLStatement statement, QueryOptions options)
+    {
         List<ByteBuffer> variables = options.getValues();
         // Check to see if there are any bound variables to verify
         if (!(variables.isEmpty() && statement.getBindVariables().isEmpty()))
@@ -983,7 +1069,6 @@ public class QueryProcessor implements QueryHandler
         }
 
         metrics.preparedStatementsExecuted.inc();
-        return processStatement(statement, state, options, customPayload, requestTime);
     }
 
     public ResultMessage processPrepared(CQLStatement statement, QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)

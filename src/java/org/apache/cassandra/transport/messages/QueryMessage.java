@@ -175,6 +175,15 @@ public class QueryMessage extends Message.Request
                                                    }
                                                });
             }
+            else if (AsyncSelects.executesAsync(statement, traceRequest))
+            {
+                CQLStatement finalStatement = statement;
+                return AsyncSelects.respond(queryHandler.processAsync(statement, state, options, getCustomPayload(), requestTime),
+                                            response -> afterProcess(state, finalStatement, requestStartMillisTime, response),
+                                            e -> handleException(state, finalStatement, e),
+                                            "Executing query completed",
+                                            isTrackable());
+            }
             else
                 return ImmediateFuture.success(handleRequest(state, queryHandler, requestTime, statement, requestStartMillisTime));
         }
@@ -190,12 +199,7 @@ public class QueryMessage extends Message.Request
         try
         {
             response = queryHandler.process(statement, queryState, options, getCustomPayload(), requestTime);
-            QueryEvents.instance.notifyQuerySuccess(statement, query, options, queryState, requestStartMillisTime, response);
-
-            if (options.skipMetadata() && response instanceof ResultMessage.Rows)
-                ((ResultMessage.Rows) response).result.metadata.setSkipMetadata();
-
-            return response;
+            return afterProcess(queryState, statement, requestStartMillisTime, response);
         }
         catch (Exception ex)
         {
@@ -213,6 +217,16 @@ public class QueryMessage extends Message.Request
         {
             Tracing.trace("Executing query completed");
         }
+    }
+
+    private Response afterProcess(QueryState queryState, CQLStatement statement, long requestStartMillisTime, Response response)
+    {
+        QueryEvents.instance.notifyQuerySuccess(statement, query, options, queryState, requestStartMillisTime, response);
+
+        if (options.skipMetadata() && response instanceof ResultMessage.Rows)
+            ((ResultMessage.Rows) response).result.metadata.setSkipMetadata();
+
+        return response;
     }
 
     private ErrorMessage handleException(QueryState queryState, CQLStatement statement, Exception exception)

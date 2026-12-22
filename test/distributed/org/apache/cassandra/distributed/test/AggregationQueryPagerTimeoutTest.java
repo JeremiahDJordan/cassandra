@@ -38,6 +38,7 @@ import com.datastax.driver.core.policies.FallthroughRetryPolicy;
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.RuntimeType;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
@@ -46,7 +47,6 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
-import org.apache.cassandra.transport.messages.ResultMessage;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
@@ -290,13 +290,14 @@ public class AggregationQueryPagerTimeoutTest extends TestBaseImpl
         static void install(ClassLoader cl, int nodeNumber)
         {
             new ByteBuddy().rebase(SelectStatement.class)
-                           .method(named("execute").or(named("executeForClient")).and(takesArguments(QueryState.class, QueryOptions.class, Dispatcher.RequestTime.class)))
+                           .method(named("execute").or(named("executeForClient")).or(named("executeAsync")).and(takesArguments(QueryState.class, QueryOptions.class, Dispatcher.RequestTime.class)))
                            .intercept(MethodDelegation.to(PreExecutionDelay.class))
                            .make()
                            .load(cl, ClassLoadingStrategy.Default.INJECTION);
         }
 
-        public static ResultMessage.Rows execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime, @SuperCall Callable<ResultMessage.Rows> r) throws Exception
+        @RuntimeType
+        public static Object execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime, @SuperCall Callable<?> r) throws Exception
         {
             long delay = delayMillis.get();
             if (delay > 0 && !state.getClientState().isInternal)

@@ -26,6 +26,8 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 public interface CQLStatement
 {
@@ -87,6 +89,22 @@ public interface CQLStatement
      * @param requestTime request enqueue / and start times;
      */
     public ResultMessage execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime);
+
+    /**
+     * As {@link #execute}, but the returned future may complete on another thread, with the calling thread's
+     * thread-local state. By default the calling thread executes the statement.
+     */
+    default Future<ResultMessage> executeAsync(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        try
+        {
+            return ImmediateFuture.success(execute(state, options, requestTime));
+        }
+        catch (Throwable t)
+        {
+            return ImmediateFuture.failure(t);
+        }
+    }
 
     /**
      * Variant of execute used for internal query against the system tables, and thus only query the local node.

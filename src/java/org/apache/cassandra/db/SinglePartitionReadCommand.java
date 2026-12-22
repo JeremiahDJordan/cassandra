@@ -90,6 +90,7 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.btree.BTreeSet;
+import org.apache.cassandra.utils.concurrent.Future;
 
 /**
  * A read command that selects a (part of a) single partition.
@@ -510,6 +511,16 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             return EmptyIterators.partition();
 
         return StorageProxy.read(Group.one(this), consistency, state, requestTime);
+    }
+
+    @Override
+    public Future<PartitionIterator> executeAsync(ConsistencyLevel consistency, ClientState state, Dispatcher.RequestTime requestTime)
+    {
+        Group group = Group.one(this);
+        if (clusteringIndexFilter.isEmpty(metadata().comparator) || !StorageProxy.canCompleteAsync(group, consistency))
+            return super.executeAsync(consistency, state, requestTime);
+
+        return StorageProxy.readAsync(group, consistency, state, requestTime);
     }
 
     protected void recordReadLatency(TableMetrics metric, long latencyNanos)
@@ -1449,6 +1460,15 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         public PartitionIterator execute(ConsistencyLevel consistency, ClientState state, Dispatcher.RequestTime requestTime) throws RequestExecutionException
         {
             return StorageProxy.read(this, consistency, state, requestTime);
+        }
+
+        @Override
+        public Future<PartitionIterator> executeAsync(ConsistencyLevel consistency, ClientState state, Dispatcher.RequestTime requestTime)
+        {
+            if (!StorageProxy.canCompleteAsync(this, consistency))
+                return super.executeAsync(consistency, state, requestTime);
+
+            return StorageProxy.readAsync(this, consistency, state, requestTime);
         }
 
         public PartitionIterator postReconciliationProcessing(PartitionIterator result)

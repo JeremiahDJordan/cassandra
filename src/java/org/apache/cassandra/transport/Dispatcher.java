@@ -41,8 +41,10 @@ import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.metrics.ClientMetrics;
 import org.apache.cassandra.net.FrameEncoder;
+import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.ClientResourceLimits.Overload;
@@ -387,6 +389,7 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
             // again here on the "originating" stage to make sure the next request starts from a clean slate:
             ClientWarn.instance.resetWarnings();
             Tracing.instance.set(null);
+            RequestTracker.instance.set(null);
         }
     }
 
@@ -571,7 +574,8 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
 
     public boolean isDone()
     {
-        return requestExecutor.getPendingTaskCount() == 0 && requestExecutor.getActiveTaskCount() == 0;
+        return requestExecutor.getPendingTaskCount() == 0 && requestExecutor.getActiveTaskCount() == 0
+               && StorageProxy.asyncReadsInFlight() == 0;
     }
 
     public static void shutdown()

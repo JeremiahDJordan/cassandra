@@ -18,6 +18,8 @@
 package org.apache.cassandra.service.pager;
 
 import java.util.StringJoiner;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -34,6 +36,8 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 @NotThreadSafe
 abstract class AbstractQueryPager<T extends ReadQuery> implements QueryPager
@@ -89,10 +93,26 @@ abstract class AbstractQueryPager<T extends ReadQuery> implements QueryPager
 
     public PartitionIterator fetchPage(PageSize pageSize, ConsistencyLevel consistency, ClientState clientState, Dispatcher.RequestTime requestTime)
     {
+        return fetchPage(pageSize,
+                         (readQuery, pagerTransformation) -> Transformation.apply(readQuery.execute(consistency, clientState, requestTime), pagerTransformation),
+                         EmptyIterators::partition);
+    }
+
+    @Override
+    public Future<PartitionIterator> fetchPageAsync(PageSize pageSize, ConsistencyLevel consistency, ClientState clientState, Dispatcher.RequestTime requestTime)
+    {
+        return fetchPage(pageSize,
+                         (readQuery, pagerTransformation) -> readQuery.executeAsync(consistency, clientState, requestTime)
+                                                                      .map(partitions -> Transformation.apply(partitions, pagerTransformation)),
+                         () -> ImmediateFuture.success(EmptyIterators.partition()));
+    }
+
+    private <R> R fetchPage(PageSize pageSize, BiFunction<ReadQuery, RowPagerTransformation, R> read, Supplier<R> empty)
+    {
         assert currentPagerTransformation == null;
 
         if (isExhausted())
-            return EmptyIterators.partition();
+            return empty.get();
 
         DataLimits updatedQueryLimits = nextPageLimits();
         RowPagerTransformation pagerTransformation = new RowPagerTransformation(updatedQueryLimits.forPaging(pageSize), query.nowInSec());
@@ -100,10 +120,10 @@ abstract class AbstractQueryPager<T extends ReadQuery> implements QueryPager
         if (readQuery == null)
         {
             exhausted = true;
-            return EmptyIterators.partition();
+            return empty.get();
         }
         currentPagerTransformation = pagerTransformation;
-        return Transformation.apply(readQuery.execute(consistency, clientState, requestTime), pagerTransformation);
+        return read.apply(readQuery, pagerTransformation);
     }
 
     @Override
