@@ -3190,18 +3190,28 @@ public class StorageProxy implements StorageProxyMBean
     throws UnavailableException, TimeoutException, TruncateException
     {
         logger.debug("Starting a blocking truncate operation on keyspace {}, CF {}", keyspace, cfname);
-        if (isAnyStorageHostDown())
+        Set<InetAddressAndPort> liveEndpoints = new HashSet<>();
+        Set<InetAddressAndPort> downEndpoints = new HashSet<>();
+        Set<InetAddressAndPort> unreachableEndpoints = Gossiper.instance.getUnreachableTokenOwners();
+        for (InetAddressAndPort endpoint : StorageService.instance.getTokenMetadata().getAllRingMembers())
         {
-            logger.info("Cannot perform truncate, some hosts are down");
+            // a node that hasn't answered this node's echo yet isn't alive, but may not be unreachable either
+            if (IFailureDetector.instance.isAlive(endpoint) && !unreachableEndpoints.contains(endpoint))
+                liveEndpoints.add(endpoint);
+            else
+                downEndpoints.add(endpoint);
+        }
+
+        if (!downEndpoints.isEmpty())
+        {
+            logger.info("Cannot perform truncate, some hosts are down: {}", downEndpoints);
             // Since the truncate operation is so aggressive and is typically only
             // invoked by an admin, for simplicity we require that all nodes are up
             // to perform the operation.
-            int liveMembers = Gossiper.instance.getLiveMembers().size();
-            throw UnavailableException.create(ConsistencyLevel.ALL, liveMembers + Gossiper.instance.getUnreachableMembers().size(), liveMembers);
+            throw UnavailableException.create(ConsistencyLevel.ALL, liveEndpoints.size() + downEndpoints.size(), liveEndpoints.size());
         }
 
-        Set<InetAddressAndPort> allEndpoints = StorageService.instance.getLiveRingMembers(true);
-        truncateBlocking(allEndpoints, keyspace, cfname);
+        truncateBlocking(liveEndpoints, keyspace, cfname);
     }
 
     /**
@@ -3241,15 +3251,6 @@ public class StorageProxy implements StorageProxyMBean
             Tracing.trace("Timed out");
             throw e;
         }
-    }
-
-    /**
-     * Asks the gossiper if there are any nodes that are currently down.
-     * @return true if the gossiper thinks all nodes are up.
-     */
-    private static boolean isAnyStorageHostDown()
-    {
-        return !Gossiper.instance.getUnreachableTokenOwners().isEmpty();
     }
 
     public interface WritePerformer
