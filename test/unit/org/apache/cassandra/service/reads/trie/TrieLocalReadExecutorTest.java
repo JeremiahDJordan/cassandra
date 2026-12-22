@@ -1005,11 +1005,36 @@ public class TrieLocalReadExecutorTest extends CQLTester
     public void testReadsOfRowsMatchCompactedSstable() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck text, s int static, a int, b int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        TableMetadata meta = getCurrentColumnFamilyStore().metadata();
+        checkReadsOfRowsMatchCompactedSstable(this::writeSimpleColumnsAtRandom,
+                                              ColumnFilter.all(meta),
+                                              ColumnFilter.selection(new RegularAndStaticColumns(Columns.NONE, meta.regularColumns())),
+                                              ColumnFilter.selection(meta, RegularAndStaticColumns.of(meta.getColumn(ByteBufferUtil.bytes("a"))), true));
+    }
+
+    @Test
+    public void testReadsOfCollectionsMatchCompactedSstable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, s map<int, int> static, a int, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        TableMetadata meta = getCurrentColumnFamilyStore().metadata();
+        ColumnMetadata map = meta.getColumn(ByteBufferUtil.bytes("m"));
+        checkReadsOfRowsMatchCompactedSstable(this::writeCollectionsAtRandom,
+                                              ColumnFilter.all(meta),
+                                              ColumnFilter.selection(new RegularAndStaticColumns(Columns.NONE, meta.regularColumns())),
+                                              ColumnFilter.selection(meta, RegularAndStaticColumns.of(map), true),
+                                              ColumnFilter.selectionBuilder().select(map, CellPath.create(ByteBufferUtil.bytes(1))).build());
+    }
+
+    private interface RandomWriter
+    {
+        void write(Random random, long timestamp) throws Throwable;
+    }
+
+    private void checkReadsOfRowsMatchCompactedSstable(RandomWriter writer, ColumnFilter... columnFilters) throws Throwable
+    {
         disableCompaction();
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         TableMetadata meta = cfs.metadata();
-        ColumnFilter withoutStatics = ColumnFilter.selection(new RegularAndStaticColumns(Columns.NONE, meta.regularColumns()));
-        ColumnFilter oneColumn = ColumnFilter.selection(meta, RegularAndStaticColumns.of(meta.getColumn(ByteBufferUtil.bytes("a"))), true);
         List<ClusteringIndexFilter> filters = new ArrayList<>();
         for (String ck : CLUSTERINGS)
             filters.add(rowsFilter(meta, false, ck));
@@ -1019,7 +1044,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
         List<ReadCommand> commands = new ArrayList<>();
         long now = FBUtilities.nowInSeconds();
         for (long nowInSec : new long[]{ now, now + 20000 })
-            for (ColumnFilter columns : new ColumnFilter[]{ ColumnFilter.all(meta), withoutStatics, oneColumn })
+            for (ColumnFilter columns : columnFilters)
                 for (int pk = 0; pk < 3; pk++)
                     for (ClusteringIndexFilter filter : filters)
                         commands.add(SinglePartitionReadCommand.create(meta, nowInSec, columns, RowFilter.none(), DataLimits.NONE,
@@ -1034,7 +1059,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
                 if (source > 0)
                     flush();
                 for (int i = 0; i < 8; i++)
-                    writeSimpleColumnsAtRandom(random, ++timestamp);
+                    writer.write(random, ++timestamp);
             }
             List<List<String>> expected = readAll(commands, cfs);
             flush();
@@ -1042,6 +1067,56 @@ public class TrieLocalReadExecutorTest extends CQLTester
             compact();
             assertEquals(1, cfs.getLiveSSTables().size());
             assertEquals(expected, readAll(commands, cfs));
+        }
+    }
+
+    private void writeCollectionsAtRandom(Random random, long timestamp) throws Throwable
+    {
+        int pk = random.nextInt(3);
+        String ck = CLUSTERINGS[random.nextInt(4)];
+        int key = random.nextInt(3);
+        int value = (int) timestamp;
+        switch (random.nextInt(14))
+        {
+            case 0:
+            case 1:
+            case 2:
+                execute("INSERT INTO %s (pk, ck, a, m) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, ck, value, map(key, value, 7, value), timestamp);
+                break;
+            case 3:
+                execute("INSERT INTO %s (pk, ck, a, m) VALUES (?, ?, ?, ?) USING TIMESTAMP ? AND TTL 10000", pk, ck, value, map(key, value), timestamp);
+                break;
+            case 4:
+                execute("INSERT INTO %s (pk, ck, s, a, m) VALUES (?, ?, ?, ?, null) USING TIMESTAMP ?", pk, ck, map(key, value), value, timestamp);
+                break;
+            case 5:
+                execute("INSERT INTO %s (pk, ck, a) VALUES (?, ?, ?) USING TIMESTAMP ?", pk, ck, value, timestamp);
+                break;
+            case 6:
+                execute("UPDATE %s USING TIMESTAMP ? SET m = ? WHERE pk = ? AND ck = ?", timestamp, map(key, value), pk, ck);
+                break;
+            case 7:
+                execute("UPDATE %s USING TIMESTAMP ? SET m = m + ? WHERE pk = ? AND ck = ?", timestamp, map(key, value), pk, ck);
+                break;
+            case 8:
+                execute("DELETE m[?] FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", key, timestamp, pk, ck);
+                break;
+            case 9:
+                execute("DELETE m FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", timestamp, pk, ck);
+                break;
+            case 10:
+                execute("UPDATE %s USING TIMESTAMP ? SET s[?] = ? WHERE pk = ?", timestamp, key, value, pk);
+                break;
+            case 11:
+                execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", timestamp, pk, ck);
+                break;
+            case 12:
+                execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck >= ? AND ck <= ?", timestamp, pk, ck, CLUSTERINGS[random.nextInt(4)]);
+                break;
+            case 13:
+                if (random.nextInt(3) == 0)
+                    execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ?", timestamp, pk);
+                break;
         }
     }
 
@@ -1139,6 +1214,35 @@ public class TrieLocalReadExecutorTest extends CQLTester
         assertEquals(expected, readAll(Collections.singletonList(cmd), cfs));
         compact();
         assertEquals(expected, readAll(Collections.singletonList(cmd), cfs));
+    }
+
+    @Test
+    public void testOlderSstablesAreNotReadForReplacedCollections() throws Throwable
+    {
+        String udt = createType("CREATE TYPE %s (x int, y int)");
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, a int, m map<int, int>, u " + udt + ") WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        for (int pk = 0; pk < 4; pk++)
+            execute("INSERT INTO %s (pk, a, m, u) VALUES (?, 0, {1: 0, 2: 0}, {x: 0, y: 0}) USING TIMESTAMP 10", pk);
+        flush();
+        overwriteData((TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables()));
+
+        execute("INSERT INTO %s (pk, a, m, u) VALUES (0, 1, {1: 1}, {x: 1}) USING TIMESTAMP 20");
+        execute("INSERT INTO %s (pk, a, m) VALUES (1, 1, null) USING TIMESTAMP 20");
+        execute("DELETE u FROM %s USING TIMESTAMP 20 WHERE pk = 1");
+        // The older sstable can have more elements of these.
+        execute("INSERT INTO %s (pk, a, u) VALUES (2, 1, {x: 1}) USING TIMESTAMP 20");
+        execute("UPDATE %s USING TIMESTAMP 20 SET m = m + {1: 1} WHERE pk = 2");
+        execute("INSERT INTO %s (pk, a, m) VALUES (3, 1, {1: 1}) USING TIMESTAMP 20");
+        execute("UPDATE %s USING TIMESTAMP 20 SET u.x = 1 WHERE pk = 3");
+        for (int i = 0; i < 2; i++)
+        {
+            assertEquals(1, countRows(0));
+            assertEquals(1, countRows(1));
+            assertThrows(RuntimeException.class, () -> countRows(2));
+            assertThrows(RuntimeException.class, () -> countRows(3));
+            flush();
+        }
     }
 
     @Test

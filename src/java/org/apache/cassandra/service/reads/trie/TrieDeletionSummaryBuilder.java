@@ -21,8 +21,10 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
+import com.google.common.base.Suppliers;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringBound;
@@ -67,7 +69,7 @@ final class TrieDeletionSummaryBuilder
     private int exactEntryCount;
     private int exactEstimatedBytes;
     /// The timestamp before which deletions do not matter to the read of the current partition.
-    private long irrelevantBefore = Long.MIN_VALUE;
+    private Supplier<Long> irrelevantBefore;
     private final List<TrieReadResponse.ExactDeletion> exactDeletions = new ArrayList<>();
     private final List<TrieReadResponse.OmittedLiveEntry> exactOmittedEntries = new ArrayList<>();
     private final List<TrieReadResponse.PotentiallyDeletedSpan> summarizedSpans = new ArrayList<>();
@@ -218,7 +220,7 @@ final class TrieDeletionSummaryBuilder
         if (deletions == null || deletions.size() == 0)
             return;
 
-        irrelevantBefore = requestedRows != null && describesDeletions ? requestedRows.completeSince(sources) : Long.MIN_VALUE;
+        irrelevantBefore = requestedRows != null ? Suppliers.memoize(() -> requestedRows.completeSince(sources)) : () -> Long.MIN_VALUE;
 
         TrieTombstoneMarker.Covering partitionDeletion = deletions.partitionDeletion();
         if (partitionDeletion != null
@@ -333,7 +335,7 @@ final class TrieDeletionSummaryBuilder
         TrieTombstoneMarker.Covering point = marker.pointDeletion();
         if (point != null && point.deletionKind() == TrieTombstoneMarker.Kind.CELL)
         {
-            if (isPathFetched.test(path) && point.markedForDeleteAt() >= irrelevantBefore)
+            if (isPathFetched.test(path) && !isIrrelevant(point))
                 recordCellDeletion(fullPath(pkPrefix, path), point.markedForDeleteAt(), point.localDeletionTime());
             return exactMode;
         }
@@ -378,7 +380,15 @@ final class TrieDeletionSummaryBuilder
 
     private boolean isLeftOut(TrieTombstoneMarker.Covering deletion)
     {
-        return !describesDeletions || deletion.localDeletionTime() < purgeBefore || deletion.markedForDeleteAt() < irrelevantBefore;
+        return !describesDeletions || deletion.localDeletionTime() < purgeBefore || isIrrelevant(deletion);
+    }
+
+    /// A deletion of a column always matters, because the column is only known to be complete since then.
+    private boolean isIrrelevant(TrieTombstoneMarker.Covering deletion)
+    {
+        return describesDeletions
+               && deletion.deletionKind() != TrieTombstoneMarker.Kind.COLUMN
+               && deletion.markedForDeleteAt() < irrelevantBefore.get();
     }
 
     private byte[] fullPath(byte[] pkPrefix, byte[] path)

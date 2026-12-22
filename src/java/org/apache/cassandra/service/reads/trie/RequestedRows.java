@@ -19,7 +19,6 @@ package org.apache.cassandra.service.reads.trie;
 import java.util.Arrays;
 import java.util.List;
 import java.util.NavigableSet;
-import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.Clustering;
@@ -30,6 +29,7 @@ import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
@@ -48,33 +48,54 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 ///
 /// Like the names reads of [SinglePartitionReadCommand], this needs the liveness of each row to know that it exists. Unlike
 /// those, it needs all the fetched columns and not only the queried ones, because the cells of the others can also keep a
-/// row alive, and are part of the digest.
+/// row alive, and are part of the digest. Of a collection or UDT, it needs the deletion that replacing it leaves, because
+/// it does not know all the elements.
 final class RequestedRows
 {
-    /// The newest timestamps of a row by the index of the column.
+    /// The static or regular columns of the table by their index.
+    private static final class ReadColumns
+    {
+        final boolean isStatic;
+        final boolean[] isFetched;
+        final boolean[] isComplex;
+
+        ReadColumns(boolean isStatic, Columns all, Columns fetched)
+        {
+            this.isStatic = isStatic;
+            this.isFetched = new boolean[all.size()];
+            this.isComplex = new boolean[all.size()];
+            int i = 0;
+            for (ColumnMetadata column : all)
+            {
+                isFetched[i] = fetched.contains(column);
+                isComplex[i++] = column.isComplex();
+            }
+        }
+    }
+
+    /// The newest timestamps of a row.
     private static final class RowTimestamps
     {
         final byte[] path;
-        final boolean[] isFetched;
-        final long[] cells;
-        final boolean isStatic;
+        final ReadColumns columns;
+        /// Of the cell of each simple column, and of the deletion of each complex one.
+        final long[] columnTimestamps;
         long liveness = Long.MIN_VALUE;
         long deletion = Long.MIN_VALUE;
-        /// The number of sources examined for the liveness and deletion of the row, and for its cells.
+        /// The number of sources examined for the liveness and deletion of the row, and for its columns.
         private int examinedForRow;
-        private int examinedForCells;
+        private int examinedForColumns;
         private long completeSince = Long.MIN_VALUE;
 
-        RowTimestamps(byte[] path, boolean[] isFetched, boolean isStatic)
+        RowTimestamps(byte[] path, ReadColumns columns)
         {
             this.path = path;
-            this.isStatic = isStatic;
-            this.isFetched = isFetched;
-            this.cells = new long[isFetched.length];
-            Arrays.fill(cells, Long.MIN_VALUE);
+            this.columns = columns;
+            this.columnTimestamps = new long[columns.isFetched.length];
+            Arrays.fill(columnTimestamps, Long.MIN_VALUE);
         }
 
-        /// Whether the sources have something newer than the timestamp for all of the row. The cells are only examined if the
+        /// Whether the sources have something newer than the timestamp for all of the row. The columns are only examined if the
         /// deletion and the liveness do not tell.
         boolean isNewerThan(long timestamp, List<TrieSourceCollector.PartitionSource> sources)
         {
@@ -82,7 +103,7 @@ final class RequestedRows
             {
                 examineForRow(sources);
                 completeSince = Math.max(completeSince, deletion);
-                if (completeSince <= timestamp && (isStatic || liveness > timestamp))
+                if (completeSince <= timestamp && (columns.isStatic || liveness > timestamp))
                     completeSince(sources);
             }
             return completeSince > timestamp;
@@ -91,14 +112,14 @@ final class RequestedRows
         long completeSince(List<TrieSourceCollector.PartitionSource> sources)
         {
             examineForRow(sources);
-            for (; examinedForCells < sources.size(); examinedForCells++)
-                addCells(sources.get(examinedForCells));
+            for (; examinedForColumns < sources.size(); examinedForColumns++)
+                addColumns(sources.get(examinedForColumns));
 
-            long since = isStatic ? Long.MAX_VALUE : liveness;
-            for (int i = 0; i < cells.length; i++)
+            long since = columns.isStatic ? Long.MAX_VALUE : liveness;
+            for (int i = 0; i < columnTimestamps.length; i++)
             {
-                if (isFetched[i])
-                    since = Math.min(since, cells[i]);
+                if (columns.isFetched[i])
+                    since = Math.min(since, columnTimestamps[i]);
             }
             completeSince = Math.max(since, deletion);
             return completeSince;
@@ -126,50 +147,66 @@ final class RequestedRows
             }
         }
 
-        private void addCells(TrieSourceCollector.PartitionSource source)
+        private void addColumns(TrieSourceCollector.PartitionSource source)
         {
-            // Compacted sstables have the tombstones of cells here.
             if (source.mayHaveDeletionBranch())
             {
                 try (RangeCursor<TrieTombstoneMarker> cursor = source.trie.deletionBranchAtRoot().cursor(Direction.FORWARD))
                 {
                     if (cursor.descendAlong(ByteSource.preencoded(path)))
-                        addCells(cursor, marker -> PartitionDeletions.isCellDeletion(marker) ? marker.pointDeletion().markedForDeleteAt()
-                                                                                             : Long.MIN_VALUE);
+                        addColumns(cursor);
                 }
             }
 
             try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = source.trie.cursor(Direction.FORWARD))
             {
                 if (cursor.descendAlong(ByteSource.preencoded(path)))
-                    addCells(cursor, cell -> cell instanceof CellData ? ((CellData<?, ?>) cell).timestamp() : Long.MIN_VALUE);
+                    addColumns(cursor);
             }
         }
 
-        /// Adds what is below the row, where the cursor is, with the timestamps that the function gives.
-        private <T> void addCells(Cursor<T> cursor, ToLongFunction<T> timestamps)
+        /// Adds what is below the row, where the cursor is.
+        private void addColumns(Cursor<?> cursor)
         {
-            TriePathReconstructor cellPath = new TriePathReconstructor();
+            TriePathReconstructor columnPath = new TriePathReconstructor();
             for (byte b : path)
-                cellPath.addPathByte(b);
+                columnPath.addPathByte(b);
             int[] columnEnd = new int[1];
             long position = cursor.encodedPosition();
+            Object content = null;
             while (true)
             {
-                long next = cursor.advanceMultiple(cellPath);
+                long next = content == TrieBackedRow.COMPLEX_COLUMN_MARKER ? cursor.skipTo(Cursor.positionForSkippingBranch(position))
+                                                                           : cursor.advanceMultiple(columnPath);
                 if (Cursor.isExhausted(next) || Cursor.depth(next) <= path.length)
                     return;
-                TrieReadMergeResolver.advancePath(cellPath, position, next);
+                TrieReadMergeResolver.advancePath(columnPath, position, next);
                 position = next;
 
-                T content = cursor.content();
-                long timestamp = content != null ? timestamps.applyAsLong(content) : Long.MIN_VALUE;
-                if (timestamp == Long.MIN_VALUE)
+                content = cursor.content();
+                if (content == null)
                     continue;
-                int column = TrieSchemaNormalizer.decodeColumnIndexAndEnd(cellPath.keyBytes, path.length, cellPath.keyPos, columnEnd);
-                if (column >= 0 && column < cells.length)
-                    cells[column] = Math.max(cells[column], timestamp);
+                int column = TrieSchemaNormalizer.decodeColumnIndexAndEnd(columnPath.keyBytes, path.length, columnPath.keyPos, columnEnd);
+                if (column >= 0 && column < columnTimestamps.length)
+                    columnTimestamps[column] = Math.max(columnTimestamps[column], timestampOf(content, columns.isComplex[column]));
             }
+        }
+
+        private static long timestampOf(Object content, boolean isComplexColumn)
+        {
+            if (content instanceof CellData)
+                return isComplexColumn ? Long.MIN_VALUE : ((CellData<?, ?>) content).timestamp();
+            if (!(content instanceof TrieTombstoneMarker))
+                return Long.MIN_VALUE;
+
+            TrieTombstoneMarker marker = (TrieTombstoneMarker) content;
+            // Compacted sstables have the tombstones of cells here.
+            if (PartitionDeletions.isCellDeletion(marker))
+                return isComplexColumn ? Long.MIN_VALUE : marker.pointDeletion().markedForDeleteAt();
+            TrieTombstoneMarker.Covering deletion = marker.applicableToPointForward();
+            return isComplexColumn && deletion != null && deletion.deletionKind() == TrieTombstoneMarker.Kind.COLUMN
+                   ? deletion.markedForDeleteAt()
+                   : Long.MIN_VALUE;
         }
     }
 
@@ -189,7 +226,7 @@ final class RequestedRows
         this.fetched = fetched;
     }
 
-    /// Returns null if the command does not read rows by their clusterings, or reads columns whose cells are not all known.
+    /// Returns null if the command does not read rows by their clusterings, or reads counters.
     @Nullable
     static RequestedRows of(SinglePartitionReadCommand command, TableMetadata metadata)
     {
@@ -197,9 +234,7 @@ final class RequestedRows
             return null;
         NavigableSet<Clustering<?>> clusterings = ((ClusteringIndexNamesFilter) command.clusteringIndexFilter()).requestedRows();
         RegularAndStaticColumns fetched = command.columnFilter().fetchedColumns();
-        if (clusterings.isEmpty() || fetched.regulars.hasComplex() || fetched.statics.hasComplex())
-            return null;
-        return new RequestedRows(metadata, clusterings, fetched);
+        return clusterings.isEmpty() ? null : new RequestedRows(metadata, clusterings, fetched);
     }
 
     private RowTimestamps[] rows()
@@ -210,22 +245,13 @@ final class RequestedRows
             RowTimestamps[] created = new RowTimestamps[i + clusterings.size()];
             if (i > 0)
                 created[0] = new RowTimestamps(TrieReadMergeResolver.toOss50Bytes(TrieBackedPartition.STATIC_CLUSTERING_PATH),
-                                               isFetched(metadata.staticColumns(), fetched.statics), true);
-            boolean[] isFetched = isFetched(metadata.regularColumns(), fetched.regulars);
+                                               new ReadColumns(true, metadata.staticColumns(), fetched.statics));
+            ReadColumns regulars = new ReadColumns(false, metadata.regularColumns(), fetched.regulars);
             for (Clustering<?> clustering : clusterings)
-                created[i++] = new RowTimestamps(TrieReadMergeResolver.toOss50Bytes(metadata.comparator.asByteComparable(clustering)), isFetched, false);
+                created[i++] = new RowTimestamps(TrieReadMergeResolver.toOss50Bytes(metadata.comparator.asByteComparable(clustering)), regulars);
             rows = created;
         }
         return rows;
-    }
-
-    private static boolean[] isFetched(Columns all, Columns fetched)
-    {
-        boolean[] isFetched = new boolean[all.size()];
-        int i = 0;
-        for (ColumnMetadata column : all)
-            isFetched[i++] = fetched.contains(column);
-        return isFetched;
     }
 
     /// Whether nothing with the given timestamp or an older one matters to the read, because the sources have something newer
