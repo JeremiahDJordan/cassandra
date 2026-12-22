@@ -29,6 +29,7 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -122,6 +123,9 @@ public final class DseDialectVersions
      */
     public static void recordGossipedNetVersion(InetAddressAndPort peer, String value)
     {
+        // gossip notifies this node of its own states too: the 12 it publishes is not the version it runs
+        if (peer.equals(FBUtilities.getBroadcastAddressAndPort()))
+            return;
         int version = DsePeers.parseNetVersion(value);
         if (version < 0)
         {
