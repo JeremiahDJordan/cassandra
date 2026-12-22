@@ -160,7 +160,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
     final Set<InetAddressAndPort> liveEndpoints = new ConcurrentSkipListSet<>();
 
     /* Inflight echo requests. */
-    private final Set<InetAddressAndPort> inflightEcho = new ConcurrentSkipListSet<>();
+    private final Map<InetAddressAndPort, EndpointState> inflightEcho = new ConcurrentHashMap<>();
 
     /* unreachable member set */
     private final Map<InetAddressAndPort, Long> unreachableEndpoints = new ConcurrentHashMap<>();
@@ -192,6 +192,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
     {
         unreachableEndpoints.clear();
         liveEndpoints.clear();
+        inflightEcho.clear();
         justRemovedEndpoints.clear();
         expireTimeEndpointMap.clear();
         endpointStateMap.clear();
@@ -693,6 +694,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
     private void evictFromMembership(InetAddressAndPort endpoint)
     {
         checkProperThreadForStateMutation();
+        inflightEcho.remove(endpoint);
         unreachableEndpoints.remove(endpoint);
         endpointStateMap.remove(endpoint);
         expireTimeEndpointMap.remove(endpoint);
@@ -1490,48 +1492,43 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
 
     private void markAlive(final InetAddressAndPort addr, final EndpointState localState)
     {
-        if (inflightEcho.contains(addr))
-        {
-            return;
-        }
-        inflightEcho.add(addr);
-
         localState.markDead();
 
-        Message<NoPayload> echoMessage = Message.out(ECHO_REQ, noPayload);
-        logger.trace("Sending ECHO_REQ to {}", addr);
-        RequestCallback echoHandler = new RequestCallback()
+        EndpointState prevState = inflightEcho.put(addr, localState);
+        boolean sendEcho = !localState.equals(prevState);
+        if (sendEcho)
         {
-            @Override
-            public void onResponse(Message msg)
+            Message<NoPayload> echoMessage = Message.out(ECHO_REQ, noPayload);
+            logger.trace("Sending ECHO_REQ to {}", addr);
+            RequestCallback echoHandler = new RequestCallback()
             {
-                // force processing of the echo response onto the gossip stage, as it comes in on the REQUEST_RESPONSE stage
-                runInGossipStageBlocking(() -> {
-                    try
-                    {
-                        realMarkAlive(addr, localState);
-                    }
-                    finally
-                    {
-                        inflightEcho.remove(addr);
-                    }
-                });
-            }
+                @Override
+                public void onResponse(Message msg)
+                {
+                    runInGossipStageBlocking(() -> {
+                        EndpointState epState = inflightEcho.remove(addr);
+                        if (epState != null)
+                            realMarkAlive(addr, epState);
+                    });
+                }
 
-            @Override
-            public boolean invokeOnFailure()
-            {
-                return true;
-            }
+                @Override
+                public boolean invokeOnFailure()
+                {
+                    return true;
+                }
 
-            @Override
-            public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
-            {
-                inflightEcho.remove(addr);
-            }
-        };
-
-        MessagingService.instance().sendWithCallback(echoMessage, addr, echoHandler);
+                @Override
+                public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
+                {
+                    logger.trace("ECHO_REQ to {} failed ({})", addr, failureReason);
+                    inflightEcho.remove(addr);
+                }
+            };
+            MessagingService.instance().sendWithCallback(echoMessage, addr, echoHandler);
+        }
+        else
+            logger.trace("Skipping ECHO_REQ to {} since it is already inflight", addr);
 
         GossiperDiagnostics.markedAlive(this, addr, localState);
     }
