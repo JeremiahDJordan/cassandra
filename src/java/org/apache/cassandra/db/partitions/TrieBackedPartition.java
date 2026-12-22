@@ -254,6 +254,28 @@ public class TrieBackedPartition implements Partition
                : new WithDroppedColumnsSource(partitionKey, columnMetadata, encodingStats, rowCountIncludingStatic, tombstoneCount, trie, metadata, droppedColumnsSource, materializeRows);
     }
 
+    /// Create a partition whose deletion and static-row presence are known, which saves probing the trie for them.
+    public static TrieBackedPartition create(DecoratedKey partitionKey,
+                                             EncodingStats encodingStats,
+                                             int rowCountIncludingStatic,
+                                             int tombstoneCount,
+                                             DeletionTime partitionLevelDeletion,
+                                             boolean hasStaticRow,
+                                             DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                                             TableMetadata metadata,
+                                             boolean materializeRows)
+    {
+        return new TrieBackedPartition(partitionKey, metadata.regularAndStaticColumns(), encodingStats, rowCountIncludingStatic, tombstoneCount,
+                                       partitionLevelDeletion, hasStaticRow, trie, metadata)
+        {
+            @Override
+            boolean materializeRows()
+            {
+                return materializeRows;
+            }
+        };
+    }
+
     /// Identifies the root of a row in a partition trie: the row's liveness info, or for a row that only has
     /// deletions, its row level marker in the deletion branch. Null for any other position.
     public static Object rowMarker(Object live, TrieTombstoneMarker marker)
