@@ -100,6 +100,7 @@ import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 import org.apache.cassandra.tcm.transformations.Assassinate;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.ExecutorUtils;
@@ -2476,7 +2477,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     }
 
     /**
-     * Blockingly wait for all live nodes to agree on the current schema version.
+     * Blockingly wait for all other live ring members to have this node's schema version, which they gossip until the
+     * metadata service is initialized; it propagates the schema afterwards, and there is nothing to wait for.
      *
      * @param maxWait maximum time to wait for schema agreement
      * @param unit TimeUnit of maxWait
@@ -2489,11 +2491,9 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         int waited = 0;
         int toWait = 50;
 
-        Set<InetAddressAndPort> members = getLiveTokenOwners();
-
         while (true)
         {
-            if (nodesAgreeOnSchema(members))
+            if (nodesAgreeOnSchema())
                 return true;
 
             if (waited >= unit.toMillis(maxWait) || abortCondition.getAsBoolean())
@@ -2505,19 +2505,23 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         }
     }
 
-    private boolean nodesAgreeOnSchema(Collection<InetAddressAndPort> nodes)
+    private boolean nodesAgreeOnSchema()
     {
-        UUID expectedVersion = null;
+        ClusterMetadata metadata = ClusterMetadata.current();
+        if (!GossipSchemaCoordinator.isGossipMode(metadata))
+            return true;
 
-        for (InetAddressAndPort node : nodes)
+        // the version this node gossips is updated only after the build of a new view is submitted
+        UUID expectedVersion = metadata.schema.getVersion();
+        for (InetAddressAndPort node : getLiveTokenOwners())
         {
-            EndpointState state = getEndpointStateForEndpoint(node);
-            UUID remoteVersion = state.getSchemaVersion();
-
-            if (null == expectedVersion)
-                expectedVersion = remoteVersion;
-
-            if (null == expectedVersion || !expectedVersion.equals(remoteVersion))
+            if (node.equals(getBroadcastAddressAndPort()))
+                continue;
+            // a node that hasn't started to join the ring doesn't get the rows of views, and may not get the schema
+            NodeId id = metadata.directory.peerId(node);
+            if (id == null || metadata.directory.peerState(id) == NodeState.REGISTERED || metadata.directory.peerState(id) == NodeState.LEFT)
+                continue;
+            if (!expectedVersion.equals(getGossipedSchemaVersion(node)))
                 return false;
         }
 

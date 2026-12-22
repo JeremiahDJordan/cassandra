@@ -21,7 +21,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.stream.Collectors;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
@@ -37,6 +40,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
@@ -52,6 +56,7 @@ import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -59,9 +64,12 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.test.FreshNodeAdmissionTest.assertStartupRefused;
+import static org.apache.cassandra.net.Verb.SCHEMA_PULL_REQ;
+import static org.apache.cassandra.net.Verb.SCHEMA_PUSH_REQ;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class GossipModeClusterTest extends TestBaseImpl
 {
@@ -203,6 +211,88 @@ public class GossipModeClusterTest extends TestBaseImpl
                                           .collect(Collectors.toList());
             assertEquals(Arrays.asList("JOINING: calculation complete, ready to bootstrap", "JOINING: Starting to bootstrap..."), messages);
         }
+    }
+
+    /**
+     * A gossip-mode node builds a new view once its peers have the view, so that they can take the rows it sends them.
+     */
+    @Test
+    public void testViewBuildWaitsForPeersToHaveTheView() throws Throwable
+    {
+        int rows = 100;
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK)
+                                                             .set("storage_compatibility_mode", "HCD_2")
+                                                             .set("materialized_views_enabled", true))
+                                           .start(), 1))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            // keyed by v, half of the view's rows are on the other node than their base row
+            for (int i = 0; i < rows; i++)
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, ?)"), ConsistencyLevel.ALL, i, rows + i);
+
+            CountDownLatch release = new CountDownLatch(1);
+            cluster.filters().verbs(SCHEMA_PUSH_REQ.id).from(1).to(2).messagesMatching((from, to, message) -> {
+                Uninterruptibles.awaitUninterruptibly(release, 1, MINUTES);
+                return false;
+            }).drop();
+            IMessageFilters.Filter noPulls = cluster.filters().verbs(SCHEMA_PULL_REQ.id).drop();
+            IInvokableInstance node = cluster.get(1);
+            try
+            {
+                node.schemaChangeInternal(withKeyspace("CREATE MATERIALIZED VIEW %s.mv AS SELECT k, v FROM %<s.tbl " +
+                                                       "WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)"));
+                await().during(2, SECONDS).atMost(1, MINUTES).until(() -> !isViewBuilt(node));
+            }
+            finally
+            {
+                noPulls.off();
+                release.countDown();
+            }
+            for (IInvokableInstance instance : cluster)
+            {
+                await().atMost(1, MINUTES).until(() -> isViewBuilt(instance));
+                assertEquals(0, instance.logs().grep("Failed to get schema to converge|UnknownTableException").getResult().size());
+            }
+            // the rows for the other node are written asynchronously
+            await().atMost(1, MINUTES).until(() -> cluster.coordinator(1).execute(withKeyspace("SELECT k FROM %s.mv"), ConsistencyLevel.ALL).length == rows);
+        }
+    }
+
+    /**
+     * While a peer doesn't get the schema, the builds queued in other keyspaces don't hold up a schema change for the
+     * wait of each of their tasks.
+     */
+    @Test
+    public void testSchemaChangeWhileViewBuildsWaitForPeers() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK)
+                                                             .set("storage_compatibility_mode", "HCD_2")
+                                                             .set("materialized_views_enabled", true))
+                                           .start(), 1))
+        {
+            cluster.schemaChange("CREATE KEYSPACE other WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+            for (String keyspace : new String[]{ KEYSPACE, "other" })
+                cluster.schemaChange("CREATE TABLE " + keyspace + ".tbl (k int PRIMARY KEY, v int)");
+            cluster.filters().verbs(SCHEMA_PUSH_REQ.id, SCHEMA_PULL_REQ.id).drop();
+
+            IInvokableInstance node = cluster.get(1);
+            String view = "CREATE MATERIALIZED VIEW %s AS SELECT k, v FROM %s.tbl WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)";
+            node.schemaChangeInternal(String.format(view, KEYSPACE + ".mv", KEYSPACE));
+            node.schemaChangeInternal(String.format(view, "other.mv1", "other"));
+            // stops the build of mv1, queued behind the one in the first keyspace
+            long start = System.nanoTime();
+            node.schemaChangeInternal(String.format(view, "other.mv2", "other"));
+            assertTrue(System.nanoTime() - start < MINUTES.toNanos(1));
+            await().atMost(1, MINUTES).until(() -> isViewBuilt(node));
+            assertEquals(1, node.logs().grep("Failed to get schema to converge before building view " + KEYSPACE + ".mv").getResult().size());
+        }
+    }
+
+    private static boolean isViewBuilt(IInvokableInstance node)
+    {
+        return node.executeInternal("SELECT view_name FROM system.built_views WHERE keyspace_name = ? AND view_name = 'mv'", KEYSPACE).length == 1;
     }
 
     /**
