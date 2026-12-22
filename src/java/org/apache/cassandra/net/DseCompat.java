@@ -352,6 +352,26 @@ public final class DseCompat
         return dseVersion != null && DSE51_DSE_VERSION.matcher(dseVersion).matches();
     }
 
+    /** The mode of a node upgraded from the given DSE 5.1, 6.8 or 6.9 release; null for any other release. */
+    @Nullable
+    public static StorageCompatibilityMode dseMode(@Nullable CassandraVersion release)
+    {
+        if (isDse51ReleaseVersion(release))
+            return StorageCompatibilityMode.DSE_5_1;
+        int[] minorAndPatch = dse6MinorAndPatch(release);
+        if (minorAndPatch == null)
+            return null;
+        switch (minorAndPatch[0])
+        {
+            case 8:
+                return StorageCompatibilityMode.DSE_6_8;
+            case 9:
+                return StorageCompatibilityMode.DSE_6_9;
+            default:
+                return null;
+        }
+    }
+
     /**
      * The {@code {minor, patch}} of a DSE 6 release, read from its build number {@code 6<minor><patch>} of 3 or 4
      * digits ({@code 4.0.0.697} is 6.9.7), or null for any other release or build number.

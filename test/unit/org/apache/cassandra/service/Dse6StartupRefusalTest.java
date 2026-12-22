@@ -49,8 +49,11 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.nodes.CC4NodesFileReader;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.dsecompat.DseFixtures.DseVersion.DSE_6_8_65;
 import static org.apache.cassandra.dsecompat.DseFixtures.DseVersion.DSE_6_9_26;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_5_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_8;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_9;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_2;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
@@ -59,7 +62,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * A start outside the DSE 6 compatibility mode that the DSE 6 upgrade marker or DSE's node metadata refuses, run through
+ * A start that the DSE 6 upgrade marker, DSE's node metadata or the directories of a DSE 5.1 node refuse, run through
  * {@link CassandraDaemon#setup}: the refusal comes before the commit log starts, so the start leaves the node's
  * directories as they were, and the start in {@code DSE_6} that the refusal names as its remedy is not refused by anything the refused start left.
  * <p>
@@ -73,7 +76,12 @@ public class Dse6StartupRefusalTest
     private static final StartupChecksConfiguration OPTIONS = new StartupChecksConfiguration(new StartupChecks().withDefaultTests(), new HashMap<>());
 
     private static final StorageCompatibilityMode[] MODES = { StorageCompatibilityMode.HCD_2, StorageCompatibilityMode.HCD_1,
-                                                              StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE };
+                                                              StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE,
+                                                              DSE_6_8, DSE_6_9 };
+
+    /** Written by the first start that passes the startup checks. */
+    private static final String PAXOS_BALLOTS = "system/_paxos_repair_state/ballot.meta";
+    private static final String PEERS_V2 = "system/peers_v2-c4325fbb8e5e3bafbd070f9250ed818e";
 
     private static StorageCompatibilityMode storageModeBefore;
 
@@ -183,9 +191,12 @@ public class Dse6StartupRefusalTest
                 Files.write(table.resolve("bb-1-bti-Data.db"), new byte[]{ 1 });
                 DseFixtures.installNodesDirectory(DatabaseDescriptor.getMetadataDirectory().toPath(), version, false);
 
-                assertRefusedWithNothingWritten("nodes/local in the metadata directory names DSE release " + version.releaseVersion);
+                StorageCompatibilityMode dseMode = version == DSE_6_9_26 ? DSE_6_9 : DSE_6_8;
+                assertRefusedWithNothingWritten("nodes/local in the metadata directory names DSE release " + version.releaseVersion +
+                                                ": start this node in storage_compatibility_mode " + dseMode + ", not ",
+                                                HCD_2, HCD_1, UPGRADING, NONE, DSE_5_1, dseMode == DSE_6_8 ? DSE_6_9 : DSE_6_8);
 
-                DatabaseDescriptor.setStorageCompatibilityMode(DSE_6_8);
+                DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
                 DseStartupChecks.beforeCommitLogStart(OPTIONS);
                 DseStartupChecks.checkDseArtefacts.execute(OPTIONS);
             }
@@ -236,6 +247,16 @@ public class Dse6StartupRefusalTest
     }
 
     @Test
+    public void aStartOnDse67DataIsRefusedInEveryMode() throws Exception
+    {
+        emptyDirectories();
+        installNodesDirectory("4.0.0.6712");
+        assertRefusedWithNothingWritten("nodes/local in the metadata directory names DSE release 4.0.0.6712: this release upgrades in " +
+                                        "place only from DSE 5.1, 6.8 and 6.9", StorageCompatibilityMode.values());
+        emptyDirectories();
+    }
+
+    @Test
     public void nodeMetadataThatCannotBeReadRefusesTheStart() throws Exception
     {
         emptyDirectories();
@@ -274,17 +295,17 @@ public class Dse6StartupRefusalTest
         emptyDirectories();
     }
 
-    private static void assertRefusedWithNothingWritten(String refusal) throws IOException
+    private static void assertRefusedWithNothingWritten(String refusal, StorageCompatibilityMode... modes) throws IOException
     {
         Map<String, String> before = content();
-        assertRefused(refusal);
+        assertRefused(refusal, modes);
         assertThat(content()).isEqualTo(before);
     }
 
-    /** Outside the DSE modes, both the check and the daemon's setup refuse the start. */
-    private static void assertRefused(String refusal)
+    /** Both the check and the daemon's setup refuse the start, in the given modes or, without any, outside the DSE modes. */
+    private static void assertRefused(String refusal, StorageCompatibilityMode... modes)
     {
-        for (StorageCompatibilityMode mode : Arrays.asList(HCD_2, HCD_1, UPGRADING, NONE))
+        for (StorageCompatibilityMode mode : modes.length > 0 ? modes : new StorageCompatibilityMode[]{ HCD_2, HCD_1, UPGRADING, NONE })
         {
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             assertThatThrownBy(() -> DseStartupChecks.beforeCommitLogStart(OPTIONS))
@@ -326,6 +347,10 @@ public class Dse6StartupRefusalTest
             assertRefused();
             assertStartsIn(StorageCompatibilityMode.DSE_5_1);
 
+            createTableDirectoriesOfThisSoftware(data[0]);
+            assertRefused();
+            assertStartsIn(StorageCompatibilityMode.DSE_5_1);
+
             // a copy without the directories that are empty
             for (File dataDirectory : data)
                 for (String keyspace : new String[]{ "dse_security", "dse_system" })
@@ -334,15 +359,89 @@ public class Dse6StartupRefusalTest
         });
     }
 
+    /** The directories of DSE 6 nodes that never ran a repair, started on another metadata directory than DSE's. */
     @Test
-    public void dataOfOtherReleasesIsNotRefusedAsThatOfDse51() throws Exception
+    public void aStartOnDse6DataWithoutItsNodeMetadataLeavesTheDirectoriesAsTheyWere() throws Exception
     {
-        // a later release opened the system keyspace, in one directory; a copy of its data can lack the empty table directories
-        for (String table : new String[]{ "repairs-a3d277d1cfaf36f5a2a738d5eea9ad6a", "peers_v2-c4325fbb8e5e3bafbd070f9250ed818e" })
-            inTheDirectoriesOfDse51(data -> {
-                Files.createDirectories(data[0].toPath().resolve("system").resolve(table));
-                assertStartsIn(MODES);
+        for (String release : new String[]{ "6.8.66", "6.9.26" })
+            inTheDirectoriesOf(DseFixtures.dataDirectories(release), data -> {
+                assertRefusedWithNothingWritten("The data directories are those of a DSE 6 node, with ", StorageCompatibilityMode.values());
+                assertThatThrownBy(() -> DseStartupChecks.beforeCommitLogStart(OPTIONS))
+                .hasMessageEndingWith(", but the metadata directory " + DatabaseDescriptor.getMetadataDirectory() +
+                                      " has no nodes/local: set metadata_directory to DSE's and storage_compatibility_mode to " +
+                                      "DSE_6_8 or DSE_6_9, that of its DSE release");
+                // as the rollback in place to DSE 6 leaves them
+                createTableDirectoriesOfThisSoftware(data[0]);
+                Files.write(data[0].toPath().resolve(PEERS_V2).resolve("bb-1-bti-Data.db"), new byte[]{ 1 });
+                assertRefusedWithNothingWritten("The data directories are those of a DSE 6 node, with ", StorageCompatibilityMode.values());
+
+                boolean dse68 = release.startsWith("6.8");
+                DseFixtures.installNodesDirectory(DatabaseDescriptor.getMetadataDirectory().toPath(), dse68 ? DSE_6_8_65 : DSE_6_9_26, false);
+                assertStartsIn(dse68 ? DSE_6_8 : DSE_6_9);
             });
+    }
+
+    @Test
+    public void aSystemDirectoryThatCannotBeListedRefusesTheStart() throws Exception
+    {
+        Assume.assumeTrue("POSIX permissions", FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
+        inTheDirectoriesOfDse51(data -> {
+            Path system = data[1].toPath().resolve("system");
+            Map<String, String> before = content();
+            Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(system);
+            Files.setPosixFilePermissions(system, PosixFilePermissions.fromString("---------"));
+            try
+            {
+                Assume.assumeFalse("the directory stays readable (run as root?)", Files.isReadable(system));
+                assertRefused("Unable to check the data directories for those of a DSE node: cannot list " + system);
+            }
+            finally
+            {
+                Files.setPosixFilePermissions(system, permissions);
+            }
+            assertThat(content()).isEqualTo(before);
+        });
+    }
+
+    @Test
+    public void dataOfOtherReleasesIsNotRefusedAsThatOfDse() throws Exception
+    {
+        // a start of a later release passed the startup checks
+        for (List<String> directories : Arrays.asList(DseFixtures.dse51().dataDirectories(), DseFixtures.dataDirectories("6.8.66"), DseFixtures.dataDirectories("6.9.26")))
+            inTheDirectoriesOf(directories, data -> {
+                createTableDirectoriesOfThisSoftware(data[0]);
+                Files.write(data[0].toPath().resolve(PAXOS_BALLOTS), new byte[]{ 1 });
+                assertStartsIn(MODES);
+                assertStartsIn(DSE_5_1);
+            });
+        // of a DSE 5.1 node, any file of a table DSE lacks shows it
+        inTheDirectoriesOfDse51(data -> {
+            createTableDirectoriesOfThisSoftware(data[0]);
+            Files.write(data[0].toPath().resolve(PEERS_V2).resolve("me-1-big-Data.db"), new byte[]{ 1 });
+            assertStartsIn(MODES);
+        });
+        // a former DSE node on HCD 1.2, which keeps its peers in the metadata directory
+        inTheDirectoriesOf(DseFixtures.dataDirectories("6.9.26"), data -> {
+            createTableDirectoriesOfThisSoftware(data[0]);
+            installNodesDirectory("4.0.11.0");
+            assertStartsIn(HCD_1);
+        });
+        // such a node, killed in the start that archived that directory
+        inTheDirectoriesOf(DseFixtures.dataDirectories("6.9.26"), data -> {
+            createTableDirectoriesOfThisSoftware(data[0]);
+            Path metadata = DatabaseDescriptor.getMetadataDirectory().toPath();
+            Files.createDirectories(metadata.resolve("nodes.migrated"));
+            assertStartsIn(HCD_2, UPGRADING, NONE);
+
+            // DSE's files put back are looked at all the same
+            installNodesDirectory("4.0.0.6926");
+            assertRefusedWithNothingWritten("nodes/local in the metadata directory names DSE release 4.0.0.6926");
+        });
+        // the node metadata of DSE 6 comes first
+        inTheDirectoriesOfDse51(data -> {
+            DseFixtures.installNodesDirectory(DatabaseDescriptor.getMetadataDirectory().toPath(), DSE_6_9_26, false);
+            assertStartsIn(DSE_6_9);
+        });
         // the keyspaces of a DSE cluster copied to a new node
         inTheDirectoriesOfDse51(data -> {
             for (File dataDirectory : data)
@@ -361,12 +460,34 @@ public class Dse6StartupRefusalTest
         });
     }
 
-    private interface Dse51DirectoriesTest
+    /** The node metadata files of a node of the given release. */
+    private static void installNodesDirectory(String release) throws IOException
+    {
+        Path nodes = DseFixtures.installNodesDirectory(DatabaseDescriptor.getMetadataDirectory().toPath(), DSE_6_9_26, false);
+        ObjectMapper mapper = CC4NodesFileReader.createCC4ObjectMapper();
+        Map<String, Object> local = mapper.readValue(Files.readAllBytes(nodes.resolve("local")), new TypeReference<Map<String, Object>>() {});
+        local.put("release_version", release);
+        Files.write(nodes.resolve("local"), mapper.writeValueAsBytes(local));
+    }
+
+    /** The empty directories that a start leaves which a check refuses once the system keyspace is open. */
+    private static void createTableDirectoriesOfThisSoftware(File dataDirectory) throws IOException
+    {
+        for (String table : new String[]{ "system/_paxos_repair_state", PEERS_V2, "system/repairs-a3d277d1cfaf36f5a2a738d5eea9ad6a" })
+            Files.createDirectories(dataDirectory.toPath().resolve(table));
+    }
+
+    private interface DseDirectoriesTest
     {
         void run(File[] dataDirectories) throws Exception;
     }
 
-    private static void inTheDirectoriesOfDse51(Dse51DirectoriesTest test) throws Exception
+    private static void inTheDirectoriesOfDse51(DseDirectoriesTest test) throws Exception
+    {
+        inTheDirectoriesOf(DseFixtures.dse51().dataDirectories(), test);
+    }
+
+    private static void inTheDirectoriesOf(List<String> directories, DseDirectoriesTest test) throws Exception
     {
         File[] configured = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations();
         File[] data = { configured[0], new File(configured[0].path() + "_2") };
@@ -377,7 +498,7 @@ public class Dse6StartupRefusalTest
         {
             emptyDirectories();
             for (File dataDirectory : data)
-                for (String directory : DseFixtures.dse51().dataDirectories())
+                for (String directory : directories)
                     Files.createDirectories(dataDirectory.toPath().resolve(directory));
             test.run(data);
         }
@@ -399,11 +520,11 @@ public class Dse6StartupRefusalTest
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             assertThatThrownBy(() -> DseStartupChecks.beforeCommitLogStart(OPTIONS))
             .isInstanceOf(StartupException.class)
-            .hasMessageStartingWith("The data directories are those of a DSE node, with ")
-            .hasMessageContaining(": this release doesn't start on the data of a DSE node in storage_compatibility_mode " + mode);
+            .hasMessageStartingWith("The data directories are those of a DSE 5.1 node, with ")
+            .hasMessageEndingWith(": start this node in storage_compatibility_mode DSE_5_1, not " + mode);
             assertThatThrownBy(() -> new CassandraDaemon(true).setup())
             .isExactlyInstanceOf(RuntimeException.class)
-            .hasMessageStartingWith("The data directories are those of a DSE node, with ");
+            .hasMessageStartingWith("The data directories are those of a DSE 5.1 node, with ");
         }
         assertThat(content()).isEqualTo(before);
     }

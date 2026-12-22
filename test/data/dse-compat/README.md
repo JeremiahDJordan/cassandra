@@ -568,6 +568,8 @@ node's single file the header lines are `=== compacted/<table dir>/<Data file>` 
 
 `system/dse-5.1.51/data-directories.txt` lists the table directories of another node, started once from the
 `dse-server:5.1.51` image as it is (Cassandra workload, no client): `ls -d */*` in its data directory.
+`system/dse-6.8.66/data-directories.txt` and `system/dse-6.9.26/data-directories.txt` list those of DSE 6 nodes
+killed after their first start, with no client and no repair run; a node drained and stopped has the same.
 
 ### `sstables/dse-5.1.51-user/`
 

@@ -19,9 +19,8 @@ limitations under the License.
 > **Version 1.0, not for production** (from version 2.33 of the runbook to HCD 2.0). It is the operator's text for the upgrade from DSE 6.8 or 6.9: what to do, how
 > to check it, and when to stop.
 >
-> **Upgrading from DSE 5.1?** DataStax 6.0 does not take a DSE 5.1 cluster. Upgrade it to HCD 2.0 (DataStax 5.0) first,
-> with HCD 2.0's own runbook ([`docs/dse-to-cc5/RUNBOOK-DSE51.md`](../dse-to-cc5/RUNBOOK-DSE51.md)), then to DataStax 6.0
-> in `storage_compatibility_mode: HCD_2`, as `NEWS.txt` says.
+> **Upgrading from DSE 5.1?** This runbook covers the upgrade from DSE 6.8 and 6.9 only. The upgrade from DSE 5.1 has
+> its own procedure, [`RUNBOOK-DSE51.md`](RUNBOOK-DSE51.md), with other settings, checks and rollback steps.
 
 | | |
 |---|---|
@@ -123,8 +122,8 @@ flowchart TD
 * Section numbers, items, steps and P/T/F checks are stable. Neither `dsepreflight` nor DataStax 6.0's messages cite a
   document: [PREFLIGHT.md](PREFLIGHT.md) gives what to do for each finding of the preflight, and appendix A for each
   text of DataStax 6.0.
-* Commands are for a package install of DSE (`/etc/dse`, `systemctl … dse`) and an DataStax 6.0 tarball install; adapt the
-  paths for a tarball install of DSE. DataStax 6.0 logs in UTC. Keep every output a step asks to save.
+* Commands are for a package install of DSE (`/etc/dse`, `systemctl … dse`) and a DataStax 6.0 tarball install; adapt
+  the paths for a tarball install of DSE. DataStax 6.0 logs in UTC. Keep every output a step asks to save.
 * DSE's `cqlsh` without a terminal (`-e`, `-f`, a pipe) prints only the first 100 rows of a query, with no warning: so
   the queries that read every row start with `PAGING OFF;` (DSE's `cqlsh` then prints `Disabled Query paging.`, DataStax
   6.0's `PAGING set to OFF`). If such a query typed in `cqlsh` times out, run it again without `PAGING OFF;`: in a
@@ -460,32 +459,32 @@ ready (warnings included), 2 not inspected (fix it and run the tool again). The 
 live state is checked by hand, on every node, with P1, P2, P4 and P6 of section 3a. Collect every node's report into one
 directory and run `dsepreflight --aggregate <directory>` with the same release of the tool: it exits 1 unless every
 report is ready, with one DSE line (different patch releases of the line are a warning), one schema version, one cluster
-name, one `storage_port`, and a report for every
-DSE node of every `nodes/peers`, one per node. The aggregate checks neither the age of the reports nor the tool release
-that wrote them; there is no time limit (collection may take days): use one release of the tool for every report and the
-aggregate, take the reports once the change freeze has begun (no schema, role or permission, topology or configuration
-change from the first report to the end of the upgrade, other than the NodeSync key of item 3), take a
-node's report again if it was restarted with a changed configuration or if the schema, permissions or topology changed
-after it, keep one file per node named by its address, and run the aggregate on the complete set just before the first
-node is upgraded ([PREFLIGHT.md](PREFLIGHT.md), "Collecting the reports of a large cluster"; the aggregate on a partial
-set lists the nodes still missing as `MISSING_REPORT`). Write down that schema version (each JSON report's
-`node.schema_version`, or the single version `nodetool describecluster` shows; P9 compares against it). Do not start the
-upgrade while any node or the aggregate reports a blocking finding: each finding prints its code and the values found,
-and [PREFLIGHT.md](PREFLIGHT.md) gives what to do for each code. Read every warning (lone UPDATE/TRUNCATE grants, proxy
-grants, pending hints, the snitch and security classes to carry). The `NODESYNC` warning is expected until item 3 (step
-6 of the order of work) adds the key; the inspection again of step 8 must not report it. A table whose sstables lack a
-`TOC.txt` file blocks (`SSTABLE_WITHOUT_TOC`; the finding names one sstable per table, `for f in <table
-directory>/*-Data.db; do [ -e "${f%Data.db}TOC.txt" ] || echo "$f"; done` lists them all). The usual cause is DSE's
-zero-copy streaming during a repair or another streaming operation, which writes no `TOC.txt`. DSE's `system.log` or its
-archives then name that sstable's `Data.db` file in one of two lines: `ZeroCopySSTableWriter … Writing entire component
-Data.db to <file>` (the whole sstable was streamed, with every other component), or `ZeroCopySSTableWriter … Writing
-partial component DATA to <file>` (part of it was streamed, without `Digest.crc32`, and without `Filter.db` when DSE
-could not build it: DataStax 6.0 rebuilds that filter from the part streamed; if its first start exits on such an sstable,
-section 6, "The first start exits"). In both cases, on that DSE node run `nodetool upgradesstables -a <keyspace>
-<table>` for each table named, then the inspection again, until the finding is gone; with neither line for that file (an
-incomplete copy or restore, a damaged disk), report it. The full repairs of items 6 and 7 create such sstables, so the
-inspection runs after them: again at step 8, and at P0 before every node. Keep each report: its
-`storage_compatibility_mode to set` feeds section 2; the settings to carry into DataStax 6.0 are the table of section 3b step
+name, one `storage_port`, and a report for every DSE node of every `nodes/peers`, one per node. The aggregate checks
+neither the age of the reports nor the tool release that wrote them; there is no time limit (collection may take days):
+use one release of the tool for every report and the aggregate, take the reports once the change freeze has begun (no
+schema, role or permission, topology or configuration change from the first report until every node runs `UPGRADING`,
+other than the NodeSync key of item 3), take a node's report again if it was restarted with a changed configuration or
+if the schema, permissions or topology changed after it, keep one file per node named by its address, and run the
+aggregate on the complete set just before the first node is upgraded ([PREFLIGHT.md](PREFLIGHT.md), "Collecting the
+reports of a large cluster"; the aggregate on a partial set lists the nodes still missing as `MISSING_REPORT`). Write
+down that schema version (each JSON report's `node.schema_version`, or the single version `nodetool describecluster`
+shows; P9 compares against it). Do not start the upgrade while any node or the aggregate reports a blocking finding:
+each finding prints its code and the values found, and [PREFLIGHT.md](PREFLIGHT.md) gives what to do for each code. Read
+every warning (lone UPDATE/TRUNCATE grants, proxy grants, pending hints, the snitch and security classes to carry). The
+`NODESYNC` warning is expected until item 3 (step 6 of the order of work) adds the key; the inspection again of step 8
+must not report it. A table whose sstables lack a `TOC.txt` file blocks (`SSTABLE_WITHOUT_TOC`; the finding names one
+sstable per table, `for f in <table directory>/*-Data.db; do [ -e "${f%Data.db}TOC.txt" ] || echo "$f"; done` lists them
+all). The usual cause is DSE's zero-copy streaming during a repair or another streaming operation, which writes no
+`TOC.txt`. DSE's `system.log` or its archives then name that sstable's `Data.db` file in one of two lines:
+`ZeroCopySSTableWriter … Writing entire component Data.db to <file>` (the whole sstable was streamed, with every other
+component), or `ZeroCopySSTableWriter … Writing partial component DATA to <file>` (part of it was streamed, without
+`Digest.crc32`, and without `Filter.db` when DSE could not build it: DataStax 6.0 rebuilds that filter from the part
+streamed; if its first start exits on such an sstable, section 6, "The first start exits"). In both cases, on that DSE
+node run `nodetool upgradesstables -a <keyspace> <table>` for each table named, then the inspection again, until the
+finding is gone; with neither line for that file (an incomplete copy or restore, a damaged disk), report it. The full
+repairs of items 6 and 7 create such sstables, so the inspection runs after them: again at step 8, and at P0 before
+every node. Keep each report: its `storage_compatibility_mode to set` feeds section 2; the settings to carry into
+DataStax 6.0 are the table of section 3b step
 3. The tool checks the replication of `system_auth` against item 7 (`SYSTEM_AUTH_REPLICATION`, blocking): a data center
 with nodes and no replica, `SimpleStrategy` with several data centers, more replicas than the nodes of a data center can
 make a `LOCAL_QUORUM` of, a replication DataStax 6.0 cannot use (DataStax 6.0 reads roles and permissions at
@@ -661,13 +660,8 @@ no keyspace is to change, write it down and go on. Otherwise, in this order:
 The storage mode selects it: in the DSE 6 mode the node writes SAI index files in the on-disk version of the DSE release
 that `storage_compatibility_mode` names, so that a rolled-back node reads them without rebuilding its indexes. Set the
 value of the cluster's DSE release (`dse -v`); the preflight prints it (`storage_compatibility_mode to set: DSE_6_8`).
-Keep it while the node runs in the mode: a start in the other DSE 6 mode than the node's first is refused (`This node
-upgrades from DSE_6_8; …`, appendix A.2): set the first value back. Nothing checks that first value against the DSE
-release: with `DSE_6_9` on a DSE 6.8 cluster a rolled-back node is expected to rebuild, at startup, the index of every
-sstable DataStax 6.0 wrote (`Submitting N parallel initial index builds`; SAI queries on that node are incomplete until
-it finishes). If a node ran with the wrong value, do not delete index files by hand and do not restart it with the other
-value: it keeps its value until the end of the mode, or is rolled back (section 4), whose cleanup deletes the record of
-the value.
+Keep it while the node runs in the mode: a start in the other DSE 6 mode is refused (`nodes/local in the metadata
+directory names DSE release …` or `This node upgrades from DSE_6_8; …`, appendix A.2): set the value back.
 
 | DSE release (`dse -v`) | `storage_compatibility_mode` | SAI version written | index file names DSE writes |
 |---|---|---|---|
@@ -909,14 +903,15 @@ section 2):
    saved_caches_directory: <DSE's saved caches directory>
    metadata_directory: <DSE's metadata directory, the one holding nodes/local and nodes/peers>
    ```
-Set the storage mode of the DSE release before the first start: the shipped file sets `HCD_2`. A start outside the DSE 6
-mode is refused before it changes any file (`nodes/local in the metadata directory names DSE release <release>: …`,
-appendix A.2): set the mode, and start again. Leave `flush_compression` unset, or set it to `fast` or `table` (the DSE 6
-mode refuses `adaptive` and `none`). `commitlog_compression` and `hints_compression`, if set, name `LZ4Compressor`,
-`SnappyCompressor` or `DeflateCompressor` with options DSE supports (appendix A.1). Nothing to add in
-`conf/jvm-server.options`: no `-Dcassandra.trie_index_format_version` line (the DSE 6 mode sets `bb` itself and refuses
-another value; a line `=bb` is harmless in the mode and is removed at the switch to `UPGRADING`, section 5), no SAI line
-(section 2), and no `-Dcassandra.sstable.compression.selector.class` (refused in the mode, appendix A.1). Leave
+Set the storage mode of the DSE release before the first start: the shipped file sets `HCD_2`. A start in another mode,
+or with a `metadata_directory` that is not DSE's, is refused before it changes any file (`nodes/local in the metadata
+directory names DSE release <release>: …` or `The data directories are those of a DSE 6 node, …`, appendix A.2). Leave
+`flush_compression` unset, or set it to `fast` or `table` (the DSE 6 mode refuses `adaptive` and `none`).
+`commitlog_compression` and `hints_compression`, if set, name `LZ4Compressor`, `SnappyCompressor` or `DeflateCompressor`
+with options DSE supports (appendix A.1). Nothing to add in `conf/jvm-server.options`: no
+`-Dcassandra.trie_index_format_version` line (the DSE 6 mode sets `bb` itself and refuses another value; a line `=bb` is
+harmless in the mode and is removed at the switch to `UPGRADING`, section 5), no SAI line (section 2), and no
+`-Dcassandra.sstable.compression.selector.class` (refused in the mode, appendix A.1). Leave
 `accord.default_transactional_mode` unset, or `off` (appendix A.1). Do not change the seed list. Configure the data
 center and rack DSE recorded (DSE's `cassandra-rackdc.properties`, `prefer_local` included, with
 `GossipingPropertyFileSnitch`): with others the node refuses to start (appendix A.2). With `Ec2MultiRegionSnitch`, the
@@ -1649,14 +1644,16 @@ the usual rate. If the gate is not met within 10 minutes of `systemctl restart d
 report. Do T2's restarts in a quiet period if you can, never while any node other than the rolled-back one is down.
 - <a id="s4-t0"></a>T0. Before starting DSE: if the restored `cassandra.yaml` has a `start_native_transport:` line, set
   it to `false` (T3 restores it); do not add the line if it is absent.
-- <a id="s4-t1"></a>T1. As soon as `nodetool` answers on this node: `nodetool disablebinary`, then
-  `nodetool statusbinary` must print `not running`. Check that the case applies: `ss -tln` on this node lists
-  `storage_port` but not `ssl_storage_port`. If it lists both, skip T2, do T3, then section 6 if a DSE node still shows
-  this node `DN` 10 minutes after DSE started.
-- <a id="s4-t2"></a>T2. Wait for `Node /<its address> state jump to NORMAL` in this node's `system.log` (from this
-  start; if it does not come within 10 minutes of DSE's start, stop and report), then run `nodetool status` on this node
-  once: the nodes it shows `DN` are T2's list. If one of them is actually down (its `nodetool` does not answer), stop
-  and report.
+- <a id="s4-t1"></a>T1. As soon as `nodetool` answers on this node: `nodetool disablebinary`, again every few seconds
+  while it exits 1 with `No configured daemon` (DSE is still starting), until it exits 0; then `nodetool statusbinary`
+  must print `not running`. Once `ss -tln` on this node lists `storage_port` (just after the start it can list neither
+  port), check that the case applies: it does not list `ssl_storage_port`. If it lists both, skip T2, do T3, then
+  section 6 if a DSE node still shows this node `DN` 10 minutes after DSE started.
+- <a id="s4-t2"></a>T2. (Its restarts are untested on real DSE: in the tests with DSE 6.9.26, after a drain and after a
+  kill of DataStax 6.0, the list was always empty.) Wait for `Node /<its address> state jump to NORMAL` in this node's
+  `system.log` (from this start; if it does not come within 10 minutes of DSE's start, stop and report), then run
+  `nodetool status` on this node once: the nodes it shows `DN` are T2's list. If one of them is actually down (its
+  `nodetool` does not answer), stop and report.
   * DSE nodes in the list: for each, look in this node's `debug.log` (and its rotated files) since this start for
     `Failed to receive echo reply from /<that node>`. None: it is a restart candidate. Some: wait for
     `Resetting connection pool to /<that node>, too many failed echo attempts: <x>` in `system.log`, then
@@ -1749,7 +1746,10 @@ A node's first start in `UPGRADING` is its point of no return: from then on it r
   `UPGRADING`), with every other file whose name starts with that host id (its `.crc32` and `-Statistics.hints`
   companions); F3 brings back its writes that reached at least one replica (a write acknowledged at consistency `ANY`
   only by the hint is lost with the file). Without that go-ahead, stop. `nodetool truncatehints` cannot name a host that
-  is not in the ring, and without an address it deletes every hint of the node. Monitoring green.
+  is not in the ring, and without an address it deletes every hint of the node. Monitoring green. On every node, compare
+  the addresses and host IDs of the stored peers (`cqlsh <address of the node> -e "SELECT peer, host_id, release_version
+  FROM system.peers"`) with `nodetool status`: a node removed while this one was down can still be among them, and the
+  start in `UPGRADING` then names it (section 6): remove it while the node can still go back.
 - <a id="s5-f2"></a>F2. One node at a time (with several data centers, one data center after the other): set
   `storage_compatibility_mode: UPGRADING`, and set `stream_entire_sstables: false` ("During this rolling restart"
   below), and remove any `-Dcassandra.trie_index_format_version` line from `conf/jvm-server.options` (the DSE 6 mode
@@ -1849,8 +1849,10 @@ A node's first start in `UPGRADING` is its point of no return: from then on it r
   node down no schema or topology change can be made. With one data center: `nodetool cms reconfigure 3` (3 to 7
   members, never every node of a large cluster). With several: `nodetool cms reconfigure <dc1>:3 <dc2>:3 …`, naming
   every data center that is to hold members: the service survives the loss of a data center only if the members in the
-  others are a majority of all, which takes three data centers. `nodetool cms reconfigure --status` until it prints `No
-  active reconfiguration`; `nodetool cms describe` on every node lists the members meant.
+  others are a majority of all, which takes three data centers. More members than the data center has nodes is refused:
+  a single-node cluster keeps the member of F5 (skip this step), and with two members both must be up for a schema or
+  topology change. `nodetool cms reconfigure --status` until it prints `No active reconfiguration`; `nodetool cms
+  describe` on every node lists the members meant.
 - <a id="s5-f7"></a>F7. **The last rolling restart**: every node, one at a time as in F2, no setting changed. It gives
   the tables of `system_schema`, which the drivers read, DataStax 6.0's layout. `compatstatus` must say `Storage
   compatibility mode   : NONE`, every node `UN`, table counts at ALL equal as at section 3b step 7. The upgrade is over:
@@ -2007,11 +2009,12 @@ upgradesstables -a <keyspace> <table>` for the table named; run the inspection a
 
 ### <a id="s6-lost-node"></a>A node lost for good during the upgrade
 
-For a DSE node or an DataStax 6.0 node that will never come back, never for one that is restarting, being upgraded or rolled
-back, or only cut off; every step with the upgrade owner's go-ahead. While the node is in the ring, P1 stops every
-further upgrade.
+For a DSE node or a DataStax 6.0 node that will never come back, never for one that is restarting, being upgraded or
+rolled back, or only cut off; every step with the upgrade owner's go-ahead. While the node is in the ring, P1 stops
+every further upgrade.
 1. Confirm out of band that the node is gone for good (its process stopped, its host retired): no command checks it.
-2. `nodetool assassinate <address>` on an upgraded node that shows it `DN` (DataStax 6.0 allows it in every mode); never
+2. `nodetool assassinate <address>` on an upgraded node that shows it `DN` and whose `nodetool gossipinfo` shows the
+   lost node's `HOST_ID` for that address, otherwise stop and report (DataStax 6.0 allows it in every mode); never
    through a DSE node during the mixed phase. It logs the expected WARN `assassinate of <address> during the DSE
    upgrade: nothing is streamed, so their ranges keep fewer replicas until a repair after the upgrade`. Then `nodetool
    status` on every node must no longer list it, otherwise stop and report. The node that runs it holds its gossip for
@@ -2024,16 +2027,18 @@ further upgrade.
    removal that hangs, and only one in progress, with the WARN `removenode force of [<nodes>] during the DSE upgrade:
    …`; without one it is a removal like any other, and refused.
 4. Until F3, reads at `QUORUM` or `LOCAL_QUORUM` can miss writes that reached only the lost node and one other replica:
-   the repair after the upgrade (F3) restores the replicas.
+   the repair after the upgrade (F3) restores the replicas, as far as the data center has nodes to take them (step 5).
 5. No replacement during the upgrade: a new or replacement node is refused next to DSE nodes and next to nodes in the
   DSE 6 mode (`DSE nodes, or nodes in a DSE storage_compatibility_mode, are in the cluster: …`, appendix A.2). Add a new
   node once F5 has succeeded. Between the switch to `UPGRADING` and F5 a node lost for good is removed with `nodetool
-  removenode <host id>` on a live node: it streams the lost node's ranges from their other replicas, so every range has
-  all its replicas again. `nodetool assassinate` streams nothing and is only for a node `removenode` cannot remove; run
-  a full repair (as F3) after it.
+  removenode <host id>` on a live node: it streams the lost node's ranges from their other replicas to nodes that are
+  up. It restores nothing with replication factor 1 (the data is lost), nor where the data center has no node left to
+  take the replica (replication factor 3 in a data center of three nodes): run a full repair (as F3) once a node is
+  added after F5. `nodetool assassinate` streams nothing and is only for a node `removenode` cannot remove; run a full
+  repair (as F3) after it.
 6. After a rollback to DSE, the removed node is back in DSE's ring, down: remove it there with DSE's
    `nodetool removenode`.
-7. F1 must not find the node in `compatstatus` (otherwise report it); F3 as usual. Every node must have started or
+7. F1 must not find the node among the stored peers (otherwise report it); F3 as usual. Every node must have started or
   restarted since the assassination, or have been up during it: a node that was down then can still have the lost node
   in its stored peers, and its start in `UPGRADING` names it (`DSE nodes are in the cluster: … stored`, appendix A.2).
 
@@ -2083,14 +2088,14 @@ under `Requests refused (upgrade)` by `<what>`. Override properties go into `con
 * `cassandra.storage_compatibility_mode.dse_version is '<value>': it must be '6.8.1' or 'none'` — remove the property
   (default `6.8.1`) or set `none` (section 3b step 6b).
 * `cassandra.client.storage_compatibility_mode: <value> is not accepted, expected one of [CASSANDRA_4, HCD_1, DSE_6_8,
-  DSE_6_9, CASSANDRA_5, HCD_2, CASSANDRA_6, UPGRADING, NONE]` (a client that reads no `cassandra.yaml`, such as
+  DSE_6_9, DSE_5_1, CASSANDRA_5, HCD_2, CASSANDRA_6, UPGRADING, NONE]` (a client that reads no `cassandra.yaml`, such as
   `CQLSSTableWriter`) — set the property to the node's mode, or remove it (section 3b, "Offline sstable tools").
 * `The DSE upgrade marker <path> is not of DSE 6: set the storage_compatibility_mode of the release it names` — the node
-  is part of an upgrade from DSE 5.1 (its marker names DSE 5.1). DataStax 6.0 does not run in `DSE_5_1`: start the node
-  again on HCD 2.0, and finish that upgrade there with HCD 2.0's runbook. Never start it in a DSE 6 mode. A marker whose
-  content does not start with `DSE ` refuses no mode; one that cannot be read refuses none either, and the node logs the
-  WARN `Unable to read the DSE upgrade marker <path> (<error>): the release it names is not checked`: make the file
-  readable by DataStax 6.0's user.
+  is part of an upgrade from DSE 5.1 (its marker names DSE 5.1). Restart it in `DSE_5_1` and follow
+  [RUNBOOK-DSE51.md](RUNBOOK-DSE51.md), never in a DSE 6 mode: it would write sstables and commit log segments DSE 5.1
+  cannot read, and the rollback to DSE 5.1 would fail. A marker whose content does not start with `DSE ` refuses no
+  mode; one that cannot be read refuses none either, and the node logs the WARN `Unable to read the DSE upgrade marker
+  <path> (<error>): the release it names is not checked`: make the file readable by DataStax 6.0's user.
 
 Logged at every start in the DSE 6 mode, expected: WARN `Running in storage_compatibility_mode <mode>: the node writes
 trie bb sstables with numeric generations and speaks the pre-4.0 dialect with DSE 6 peers`; INFO
@@ -2123,29 +2128,43 @@ expected only with the fallback of section 3b step 6b. With `partition_denylist_
   on the upgrade owner's decision, and only once F1 holds.
 * `Unable to verify commit log segments on disk: cannot list <directory>` or `Unable to verify sstable files on disk` —
   make the commit log and data directories readable by DataStax 6.0's user.
-* `nodes/local in the metadata directory names DSE release <release>: …` — the node was started on DSE's data outside
-  the DSE 6 modes, with the `HCD_2` of the shipped `cassandra.yaml` for example. The node refuses before it changes any
-  file: set the DSE 6 mode the text names, and start again, also when an earlier first start in that mode failed, or in
-  `UPGRADING` when the import marker does not match the files (appendix A.10; then F2 again from the drain).
-* `Unable to check the node metadata files for a DSE release: <reason>` — outside the DSE 6 modes, the metadata
-  directory cannot be searched, or `nodes/` in it or the file the reason names cannot be read, so the node cannot tell
-  whether it holds DSE's data: give DataStax 6.0's user access to it and start again, before F2 in the DSE 6 mode. No
-  file was changed.
+* `nodes/local in the metadata directory names DSE release <release>: …` — the node was started on DSE's data in
+  another mode than that of its DSE release, for example with the `HCD_2` of the shipped `cassandra.yaml`. The node
+  refuses before it changes any file. If its upgrade from DSE is complete (on DataStax 5.0, or here after F5) and
+  `nodes/` was left over, move `nodes/` out of the metadata directory. If the text names no mode (DSE 6.0 or 6.7), stop:
+  the release does not upgrade in place. Otherwise the node must have passed `dsepreflight` (section 1 item 0), which
+  also checks the patch release; then set the DSE 6 mode the text names, and start again, also when an earlier first
+  start in that mode failed, or in `UPGRADING` when the import marker does not match the files (appendix A.10; then F2
+  again from the drain).
+* `The data directories are those of a DSE 6 node, with <directory>, but the metadata directory <dir> has no
+  nodes/local: …` — `metadata_directory` is not DSE's, or is not set. The node refuses before it changes any file: set
+  it and the DSE 6 mode, as the text says, and start again.
+* `Unable to check the node metadata files for a DSE release: <reason>` — the metadata directory cannot be searched, or
+  `nodes/` in it or the file the reason names cannot be read; or `Unable to check the data directories for those of a
+  DSE node: cannot list <directory>`, so the node cannot tell whether it holds DSE's data: give DataStax 6.0's user
+  access and start again, before F2 in the DSE 6 mode. No file was changed.
 * `This node upgrades from <mode>; start it in …` — the node first started in another mode than the one now set, as
-  `<metadata_directory>/upgrade_source_mode` records. Set the mode of the first start back. Never take the text's
-  `UPGRADING` or `NONE` before F2.
+  `<metadata_directory>/upgrade_source_mode` records. Set the mode of the first start back; if that start is refused
+  (`cannot enter …`, or the upgrade marker), stop and report. Never take the text's `UPGRADING` or `NONE` before F2.
 * `DSE nodes, or nodes in a DSE storage_compatibility_mode, are in the cluster: [<nodes>]; …` — a new or replacement
   node, or a node outside the DSE 6 mode: no such start until F5 (section 0, section 6). On a former DSE node in
   `UPGRADING` or `NONE` the text is `DSE nodes are in the cluster: [<nodes>]. Upgrade them to this release in
   storage_compatibility_mode <mode> first; …`: F1 did not hold. The node cannot go back to DSE nor to the DSE 6 mode:
   upgrade the DSE nodes named (3a and 3b), then start it again in `UPGRADING`. A node named `(…, stored)` is known only
-  from the node's own stored peers: if it is gone for good, the text gives the way to remove it.
+  from the node's own stored peers: if it is gone for good, the text gives the way to remove it; if no live node shows
+  the address, or one shows it with another `HOST_ID` than the stored host id, stop and report.
+* `system.local names DSE release <release>: start this node in storage_compatibility_mode <mode>, not <mode>…` — as for
+  `nodes/local`, when `nodes/local` is missing and the data directories do not show it. Remove the files the text names
+  and no other: after a start in the shipped `HCD_2`, `CommitLog-110-<id>.log` and, in every data directory,
+  `da-<id>-bti-*` of `system/IndexInfo-<id>`. DSE's own are `CommitLog-680-<id>.log`, which hold writes not replayed
+  yet, and the `bb` files. Then set `metadata_directory` to DSE's and the mode the text names, and start again.
 * `Nodes of an earlier release are in the cluster: …` — a node of another release than DSE or DataStax 6.0 is in the
   cluster: not a state of this procedure; stop and report. Never use `-Dcassandra.skip_older_peers_check=true`: a node
   started with it cannot take part in F5.
 * `This node has no record of the release it upgrades from and no cluster metadata log, …` —
   `<metadata_directory>/upgrade_source_mode` was deleted, or the node reads another `metadata_directory`: put the
-  directory of section 3b step 3 back; if the file is lost, stop and report.
+  directory of section 3b step 3, or the file, back and start again in the same mode (after `UPGRADING` or `NONE`, a DSE
+  6 mode refuses the files of this start); if the file is lost, stop and report.
 * `Unable to contact any seeds: …` — a start of a node whose first start did not complete, with no seed up: start a seed first.
 * `Cannot start node if snitch's data center (<dc>) differs from previous data center (<dc>). …` (or `rack`) — the
   configuration names another data center or rack than the node had on DSE. With an EC2 snitch, set

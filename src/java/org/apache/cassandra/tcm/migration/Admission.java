@@ -300,7 +300,8 @@ public final class Admission
                                      decision.refusal == StartupAdmission.Refusal.PRE_6_MODE_WITH_CMS))
             return new StartupException(StartupException.ERR_WRONG_CONFIG, message + "." + APACHE_6_ROLLBACK);
 
-        boolean rollback = local.bootedBefore() && WRONG_MODE.contains(decision.refusal);
+        boolean rollback = local.bootedBefore() && WRONG_MODE.contains(decision.refusal)
+                           && !StartupAdmission.isInOtherDse6Mode(local, DatabaseDescriptor.getStorageCompatibilityMode());
         @Nullable StorageCompatibilityMode source = local.sourceMode;
         // the formats of a later major version, which the Apache Cassandra release and its mode don't read
         if (rollback && (source == StorageCompatibilityMode.CASSANDRA_4 || source == StorageCompatibilityMode.CASSANDRA_5)
@@ -310,14 +311,14 @@ public final class Admission
                                      "it with the replacement procedure",
                                      DatabaseDescriptor.getStorageCompatibilityMode(), source == StorageCompatibilityMode.CASSANDRA_4 ? "4.x" : "5.0");
         else if (rollback && StartupAdmission.isDseSource(local))
-            message += String.format(". This start wrote commit log segments in the %s format, which storage_compatibility_mode %s " +
+            message += String.format(". This start may have written files in the %s format, which storage_compatibility_mode %s " +
                                      "refuses, so this node can't go back to DSE; fix the cause and start it again in UPGRADING",
                                      DatabaseDescriptor.getStorageCompatibilityMode(), source);
         else if (rollback && source == null)
             message += String.format(". This start wrote commit log segments in the %s format and may have flushed tables in that " +
-                                     "format; a start in the mode of the release the node upgraded from replays and then removes " +
-                                     "the segments: in it, run nodetool upgradesstables -a (it rewrites the sstables in that mode's " +
-                                     "formats) and drain the node before starting that release",
+                                     "format; a start in the mode of the release the node upgraded from, other than DSE, replays and " +
+                                     "then removes the segments: in it, run nodetool upgradesstables -a (it rewrites the sstables in " +
+                                     "that mode's formats) and drain the node before starting that release",
                                      DatabaseDescriptor.getStorageCompatibilityMode());
         else if (rollback)
             message += String.format(". This start wrote commit log segments in the %s format and may have flushed tables in that " +

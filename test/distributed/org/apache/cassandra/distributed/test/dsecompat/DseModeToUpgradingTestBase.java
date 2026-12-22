@@ -16,7 +16,9 @@
 
 package org.apache.cassandra.distributed.test.dsecompat;
 
+import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -36,6 +38,7 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableCallable;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -62,6 +65,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
 {
     static final int NODES = 3;
+    private static final String PAXOS_BALLOTS = "system/_paxos_repair_state/ballot.meta";
     private static final long SCHEMA_AGREEMENT_SECONDS = 60;
     /** The key of the row written and flushed while every node runs the DSE mode. */
     private static final int FLUSHED_IN_THE_MODE = 0;
@@ -71,6 +75,30 @@ public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
     {
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int)"));
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.lwt (k int PRIMARY KEY, v int)"));
+    }
+
+    private static Path dataDirectory(IInvokableInstance instance)
+    {
+        return Paths.get(((String[]) instance.config().get("data_file_directories"))[0]);
+    }
+
+    /** Creates the directories of DSE's own tables, which stay after the upgrade. */
+    static void createDseTableDirectories(Cluster cluster) throws IOException
+    {
+        for (IInvokableInstance instance : cluster)
+        {
+            Path data = dataDirectory(instance);
+            for (String directory : DseFixtures.dataDirectories("6.9.26"))
+                if (directory.startsWith("dse_"))
+                    Files.createDirectories(data.resolve(directory));
+        }
+    }
+
+    /** Deletes the Paxos ballots of a first start outside the DSE mode, which the first start in the mode writes. */
+    static void deletePaxosBallots(Cluster cluster) throws IOException
+    {
+        for (IInvokableInstance instance : cluster)
+            Files.delete(dataDirectory(instance).resolve(PAXOS_BALLOTS));
     }
 
     /**
@@ -87,6 +115,7 @@ public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
                                        FLUSHED_IN_THE_MODE, FLUSHED_IN_THE_MODE);
         for (IInvokableInstance instance : cluster)
         {
+            assertThat(dataDirectory(instance).resolve(PAXOS_BALLOTS)).exists();
             instance.flush(KEYSPACE);
             // rows of compaction_history and peer_events written with the mode's definitions of the tables
             instance.nodetoolResult("compact", KEYSPACE, "t").asserts().success();

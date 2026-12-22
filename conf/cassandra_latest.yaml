@@ -2660,8 +2660,8 @@ default_secondary_index_enabled: true
 #
 # This will also determine if certain features that depend on newer formats are available. For example, extended TTL
 # (up to 2106) depends on the sstable, commit-log, hints, and messaging versions introduced by Cassandra 5.0, so that
-# feature isn't available in CASSANDRA_4 or HCD_1. In UPGRADING a node reads upgrade_source_mode in the metadata
-# directory at startup. A record of CASSANDRA_5 or HCD_2 allows extended TTLs once all nodes support them.
+# feature isn't available in CASSANDRA_4, HCD_1 or a DSE mode. In UPGRADING a node reads upgrade_source_mode in the
+# metadata directory at startup. A record of CASSANDRA_5 or HCD_2 allows extended TTLs once all nodes support them.
 # Initializing the cluster metadata service removes the record for later starts. On every upgrade path a node
 # in UPGRADING without a record allows extended TTLs once that service is initialized. NONE allows them too.
 # Apache Cassandra 6.0 already has an initialized service and keeps extended TTLs throughout CASSANDRA_6,
@@ -2689,13 +2689,19 @@ default_secondary_index_enabled: true
 #                only after initializing the metadata service on Apache Cassandra 6.0.
 # ** UPGRADING:   The stage of an upgrade between the mode of the version upgraded from and NONE. Writes this
 #                version's formats, and checks the versions of the other nodes before using the features that need
-#                them. A record of HCD_1 or CASSANDRA_4 keeps the 2038 expiration limit for that run. Legacy
+#                them. A record of HCD_1, CASSANDRA_4 or a DSE mode keeps the 2038 expiration limit for that run. Legacy
 #                indexes on the values of a static list or map write their entries as the earlier modes do.
 # ** NONE:        The mode of a new cluster and the last mode of an upgrade, the only one in which the cluster metadata
 #                service can be initialized. Writes this version's formats and, as UPGRADING does, checks the versions
 #                of the other nodes; the features that need the cluster metadata service wait until it is initialized.
-# ** DSE_6_8, DSE_6_9, DSE_5_1: Not supported by this release, which refuses to start in them. A cluster upgraded in
-#                place from DataStax Enterprise upgrades to HCD 2.0 (DataStax 5.0) first, then to this release in HCD_2.
+# ** DSE_6_8, DSE_6_9: Stay compatible with DataStax Enterprise 6.8 or 6.9 in formats and in the internode dialect, so
+#                that a node upgraded in place from that release runs next to DSE nodes and can go back to DSE. Use the
+#                one of the DSE release, on every node, until all run this version, then UPGRADING. They require
+#                selected_format bti and paxos_variant v1, and refuse settings that write what DSE can't read. See
+#                docs/dse-to-cc6/RUNBOOK-DSE6.md.
+# ** DSE_5_1:    The same for DataStax Enterprise 5.1. Writes big sstables as me. Requires selected_format big,
+#                paxos_variant v1 and the CRC32 checksum type, and refuses the settings, compressors and column types
+#                DSE 5.1 can't read, and TRUNCATE. See docs/dse-to-cc6/RUNBOOK-DSE51.md.
 #
 # In CASSANDRA_5 and CASSANDRA_6, a startup error "storage_compatibility_mode ... doesn't allow ..." lists
 # incompatible settings. On nodes, offline tools and clients use big or bti, flush_compression other than

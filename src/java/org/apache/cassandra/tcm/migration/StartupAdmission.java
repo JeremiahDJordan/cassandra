@@ -29,14 +29,18 @@ import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLogDescriptor;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.DseStartupChecks;
+import org.apache.cassandra.service.DseUpgradeMarker;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -298,42 +302,37 @@ public class StartupAdmission
             return Decision.of(Outcome.NORMAL);
         }
         CassandraVersion release = releaseVersion(local.releaseVersion);
-        if (!mode.isDse() && (DseCompat.isDse6ReleaseVersion(release) || DseCompat.isDse51ReleaseVersion(release)))
-        {
-            // HCD 2.0 in a DSE mode replays only the commit log versions of DSE and of the 4.0 line
-            int segmentVersion = CommitLogDescriptor.storageVersion(mode);
-            String segments = segmentVersion > CommitLogDescriptor.VERSION_40
-                              ? String.format("; it refuses what this start wrote, the commit log segments of version %d " +
-                                              "(CommitLog-%d-<id>.log) and the sstables of system/IndexInfo-<id> that aren't of " +
-                                              "DSE's version, so remove only those before starting it on this node, and " +
-                                              "keep DSE's segments, which hold writes not replayed yet",
-                                              segmentVersion, segmentVersion)
-                              : "; remove the sstables of system/IndexInfo-<id> that aren't of DSE's version, which this start " +
-                                "may have written, before starting it on this node, and keep the commit log segments, which " +
-                                "hold DSE's writes not replayed yet";
+        StorageCompatibilityMode dseMode = DseCompat.dseMode(release);
+        if (dseMode != null && dseMode != mode)
             return Decision.refused(Refusal.DSE_DATA,
-                                    "system.local names DSE release %s: this release doesn't start on the data of a DSE node " +
-                                    "in storage_compatibility_mode %s. DSE clusters upgrade to HCD 2.0 (DataStax 5.0) first, and " +
-                                    "from there to this release in storage_compatibility_mode HCD_2%s",
-                                    local.releaseVersion, mode, segments);
-        }
+                                    "system.local names DSE release %s: start this node in storage_compatibility_mode %s, not %s%s",
+                                    local.releaseVersion, dseMode, mode, filesToRemove(dseMode));
+        if (dseMode == null && DseCompat.isDse6ReleaseVersion(release))
+            return Decision.refused(Refusal.DSE_DATA,
+                                    "system.local names DSE release %s: this release upgrades in place only from DSE 5.1, 6.8 and 6.9",
+                                    local.releaseVersion);
         if (local.bootedBefore())
         {
             if (mode == CASSANDRA_6)
                 return Decision.refused(Refusal.APACHE_6_WITHOUT_CMS,
                                         "This node has no cluster metadata log. Initialize the cluster metadata service on Apache Cassandra 6.0 " +
                                         "with nodetool cms initialize before upgrading in CASSANDRA_6");
-            if (local.sourceMode == null && !isSourceMode(mode))
+            // the first start from DSE finds DSE's release in system.local, that of 6.0 comes from an earlier start
+            if (local.sourceMode == null && (!isSourceMode(mode) || (mode.isDse() && release != null && release.major >= 6)))
                 return Decision.refused(Refusal.NO_SOURCE_RECORD,
                                         "This node has no record of the release it upgrades from and no cluster metadata log, so it " +
                                         "can't start with storage_compatibility_mode: %s. If the cluster metadata service isn't " +
                                         "initialized, start it once in the mode of the release it upgraded from (HCD_2 from DataStax 5.0, " +
-                                        "HCD_1 from DataStax 4.0); a node that upgraded from Apache Cassandra can't go back to that release " +
+                                        "HCD_1 from DataStax 4.0); on a node that upgraded from DSE, set metadata_directory to the one it " +
+                                        "ran with, or put the file " + UpgradeSourceRecord.FILE + " back in it, instead; " +
+                                        "a node that upgraded from Apache Cassandra can't go back to that release " +
                                         "after this start: replace it with the replacement procedure. " +
                                         "If the service was initialized while this node was ignored (nodetool cms initialize --ignore), replace " +
                                         "this node with the replacement procedure, or remove it with nodetool removenode and bootstrap it " +
                                         "with empty data directories",
                                         mode);
+            if (isInOtherDse6Mode(local, mode))
+                return Decision.refused(Refusal.OTHER_SOURCE_MODE, "This node upgrades from %s; start it in %s", local.sourceMode, local.sourceMode);
             if (local.sourceMode != null && isSourceMode(mode) && local.sourceMode != mode)
                 return Decision.refused(Refusal.OTHER_SOURCE_MODE,
                                         "This node upgrades from %s; start it in %sUPGRADING or NONE",
@@ -341,6 +340,25 @@ public class StartupAdmission
                                         isDseSource(local) || (isApacheSource(local) && mode.major > local.sourceMode.major) ? "" : local.sourceMode + ", ");
         }
         return null;
+    }
+
+    /** The end of a refusal on the data of a DSE node: what this start may have written that the node's own mode refuses. */
+    private String filesToRemove(StorageCompatibilityMode dseMode)
+    {
+        List<String> files = new ArrayList<>();
+        if (mode.isDse() && mode.isDse6() != dseMode.isDse6())
+            files.add("the DSE upgrade marker " + DseUpgradeMarker.path());
+        int segmentVersion = CommitLogDescriptor.storageVersion(mode);
+        if (segmentVersion > CommitLogDescriptor.VERSION_40)
+            files.add(String.format("the commit log segments CommitLog-%d-<id>.log", segmentVersion));
+        // those at a version the DSE release writes can be DSE's own
+        SSTableFormat<?, ?> format = DatabaseDescriptor.getSelectedSSTableFormat();
+        if (DseStartupChecks.isSSTableVersionRefused(format.name(), format.getLatestVersion().version, dseMode))
+            files.add(String.format("the files %s-<id>-%s-* of system/IndexInfo-<id>", format.getLatestVersion(), format.name()));
+        if (files.isEmpty())
+            return "";
+        return ". First remove what this start may have written: " + String.join(", ", files) +
+               ". Keep every other file: DSE's commit log segments hold writes not replayed yet";
     }
 
     public Decision decide(LocalState local, Evidence evidence)
@@ -443,7 +461,8 @@ public class StartupAdmission
             return Decision.refused(Refusal.FRESH_INTO_GOSSIP_RING,
                                     "This node is new to a cluster whose cluster metadata service isn't initialized (seen on %s), so it " +
                                     "can't join it with storage_compatibility_mode: %s. Start it in the mode the cluster upgrades from " +
-                                    "(CASSANDRA_4, CASSANDRA_5, HCD_2 or HCD_1) until the cluster metadata service is initialized",
+                                    "(CASSANDRA_4, CASSANDRA_5, HCD_2 or HCD_1) until the cluster metadata service is initialized; " +
+                                    "in an upgrade from DSE no node joins or is replaced until then (nodetool cms initialize)",
                                     ring.keySet(), mode);
         }
         if (!unknown.isEmpty())
@@ -540,16 +559,25 @@ public class StartupAdmission
                                     "%s first; this node can't go back to DSE after this start, so start it again in UPGRADING " +
                                     "once they run this release",
                                     refused, local.sourceMode);
+        else if (earlierInDseMode.isEmpty())
+            message = String.format("DSE nodes, or nodes in a DSE storage_compatibility_mode, are in the cluster: %s; this node " +
+                                    "can't start next to them. A DSE 5.1, 6.8 or 6.9 node upgrades on its own data in " +
+                                    "storage_compatibility_mode DSE_5_1, DSE_6_8 or DSE_6_9 (from DSE 6, with DSE's " +
+                                    "metadata_directory), and no node joins or is replaced until every node runs this release " +
+                                    "and the cluster metadata service is initialized (nodetool cms initialize)",
+                                    refused);
         else
             message = String.format("DSE nodes, or nodes in a DSE storage_compatibility_mode, are in the cluster: %s; this " +
-                                    "release doesn't start next to them. DSE clusters upgrade to HCD 2.0 (DataStax 5.0) first, " +
-                                    "and from there to this release in storage_compatibility_mode HCD_2",
+                                    "release doesn't start next to them. Finish the upgrade from DSE on HCD 2.0 (DataStax 5.0), " +
+                                    "then upgrade to this release in storage_compatibility_mode HCD_2",
                                     refused);
         if (fromStoredPeers)
             message += ". A stored node that is gone for good is removed with nodetool assassinate <address> on a live node whose " +
-                       "nodetool gossipinfo shows a HOST_ID for that address; otherwise remove the stale row on this node: run " +
-                       "that command on this node on the release it upgrades from, while the cluster can still roll back to it, " +
-                       "then start it on this release again";
+                       "nodetool gossipinfo shows its host id for that address" +
+                       // a node that upgrades from DSE is past its way back here
+                       (isDseSource(local) ? "" : "; if none shows the address, remove the stale row on this node: run that command on this node on the " +
+                                                  "release it upgrades from, while the cluster can still roll back to it, then start " +
+                                                  "it on this release again");
         return new Decision(Outcome.REFUSED, Refusal.DSE_PEERS, message, Collections.emptyList(), fromStoredPeers);
     }
 
@@ -603,6 +631,12 @@ public class StartupAdmission
     private static boolean isApacheSource(LocalState local)
     {
         return local.sourceMode == CASSANDRA_4 || local.sourceMode == CASSANDRA_5;
+    }
+
+    /** Whether the node upgrades from one DSE 6 release and starts in the mode of the other: either mode takes the files of both. */
+    static boolean isInOtherDse6Mode(LocalState local, StorageCompatibilityMode mode)
+    {
+        return local.sourceMode != null && local.sourceMode.isDse6() && mode.isDse6() && local.sourceMode != mode;
     }
 
     /** Whether the node upgrades from DSE: the files of a start outside the DSE modes are refused by them. */

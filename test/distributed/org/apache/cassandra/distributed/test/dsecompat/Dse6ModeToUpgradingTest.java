@@ -62,6 +62,7 @@ public class Dse6ModeToUpgradingTest extends DseModeToUpgradingTestBase
                 cluster.startup();
                 init(cluster, NODES);
                 createTables(cluster);
+                createDseTableDirectories(cluster);
                 restartInDseMode(cluster, "DSE_6_9");
             }
 

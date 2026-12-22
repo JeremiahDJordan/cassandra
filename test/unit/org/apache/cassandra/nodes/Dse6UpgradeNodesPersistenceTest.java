@@ -289,10 +289,13 @@ public class Dse6UpgradeNodesPersistenceTest extends CQLTester
 
     private static void assertRefusedOutsideTheMode(StartupChecksConfiguration options)
     {
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
-        assertThatThrownBy(() -> DseStartupChecks.beforeCommitLogStart(options))
-        .isInstanceOf(StartupException.class)
-        .hasMessageStartingWith("nodes/local in the metadata directory names DSE release 4.0.0.6926");
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.NONE, StorageCompatibilityMode.UPGRADING })
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            assertThatThrownBy(() -> DseStartupChecks.beforeCommitLogStart(options))
+            .isInstanceOf(StartupException.class)
+            .hasMessageStartingWith("nodes/local in the metadata directory names DSE release 4.0.0.6926");
+        }
     }
 
     /** Admits a start in the current mode, with the record of the source mode as it is on disk. */

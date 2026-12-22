@@ -516,24 +516,57 @@ Upgrading
       or HCD_1), set in their cassandra.yaml; they go through the later steps with the other nodes. A new node in
       UPGRADING or NONE is refused ("This node is new to a cluster whose cluster metadata service isn't initialized
       ..."), and so is a new node with -Dcassandra.join_ring=false or -Dcassandra.write_survey=true.
-    - Upgrading from DataStax Enterprise. This release doesn't run in the DSE storage_compatibility_modes of DataStax
-      5.0 (DSE_6_8, DSE_6_9 and DSE_5_1) and doesn't run next to DSE nodes. Upgrade a DSE 5.1, 6.8 or 6.9 cluster to
-      DataStax 5.0 (HCD 2.0) and finish that upgrade first, then upgrade from DataStax 5.0 as above, in HCD_2. A node
-      refuses to start when its storage_compatibility_mode is a DSE mode ("storage_compatibility_mode DSE_6_8 is not
-      supported by this release: ..."), or when DSE nodes, or DataStax 5.0 nodes still in a DSE mode (also those started
-      with -Dcassandra.storage_compatibility_mode.dse_version=none), are in the cluster. A gossip state of such a node
-      that reaches a node later is ignored, with an error ("Ignoring the gossip state of ..."). A node refuses to start
-      on the data directory of a DSE node too, outside the DSE modes; keep that node's commit log segments, which hold
-      DSE's writes not replayed yet. On DSE 6.8 or 6.9 data ("nodes/local in the metadata directory names DSE release
-      ...") the refused start changes none of the node's files. A node upgraded to DataStax 5.0 is refused that way too
-      while its metadata directory still holds DSE's nodes directory: start it on DataStax 5.0 in NONE, which renames
-      that directory to nodes.migrated. On DSE 5.1 data ("system.local names DSE release ...") the refusal names the
-      segments of the refused start that HCD 2.0 refuses in a DSE mode, if any: remove only those before starting HCD
-      2.0 on the node. It also refuses to start while its metadata directory holds the DSE upgrade marker
-      (dse-upgrade-in-progress) of a start in a DSE mode ("storage_compatibility_mode is HCD_2 but the DSE upgrade
-      marker ... exists"): delete the marker once every node has left the DSE modes.
-      -Dcassandra.storage_compatibility_mode.ignore_dse_peers=true skips this check alone, and a marker whose presence
-      can't be determined only logs a warning.
+    - Upgrading from DataStax Enterprise 5.1, 6.8 or 6.9. A cluster of DSE 5.1 from 5.1.24, of DSE 6.8 from 6.8.63, or
+      of DSE 6.9 from 6.9.19, that uses DSE core only upgrades in place, one node at a time:
+      docs/dse-to-cc6/RUNBOOK-DSE51.md and RUNBOOK-DSE6.md are the procedures, PREFLIGHT.md there explains the findings
+      of tools/bin/dsepreflight, which inspects each DSE node first, and CLIENTS.md is for the applications. In short:
+        1. On each node, stop DSE and start this release on the same directories with storage_compatibility_mode DSE_5_1
+           (from DSE 5.1), DSE_6_8 (from DSE 6.8) or DSE_6_9 (from DSE 6.9). The node speaks DSE's internode dialect and
+           writes files DSE reads.
+        2. Once every node runs this release, delete the upgrade marker (dse-upgrade-in-progress in the metadata
+           directory) and restart every node in UPGRADING, one at a time. Then run a full repair.
+        3. Restart every node in NONE, then follow steps 4 to 6 of the upgrade from DataStax 5.0 above: initialize the
+           cluster metadata service, add its members and restart every node.
+      From the first upgraded node until every node runs in UPGRADING, make no schema, role, permission or topology
+      change and run no repair: a node in a DSE mode refuses them ("storage_compatibility_mode DSE_6_8 refuses ...: it is
+      not available while the upgrade from DSE is in progress"), a DSE node doesn't.
+      A node can go back to DSE, on its own and in place, until its first start in UPGRADING. The runbook lists the files
+      to remove first.
+      Add no new or replacement node from the first upgraded node until the cluster metadata service is initialized. This
+      release refuses one while a DSE node or a node in a DSE mode is in the cluster; between the switch to UPGRADING
+      and the initialization nothing shows that the cluster came from DSE, and the rule is yours to keep. Remove a node
+      lost in that time with `nodetool removenode`, which copies its ranges from their other replicas to nodes that are
+      up: not with replication factor 1, nor where the datacenter has no node left to take them, such as replication
+      factor 3 in a datacenter of three nodes. Replace it after the initialization and run a full repair then. `nodetool
+      assassinate` copies nothing: run a full repair after it.
+      A node outside the DSE modes refuses to start next to DSE nodes, and a node in any other mode than that of its DSE
+      release on the data of a DSE node ("nodes/local in the metadata directory names DSE release ..." or "The data
+      directories are those of a DSE ... node ..."), as with the HCD_2 of the shipped cassandra.yaml. The latter
+      refusals come before the node changes any file: set the DSE mode or the metadata_directory the text names and
+      start it again. The files of a DSE node can also show its release only later ("system.local names DSE release
+      ..."): that text names the files the refused start may have written, to be removed first.
+      A node also refuses to start outside the DSE modes while the upgrade marker exists ("storage_compatibility_mode is
+      HCD_2 but the DSE upgrade marker ... exists"). -Dcassandra.storage_compatibility_mode.ignore_dse_peers=true skips
+      this check alone. A start that can't search the metadata directory, or list the system directory of a data
+      directory, is refused too ("Unable to check ...").
+      In DSE_5_1 a node writes big sstables at version "me" and hints files of version 1, and requires
+      sstable.selected_format big, paxos_variant v1 and the CRC32 sstable checksum type. Before the first node, on DSE
+      5.1: rewrite every sstable at "me" (nodetool upgradesstables), drop the materialized views, the SASI indexes and
+      COMPACT STORAGE, turn Thrift off, and change the tables with a compressor other than LZ4, Snappy or Deflate, or
+      with a column of a custom type. A node refuses to start in DSE_5_1 with a materialized view, such a compressor or
+      such a column type in the schema, and refuses TRUNCATE. DSE 5.1 doesn't read the commit log segments of this
+      release: drain a node before going back, and remove those segments.
+      A cluster of DSE can also upgrade to DataStax 5.0 (HCD 2.0) first, and from there to this release as above, in
+      HCD_2, once that upgrade is finished. A node that ran DSE 6.8 or 6.9 is then refused as above while its metadata
+      directory still holds DSE's nodes directory. DataStax 5.0 renames that directory to nodes.migrated when the node
+      starts in UPGRADING or NONE. While any node still runs DataStax 5.0 in HCD_1, a DSE mode or UPGRADING, first
+      finish the upgrade to DataStax 5.0 by its own runbook. If every node runs in NONE and nodes is still there, the
+      rename failed ("Failed to archive CC4 nodes directory ..." in the log): fix the cause, such as the permissions or
+      an earlier nodes.migrated, restart the node on DataStax 5.0 in NONE and check that nodes is gone. A node refuses
+      to start next to DataStax 5.0 nodes still in a DSE mode, also those started with
+      -Dcassandra.storage_compatibility_mode.dse_version=none. A gossip state of a DSE node, or of a DataStax 5.0 node
+      in a DSE mode, that reaches a node outside the DSE modes later is ignored, with an error ("Ignoring the gossip
+      state of ...").
     - Upgrading from Apache Cassandra 5.0. Finish the Apache upgrade first, with every node in
       storage_compatibility_mode NONE. Use Apache Cassandra 5.0.9 or later. A node in CASSANDRA_5 refuses to start
       beside a node at messaging version 12 (Apache Cassandra 4.x, or 5.0 in CASSANDRA_4). Check schema agreement and
@@ -1009,12 +1042,12 @@ Upgrading
       The offline tools that write sstables, such as sstableupgrade, sstablescrub and sstablesplit, now run in the
       storage_compatibility_mode of their cassandra.yaml, HCD_2 if it sets none, as a node does, instead of NONE: they
       write the versions of that mode and refuse the big versions the node refuses. Clients run in NONE, as in Apache
-      Cassandra, but write the versions of the mode -Dcassandra.client.storage_compatibility_mode sets, else the mode
-      of their configuration, else HCD_2. The property accepts the modes of this release but the DSE modes: HCD_1 (bti
-      "cc", big "nb" and expirations limited to 2038), CASSANDRA_4 (big "nb", expirations limited to 2038, and big
-      selected), HCD_2 or CASSANDRA_5 (bti "da", big "oa"), UPGRADING (bti "ea", big "pa", expirations limited to
-      2038), CASSANDRA_6 or NONE (bti "ea", big "pa"). In CASSANDRA_4 and UPGRADING too, a client writes as an offline
-      tool does.
+      Cassandra, but write the versions of the mode -Dcassandra.client.storage_compatibility_mode sets, else the mode of
+      their configuration, else HCD_2. The property accepts every mode: DSE_5_1 (big "me", and big selected), DSE_6_8
+      and DSE_6_9 (bti "bb"), HCD_1 (bti "cc", big "nb" and expirations limited to 2038), CASSANDRA_4 (big "nb",
+      expirations limited to 2038, and big selected), HCD_2 or CASSANDRA_5 (bti "da", big "oa"), UPGRADING (bti "ea",
+      big "pa", expirations limited to 2038), CASSANDRA_6 or NONE (bti "ea", big "pa"). In CASSANDRA_4 and UPGRADING
+      too, a client writes as an offline tool does.
       sstableloader takes storage_compatibility_mode from the property, else from its --conf-path file, else HCD_2,
       and that mode also decides the stream_entire_sstables of the file (below). In CASSANDRA_5 it streams
       big "pa" sstables by partitions. In CASSANDRA_6 it can read big "pa" and bti "ea".
@@ -1074,8 +1107,8 @@ Upgrading
       reads once none of its SSTable indexes is older than "ed", instead of the average length of the matching rows
       of each index segment and memtable: the scores, and the order of rows with close scores, change once the older
       indexes are rewritten.
-    - A node in UPGRADING reads upgrade_source_mode in its metadata directory at startup. A record of HCD_1
-      or CASSANDRA_4 keeps the 2038-01-19T03:14:06Z expiration limit for that run. A record of CASSANDRA_5
+    - A node in UPGRADING reads upgrade_source_mode in its metadata directory at startup. A record of HCD_1,
+      CASSANDRA_4 or a DSE mode keeps the 2038-01-19T03:14:06Z expiration limit for that run. A record of CASSANDRA_5
       or HCD_2 allows expirations up to 2106 once every node supports them. CMS initialization removes the
       record for later starts. On every upgrade path, a node in UPGRADING without a record allows extended
       expirations once the CMS is initialized. NONE also allows them. Apache Cassandra 6.0 already has an

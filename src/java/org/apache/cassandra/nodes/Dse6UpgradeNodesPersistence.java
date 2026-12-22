@@ -293,6 +293,12 @@ public class Dse6UpgradeNodesPersistence extends NodesPersistence
         return CC4NodesFileReader.readLocalReleaseVersion();
     }
 
+    /** Whether this node left DSE or CC4: a start outside their modes archived the nodes directory. */
+    public static boolean isNodesDirectoryArchived()
+    {
+        return CC4NodesFileReader.hasArchivedNodesDirectory();
+    }
+
     /**
      * Whether a start in the DSE 6 mode imported the files of the nodes directory as they are now.
      * @throws RuntimeException if the directory or a file in it exists but cannot be read

@@ -22,9 +22,11 @@ and 6, appendix A.11 and appendix B). The tool's code is in
 `tools/dsepreflight/src/org/apache/cassandra/tools/dsepreflight/`. If this page and the tool's output ever disagree, the
 output wins. Words used: the *mixed phase* runs from the first node upgraded until the last node restarts with
 `storage_compatibility_mode: UPGRADING`; an *upgraded node* runs DataStax 6.0 in a DSE compatibility mode
-(`storage_compatibility_mode: DSE_6_8` or `DSE_6_9`); `bti` is the trie-based sstable format; `bb` the version of `bti`
-DSE 6.8 and 6.9 write. P0 to P9 are the checks of runbook section 3a. This page describes the tool on a DSE 6.8 or 6.9
-node; section 7 says what to do with a DSE 5.1 cluster. This page comes from the one for HCD 2.0
+(`storage_compatibility_mode: DSE_6_8`, `DSE_6_9` or `DSE_5_1`); `bti` is the trie-based sstable format; `bb` the
+version of `bti` DSE 6.8 and 6.9 write; `me` is the version of the big sstable format DSE 5.1 reads and writes. P0 to P9
+are the checks of runbook section 3a. Parts 1 to 6 below describe the tool on a DSE 6.8 or 6.9 node; on a DSE 5.1 node
+it takes another inspection and has one more mode, the rollback check, both in "7. DSE 5.1 nodes", whose procedure is
+[RUNBOOK-DSE51.md](RUNBOOK-DSE51.md). This page comes from the one for HCD 2.0
 ([`docs/dse-to-cc5/PREFLIGHT.md`](../dse-to-cc5/PREFLIGHT.md)).
 
 ## 1. What the tool is for
@@ -84,7 +86,7 @@ usage: dsepreflight [options]   inspect this DSE 6 or DSE 5.1 node
 | Node | On every DSE node before the first upgrade (section 1 item 0), on the next node before each upgrade (P0), and on a node rolled back to DSE 6 before DSE starts (the file check of section 4) |
 | Aggregate | Once the JSON report of every node is in one directory (section 1 item 0); it reads only the reports |
 | Paxos rollback | On a node rolled back to DSE from the snapshot, DataStax 6.0 drained and stopped, `system` not restored yet (section 4) |
-| Rollback check | DSE 5.1 only: not used with DataStax 6.0 (section 7) |
+| Rollback check | DSE 5.1 only: 7.4 below |
 | Truncation records | On a node rolled back to DSE 6, DataStax 6.0 stopped, DSE not started, `system` not restored (section 4): 5a below |
 
 Typical command lines:
@@ -111,8 +113,8 @@ Typical command lines:
 | `--json <file>` | all but truncation records | Also write the report as JSON |
 | `--snapshot <tag>` | both rollback modes | The snapshot the rollback restores (not with `--in-place`); default: the only `pre-hcd-*` |
 | `--dc <name>`, `--serial-consistency <ks>=<level>`, `--cql <file>` | Paxos rollback | Section 5 |
-| `--jvm-options <file>` | node, DSE 5.1 nodes only | Not used with DataStax 6.0 (section 7) |
-| `--saved-caches-dir <dir>`, `--in-place` | rollback check | Not used with DataStax 6.0 (section 7) |
+| `--jvm-options <file>` | node, DSE 5.1 nodes only | "7. DSE 5.1 nodes" |
+| `--saved-caches-dir <dir>`, `--in-place` | rollback check | "7. DSE 5.1 nodes" |
 | `-h`, `--help` | all | Print the help |
 
 An option a mode does not take is a usage error (exit 2), and so is an option the tool does not have
@@ -145,8 +147,8 @@ file, see NO_PEERS_FILE)` or `not used (see UNREADABLE_INPUT)`), the result with
 DSE_6_9` (`DSE_6_8` on DSE 6.8, `none (release not supported)` otherwise). That value turns the DSE 6 compatibility mode
 on and selects the SAI on-disk version DataStax 6.0 writes (runbook section 2), unless a selector class is set with
 `-Dcassandra.sai.version.selector.class`, which takes precedence over the mode (runbook section 2 says to leave it
-unset); nothing checks the mode against the DSE release later, so set the value the report gives. The settings to carry
-into DataStax 6.0's configuration are in the runbook (section 3b step 3), not in the report.
+unset); set the value the report gives: DataStax 6.0 refuses another one. The settings to carry into DataStax 6.0's
+configuration are in the runbook (section 3b step 3), not in the report.
 
 ## 3. Node mode: every finding
 
@@ -255,9 +257,9 @@ keyspaces, the search indexes or `solr.data` remain; the workloads that `nodes/p
 
 ### Security
 
-The runbook covers these in "Security first" and section 1 item 1. DataStax 6.0 checks the DSE access controls once, at the
-start of each upgraded node, on the replica of `system_auth.role_permissions` that node holds: the reports of every node
-cover the other replicas, so make no grant change between the preflight and the end of the upgrade.
+The runbook covers these in "Security first" and section 1 item 1. DataStax 6.0 checks the DSE access controls once, at
+the start of each upgraded node, on the replica of `system_auth.role_permissions` that node holds: the reports of every
+node cover the other replicas, so make no grant change from the preflight until every node runs `UPGRADING`.
 
 - **`RESTRICT`**, blocking: `DSE RESTRICT entries in system_auth.role_permissions: <list>`. DataStax 6.0 ignores them, so
   ignored they would grant access. `UNRESTRICT` each of them on DSE before the upgrade.
@@ -593,8 +595,8 @@ can take days. What matters instead:
 - One release of the tool, that of the DataStax 6.0 tarball to be installed, for every report and for the aggregate. Each
   JSON report records it as `software_version` (the screen report names it in its first line); `grep -ho
   '"software_version" *: *"[^"]*"' <directory>/*.json | sort | uniq -c` must print one line.
-- The reports are taken once the change freeze has begun: from the first report to the end of the upgrade, no schema,
-  role or permission, topology or configuration change, and, from DSE 5.1, no `TRUNCATE`.
+- The reports are taken once the change freeze has begun: from the first report until every node runs `UPGRADING`, no
+  schema, role or permission, topology or configuration change, and, from DSE 5.1, no `TRUNCATE`.
 - A node's report is taken again if the node was restarted with a changed configuration, or if the schema, the
   permissions or the topology changed after its report (the freeze was broken: take the reports again).
 - One file per node in one directory, named by the node's address or host id (for example
@@ -675,25 +677,25 @@ keyspace not named) gives the serial consistency the tables of a keyspace are wr
 below.
 
 **What it lists.** It reads, each sstable on its own, the `system.paxos` sstables of the data directories and of the
-snapshot, opened offline (only in the trie format). A row is open when `proposal_ballot` is set and
-`most_recent_commit_at` is absent or older; empty proposals count; a proposal no later than its commit is listed too
-when the commit expires first within 24 hours of the run. It also lists every partition whose commit in the live
-sstables of the data directories the snapshot does not hold, or holds at an earlier ballot (`commit_not_in_snapshot` in
-the JSON for a row not already listed as open): a live commit whose ballot is later than the latest ballot the snapshot
-holds for the partition, within the TTL of `system.paxos`. To be safe it also lists a commit it cannot compare: a ballot
-that is not a time UUID, or a partition whose commits are in a snapshot sstable it cannot read. The restore drops the
-commits the snapshot lacks or holds at an earlier ballot, and Paxos v1 needs them to keep another replica's older
-proposal from replaying. A serial read sends the latest commit of the replicas that answer it to those of them that miss
-it: it keeps a commit only where another replica of that quorum holds it, and a commit only this node holds is lost.
-Since `system.paxos` keeps its rows for gc_grace, expect about one read per partition this node is a replica of that
-took an LWT since the upgrade. The reads protect such a commit only if it was made at `QUORUM` or `LOCAL_QUORUM`: a
-commit at `ONE` or `ANY` may exist on this node only, and the tool says so in its output and in the header of each cqlsh
-file (`The reads protect the commits this node holds alone only if they were made at QUORUM or LOCAL_QUORUM: a commit at
-ONE or ANY may exist on this node only.`). A commit of another ballot at the snapshot's timestamp counts as missing and
-is listed. It finds each table by `cf_id` in the schema of the data directories and of the snapshot, and writes one
-`SELECT ... LIMIT 1` serial read per partition. Every keyspace, table, column and user type field name of a read is in
-double quotes, since DSE reserves words DataStax 6.0 does not (`default`, for example), and so is each partition's key
-condition in the output and in the JSON (`where`, `select`).
+snapshot, opened offline (on a node going back to DSE 6 only in the trie format; DSE 5.1: section 7.3). A row is open
+when `proposal_ballot` is set and `most_recent_commit_at` is absent or older; empty proposals count; a proposal no later
+than its commit is listed too when the commit expires first within 24 hours of the run. It also lists every partition
+whose commit in the live sstables of the data directories the snapshot does not hold, or holds at an earlier ballot
+(`commit_not_in_snapshot` in the JSON for a row not already listed as open): a live commit whose ballot is later than
+the latest ballot the snapshot holds for the partition, within the TTL of `system.paxos`. To be safe it also lists a
+commit it cannot compare: a ballot that is not a time UUID, or a partition whose commits are in a snapshot sstable it
+cannot read. The restore drops the commits the snapshot lacks or holds at an earlier ballot, and Paxos v1 needs them to
+keep another replica's older proposal from replaying. A serial read sends the latest commit of the replicas that answer
+it to those of them that miss it: it keeps a commit only where another replica of that quorum holds it, and a commit
+only this node holds is lost. Since `system.paxos` keeps its rows for gc_grace, expect about one read per partition this
+node is a replica of that took an LWT since the upgrade. The reads protect such a commit only if it was made at `QUORUM`
+or `LOCAL_QUORUM`: a commit at `ONE` or `ANY` may exist on this node only, and the tool says so in its output and in the
+header of each cqlsh file (`The reads protect the commits this node holds alone only if they were made at QUORUM or
+LOCAL_QUORUM: a commit at ONE or ANY may exist on this node only.`). A commit of another ballot at the snapshot's
+timestamp counts as missing and is listed. It finds each table by `cf_id` in the schema of the data directories and of
+the snapshot, and writes one `SELECT ... LIMIT 1` serial read per partition. Every keyspace, table, column and user type
+field name of a read is in double quotes, since DSE reserves words DataStax 6.0 does not (`default`, for example), and
+so is each partition's key condition in the output and in the JSON (`where`, `select`).
 
 **Its heap.** The tool runs with the heap of `MAX_HEAP_SIZE` (default 512M). On a node with millions of LWT partitions
 since the upgrade, if it exits 2 with `the tool ran out of memory (<n> MiB of heap): run it again with a larger
@@ -883,7 +885,405 @@ The tool sees DSE's files, not the running process, and only one node at a time.
 
 ## 7. DSE 5.1 nodes
 
-DataStax 6.0 does not take a DSE 5.1 cluster: upgrade it to HCD 2.0 (DataStax 5.0) first, with HCD 2.0's `dsepreflight`,
-[`PREFLIGHT.md`](../dse-to-cc5/PREFLIGHT.md) and [`RUNBOOK-DSE51.md`](../dse-to-cc5/RUNBOOK-DSE51.md). On a DSE 5.1 node
-this tool reports the blocking finding `DSE_RELEASE` `DSE <v>: storage_compatibility_mode DSE_5_1 is not supported by
-this release: DSE 5.1 clusters upgrade to HCD 2.0 (DataStax 5.0) first, …`, whatever else it finds.
+The procedure of the upgrade from DSE 5.1 is [RUNBOOK-DSE51.md](RUNBOOK-DSE51.md); in this section "runbook" means
+that file. The tool runs as on a DSE 6 node (from the unpacked DataStax 6.0 tarball, with a Java version DataStax 6.0 supports, as
+root or as DSE's user; a Java its launcher refuses, the Java 8 of a DSE 5.1 node among them, ends the run with exit 1
+before any report, as section 1 says).
+
+**Which inspection.** The tool takes a node for a DSE 5.1 node when its metadata directory has no DSE 6 `nodes/local`
+(or `nodes/local.old`) and the `DSVersion=` line of `ds_version.txt` names a release before 6, or, without a readable
+`ds_version.txt`, when `system.local` is in big `m*` sstables and in no trie one. Every other node takes the DSE 6
+inspection.
+
+**What it reads.** `system.local`, `system.peers`, `system_schema` and `system_auth.role_permissions` from their big
+sstables, each opened from a scratch copy; DSE's `cassandra.yaml`, `dse.yaml`, `cassandra-rackdc.properties` and
+`jvm.options` (`--jvm-options <file>`, by default next to `cassandra.yaml`; only its lines that start with `-`); the
+data, commit log and hints directories; and the metadata directory DataStax 6.0 will use (DSE 5.1 has none, and its
+`cassandra.yaml` cannot set one: `/var/lib/cassandra/metadata`, or `--metadata-dir`, which every run needs when DataStax
+6.0's `metadata_directory` is another directory). **Flush first:** `nodetool flush system`, `nodetool flush
+system_schema` and `nodetool flush system_auth`, one keyspace per command (`SSTABLES_ONLY` names the tables).
+
+**The report.** The header reads `DSE 5.1 preflight inspection for the upgrade to DataStax 6.0`, the release line `DSE
+release: DSE 5.1.<n> (release 3.11.3.<build>, ...)`, the peers line `Peers in system.peers: <n>`, and the last line
+`storage_compatibility_mode to set: DSE_5_1`, or `none (release not supported)` for another release, which `DSE_RELEASE`
+blocks. The JSON is a node report as in section 2, with `source` `DSE 5.1`; its `storage_compatibility_mode` is
+`DSE_5_1` for any DSE 5.1 release from 5.1.24. The settings to carry are in the runbook (section 3b).
+
+**In the mixed phase** (`UPGRADED_PEERS`), no schema change is made, as in section 3: upgrade no further node and
+report to the upgrade owner.
+
+### 7.1 Node mode on a DSE 5.1 node
+
+The codes below are those of the DSE 5.1 inspection, with the remedy for DSE 5.1. The other checks of section 3 run as
+it says: the authentication classes (`AUTH_SCHEME`, `AUTH_CONFIG_CHANGE`, `SCHEME_PERMISSIONS`, `TRANSITIONAL_MODE`,
+`UNSUPPORTED_AUTH_CLASS`), `UNLOADABLE_CLASS` of the partitioner, `CONFIG_ENCRYPTION`, `AUDIT_LOGGING`, `DSEFS`,
+`ADVANCED_REPLICATION`, `TIERED_STORAGE`, `LOW_DISK_SPACE`, `TXN_LOG_UNREADABLE`, `TXN_LOG_INVALID`,
+`SSTABLE_WITHOUT_TOC`, `HINTS_UNREADABLE`, `HINTS`, `COMMITLOG`, `INSTALLED_RELEASE_UNKNOWN`, `PEER_RELEASE_UNKNOWN`,
+`PEER_RELEASE_OLD`, `UPGRADED_PEERS`, the schema codes `RESERVED_KEYSPACE`, `UNLOADABLE_KEYSPACE`, `UNLOADABLE_TYPE`,
+`UNLOADABLE_TABLE`, `TDE_TABLE`, `LEGACY_AUTH_TABLES`, `JAVASCRIPT_UDF`, `UDF_LANGUAGE`, `TRIGGER`, `SEARCH_INDEX`, and
+the access-control and schema checks (`PROXY_GRANT`, `DSE_ONLY_PERMISSION`, `DSE_ONLY_RESOURCE`, `NO_ROLE_PERMISSIONS`,
+`AUTH_REPLICA`, `TABLE_EXTENSIONS`; `RESTRICT`, `DELEGATION` and `LONE_WRITE_GRANT` cannot fire: DSE 5.1 has no
+`RESTRICT`, no `AUTHORIZE FOR` and no `UPDATE` or `TRUNCATE` permission). `NODESYNC`, `SYSTEM_KEYSPACES_FILTERING`,
+`VECTOR_COLUMN` and the node's `INTERNODE_TLS` do not apply to DSE 5.1 and are not run.
+
+- **`DSE_RELEASE`**, blocking: `system.local records <release>, not DSE 5.1`, `DSE <v> is before 5.1.24, the first
+  release of its line the upgrade accepts: the nodetool scrub of earlier releases can reset the deletion time of
+  tombstones`; info `DSE <v> is accepted` (`DSE 5.1.51 is accepted`, for instance; `DSE 5.1 (release <r>) is accepted`
+  without `dse_version`), for any later DSE 5.1 patch release. Warning, with that info: `DSE <v> is older than
+  <recommended>: updating to it or a later release of its line is recommended before the upgrade` (before 5.1.51):
+  update DSE before the upgrade, with DataStax's procedure, unless the upgrade owner accepts the release. A node of
+  another line is out of scope, one of an earlier release is upgraded within DSE 5.1 first (section 1, "Required DSE
+  release").
+- **`INSTALLED_RELEASE_MISMATCH`**, blocking: `the DSE installation <home> is <v> but system.local records DSE <v'>`.
+  Restart DSE so that the node runs the installed release (or reinstall the release it runs).
+- **`NOT_A_DSE_NODE`**, blocking: `no row of system.local in [<dirs>]`. Point the tool at the node's data directories
+  (`data_file_directories` or `--data-dir`); `nodetool flush system` on DSE; a node without a `system.local` row was
+  never started.
+- **`UNREADABLE_INPUT`**, blocking: `cannot read system.local|system.peers: <cause>`: run the tool again (DSE may have
+  been compacting the table); if it persists, run it as the user DSE runs as (or root); a damaged system table is
+  repaired on DSE first. `cannot read jvm.options: <file> (<reason>)`: pass `--jvm-options <file>` naming the
+  `jvm.options` DSE 5.1 starts with. The other inputs: as in section 3.
+- **`NO_PEERS`**, info: `system.peers records no peer: this node is counted as a single node`. None on a single-node
+  cluster; otherwise `nodetool flush system` and check that the tool reads this node's data directories.
+- **`MIXED_RELEASES`**, **`PEER_RELEASE`**, blocking: a peer neither DSE 5.1 nor DataStax 6.0 (`MIXED_RELEASES` `this node
+  runs <r>, peers (system.peers) of another DSE line: <list>` when its `dse_version` says so). Such a node is out of
+  scope; a stale entry (node gone) is removed on DSE with `nodetool removenode`. `MIXED_RELEASES` blocking also: `peers
+  (system.peers) of a release before the first of its line the upgrade accepts (5.1.24), the nodetool scrub of earlier
+  releases can reset the deletion time of tombstones: <list>`; upgrade those nodes within DSE 5.1 first.
+  `MIXED_RELEASES` warning: `this node runs <r>, peers (system.peers) of other patch releases of the same DSE line:
+  <list>`, peers of another DSE 5.1 patch release; the upgrade goes on.
+- **`NON_CORE_WORKLOAD`**, blocking: `this node (system.local) records DSE workloads other than Cassandra: <w>` or `peer
+  <addr> (system.peers) ...`. Restart each node as a plain Cassandra node (`dse cassandra` without `-s`, `-k`, `-c`,
+  `-g`; package installs: `GRAPH_ENABLED`, `SOLR_ENABLED`, `SPARK_ENABLED` and `CFS_ENABLED` set to 0 in
+  `/etc/default/dse`) before the first node is upgraded; with `DseSimpleSnitch` the data center is named after the
+  workload, so first move such a node to `GossipingPropertyFileSnitch` keeping its data center name.
+- **`THRIFT`**, blocking: `Thrift starts with DSE (-Dcassandra.start_rpc=<v> in <jvm.options> | start_rpc <v|unset>
+  in DSE's cassandra.yaml)`. Set `start_rpc: false` in DSE's `cassandra.yaml` (and remove `-Dcassandra.start_rpc=true`
+  from `jvm.options`), move every Thrift client to CQL, and restart DSE on every node, one at a time, before the first
+  node is upgraded (section 1 item 3).
+- **`JVM_OPTIONS`**, blocking: `<jvm.options> sets -Dcassandra.force_3_0_protocol_version=true and/or
+  -Denable-old-dse-state=true`. Remove them and restart DSE on every node that has them, one at a time, before the
+  first node is upgraded.
+- **`SOLR_DATA`**, blocking: also `the DSE Search data directory <dir> (-Ddse.solr.data.dir in <jvm.options>)
+  exists`. Drop every search index on DSE, then delete the directory.
+- **`NATIVE_PORTS`**, blocking: `DSE's cassandra.yaml sets native_transport_port <p> and native_transport_port_ssl <q>`.
+  DataStax 6.0 serves one native port: remove `native_transport_port_ssl` (the tool blocks while it differs from the file's
+  `native_transport_port`, even when it equals a `-Dcassandra.native_transport_port=` value), moving every client of the
+  second port, with TLS or not, to the one port, and restart DSE, before the upgrade (section 1 item 4: a client cutover
+  agreed with the application teams). The tool reads `cassandra.yaml` only: when DSE's command line sets
+  `-Dcassandra.native_transport_port=`, the main port is that value, and a `native_transport_port_ssl` equal to the
+  file's `native_transport_port` still opens a second port (section 1 item 4).
+- **`ROW_LEVEL_ACCESS`** (`dse.yaml`), warning: `authorization_options.allow_row_level_security is true in dse.yaml`.
+  Not a blocker alone: the schema and grant findings below decide.
+- **`SNITCH`**, **`EC2_NAMING`**, **`IDENTITY_MISMATCH`**, warning: as in section 3, against `system.local`; for
+  `DseSimpleSnitch`, use `GossipingPropertyFileSnitch` with `dc=` and `rack=` of `system.local`.
+- **`TDE_TABLE`** (`system_info_encryption`), **`TDE_COMMITLOG`**, blocking: turn them off as in section 3
+  (appendix B).
+- **`TDE_TABLE`** (sstables), blocking: `sstables of the tables system_info_encryption encrypts, still encrypted or with
+  a CompressionInfo.db that cannot be read, while the setting is off in dse.yaml: <list>` (or `... while dse.yaml
+  cannot be read: <list>`; the entries as in section 3; DSE 5.1 has no `system_backups`). DataStax 6.0 has no encrypting
+  compressor and leaves such an sstable out at its start, with the batches and Paxos state it holds. With the
+  `system_key_directory` still in place, run `nodetool upgradesstables -a system batches paxos` on this node, then the
+  tool again, before the first node of the cluster is upgraded.
+- **`SSTABLE_FORMAT`**, blocking: `big sstables older than me` (also names before Cassandra 2.2): `nodetool
+  upgradesstables` on DSE 5.1 first (section 1 item 2); a release that does not write `me` is upgraded within DSE 5.1
+  first, with DataStax's procedure. `big sstables newer than me`, `trie sstables, which DSE 5.1 does not write`,
+  `sstables with a non-numeric id`, unknown names: files DSE 5.1 does not write (another software, or DataStax 6.0 outside
+  the DSE 5.1 mode): find out what wrote them; move them out once their data is safe.
+- **`HINTS_COMPRESSION`**, blocking: `hints_compression` set, or DSE 5.1 hints files whose header records any parameter.
+  Remove `hints_compression` from DSE's `cassandra.yaml` (and turn `system_info_encryption` off in `dse.yaml`: it is
+  what makes DSE 5.1 write encrypted hints files), restart DSE, and wait until the existing hints files are delivered
+  and gone.
+- **`PENDING_HINTS`**, warning: `DSE hints files not delivered yet: <targets>` (DSE 5.1 hints files,
+  `<host id>-<timestamp>-1.hints`), or `cannot list the hints directory <dir>: <error>`. Before this node is upgraded,
+  wait until DSE has delivered them and they are gone from its hints directory, but for those of upgraded nodes
+  (section 3b step 0). A hints directory that cannot be listed: make it readable by the user running the tool and run
+  the tool again before the upgrade; until then the hints files are not checked for `HINTS_COMPRESSION`.
+- **`NON_DSE_HINTS`**, blocking: `hints files DSE did not write: <list>`. DSE 5.1 never delivers them and blocks the
+  later files of their target: remove them, as the rollback of a node to DSE 5.1 does.
+- **`COMMITLOG_VERSION`**, blocking (a warning when the directory cannot be listed): `commit log segments of versions
+  other than DSE's 6 ...`. Find out what wrote them and move them out of the commit log directory once their data is
+  safe (a rollback to DSE 5.1 removes DataStax 6.0's segments).
+- **`MIXED_PHASE_MARKER`**, info: the upgrade of this node already started (marker `dse-upgrade-in-progress`):
+  continue with the runbook; keep it while any node runs DataStax 6.0 and while this node may be upgraded again.
+- **`NODE_RAN_HCD`**, info, **`DEFAULTS_ASSUMED`**, **`SSTABLES_ONLY`**, info: as in section 3.
+
+Schema inspection on DSE 5.1 (every change runs on DSE 5.1, before the first node is upgraded):
+
+- **`COLUMN_TYPE`**, blocking: `columns of a type DSE 5.1 does not read: <list>` (a type outside those of Cassandra
+  3.11 and DSE's geometric and date range types, such as a custom type; an upgraded node refuses to start on it).
+  Drop these columns (`ALTER TABLE ... DROP`, once the secondary indexes on them are dropped), or their tables for a
+  column of the primary key, moving their data to columns of another type first if needed.
+- **`VIEW_TABLE_ROW`**, blocking: `rows of system_schema.tables of a materialized view: <ks>.<table> (view
+  <ks>.<view>), ...`: the row a failed `UNRESTRICT ROWS` on a view leaves. Repair each row while DSE still runs on
+  this node, before it is stopped: as a superuser on the node that holds the row, `DELETE FROM system_schema.tables
+  WHERE keyspace_name = '<keyspace>' AND table_name = '<table>'` (and the view's rows of `system_schema.columns` only
+  if a `DROP MATERIALIZED VIEW` already ran on it), drain and restart it, check the schema agreement with `nodetool
+  describecluster`, then drop the view unless one already ran; then run the tool again. A node already down: runbook
+  section 6. Never `UNRESTRICT ROWS` on a view: on DSE 5.1 it fails and leaves this row.
+- **`MATERIALIZED_VIEW`**, blocking: `DROP MATERIALIZED VIEW` for each (it also removes the view's `rows/` grants);
+  beside a `VIEW_TABLE_ROW` row, repair that row first.
+- **`COMPACT_STORAGE`**, blocking: `ALTER TABLE ... DROP COMPACT STORAGE` for each, once every sstable of the table is
+  at `me` (`nodetool upgradesstables` first); the data stays, but CQL then shows the columns COMPACT STORAGE hid
+  (`column1`, `value`) and may show regular columns as static: adapt the applications first, or move the data to a
+  new table without COMPACT STORAGE.
+- **`UNLOADABLE_CLASS`**, blocking: SASI indexes: `DROP INDEX` for each, and create SAI indexes in their place once
+  the upgrade is complete, if needed; `DateTieredCompactionStrategy`: `ALTER TABLE ... WITH compaction = {'class':
+  'TimeWindowCompactionStrategy', ...}` (or another strategy DataStax 6.0 has); `MemoryOnlyStrategy`: `ALTER TABLE ... WITH
+  compaction = {'class': 'SizeTieredCompactionStrategy'}`; other classes as in section 3.
+- **`ROW_LEVEL_ACCESS`**, blocking: tables restricted to rows: give the readers by rows the access they need first,
+  then `UNRESTRICT ROWS ON <keyspace>.<table>` for each, then `REVOKE` their `rows/` grants, which `UNRESTRICT ROWS`
+  leaves; `rows/` grants: `REVOKE SELECT ON '<value>' ROWS IN <keyspace>.<table> FROM <role>` (and the same for
+  `MODIFY`). Never `UNRESTRICT ROWS` on a view. A node in `DSE_5_1` refuses to start while one exists.
+- **`NON_CORE_KEYSPACE`**, blocking: also `spark_system`, `solr_admin`: drop the keyspace on DSE 5.1 once the feature
+  (DSE Analytics, DSE Search) is no longer used.
+- **`GRAPH_KEYSPACE`**, blocking: a DSE 5.1 graph, listed as `<g> (with <g>_system and <g>_pvt)` and `<g>_pvt
+  (LocalStrategy)`. The keyspaces `<g>`, `<g>_system` and `<g>_pvt` count as a graph only when `<g>_pvt` uses
+  `LocalStrategy`, as DSE 5.1 creates it (no CQL statement can); any `LocalStrategy` keyspace whose name ends in `_pvt`
+  is listed. Drop the graph on DSE 5.1 (`system.graph('<g>').drop()`).
+- **`SYSTEM_AUTH_REPLICATION`**, blocking: as in section 3, counted against the data centers of `system.local` and
+  `system.peers` (DSE 5.1's default is `SimpleStrategy` with one replica); DSE 5.1 has no NodeSync step; run
+  `nodetool repair -full system_auth` on every node after the change.
+- **`UNREADABLE_SCHEMA`**, blocking: also a damaged big sstable of `system_schema` or `role_permissions`: run the tool
+  again (DSE may have been compacting); if it persists, `nodetool scrub` that table on DSE 5.1, or restore it from a
+  snapshot, before the upgrade.
+
+### 7.2 Aggregate of DSE 5.1 reports
+
+The aggregate works as section 4 says, with `system.local` and `system.peers` in place of the nodes files: it takes
+DSE 5.1 reports, and a DSE 5.1 report beside a DSE 6 one is a blocking `MIXED_RELEASES` (aggregate one cluster at a
+time). Each node's own report blocks on what concerns that node.
+
+### 7.3 Paxos rollback of a node going back to DSE 5.1
+
+The rollback in place ([RUNBOOK-DSE51.md](RUNBOOK-DSE51.md) section 4) keeps `system.paxos` as DataStax 6.0 left it, which
+DSE 5.1 reads: it needs no run of this mode. On the rollback from the snapshot, `--paxos-rollback` works as section 5
+says, its options, results and exit codes the same; on a node going back to DSE 5.1 (told as the node inspection tells
+one) the report is titled `DSE 5.1 rollback: open Paxos rounds of this node and the commits the restore drops`, its JSON
+has `rollback_to: DSE 5.1`, this node's data center comes from `--dc`, else `system.local` of the snapshot, else
+`cassandra-rackdc.properties`, and the nodes of each data center from `system.local` and `system.peers` of the snapshot
+(DSE 5.1 has no nodes files). A proposal at messaging version 10 or 11 is DSE 5.1's, one at `VERSION_40` DataStax 6.0's. It
+reads the `big` sstables of DSE 5.1 and of DataStax 6.0 in the DSE 5.1 mode, each from a scratch copy in a temporary
+directory (opening one in place can delete its `Summary.db` or rewrite its `TOC.txt`), and reports an sstable in another
+format as one it cannot read (`<sstable> is in the <format> format, which DSE 5.1 does not write`). Problems of its own:
+
+- `no row in system.local of the snapshot <tag>: the data centers are unknown`, `cannot read system.local|system.peers
+  of the snapshot <tag>: <cause>: the data centers are unknown`, `no directory of system.peers of the snapshot <tag>:
+  the data centers are unknown`: pass `--dc` if this node's data center is unknown, and `--serial-consistency
+  <keyspace>=SERIAL|LOCAL_SERIAL` for every keyspace whose replicas may span data centers; do not start DSE 5.1 before
+  every read of the first two cqlsh files has succeeded.
+- `--dc <dc> but system.local of the snapshot <tag> records data center <dc'>`: check `--dc`.
+- Note `proposal_version N is not a known DSE 5.1 or DataStax 6.0 version: whether the proposal is empty is unknown`: the
+  read is listed anyway; run it.
+
+### 7.4 Rollback check (`--rollback-check`)
+
+Run on the node after the drain of DataStax 6.0 in the DSE 5.1 mode (`nodetool drain` exits 0, `DRAINED` in `system.log`),
+DSE 5.1 not started (runbook section 4; the tool does not check it): without `--in-place`, for the rollback from the
+snapshot, before the restore of `system` and `system_schema`; with `--in-place`, for the rollback in place, which
+restores nothing. It reads file names, the descriptors and entries of the hints files, the entries of the commit log
+segments (counted, never decoded), with `--in-place` the serialization headers of the sstables of DSE 5.1's tables of
+`system` and `system_schema`, and `system.local`, `system.peers`, `system.batches` and, with `--in-place`,
+`system_schema.columns`, `system_schema.indexes` and `system.paxos` from scratch copies, and writes nothing to the node.
+Its directories come from DSE's `cassandra.yaml`: pass `--commitlog-dir`, `--hints-dir`, `--metadata-dir` and
+`--saved-caches-dir` where DataStax 6.0's `cassandra.yaml` sets others, and, without `--in-place`, `--snapshot <tag>` when
+the node has several `pre-hcd-*` snapshots (with `--in-place` it is a usage error: `--snapshot does not apply to
+--rollback-check --in-place`). It takes no other option but `--dse-home`, `--conf-dir`, `--cassandra-yaml`,
+`--data-dir`, `--json` and `--help`, and refuses a node inspected as DSE 6 (exit 2). `--in-place` without
+`--rollback-check` is a usage error too: `--in-place applies only to --rollback-check`, or with another mode `--in-place
+does not apply to --<mode>`. Exit 0: the node can go back to DSE 5.1 (warnings allowed); 1: a blocking finding; 2: a
+usage or inspection error. Never start DSE 5.1 while a blocking finding remains. The report is a node report of `kind`
+`rollback_check` (format 2), with `inputs.to_remove`, `inputs.kept`, `inputs.dse_home` and, with `--in-place`,
+`inputs.rollback` `in place`; the screen output is titled `DSE 5.1 rollback check of this node`, with `, in place` after
+it with `--in-place`. The findings below are those of both, but where one says it is of one of them.
+
+- **`UNREADABLE_INPUT`**, blocking: `cannot read cassandra.yaml ..., so the directories are DSE's defaults or those
+  given`: run the tool as the user DSE runs as (or root), or point it at the file (`--cassandra-yaml`, `--conf-dir`,
+  `--dse-home`), or give every directory. A data or table directory that cannot be read: run it as the user DataStax 6.0
+  runs as (or root), or point it at the data directories (`--data-dir`).
+- **`DEFAULTS_ASSUMED`**, info: check that the defaults are this node's directories; otherwise pass them.
+- **`SSTABLE_FORMAT`**, blocking: DataStax 6.0 in the DSE 5.1 mode writes big `me` sstables with numeric identifiers,
+  but accepts big sstables newer than `me` at its start (`big sstables newer than me`). `nodetool upgradesstables` on
+  the node to roll back, in `DSE_5_1`, before its drain rewrites them at `me`: start DataStax 6.0 again on this node, run it,
+  drain, and run the check again. For other files (trie, non-numeric ids):
+  find out what wrote them; move them out of the data directories once their data is safe (their writes come back to
+  this node with a repair on DSE 5.1), then run the check again.
+- **`SSTABLE_WITHOUT_TOC`**, blocking: `sstables without a TOC.txt: <table>: <n> (<first name>, ...)`. On this node,
+  still in the `DSE_5_1` mode and before its drain, run `nodetool upgradesstables -a <keyspace> <table>` for each table
+  named, then drain it and run the check again; if they come back, look for an incomplete copy or restore, or a damaged
+  disk.
+- **`TRANSACTION_LOG`**, blocking: `transaction logs of an operation DataStax 6.0 did not finish, which DSE 5.1 would
+  replay: <list>`. Start DataStax 6.0 again on this node, in the `DSE_5_1` mode, which completes or undoes the operation at
+  its start, then drain it (`nodetool drain` exits 0 and logs `DRAINED`), stop it, and run the check again.
+- **`TXN_LOG_UNREADABLE`**, warning, **`TXN_LOG_INVALID`**, blocking: as in section 3; they come with `TRANSACTION_LOG`,
+  whose remedy (start DataStax 6.0 again, drain, check again) applies; for `TXN_LOG_INVALID` report to the upgrade owner
+  first.
+- **`SAI_FILES`**, warning: `SAI component files, which DSE 5.1 ignores: <list>`. Remove them before DSE 5.1
+  starts if you choose to: DSE 5.1 removes them with their sstable; the rollback goes on either way.
+- **`SNAPSHOT_MISSING`**, blocking, not with `--in-place`: `no pre-hcd-* snapshot under system or system_schema`, `the
+  snapshot <tag> lacks <tables>`. Without `--snapshot`, the snapshot is the only `pre-hcd-*` one under any table of
+  `system` or `system_schema`; with several, `SNAPSHOT_AMBIGUOUS` until `--snapshot` names one. Find the snapshot taken
+  on DSE 5.1 before the upgrade (pass `--data-dir` if the data directories are not those of DSE's `cassandra.yaml`,
+  `--snapshot <tag>` for a tag of another form): without it this node cannot go back to DSE 5.1. A table counts as held
+  when any data directory holds its snapshot: with several data directories, check that each directory holding sstables
+  of `system.local`, `system.peers` or a `system_schema` table holds its snapshot too.
+- **`SNAPSHOT_AMBIGUOUS`**, blocking, not with `--in-place`: `several pre-hcd-* snapshots: <list>`. Pass `--snapshot
+  <tag>`, the snapshot taken on DSE 5.1 right before this upgrade (an incomplete leftover counts too).
+- **`SNAPSHOT`**, info, not with `--in-place`: `the restore of system and system_schema takes the snapshot <tag>`.
+- **`SSTABLE_HEADER`**, blocking, with `--in-place` only: `sstables of system and system_schema whose serialization
+  header DSE 5.1's definition of their table does not match: <keyspace>.<table> <file> (<what>)`, where `<what>` is
+  `column <c>, which DSE 5.1 does not have`, `column <c> of type <t>, where DSE 5.1 has <t'>`, `partition key
+  <types>, where DSE 5.1 has <types>`, `clustering <types>, where DSE 5.1 has <types>` (`none` for no column,
+  `<type> DESC` for a column in descending order), `no definition of the table in system_schema` or `its serialization
+  header cannot be read: <error>`; or `<keyspace>.<table> <directory> (its files cannot be listed: <error>)` for a table
+  directory without a transaction log whose files cannot be listed. The definitions are the rows of the node's
+  `system_schema.columns` for DSE 5.1's tables of `system` and `system_schema`; an sstable needs that definition's
+  partition key and clustering and no column it lacks. A table created or altered in the mode with `allow_ddl` writes
+  `system_schema.tables` with a column DSE 5.1 does not have; the other schema changes made with `allow_ddl` (drops,
+  types, functions, aggregates, keyspaces) are not detected (take the rollback from the snapshot after any of them). The
+  tables DSE 5.1 does not have are not checked (`ROLLBACK_REMOVES` lists the files of DataStax 6.0's own), nor the
+  sstables of snapshots and backups. On this finding the node does not go back in place: take the rollback from the
+  snapshot ([RUNBOOK-DSE51.md](RUNBOOK-DSE51.md) section 4), whose restore replaces those tables.
+- **`SCHEMA_DEFINITIONS`**, blocking, with `--in-place` only: `system_schema defines tables of system and system_schema
+  DSE 5.1 does not have, so its definitions of these keyspaces were written by this software: <list>`. The sstables
+  are then not checked against them. Take the rollback from the snapshot.
+- **`SCHEMA_UNREADABLE`**, blocking, with `--in-place` only: `cannot read system_schema.columns of the data directories:
+  <error>`, `cannot read system_schema.indexes of the data directories: <error>`. Run the tool as the user DataStax 6.0 runs
+  as (or root); if it stays, take the rollback from the snapshot.
+- **`SAI_INDEXES`**, blocking, with `--in-place` only: `SAI indexes in system_schema.indexes, whose class DSE 5.1
+  does not have: <keyspace>.<table>.<index>, …` (an index whose `class_name` is SAI's class or its alias `sai`, created
+  on a node started with `allow_ddl`). Take the rollback from the snapshot, whose restore replaces `system_schema`.
+- **`NODE_DATA_MISSING`**, blocking, with `--in-place` only: `no row of system.local in <directories>, so they do not
+  hold this node's data`, `no definition of the tables of system and system_schema in system_schema.columns of
+  <directories>, so they do not hold this node's data`. The data directories are not the node's: run the tool again
+  with `--data-dir` for each data directory of DataStax 6.0's `cassandra.yaml`; if the finding stays, stop and report it to
+  the upgrade owner.
+- **`LOCAL_UNREADABLE`**, blocking, with `--in-place` only: `cannot read system.local of the data directories: <error>`.
+  As for `SCHEMA_UNREADABLE`.
+- **`RELEASE_VERSION`**, blocking, with `--in-place` only: `system.local records the release version <version>, which
+  DSE 5.1 cannot parse at its start` (a version with a build suffix, such as `-<commit>` after its fourth number).
+  DSE 5.1 parses that value as the version it upgrades from, and does not start on it. Take the rollback from the
+  snapshot, whose restore replaces `system.local`.
+- **`PAXOS_WITHOUT_TTL`**, blocking, with `--in-place` only: `system.paxos holds cells written without a TTL, which DSE
+  5.1 never purges` (written while `paxos_state_purging` was not `legacy`; the read of `system.paxos` stops at the
+  first such row, and reads the whole table when there is none). DSE 5.1 purges `system.paxos` only by the TTL, so
+  such a row would stay for good, an accepted proposal of a failed round with it. Take the rollback from the snapshot,
+  whose restore replaces `system.paxos`.
+- **`PAXOS_UNREADABLE`**, blocking, with `--in-place` only: `cannot read system.paxos of the data directories:
+  <error>`. As for `SCHEMA_UNREADABLE`.
+- **`OWN_TABLES_UNREADABLE`**, blocking, with `--in-place` only: `cannot list the directories of this software's own
+  tables, whose files the rollback removes: <list>`. Run the tool as the user DataStax 6.0 runs as (or root); if the finding
+  stays, stop and report it to the upgrade owner.
+- **`COMMITLOG_DIRECTORY_MISSING`**, **`HINTS_DIRECTORY_MISSING`**, blocking: `no commit log directory at <dir>`, `no
+  hints directory at <dir>`. DataStax 6.0 always has both, so it is not DataStax 6.0's directory, and its segments or hints files
+  were not checked: pass `--commitlog-dir` or `--hints-dir` with the directory of DataStax 6.0's `cassandra.yaml`.
+- **`SAVED_CACHES_DIRECTORY_MISSING`**, warning, only when `--saved-caches-dir` is given: `no saved caches directory at
+  <dir>`. Pass `--saved-caches-dir` with the directory of DataStax 6.0's `cassandra.yaml`; if it is that directory, the
+  rollback goes on.
+- **`PENDING_BATCHES`**, blocking: `batches in system.batches, which the drain does not replay and the restore replaces:
+  <n>` (with `--in-place`: `batches in system.batches, which the drain does not replay: <n>`); **`BATCHES_UNREADABLE`**,
+  blocking: `cannot read system.batches of the data directories: <cause>`. The mutations of those batches not yet
+  applied would be lost. `PENDING_BATCHES`: start DataStax 6.0 again on this node (`systemctl start hcd`, still in the
+  `DSE_5_1` mode) and repeat the rollback from [RUNBOOK-DSE51.md section 4 step 0](RUNBOOK-DSE51.md#s4-step0), which
+  replays them (`nodetool replaybatchlog`) before the client port is closed again; the tool then runs again after the
+  next drain. A batch the node keeps for a replica it could not reach (its log shows `DSE 5.1 compatibility mode: batch
+  <id> is kept in the batchlog and replayed again …`) stays until that replica is up again or has left the ring: report
+  it to the upgrade owner. A batch the node keeps for its version or cannot decode (`nodetool replaybatchlog` fails
+  naming it; the log shows `Batch <id> of system.batches was written by another version of the software, …` or `Batch
+  <id> of system.batches (messaging version <v>) cannot be decoded; …`; the later batches wait behind one that cannot be
+  decoded) stays too: at [RUNBOOK-DSE51.md section 4 step 0](RUNBOOK-DSE51.md#s4-step0), save it and report it to the
+  upgrade owner, and delete it ([RUNBOOK-DSE6.md section 6](RUNBOOK-DSE6.md#s6-batch)) only once its writes are found on
+  their replicas or the upgrade owner accepts their loss; a repair (F3, or on DSE 5.1 once no node runs DataStax 6.0)
+  restores only the writes that reached at least one replica. `BATCHES_UNREADABLE`: report to the upgrade owner.
+- **`COMMITLOG_UNREADABLE`**, blocking: `cannot list the commit log directory <dir>`: run the tool as the user DataStax
+  6.0 runs as (or root), or pass `--commitlog-dir`. `commit log segments that cannot be read to their end: <list>`:
+  as `COMMITLOG_UNFLUSHED`; a segment that stays unreadable is investigated before the rollback.
+- **`COMMITLOG_UNFLUSHED`**, blocking: `commit log segments holding mutations the restore does not replace (count), so
+  the node was not drained after they were written: <seg> (<n>)` (with `--in-place`: `… mutations the rollback would
+  lose (count), …`). Not counted: DSE 5.1's own segments (`CommitLog-6-*.log`), and the writes to `system.local`,
+  `system.peers`, `system.peer_events`, `system.compaction_history`, `system.size_estimates`,
+  `system.prepared_statements` and to DataStax 6.0's `peers_v2`, `peer_events_v2`, `available_ranges_v2`,
+  `transferred_ranges_v2`, `sstable_activity_v2` and `table_estimates`, such as those of a start refused at a schema or
+  access-control check (`system.paxos` and `system.batches` count). The restore replaces those tables; in place their
+  writes since the last flush are lost: DSE 5.1 writes `system.local` again at its start and updates `system.peers` from
+  gossip, and the others hold statistics, estimates and prepared statements. The rollback removes DataStax 6.0's segments:
+  start DataStax 6.0 again on this node in the `DSE_5_1` mode, drain it (`nodetool drain` exits 0 and logs `DRAINED`), stop
+  it, and run the check again.
+- **`HINTS_UNREADABLE`**, blocking: `cannot list the hints directory <dir>`. Run the tool as the user DataStax 6.0 runs as
+  (or root), or pass `--hints-dir`.
+- **`HINTS_DESCRIPTOR_UNREADABLE`**, blocking: `hints files whose descriptor is empty or cannot be read: <list>`. Move
+  them, with their companions, out of the hints directory before DSE 5.1 starts, and later repair the tables they may
+  hold at F3, or on DSE 5.1 once no node runs DataStax 6.0.
+- **`HINTS_VERSION`**, blocking: `hints files of a version DSE 5.1 never delivers: <file> (version <v> by its
+  name)|(version N by its descriptor)`. Start DataStax 6.0 again on this node and let it deliver them (the targets up, until
+  the files are gone from the hints directory), then drain and stop it and run the check again; or, with the node
+  stopped, remove them with their companions and run the check again at once, and later repair the tables they held, at
+  F3, or on DSE 5.1 once no node runs DataStax 6.0.
+- **`HINTS_DAMAGED`**, blocking: `hints files of version 1 DSE 5.1 would set aside as corrupt or never deliver:
+  <file> (<reason>)`. DSE 5.1 would apply its disk failure policy (`stop` in the `cassandra.yaml` it ships, which
+  stops the node's transports): move them, with their companions, out of the hints directory before DSE 5.1 starts,
+  and later repair the tables of their targets at F3, or on DSE 5.1 once no node runs DataStax 6.0.
+- **`HINTS_UNVERIFIED`**, blocking: `hints files of version 1 this check cannot read to their end: <file> (<reason>)`
+  (such as `its descriptor has an encryption parameter, which this check does not read`). Run the tool as the user
+  DataStax 6.0 runs as (or root), on a host where the compressor of the files loads and with a heap that holds their
+  blocks, and run the check again; or move them out as for `HINTS_DAMAGED`.
+- **`HINTS_TRUNCATED`**, warning: `hints files of version 1 of which DSE 5.1 drops some hints: <file> (<reason>)`
+  (a partial entry at the end, a hint whose checksum does not match, `the hints after an empty compressed block, at
+  byte N of the file`). DSE 5.1 drops those with a warning and delivers the others: the rollback goes on; repair
+  the tables of their targets at F3, or on DSE 5.1 once no node runs DataStax 6.0.
+- **`HINTS`**, info: `hints files of version 1, kept: <host> (<address>, release <r>): n file(s)`. DSE 5.1
+  delivers them.
+- **`HINTS_FOR_HCD`**, warning: `hints files for targets system.peers does not show running DSE 5.1, which DSE 5.1
+  does not deliver to: <list>`. DSE 5.1 delivers only to a peer that gossips its own schema version, which DataStax 6.0
+  does not: before the drain, let DataStax 6.0 deliver them (the target up, until the hints directory holds no file for it:
+  `RUNBOOK-DSE51.md` section 4 step 2); otherwise the rollback goes on and they wait for the target's own rollback, or
+  remove them and repair the tables they hold at F3, or on DSE 5.1 once no node runs DataStax 6.0. DSE 5.1 drops at delivery,
+  with no log, a hint older than the smallest `gc_grace_seconds` of its tables: repair those tables if they wait longer.
+- **`HINTS_FOR_UNKNOWN_TARGET`**, warning: `hints files for host ids in neither system.local nor system.peers, which
+  DSE 5.1 never delivers nor removes: <list>`. Find out which node each host id was (`nodetool status` on another
+  node); remove the files of a node that left for good, and repair the tables they hold.
+- **`HINTS_TARGETS_UNKNOWN`**, warning: `cannot read system.local and system.peers of the data directories:
+  <cause>`. Check by hand (`nodetool status` on another node) that each host id the files name is a node that runs
+  DSE 5.1.
+- **`SAVED_CACHES_UNREADABLE`**, warning: `cannot list the saved caches directory <dir>`. Check it by hand: the
+  rollback empties it before DSE 5.1 starts.
+- **`METADATA_UNREADABLE`**, blocking: `cannot list the metadata directory <dir>`. Run the tool as the user DataStax 6.0
+  runs as (or root), or pass `--metadata-dir` with the `metadata_directory` of DataStax 6.0's `cassandra.yaml`.
+- **`MARKER_NOT_FOUND`**, blocking: `no dse-upgrade-in-progress in the metadata directory <dir>`, `the metadata
+  directory <dir> does not exist`. Pass `--metadata-dir` with the `metadata_directory` of DataStax 6.0's `cassandra.yaml`
+  (if DataStax 6.0's logs since the drain of DSE 5.1 hold a line `Wrote the DSE 5.1 upgrade marker <path>`, the directory
+  of that path). If it is that directory: when DataStax 6.0's logs show `Unable to write the DSE 5.1 upgrade marker` or
+  `Failed to run startup check post-action on`, create the marker by hand there (`dse-upgrade-in-progress`, with the
+  line `DSE 5.1 upgrade in progress`, owned by the user DataStax 6.0 runs as) and run the check again; the rest of the
+  rollback applies without this check only when those logs show the start of DataStax 6.0 refused (the ERROR that ended it)
+  and none of those lines before it; otherwise never start DSE 5.1 and report to the upgrade owner.
+- **`MIXED_PHASE_MARKER`**, info: `the upgrade marker <path>, kept by the rollback`. Keep it while any node runs DataStax
+  6.0 and while this node may be upgraded again; DSE 5.1 does not read it.
+- **`ROLLBACK_REMOVES`**, info: `files the rollback removes before DSE 5.1 starts: <list>` (DataStax 6.0's commit log
+  segments, `CommitLog-7-*.log`, the saved caches, `upgrade_source_mode` in the metadata directory and, with
+  `--in-place`, the files of DataStax 6.0's own tables of `system` and `system_schema`, which DSE 5.1 does not have,
+  `peers_v2` and `_paxos_repair_state` among them, not those of their snapshots and backups). With `--in-place` it lists
+  every path, as `inputs.to_remove` of the JSON report does; without, it lists the first 100 and counts the others, and
+  `inputs.to_remove` lists them all. Remove them before DSE 5.1 starts. The tool does not list the empty directories of
+  `system_accord` that a node with `accord.enabled: true` leaves: section 4 of the runbook removes them.
+- **`ROLLBACK_KEEPS`**, info: `kept by the rollback: <list>` (without `--in-place` the snapshot, which the restore
+  takes; DSE 5.1's own commit log segments, `CommitLog-6-*.log`, which DSE 5.1 replays, the version-1 hints with their
+  companions, the marker, `dse51-resource-index-fill-owed`). Keep them.
+- **`INSPECTION_ERROR`**, blocking: `the check of <part> failed: <error>`. Report the error with the output of the
+  tool; the node is not ready for its rollback until the check completes.
+
+### 7.5 What the tool does not check on a DSE 5.1 node
+
+| Not checked | Where the runbook covers it |
+|---|---|
+| The live state: `nodetool status`, `describecluster`, `statusthrift` (not running), streams, hints | Section 3a |
+| DSE's Java 8 build: the tool sees only the JDK it runs on | Section 1, "Required DSE release" |
+| A compressor DSE 5.1 does not read, other than those `TDE_TABLE` and `UNLOADABLE_CLASS` report (the start refuses it) | Section 1 item 2 |
+| JVM options outside `jvm.options` (`cassandra-env.sh`, `JVM_OPTS`, `/etc/default/dse`, ...) | Section 1 item 0 |
+| The Thrift clients still connected (`connectedThriftClients`, a JMX gauge) | Section 1 item 3 |
+| That DSE 5.1 on Java 8 and DataStax 6.0 on its Java negotiate internode and client TLS | "Security first", rule 6 |
+| Expiration times past 2038 in the sstables (`nodetool scrub --reinsert-overflowed-ttl` on DSE 5.1) | Section 1 |
+| Schema agreement before each node; no DDL, `TRUNCATE` or repair on DSE 5.1 in the mixed phase | Section 1 item 5; P2 |
+| Drivers and `cqlsh` on native protocol V4 | Appendix C |
+| `-Dcassandra.native_transport_port=` on DSE's command line (a second port when the file also sets `native_transport_port_ssl` to a port other than that value) | Section 1 item 4 |
+| In the rollback check and the Paxos rollback: that DataStax 6.0 was drained and stopped, DSE 5.1 not started | Section 4 |

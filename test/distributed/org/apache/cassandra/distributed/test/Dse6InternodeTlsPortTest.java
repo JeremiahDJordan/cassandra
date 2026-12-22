@@ -108,8 +108,8 @@ public class Dse6InternodeTlsPortTest extends AbstractEncryptionOptionsImpl
                 node.shutdown().get();
             for (IInvokableInstance node : cluster)
             {
-                // a former DSE node has no record of a start in another mode
-                Files.delete(Paths.get(node.config().getString("metadata_directory"), UpgradeSourceRecord.FILE));
+                // as on a former DSE node, the record names the DSE mode
+                Files.writeString(Paths.get(node.config().getString("metadata_directory"), UpgradeSourceRecord.FILE), "DSE_6_8");
                 node.config().set("storage_compatibility_mode", "DSE_6_8");
             }
             // no node answers the first: one short attempt is enough

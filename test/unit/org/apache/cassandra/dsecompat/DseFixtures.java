@@ -196,6 +196,12 @@ public final class DseFixtures
                             .resolve("local-7ad54392bcdd35a684174e047860b377").resolve("bb-17-bti-Statistics.db"));
     }
 
+    /** The table directories {@code <keyspace>/<table>-<id>} of a node of the DSE 6 {@code release} after its first start. */
+    public static List<String> dataDirectories(String release) throws IOException
+    {
+        return Files.readAllLines(existing(ROOT.resolve("system").resolve("dse-" + release).resolve("data-directories.txt")));
+    }
+
     /** What cqlsh answered for the batch DSE 6.9.26 stored in {@code system.batches} ({@code README.md}). */
     public static Path dse6926BatchesSelect()
     {

@@ -63,7 +63,9 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_5_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_8;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_9;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_2;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
@@ -192,8 +194,8 @@ public class AdmissionTest
         assertThat(Admission.refusal(admission(NONE, false).decide(booted(null), evidence()), booted(null)))
         .hasMessageContaining("start it once in the mode of the release it upgraded from")
         .hasMessageContaining("replace this node with the replacement procedure")
-        .hasMessageContaining("HCD_1 from DataStax 4.0); a node that upgraded from Apache Cassandra can't go back to that release")
-        .hasMessageContaining("a start in the mode of the release the node upgraded from replays and then removes the segments")
+        .hasMessageContaining("HCD_1 from DataStax 4.0); on a node that upgraded from DSE, set metadata_directory to the one it ran with, or put the file upgrade_source_mode back in it, instead")
+        .hasMessageContaining("a start in the mode of the release the node upgraded from, other than DSE, replays and then removes the segments")
         .hasMessageNotContaining("start the node once in");
     }
 
@@ -203,10 +205,24 @@ public class AdmissionTest
     {
         DatabaseDescriptor.setStorageCompatibilityMode(HCD_2);
         assertThat(Admission.refusal(admission(HCD_2, false).decide(booted(DSE_6_8), evidence()), booted(DSE_6_8)))
-        .hasMessageContaining("This node upgrades from DSE_6_8; start it in UPGRADING or NONE")
-        .hasMessageContaining("This start wrote commit log segments in the HCD_2 format, which storage_compatibility_mode DSE_6_8 " +
-                              "refuses, so this node can't go back to DSE; fix the cause and start it again in UPGRADING")
-        .hasMessageNotContaining("start the node once in");
+        .hasMessage("This node upgrades from DSE_6_8; start it in UPGRADING or NONE. This start may have written files in the HCD_2 " +
+                    "format, which storage_compatibility_mode DSE_6_8 refuses, so this node can't go back to DSE; fix the cause " +
+                    "and start it again in UPGRADING");
+
+        // between the modes of DSE 6 the node goes back to its own, which takes the files of the other
+        assertRefusalInOtherDseMode(DSE_6_8, DSE_6_9, "This node upgrades from DSE_6_8; start it in DSE_6_8");
+        assertRefusalInOtherDseMode(DSE_6_9, DSE_6_8, "This node upgrades from DSE_6_9; start it in DSE_6_9");
+        // between those of DSE 5.1 and DSE 6 it may not
+        assertRefusalInOtherDseMode(DSE_5_1, DSE_6_8, "This node upgrades from DSE_5_1; start it in UPGRADING or NONE. This start may " +
+                                                      "have written files in the DSE_6_8 format, which storage_compatibility_mode " +
+                                                      "DSE_5_1 refuses, so this node can't go back to DSE; fix the cause and start " +
+                                                      "it again in UPGRADING");
+    }
+
+    private static void assertRefusalInOtherDseMode(StorageCompatibilityMode source, StorageCompatibilityMode mode, String message)
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        assertThat(Admission.refusal(admission(mode, false).decide(booted(source), evidence()), booted(source))).hasMessage(message);
     }
 
     /**

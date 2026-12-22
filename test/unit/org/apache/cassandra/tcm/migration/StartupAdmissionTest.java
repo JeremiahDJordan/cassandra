@@ -32,13 +32,17 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.DseUpgradeMarker;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.migration.StartupAdmission.Decision;
 import org.apache.cassandra.tcm.migration.StartupAdmission.Evidence;
@@ -50,10 +54,13 @@ import org.apache.cassandra.tcm.migration.StartupAdmission.Refusal;
 import org.apache.cassandra.tcm.migration.StartupAdmission.StoredPeer;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_6;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_5_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_8;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_9;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_2;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
@@ -117,7 +124,8 @@ public class StartupAdmissionTest
         {
             Decision decision = admission(mode).checkLocal(booted(null));
             assertRefused(Refusal.NO_SOURCE_RECORD, decision);
-            assertContains(decision, "HCD_1 from DataStax 4.0); a node that upgraded from Apache Cassandra can't go back to that release");
+            assertContains(decision, "HCD_1 from DataStax 4.0); on a node that upgraded from DSE, set metadata_directory to the one it ran with, or put the file upgrade_source_mode back in it, instead;");
+            assertContains(decision, "a node that upgraded from Apache Cassandra can't go back to that release");
             assertContains(decision, "ignored (nodetool cms initialize --ignore), replace this node with the replacement procedure");
         }
         for (StorageCompatibilityMode mode : SOURCE_MODES)
@@ -137,34 +145,88 @@ public class StartupAdmissionTest
         assertRefused(Refusal.OTHER_SOURCE_MODE, admission(HCD_2).decide(booted(HCD_1), evidence().state(seed1, ring50()).build()));
     }
 
-    /** The data of a DSE node, which system.local shows until a start of this release, starts in a DSE mode only. */
+    /** The data of a DSE node, which system.local shows until a start of this release, starts in the mode of its release only. */
     @Test
-    public void testDseDataRefusedOutsideTheDseModes()
+    public void testDseDataRefusedOutsideItsMode()
     {
-        for (String dse : new String[]{ "4.0.0.6865", "3.11.3.5151" })
+        for (String dse : new String[]{ "4.0.0.6865", "4.0.0.6926", "3.11.3.5151" })
         {
+            StorageCompatibilityMode dseMode = dse.equals("4.0.0.6865") ? DSE_6_8 : dse.equals("4.0.0.6926") ? DSE_6_9 : DSE_5_1;
             for (LocalState local : new LocalState[]{ new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, dse),
                                                       new LocalState(LocalLog.NONE, null, false, null, null, dse) })
             {
-                for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ HCD_2, HCD_1, CASSANDRA_4, CASSANDRA_5, UPGRADING, NONE })
+                for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ HCD_2, HCD_1, CASSANDRA_4, CASSANDRA_5, UPGRADING, NONE, DSE_5_1, DSE_6_8, DSE_6_9 })
                 {
+                    if (mode == dseMode)
+                        continue;
                     Decision decision = admission(mode).checkLocal(local);
                     assertRefused(Refusal.DSE_DATA, decision);
                     assertContains(decision, "system.local names DSE release " + dse);
-                    assertContains(decision, "HCD 2.0");
+                    assertContains(decision, "start this node in storage_compatibility_mode " + dseMode + ", not " + mode);
                 }
-                assertNull(admission(DSE_6_8).checkLocal(local));
+                assertNull(admission(dseMode).checkLocal(local));
             }
         }
         assertNull(admission(HCD_2).checkLocal(new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, "5.0.10.0")));
 
-        // the segments of the refused start that HCD 2.0 refuses in a DSE mode (above the 4.0 line) are named
-        LocalState dseData = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, "4.0.0.6865");
-        assertContains(admission(HCD_2).checkLocal(dseData), "remove only those");
-        assertContains(admission(HCD_2).checkLocal(dseData), "(CommitLog-110-<id>.log)");
-        assertContains(admission(HCD_2).checkLocal(dseData), "system/IndexInfo-<id>");
-        assertContains(admission(HCD_1).checkLocal(dseData), "keep the commit log segments");
-        assertContains(admission(HCD_1).checkLocal(dseData), "system/IndexInfo-<id>");
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ HCD_2, DSE_6_8, DSE_6_9 })
+            assertContains(admission(mode).checkLocal(new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, "4.0.0.6712")),
+                           "this release upgrades in place only from DSE 5.1, 6.8 and 6.9");
+    }
+
+    /** The refusal names the files of the refused start that the mode of the DSE release refuses, and none that can be DSE's. */
+    @Test
+    public void testFilesToRemoveBeforeTheStartInTheDseMode()
+    {
+        LocalState dse51 = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, "3.11.3.5151");
+        LocalState dse69 = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, "4.0.0.6926");
+        SSTableFormat<?, ?> selected = DatabaseDescriptor.getSelectedSSTableFormat();
+        try
+        {
+            selectBti("da");
+            String indexInfo = "the files da-<id>-bti-* of system/IndexInfo-<id>. Keep every other file";
+            for (LocalState dse : new LocalState[]{ dse51, dse69 })
+            {
+                assertContains(admission(HCD_2).checkLocal(dse), "may have written: the commit log segments CommitLog-110-<id>.log, " + indexInfo);
+                assertContains(admission(HCD_1).checkLocal(dse), "may have written: " + indexInfo);
+            }
+
+            // DSE 6 writes bb too, DSE 5.1 no bti
+            selectBti("bb");
+            String marker = "may have written: the DSE upgrade marker " + DseUpgradeMarker.path();
+            assertContains(admission(HCD_2).checkLocal(dse69), "may have written: the commit log segments CommitLog-110-<id>.log. Keep every other file");
+            assertTrue(admission(HCD_1).checkLocal(dse69).message.endsWith("start this node in storage_compatibility_mode DSE_6_9, not HCD_1"));
+            assertTrue(admission(DSE_6_8).checkLocal(dse69).message.endsWith("start this node in storage_compatibility_mode DSE_6_9, not DSE_6_8"));
+            assertContains(admission(DSE_6_8).checkLocal(dse51), marker + ", the files bb-<id>-bti-* of system/IndexInfo-<id>. Keep every other file");
+            assertContains(admission(DSE_5_1).checkLocal(dse69), marker + ". Keep every other file");
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(selected);
+        }
+    }
+
+    private static void selectBti(String version)
+    {
+        try (WithProperties properties = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, version))
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(new BtiFormat(Collections.emptyMap()));
+        }
+    }
+
+    /** A node that ran this release in a DSE mode, whose metadata directory lacks the record: another directory, or a lost file. */
+    @Test
+    public void testDseModeWithoutSourceRecordAfterAnEarlierStart()
+    {
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ DSE_5_1, DSE_6_8, DSE_6_9 })
+        {
+            Decision decision = admission(mode).checkLocal(new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, "6.0.0.0"));
+            assertRefused(Refusal.NO_SOURCE_RECORD, decision);
+            assertContains(decision, "on a node that upgraded from DSE, set metadata_directory to the one it ran with, or put the file upgrade_source_mode back in it");
+            assertNull(admission(mode).checkLocal(new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, mode, null, "6.0.0.0")));
+        }
+        // a first start of the other modes is not told from a later one
+        assertNull(admission(HCD_2).checkLocal(new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, "6.0.0.0")));
     }
 
     @Test
@@ -482,6 +544,7 @@ public class StartupAdmissionTest
             Decision decision = admission(mode).decide(fresh(), evidence().state(seed1, ring60()).build());
             assertRefused(Refusal.FRESH_INTO_GOSSIP_RING, decision);
             assertContains(decision, "Start it in the mode the cluster upgrades from");
+            assertContains(decision, "in an upgrade from DSE no node joins or is replaced until then (nodetool cms initialize)");
         }
     }
 
@@ -628,7 +691,9 @@ public class StartupAdmissionTest
             for (StorageCompatibilityMode mode : TARGET_MODES)
             {
                 assertDseRefused(admission(mode).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, dataStax50).build()));
-                assertDseRefused(admission(mode).decide(booted(DSE_6_8), evidence().state(seed1, ring60()).state(peer, dataStax50).build()));
+                Decision decision = admission(mode).decide(booted(DSE_6_8), evidence().state(seed1, ring60()).state(peer, dataStax50).build());
+                assertDseRefused(decision);
+                assertContains(decision, "Finish the upgrade from DSE on HCD 2.0 (DataStax 5.0), then upgrade to this release");
             }
         }
         // 12 from Apache Cassandra 4.x, or from Apache Cassandra 5.0 in CASSANDRA_4, is no DSE mode
@@ -697,6 +762,9 @@ public class StartupAdmissionTest
         LocalState resumingOtherAddress = new LocalState(LocalLog.NONE, dseHostId, true, null, peer, null);
         assertDseRefused(admission(HCD_2).decide(resumingOtherAddress, evidence().state(seed1, ring50()).state(peer, withHostId(dse6(), dseHostId)).build()));
         assertDseRefused(admission(DSE_6_8).decide(resumingOtherAddress, evidence().state(seed1, ring50()).state(peer, withHostId(dse6(), dseHostId)).build()));
+        assertContains(admission(DSE_6_8).decide(fresh(), evidence().state(seed1, dseMode6()).build()),
+                       "no node joins or is replaced until every node runs this release and the cluster metadata service is " +
+                       "initialized (nodetool cms initialize)");
         assertDseRefused(admission(DSE_6_8).decide(new LocalState(LocalLog.NONE, LOCAL_HOST_ID, true, null),
                                                    evidence().state(seed1, ring60()).state(peer, dse6()).build()));
         LocalState resumingFromADseMode = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, true, DSE_6_8, peer, null);
@@ -717,8 +785,8 @@ public class StartupAdmissionTest
         assertDseRefused(decision);
         assertTrue(decision.fromStoredPeers);
         assertContains(decision, peer + " (release 4.0.0.6865, host id " + dse.hostId + ", stored)");
-        assertContains(decision, "nodetool assassinate <address> on a live node whose nodetool gossipinfo shows a HOST_ID for that address");
-        assertContains(decision, "otherwise remove the stale row on this node: run that command on this node on the release it upgrades from");
+        assertContains(decision, "nodetool assassinate <address> on a live node whose nodetool gossipinfo shows its host id for that address");
+        assertContains(decision, "if none shows the address, remove the stale row on this node: run that command on this node on the release it upgrades from");
         // with a DSE node in gossip too, the refusal doesn't wait for more answers
         decision = admission(HCD_2).decide(booted(null), evidence().state(seed1, ring50()).state(peer, dse6()).stored(dse).build());
         assertDseRefused(decision);
@@ -796,6 +864,12 @@ public class StartupAdmissionTest
         decision = admission(HCD_2).checkLocal(booted(DSE_6_8));
         assertRefused(Refusal.OTHER_SOURCE_MODE, decision);
         assertContains(decision, "This node upgrades from DSE_6_8; start it in UPGRADING or NONE");
+
+        StoredPeer stored = new StoredPeer(peer, UUID.randomUUID(), "4.0.0.6865");
+        decision = admission(UPGRADING).decide(booted(DSE_6_8), evidence().state(seed1, ring60()).stored(stored).build());
+        assertRefused(Refusal.DSE_PEERS, decision);
+        assertContains(decision, "removed with nodetool assassinate <address> on a live node");
+        assertFalse(decision.message, decision.message.contains("on the release it upgrades from"));
     }
 
     @Test
@@ -951,7 +1025,7 @@ public class StartupAdmissionTest
     private static void assertDseRefused(Decision decision)
     {
         assertRefused(Refusal.DSE_PEERS, decision);
-        assertContains(decision, "HCD 2.0");
+        assertContains(decision, "DSE nodes, or nodes in a DSE storage_compatibility_mode, are in the cluster");
     }
 
     private static void assertContains(Decision decision, String text)

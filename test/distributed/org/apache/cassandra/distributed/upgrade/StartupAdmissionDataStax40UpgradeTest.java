@@ -47,7 +47,7 @@ public class StartupAdmissionDataStax40UpgradeTest extends DataStaxUpgradeTestBa
             assertStartupRefused(node, "This node has no record of the release it upgrades from",
                                  "HCD_1 from DataStax 4.0",
                                  "This start wrote commit log segments in the NONE format and may have flushed tables in that format; a start in the " +
-                                 "mode of the release the node upgraded from replays and then removes the segments");
+                                 "mode of the release the node upgraded from, other than DSE, replays and then removes the segments");
 
             restart(cluster, 2, CURRENT_VERSION, "HCD_1");
             assertThat(record(node)).isEqualTo("HCD_1");

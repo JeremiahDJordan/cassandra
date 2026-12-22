@@ -65,7 +65,8 @@ public final class DsePeers
     private static final NoDuplicateSpamLogStatement IGNORED_GOSSIP_STATE =
         new NoDuplicateSpamLogStatement(logger, "Ignoring the gossip state of {} (release {}, messaging version {}, " +
                                                 "dse_version {}): it is a DSE node, or a node of an earlier release in a " +
-                                                "DSE storage_compatibility_mode, next to which this release doesn't run",
+                                                "DSE storage_compatibility_mode, next to which a node outside the " +
+                                                "DSE modes doesn't run",
                                         1, TimeUnit.MINUTES);
 
     /** The {@code dse_version} entry of the JSON DSE gossips as {@code DSE_GOSSIP_STATE}. */

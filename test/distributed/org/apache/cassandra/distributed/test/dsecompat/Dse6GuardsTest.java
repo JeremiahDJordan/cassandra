@@ -168,7 +168,7 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
-    /** Starts the node in the mode as a former DSE node, which has no record of a start in another mode. */
+    /** Starts the node in the mode as a former DSE node, whose record names that mode. */
     static void restartStoppedInDse6Mode(IInvokableInstance node) throws IOException
     {
         restartStoppedInDseMode(node, "DSE_6_8");
@@ -176,7 +176,7 @@ public class Dse6GuardsTest extends TestBaseImpl
 
     static void restartStoppedInDseMode(IInvokableInstance node, String mode) throws IOException
     {
-        Files.deleteIfExists(Paths.get(node.config().getString("metadata_directory"), UpgradeSourceRecord.FILE));
+        Files.writeString(Paths.get(node.config().getString("metadata_directory"), UpgradeSourceRecord.FILE), mode);
         node.config().set("storage_compatibility_mode", mode);
         node.startup();
     }

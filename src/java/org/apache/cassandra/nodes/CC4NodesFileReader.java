@@ -80,6 +80,7 @@ import org.apache.cassandra.utils.CassandraVersion;
 public final class CC4NodesFileReader
 {
     private static final Logger logger = LoggerFactory.getLogger(CC4NodesFileReader.class);
+    private static final String ARCHIVED_DIRECTORY = "nodes.migrated";
 
     private CC4NodesFileReader()
     {
@@ -289,7 +290,7 @@ public final class CC4NodesFileReader
             return;
         }
 
-        Path archivedDir = nodesDir.resolveSibling("nodes.migrated");
+        Path archivedDir = nodesDir.resolveSibling(ARCHIVED_DIRECTORY);
         try
         {
             Files.move(nodesDir, archivedDir, StandardCopyOption.ATOMIC_MOVE);
@@ -301,6 +302,12 @@ public final class CC4NodesFileReader
                          "migration will be attempted again on next restart but is idempotent",
                          nodesDir, archivedDir, e);
         }
+    }
+
+    /** Whether a start archived the nodes directory of this node ({@link #archiveCC4NodesDirectory}). */
+    static boolean hasArchivedNodesDirectory()
+    {
+        return Files.exists(DatabaseDescriptor.getMetadataDirectory().toPath().resolve(ARCHIVED_DIRECTORY));
     }
 
     private static Path getCC4NodesDirectory()

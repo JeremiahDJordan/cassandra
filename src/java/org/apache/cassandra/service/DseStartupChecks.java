@@ -81,8 +81,8 @@ import org.apache.cassandra.utils.SyncUtil;
  * <ol>
  *     <li>before the node writes anything ({@link #beforeCommitLogStart}): outside the DSE modes, refuse the start while
  *     DSE peers may remain, and in a DSE mode with the marker of the other release
- *     ({@link #checkDsePeersWithoutFlag}); outside the DSE modes, refuse the data of a DSE node
- *     ({@link #checkDse6DataWithoutFlag}, {@link #checkDse51DataWithoutFlag});</li>
+ *     ({@link #checkDsePeersWithoutFlag}); refuse the data of a DSE node outside the mode of its release
+ *     ({@link #checkDseData});</li>
  *     <li>in the default list of {@link StartupChecks}, before the sstables are checked: in a DSE mode, refuse files
  *     the node wrote without it and write the upgrade marker ({@link #checkDseArtefacts}).</li>
  * </ol>
@@ -97,40 +97,39 @@ public final class DseStartupChecks
     /** Accepted in {@code DSE_5_1}: the nb and oa of earlier builds, which nodetool upgradesstables rewrites at me. */
     private static final String DSE_5_1_MAX_BIG_VERSION = "oa";
 
-    /** A table of each of three keyspaces of DSE 5.1. */
+    /** A table of each of three keyspaces of DSE 5.1 and DSE 6. */
     private static final Map<String, String> DSE_TABLES = ImmutableMap.of("dse_security", "role_options",
                                                                           "dse_leases", "leases",
                                                                           "dse_system", "encrypted_keys");
 
-    /** Tables of the system keyspace that neither DSE 5.1 nor Apache Cassandra 3.11 has. */
-    private static final Set<String> SYSTEM_TABLES_SINCE_4_0 = ImmutableSet.of(SystemKeyspace.AVAILABLE_RANGES_V2,
+    /** A table of the system keyspace that only DSE 6 has. */
+    private static final String DSE_6_SYSTEM_TABLE = "nodesync_checkpoints";
+
+    /** Tables of the system keyspace that Apache Cassandra 4.0, HCD 1.2 or a later release has and DSE does not. */
+    private static final Set<String> SYSTEM_TABLES_DSE_LACKS = ImmutableSet.of(SystemKeyspace.AVAILABLE_RANGES_V2,
                                                                                SystemKeyspace.METADATA_LOG,
                                                                                SystemKeyspace.PAXOS_REPAIR_HISTORY,
                                                                                SystemKeyspace.PAXOS_REPAIR_STATE,
                                                                                SystemKeyspace.PEER_EVENTS_V2,
                                                                                SystemKeyspace.PEERS_V2,
-                                                                               SystemKeyspace.REPAIRS,
                                                                                SystemKeyspace.SSTABLE_ACTIVITY_V2,
                                                                                SystemKeyspace.TABLE_ESTIMATES,
                                                                                SystemKeyspace.TOP_PARTITIONS,
-                                                                               SystemKeyspace.TRANSFERRED_RANGES_V2,
-                                                                               SystemKeyspace.VIEW_BUILDS_IN_PROGRESS);
+                                                                               SystemKeyspace.TRANSFERRED_RANGES_V2);
 
     private DseStartupChecks()
     {
     }
 
     /**
-     * Runs {@link #checkDsePeersWithoutFlag}, {@link #checkDse6DataWithoutFlag} and
-     * {@link #checkDse51DataWithoutFlag}, which only read, before the daemon moves system tables between data directories
-     * and before {@code CommitLog.start}: segments and sstables written by a refused start would in turn refuse the start
-     * in a DSE mode and could not be read by DSE after a rollback.
+     * Runs {@link #checkDsePeersWithoutFlag} and {@link #checkDseData}, which only read, before the daemon moves system
+     * tables between data directories and before {@code CommitLog.start}: segments and sstables written by a refused start
+     * would in turn refuse the start in a DSE mode and could not be read by DSE after a rollback.
      */
     public static void beforeCommitLogStart(StartupChecksConfiguration configuration) throws StartupException
     {
         checkDsePeersWithoutFlag.execute(configuration);
-        checkDse6DataWithoutFlag();
-        checkDse51DataWithoutFlag();
+        checkDseData();
     }
 
     /**
@@ -209,15 +208,14 @@ public final class DseStartupChecks
     }
 
     /**
-     * Outside the DSE 6 modes, refuses to start on the node metadata files of DSE 6, or on ones that cannot be read,
-     * unless a start in a DSE 6 mode imported them and was admitted, which {@link UpgradeSourceRecord} shows. DSE 5.1 has
-     * no such files.
+     * Refuses to start on the node metadata files of DSE 6 in another mode than that of the release they name, or on ones
+     * that cannot be read, unless a start in a DSE 6 mode imported them and was admitted, which
+     * {@link UpgradeSourceRecord} shows. DSE 5.1 has no such files: without them, checks the data directories
+     * ({@link #checkDseDataDirectories}).
      */
-    private static void checkDse6DataWithoutFlag() throws StartupException
+    private static void checkDseData() throws StartupException
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (mode.isDse6())
-            return;
         CassandraVersion release;
         boolean admitted;
         try
@@ -230,39 +228,65 @@ public final class DseStartupChecks
             throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
                                        "Unable to check the node metadata files for a DSE release: " + e.getMessage(), e);
         }
-        if (admitted)
+        if (release == null)
+        {
+            // killed after it archived the directory, a start may not have written the files the check looks for
+            if (!Dse6UpgradeNodesPersistence.isNodesDirectoryArchived())
+                checkDseDataDirectories(mode);
             return;
-        if (DseCompat.isDse6ReleaseVersion(release))
+        }
+        if (!DseCompat.isDse6ReleaseVersion(release))
+            return;
+        StorageCompatibilityMode dseMode = DseCompat.dseMode(release);
+        if (admitted || dseMode == mode)
+            return;
+        if (dseMode != null)
             throw new StartupException(StartupException.ERR_WRONG_CONFIG,
-                                       String.format("nodes/local in the metadata directory names DSE release %s: this " +
-                                                     "release doesn't start on the data of a DSE node in " +
-                                                     "storage_compatibility_mode %s. DSE clusters upgrade to HCD 2.0 " +
-                                                     "(DataStax 5.0) first, and from there to this release in " +
-                                                     "storage_compatibility_mode HCD_2",
-                                                     release, mode));
+                                       String.format("nodes/local in the metadata directory names DSE release %s: start this " +
+                                                     "node in storage_compatibility_mode %s, not %s, or, if its upgrade " +
+                                                     "from DSE is complete, move nodes/ out of the metadata directory",
+                                                     release, dseMode, mode));
+        throw new StartupException(StartupException.ERR_WRONG_CONFIG,
+                                   String.format("nodes/local in the metadata directory names DSE release %s: this " +
+                                                 "release upgrades in place only from DSE 5.1, 6.8 and 6.9", release));
     }
 
     /**
-     * Outside the DSE modes, refuses to start on the data directories of a DSE 5.1 node: those with a table of DSE's own
-     * and with {@code system.local}, but without a system table that only later releases make, which they do at their
-     * first start. What this misses is left to {@link StartupAdmission#checkLocal}.
+     * Refuses to start on the data directories of a DSE 6 node, whose node metadata files are missing here, and, outside
+     * {@code DSE_5_1}, on those of a DSE 5.1 node: directories with a table of DSE's own and with {@code system.local}, but
+     * without a file of a system table that DSE lacks. A first start that a later check refuses leaves the directories of
+     * these tables empty; one that passes them all writes the ballot file of {@code _paxos_repair_state}. Only that one
+     * counts next to DSE 6's tables: a rollback in place to DSE 6 deletes it and leaves files of others. What this misses
+     * is left to {@link StartupAdmission#checkLocal}.
      */
-    private static void checkDse51DataWithoutFlag() throws StartupException
+    private static void checkDseDataDirectories(StorageCompatibilityMode mode) throws StartupException
     {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (mode.isDse())
-            return;
         boolean started = false;
+        boolean dse6 = false;
+        boolean otherFiles = false;
         File dseTable = null;
         for (File dataDirectory : DatabaseDescriptor.getAllDataFileLocations())
         {
-            File[] systemTables = dataDirectory.resolve(SchemaConstants.SYSTEM_KEYSPACE_NAME).tryList(File::isDirectory);
+            File system = dataDirectory.resolve(SchemaConstants.SYSTEM_KEYSPACE_NAME);
+            File[] systemTables = system.tryList(File::isDirectory);
+            if (systemTables == null && system.exists())
+                throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
+                                           "Unable to check the data directories for those of a DSE node: cannot list " + system);
             for (File directory : systemTables == null ? new File[0] : systemTables)
             {
                 String table = StringUtils.substringBefore(directory.name(), "-");
-                if (SYSTEM_TABLES_SINCE_4_0.contains(table))
-                    return;
+                if (SYSTEM_TABLES_DSE_LACKS.contains(table))
+                {
+                    File[] files = directory.tryList(File::isFile);
+                    if (files != null && files.length > 0)
+                    {
+                        if (table.equals(SystemKeyspace.PAXOS_REPAIR_STATE))
+                            return;
+                        otherFiles = true;
+                    }
+                }
                 started |= table.equals(SystemKeyspace.LOCAL);
+                dse6 |= table.equals(DSE_6_SYSTEM_TABLE);
             }
             for (Map.Entry<String, String> table : DSE_TABLES.entrySet())
             {
@@ -273,14 +297,19 @@ public final class DseStartupChecks
                     dseTable = directory;
             }
         }
-        if (started && dseTable != null)
+        if (!started || dseTable == null || (otherFiles && !dse6))
+            return;
+        if (dse6)
             throw new StartupException(StartupException.ERR_WRONG_CONFIG,
-                                       String.format("The data directories are those of a DSE node, with %s: this release " +
-                                                     "doesn't start on the data of a DSE node in " +
-                                                     "storage_compatibility_mode %s. DSE clusters upgrade to HCD 2.0 " +
-                                                     "(DataStax 5.0) first, and from there to this release in " +
-                                                     "storage_compatibility_mode HCD_2",
-                                                     dseTable, mode));
+                                       String.format("The data directories are those of a DSE 6 node, with %s, but the metadata " +
+                                                     "directory %s has no nodes/local: set metadata_directory to DSE's and " +
+                                                     "storage_compatibility_mode to DSE_6_8 or DSE_6_9, that of its DSE release",
+                                                     dseTable, DatabaseDescriptor.getMetadataDirectory()));
+        if (!mode.isDse51())
+            throw new StartupException(StartupException.ERR_WRONG_CONFIG,
+                                       String.format("The data directories are those of a DSE 5.1 node, with %s: start this " +
+                                                     "node in storage_compatibility_mode %s, not %s",
+                                                     dseTable, StorageCompatibilityMode.DSE_5_1, mode));
     }
 
     /** In a DSE mode, refuses a DSE version this node may not gossip ({@link DseCompat#gossipedDseVersion}). */
