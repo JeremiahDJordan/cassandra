@@ -161,6 +161,7 @@ import org.apache.cassandra.repair.consistent.admin.PendingStat;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompactionParams.TombstoneOption;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.DseCompressors;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -598,7 +599,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             CompressionParams params = CompressionParams.fromMap(opts);
             params.validate();
-            metadata.setLocalOverrides(metadata().unbuild().compression(params).build());
+            TableMetadata overridden = metadata().unbuild().compression(params).build();
+            DseCompressors.checkTable(overridden);
+            metadata.setLocalOverrides(overridden);
         }
         catch (ConfigurationException e)
         {

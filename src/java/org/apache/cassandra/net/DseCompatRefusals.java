@@ -66,8 +66,8 @@ public final class DseCompatRefusals
     public static String refuse(String what, Reason reason)
     {
         refused(what);
-        return "storage_compatibility_mode " + DatabaseDescriptor.getStorageCompatibilityMode() + " refuses " + what +
-               ": " + reason.text;
+        return "storage_compatibility_mode " + DatabaseDescriptor.getOnDiskStorageCompatibilityMode() + " refuses " +
+               what + ": " + reason.text;
     }
 
     /** {@link #refuse(String, Reason)} followed by {@code ; found: <found>}. */
