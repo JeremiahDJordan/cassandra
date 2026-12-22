@@ -105,6 +105,7 @@ import org.apache.cassandra.tcm.RegistrationStatus;
 import org.apache.cassandra.tcm.Startup;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.INativeLibrary;
@@ -483,6 +484,7 @@ public class CassandraDaemon
         // does, wait for gossip to settle before serving clients
         if (GossipTopologyDriver.routes() && !FBUtilities.getBroadcastAddressAndPort().equals(InetAddressAndPort.getLoopbackAddress()))
             Gossiper.waitToSettleAfterJoin();
+        GossipSchemaCoordinator.instance().pushSystemKeyspacesAfterDse();
         // DSE 6 mode: warns when no DSE peer is left (a no-op otherwise)
         DsePeers.warnIfNoneKnownAtStartup();
 

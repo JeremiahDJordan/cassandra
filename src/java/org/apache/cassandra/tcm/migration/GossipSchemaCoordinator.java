@@ -79,12 +79,14 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.SchemaTransformation;
+import org.apache.cassandra.schema.SchemaTransformations;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.schema.Views;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
@@ -245,6 +247,7 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     private final int maxOutstandingVersionRequests;
 
     private volatile AsyncPromise<Void> requestedReset;
+    private volatile List<Mutation> unpushedSystemKeyspaceRows = Collections.emptyList();
 
     private static volatile GossipSchemaCoordinator started;
 
@@ -517,6 +520,51 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     ClusterMetadata writeRows(KeyspaceMetadata keyspace, long timestamp)
     {
         return applyMutations(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.none(), Keyspaces.of(keyspace)), timestamp), false);
+    }
+
+    /**
+     * At a start outside the DSE modes of a node upgraded from DSE, writes the rows that bring the replicated system
+     * keyspaces, kept as DSE defined them in the DSE modes, to this release's definitions: the tables and columns they
+     * lack; their replication, compaction and what only DSE has in them stay. The rows of the schema tables tell what is
+     * missing, as the gossip-mode schema holds tables without rows. A start writes them again when rows with later
+     * timestamps than the definitions' keep other values.
+     */
+    public void writeSystemKeyspacesAfterDse()
+    {
+        StorageCompatibilityMode source = UpgradeSourceRecord.atStartup();
+        if (DseCompat.enabled() || source == null || !source.isDse())
+            return;
+
+        // the replay of the commit log restores what an interrupted start wrote, after this one loaded the schema
+        if (!DistributedSchema.fromSystemTables().equals(ClusterMetadata.current().schema))
+            reloadLocalSchema();
+
+        ClusterMetadata onDisk = new ClusterMetadata(DatabaseDescriptor.getPartitioner(),
+                                                     Directory.EMPTY,
+                                                     new DistributedSchema(SchemaKeyspace.fetchNonSystemKeyspaces()));
+        List<Mutation> mutations = new ArrayList<>();
+        for (Pair<KeyspaceMetadata, Long> keyspace : DistributedSchema.distributedKeyspacesWithGeneration())
+        {
+            Keyspaces updated = SchemaTransformations.updateSystemKeyspace(keyspace.left, keyspace.right).apply(onDisk);
+            mutations.addAll(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(onDisk.schema.getKeyspaces(), updated), keyspace.right));
+        }
+        if (mutations.isEmpty())
+            return;
+        logger.info("Updating the replicated system keyspaces {}, whose definitions came from DSE", SchemaKeyspace.affectedKeyspaces(mutations));
+        if (applyMutations(mutations, false) != null)
+            unpushedSystemKeyspaceRows = mutations;
+    }
+
+    /**
+     * Pushes the rows this start wrote with {@link #writeSystemKeyspacesAfterDse} to the live peers, which otherwise pull
+     * them only after the migration delay: once gossip has settled, as nobody was live when they were written.
+     */
+    public void pushSystemKeyspacesAfterDse()
+    {
+        List<Mutation> mutations = unpushedSystemKeyspaceRows;
+        unpushedSystemKeyspaceRows = Collections.emptyList();
+        if (!mutations.isEmpty())
+            Stage.MIGRATION.submit(() -> pushSchemaMutations(mutations));
     }
 
     /**

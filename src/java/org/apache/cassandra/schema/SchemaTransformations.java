@@ -19,7 +19,9 @@
 package org.apache.cassandra.schema;
 
 import java.nio.ByteBuffer;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -250,10 +252,25 @@ public class SchemaTransformations
 
                             TableMetadata.Builder updatedBuilder = desiredTable.unbuild();
 
+                            // a table defined without a compaction keeps the one it has
+                            if (desiredTable.params.compaction.equals(CompactionParams.DEFAULT))
+                                updatedBuilder.compaction(curTable.params.compaction);
+
+                            Map<ByteBuffer, DroppedColumn> droppedColumns = new HashMap<>();
+                            int nextId = desiredTable.columns().size();
+                            for (Map.Entry<ByteBuffer, DroppedColumn> dropped : curTable.droppedColumns.entrySet())
+                            {
+                                ColumnMetadata restored = desiredTable.getColumn(dropped.getKey());
+                                ColumnMetadata column = TableMetadata.Builder.withUniqueId(dropped.getValue().column, restored == null ? nextId++ : restored.uniqueId);
+                                droppedColumns.put(dropped.getKey(), new DroppedColumn(column, dropped.getValue().droppedTime));
+                            }
+                            updatedBuilder.droppedColumns(droppedColumns);
+
                             for (ColumnMetadata column : curTable.regularAndStaticColumns())
                             {
+                                // its id is one of the current table
                                 if (!desiredTable.regularAndStaticColumns().contains(column))
-                                    updatedBuilder.addColumn(column);
+                                    updatedBuilder.addColumn(TableMetadata.Builder.withUniqueId(column, ColumnMetadata.NO_UNIQUE_ID));
                             }
 
                             updatedKeyspace = updatedKeyspace.withSwapped(updatedKeyspace.tables.with(updatedBuilder.build()));

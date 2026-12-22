@@ -23,7 +23,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableMap;
 
@@ -813,6 +815,33 @@ public class SchemaChangesTest
         assertNotNull(inheritedUdt);
         assertEquals(udt, inheritedUdt);
         assertNull(keyspaceAfterTransformation.types.getNullable(unreferencedUdt.name));
+    }
+
+    @Test
+    public void testUpdateSystemKeyspaceKeepsColumnsAndCompaction()
+    {
+        TableMetadata desired = addTestTable("ks3", "t", "");
+        // a column between those of the new definition, one that was dropped, one that was and came back, and a compaction
+        TableMetadata current = TableMetadata.builder("ks3", "t", desired.id)
+                                             .addPartitionKeyColumn("key", UTF8Type.instance)
+                                             .addClusteringColumn("col", UTF8Type.instance)
+                                             .recordColumnDrop(ColumnMetadata.regularColumn("ks3", "t", "dropped", UTF8Type.instance, ColumnMetadata.NO_UNIQUE_ID), 1)
+                                             .recordColumnDrop(ColumnMetadata.regularColumn("ks3", "t", "val", UTF8Type.instance, ColumnMetadata.NO_UNIQUE_ID), 2)
+                                             .addRegularColumn("extra", UTF8Type.instance)
+                                             .addRegularColumn("val", UTF8Type.instance)
+                                             .compaction(CompactionParams.lcs(Map.of()))
+                                             .build();
+
+        SchemaTransformation transformation = SchemaTransformations.updateSystemKeyspace(KeyspaceMetadata.create("ks3", KeyspaceParams.simple(1), Tables.of(desired)), 1);
+        Keyspaces after = transformation.apply(ClusterMetadataTestHelper.minimalForTesting(Keyspaces.of(KeyspaceMetadata.create("ks3", KeyspaceParams.simple(1), Tables.of(current)))));
+
+        TableMetadata updated = after.getNullable("ks3").tables.getNullable("t");
+        assertEquals(Set.of("key", "col", "val", "extra"),
+                     updated.columns().stream().map(column -> column.name.toString()).collect(Collectors.toSet()));
+        assertEquals(4, updated.columns().stream().map(column -> column.uniqueId).distinct().count());
+        assertEquals(current.params.compaction, updated.params.compaction);
+        assertEquals(current.droppedColumns, updated.droppedColumns);
+        assertEquals(after, transformation.apply(ClusterMetadataTestHelper.minimalForTesting(after)));
     }
 
     private TableMetadata addTestTable(String ks, String cf, String comment)

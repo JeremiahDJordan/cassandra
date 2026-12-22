@@ -923,6 +923,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             // it has peers here
             if (GossipTopologyDriver.routes())
                 Gossiper.waitToSettleAfterJoin();
+            GossipSchemaCoordinator.instance().pushSystemKeyspacesAfterDse();
         }
         else if (gossipMode)
         {

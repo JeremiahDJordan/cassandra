@@ -28,14 +28,16 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 
 /**
  * The replicated system keyspaces ({@code system_auth}, {@code system_distributed}, {@code system_traces}) in a DSE
  * mode: they keep the definitions DSE wrote, since DSE merges the schema it pulls from a peer and a table it does
  * not know stays in its schema after a rollback. This software's additions are made at the first start with
- * storage_compatibility_mode UPGRADING. Meanwhile what needs them is off: the network and CIDR authorizers and the
- * mutual TLS authenticators are refused ({@code AuthConfig}), the reverse permissions index is maintained only where
- * it exists, the partition denylist is off, trace rows leave out the port columns, repair's history insert fails.
+ * storage_compatibility_mode UPGRADING ({@link GossipSchemaCoordinator#writeSystemKeyspacesAfterDse}). Meanwhile
+ * what needs them is off: the network and CIDR authorizers and the mutual TLS authenticators are refused
+ * ({@code AuthConfig}), the reverse permissions index is maintained only where it exists, the partition denylist is
+ * off, trace rows leave out the port columns, repair's history insert fails.
  */
 public final class DseSystemKeyspaces
 {
@@ -48,15 +50,13 @@ public final class DseSystemKeyspaces
     }
 
     /**
-     * In a DSE mode, true for a keyspace already loaded (DSE's definition on an upgraded node): it keeps that
-     * definition, and what this software would add is logged once per keyspace.
+     * True in a DSE mode, for a replicated system keyspace loaded from the schema tables (DSE's definition on an
+     * upgraded node): it keeps that definition, and what this software's {@code keyspace} would add is logged once per
+     * keyspace.
      */
-    public static boolean keepsLoadedDefinition(KeyspaceMetadata keyspace)
+    static boolean keepsLoadedDefinition(KeyspaceMetadata keyspace, KeyspaceMetadata loaded)
     {
         if (!DseCompat.enabled())
-            return false;
-        KeyspaceMetadata loaded = Schema.instance.getKeyspaceMetadata(keyspace.name);
-        if (loaded == null)
             return false;
         if (LOGGED.add(keyspace.name))
             logger.info("storage_compatibility_mode {}: {} keeps its loaded definition until " +

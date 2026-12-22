@@ -172,10 +172,10 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
 
     /**
      * The schema of a node in gossip mode: the keyspaces of the schema tables, with the distributed system keyspaces'
-     * tables they don't have, and the digest of the schema tables as its version. If this node was upgraded before,
-     * failed to initialize the metadata service or was downgraded, the schema tables may hold the metadata keyspace;
-     * it is left out, as {@link SchemaKeyspace#calculateSchemaDigest} leaves it out, since it would be configured with
-     * the global partitioner. The metadata service creates it afresh from
+     * tables they don't have outside the DSE modes, and the digest of the schema tables as its version. If this node was
+     * upgraded before, failed to initialize the metadata service or was downgraded, the schema tables may hold the
+     * metadata keyspace; it is left out, as {@link SchemaKeyspace#calculateSchemaDigest} leaves it out, since it would
+     * be configured with the global partitioner. The metadata service creates it afresh from
      * {@link DistributedMetadataLogKeyspace#initialMetadata}.
      */
     public static DistributedSchema fromSystemTables(Keyspaces keyspaces, UUID digest)
@@ -188,7 +188,7 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
             if (ksm.name.equals(SchemaConstants.METADATA_KEYSPACE_NAME))
                 continue;
             kss = kss.withAddedOrUpdated(kss.get(ksm.name)
-                                            .map(k -> merged(ksm, k))
+                                            .map(k -> DseSystemKeyspaces.keepsLoadedDefinition(k, ksm) ? ksm : merged(ksm, k))
                                             .orElse(ksm));
         }
         return new DistributedSchema(kss, Epoch.UPGRADE_GOSSIP, digest);

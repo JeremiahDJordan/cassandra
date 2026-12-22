@@ -863,6 +863,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             BootstrapAndReplace.checkUnsafeReplace(shouldBootstrap());
         }
 
+        // before this node gossips its schema version, sets up auth and serves clients
+        if (ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
+            GossipSchemaCoordinator.instance().writeSystemKeyspacesAfterDse();
+
         // before gossip starts, as DSE nodes take the version of this node from its first states
         if (DseCompat.enabled())
         {
