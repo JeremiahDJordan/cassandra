@@ -23,7 +23,6 @@ import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
-import java.nio.file.Files;
 import java.nio.file.FileStore;
 import java.util.Arrays;
 import java.util.Collection;
@@ -888,20 +887,16 @@ public class DatabaseDescriptorTest
         ParameterizedClass savedCompression = DatabaseDescriptor.getCommitLogCompression();
         EncryptionContext savedEncryptionContexg = DatabaseDescriptor.getEncryptionContext();
         Config.DiskAccessMode savedCommitLogDOS = DatabaseDescriptor.getCommitLogWriteDiskAccessMode();
-        File savedCommitLogLocation = DatabaseDescriptor.getCommitLogLocation();
 
         try
         {
-            // block size available
-            DatabaseDescriptor.setCommitLogLocation(new File(Files.createTempDirectory("testCommitLogDiskAccessMode")));
-
-            // no encryption or compression
+            // block size available, no encryption or compression
             DatabaseDescriptor.setCommitLogCompression(null);
             DatabaseDescriptor.setEncryptionContext(null);
             DatabaseDescriptor.getRawConfig().disk_optimization_strategy = Config.DiskOptimizationStrategy.spinning;
-            assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct);
+            assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct, Config.DiskAccessMode.standard);
             DatabaseDescriptor.getRawConfig().disk_optimization_strategy = Config.DiskOptimizationStrategy.ssd;
-            assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct, Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct);
+            assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct, Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct, Config.DiskAccessMode.standard);
 
             // compression enabled
             DatabaseDescriptor.setCommitLogCompression(new ParameterizedClass("LZ4Compressor", null));
@@ -930,9 +925,9 @@ public class DatabaseDescriptorTest
                 DatabaseDescriptor.setCommitLogCompression(null);
                 DatabaseDescriptor.setEncryptionContext(null);
                 DatabaseDescriptor.getRawConfig().disk_optimization_strategy = Config.DiskOptimizationStrategy.spinning;
-                assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap);
+                assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.standard);
                 DatabaseDescriptor.getRawConfig().disk_optimization_strategy = Config.DiskOptimizationStrategy.ssd;
-                assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap);
+                assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.standard);
 
                 // compression enabled
                 DatabaseDescriptor.setCommitLogCompression(new ParameterizedClass("LZ4Compressor", null));
@@ -956,7 +951,6 @@ public class DatabaseDescriptorTest
             DatabaseDescriptor.setCommitLogCompression(savedCompression);
             DatabaseDescriptor.setEncryptionContext(savedEncryptionContexg);
             DatabaseDescriptor.setCommitLogWriteDiskAccessMode(savedCommitLogDOS);
-            DatabaseDescriptor.setCommitLogLocation(savedCommitLogLocation);
         }
     }
 
@@ -989,6 +983,33 @@ public class DatabaseDescriptorTest
         }
     }
     
+    @Test
+    public void testCommitLogDiskAccessModeOnStartup() throws IOException
+    {
+        Config config = DatabaseDescriptor.loadConfig();
+        File commitLogLocation = new File(temporaryFolder.getRoot(), "commitlog");
+        config.commitlog_directory = commitLogLocation.absolutePath();
+        config.commitlog_compression = null;
+        config.transparent_data_encryption_options = new TransparentDataEncryptionOptions();
+        config.commitlog_disk_access_mode = Config.DiskAccessMode.auto;
+        config.disk_optimization_strategy = Config.DiskOptimizationStrategy.ssd;
+
+        try
+        {
+            DatabaseDescriptor.resetUnsafe();
+            // a starting node has no commit log directory yet
+            DatabaseDescriptor.setCommitLogLocation(null);
+            DatabaseDescriptor.daemonInitialization(() -> config);
+            assertThat(DatabaseDescriptor.getCommitLogWriteDiskAccessMode()).isEqualTo(Config.DiskAccessMode.direct);
+            assertThat(DatabaseDescriptor.getCommitLogLocation()).isEqualTo(commitLogLocation);
+        }
+        finally
+        {
+            DatabaseDescriptor.resetUnsafe();
+            DatabaseDescriptor.daemonInitialization();
+        }
+    }
+
     @Test
     public void testDataFileDirectoriesMinTotalSpaceInGB() throws IOException
     {

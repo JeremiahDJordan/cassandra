@@ -130,11 +130,17 @@ public abstract class CommitLogTest
 
     private static JVMKiller oldKiller;
     private static KillerForTests testKiller;
+    private static Config.DiskAccessMode configuredCommitLogDiskAccessMode;
+
+    private final boolean standardSegments;
 
     public CommitLogTest(ParameterizedClass commitLogCompression, EncryptionContext encryptionContext, Config.DiskAccessMode diskAccessMode)
     {
         DatabaseDescriptor.setCommitLogCompression(commitLogCompression);
         DatabaseDescriptor.setEncryptionContext(encryptionContext);
+        // standard also selects buffered segments for an uncompressed, unencrypted log
+        standardSegments = diskAccessMode == Config.DiskAccessMode.standard && commitLogCompression == null && !encryptionContext.isEnabled();
+        DatabaseDescriptor.setCommitLogWriteDiskAccessMode(standardSegments ? Config.DiskAccessMode.standard : configuredCommitLogDiskAccessMode);
         DatabaseDescriptor.initializeCommitLogDiskAccessMode();
         if (diskAccessMode != null)
             DatabaseDescriptor.setDiskAccessMode(diskAccessMode);
@@ -173,6 +179,7 @@ public abstract class CommitLogTest
         // see CASSANDRA-12854
         KeyspaceParams.DEFAULT_LOCAL_DURABLE_WRITES = false;
 
+        configuredCommitLogDiskAccessMode = DatabaseDescriptor.getRawConfig().commitlog_disk_access_mode;
         SchemaLoader.prepareServer();
         StorageService.instance.getTokenMetadata().updateHostId(UUID.randomUUID(), FBUtilities.getBroadcastAddressAndPort());
 
@@ -297,6 +304,12 @@ public abstract class CommitLogTest
         }
     }
 
+
+    @Test
+    public void testUncompressedSegmentInStandardMode()
+    {
+        assertEquals(standardSegments, CommitLog.instance.getSegmentManager().allocatingFrom() instanceof UncompressedSegment);
+    }
 
     @Test
     public void testRecoveryWithEmptyLog() throws Exception

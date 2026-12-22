@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.config;
 
+import java.io.IOError;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.RuntimeMXBean;
@@ -1619,7 +1620,15 @@ public class DatabaseDescriptor
         {
             try
             {
-                directIOSupported = FileUtils.getBlockSize(getCommitLogLocation()) > 0;
+                if (conf.commitlog_directory == null)
+                    throw new ConfigurationException("commitlog_directory must be specified", false);
+
+                File commitLogLocation = StorageProvider.instance.createDirectory(conf.commitlog_directory, StorageProvider.DirectoryType.COMMITLOG);
+                directIOSupported = FileUtils.getBlockSize(commitLogLocation) > 0;
+            }
+            catch (IOError | ConfigurationException ex)
+            {
+                throw ex;
             }
             catch (RuntimeException e)
             {
@@ -1658,7 +1667,7 @@ public class DatabaseDescriptor
         {
             throw new ConfigurationException("commitlog_disk_access_mode = " + accessModeDirectIoPair.left + " is not supported with compression or encryption. Please use 'auto' when unsure.", false);
         }
-        else if (!compressOrEncrypt && accessModeDirectIoPair.left != DiskAccessMode.mmap && accessModeDirectIoPair.left != DiskAccessMode.direct)
+        else if (!compressOrEncrypt && accessModeDirectIoPair.left != DiskAccessMode.mmap && accessModeDirectIoPair.left != DiskAccessMode.direct && accessModeDirectIoPair.left != DiskAccessMode.standard)
         {
             throw new ConfigurationException("commitlog_disk_access_mode = " + accessModeDirectIoPair.left + " is not supported. Please use 'auto' when unsure.", false);
         }
