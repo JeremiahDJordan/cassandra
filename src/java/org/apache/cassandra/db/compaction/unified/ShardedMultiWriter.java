@@ -34,6 +34,7 @@ import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.ShardTracker;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -53,6 +54,7 @@ import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
@@ -164,7 +166,7 @@ public class ShardedMultiWriter implements SSTableMultiWriter
     @Override
     public boolean supportsTrieWrite()
     {
-        return writers[0] instanceof TrieTableWriter;
+        return writers[0] instanceof TrieTableWriter && ((TrieTableWriter) writers[0]).supportsTrieWrite();
     }
 
     @Override
@@ -206,7 +208,27 @@ public class ShardedMultiWriter implements SSTableMultiWriter
             {
                 if (wroteAny)
                     writers[++currentWriter] = createWriter();
-                ((TrieTableWriter) writers[currentWriter]).writeTrie(shardSubtrie, sourceMetadata);
+                TrieTableWriter writer = (TrieTableWriter) writers[currentWriter];
+                // An index created since the first writer was opened may need the rows of this shard.
+                if (writer.supportsTrieWrite())
+                {
+                    writer.writeTrie(shardSubtrie, sourceMetadata);
+                }
+                else
+                {
+                    try (CloseableIterator<TrieBackedPartition> partitions = TrieMemtable.partitionsForFlush(shardSubtrie, sourceMetadata))
+                    {
+                        while (partitions.hasNext())
+                        {
+                            if (isAborting.getAsBoolean())
+                                return false;
+                            try (UnfilteredRowIterator partition = partitions.next().unfilteredIterator())
+                            {
+                                writer.append(partition);
+                            }
+                        }
+                    }
+                }
                 wroteAny = true;
             }
 

@@ -46,6 +46,9 @@ import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
+import org.apache.cassandra.db.tries.BasicCursor;
+import org.apache.cassandra.db.tries.Cursor;
+import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryBaseTrie;
@@ -54,6 +57,7 @@ import org.apache.cassandra.db.tries.InMemoryRangeTrie;
 import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.TrieSet;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
+import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -224,6 +228,93 @@ public class TrieBackedPartition implements Partition
         return live instanceof LivenessInfo ? live
                                             : marker != null && marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW) ? marker
                                                                                                                            : null;
+    }
+
+    /// Decodes the clustering at `path[start, end)` of a partition trie, as found by [RowWalker].
+    public static Clustering<?> clusteringFromPath(ClusteringComparator comparator, byte[] path, int start, int end)
+    {
+        if (isExactStaticClusteringPath(path, start, end - start))
+            return Clustering.STATIC_CLUSTERING;
+        if (comparator.size() == 0)
+            return Clustering.EMPTY;
+        return comparator.clusteringFromByteComparable(ByteBufferAccessor.instance,
+                                                       ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, path, start, end - start),
+                                                       BYTE_COMPARABLE_VERSION);
+    }
+
+    private static Object partitionOrRowMarker(Object live, TrieTombstoneMarker marker)
+    {
+        return isPartitionBoundary(live) ? live : rowMarker(live, marker);
+    }
+
+    /// Walks the rows of a trie that holds one partition (rooted at its partition marker) or several (e.g. the trie of
+    /// a memtable or sstable), in order. The rows are those [#rowsIncludingStatic] presents: the static row if it has
+    /// any content, and every row with liveness info or a row level deletion marker, including rows that only hold
+    /// deletions. Range tombstone bounds are not rows.
+    ///
+    /// Writers of sstables and index builds use this walk to number the rows of an sstable identically.
+    public static abstract class RowWalker
+    {
+        private DeletionAwareCursor.SwitchableLiveAndDeletionsMergeCursor<Object, TrieTombstoneMarker, Object> cursor;
+
+        /// Called at the start of each partition; `path[0, keyLength)` is its key, empty for a single partition trie.
+        protected abstract void onPartition(byte[] path, int keyLength);
+
+        /// Called for each row of the current partition; `path[rowStart, rowEnd)` is its clustering.
+        protected abstract void onRow(byte[] path, int rowStart, int rowEnd);
+
+        /// The trie of the row given to [#onRow], without covering deletions, as the row iterators present it.
+        protected DeletionAwareTrie<Object, TrieTombstoneMarker> rowTrie()
+        {
+            return cursor.deletionAwareTail(false);
+        }
+
+        public void walk(DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
+        {
+            try (DeletionAwareCursor.SwitchableLiveAndDeletionsMergeCursor<Object, TrieTombstoneMarker, Object> c =
+                     trie.mergedCursorSwitchable(TrieBackedPartition::partitionOrRowMarker, Direction.FORWARD))
+            {
+                cursor = c;
+                TriePathReconstructor path = new TriePathReconstructor();
+                int keyLength = 0;
+                Object content = BasicCursor.content(c, c.encodedPosition());
+                while (true)
+                {
+                    if (content == null)
+                    {
+                        content = c.advanceToContent(path);
+                        if (content == null)
+                            return;
+                    }
+
+                    if (isPartitionBoundary(content))
+                    {
+                        keyLength = path.keyPos;
+                        onPartition(path.keyBytes, keyLength);
+                        content = null;
+                        continue;
+                    }
+
+                    onRow(path.keyBytes, keyLength, path.keyPos);
+                    long pos = c.skipTo(Cursor.positionForSkippingBranch(c.encodedPosition()));
+                    if (Cursor.isExhausted(pos))
+                        return;
+                    int depth = Cursor.depth(pos);
+                    if (depth > 0)
+                    {
+                        path.resetPathLength(depth - 1);
+                        path.addPathByte(Cursor.incomingTransition(pos));
+                    }
+                    else
+                        path.resetPathLength(0);
+                    content = BasicCursor.content(c, pos);
+                }
+            }
+            finally
+            {
+                cursor = null;
+            }
+        }
     }
 
     /// Implementation of an iterator over rows. Note that because the legacy containers store deleted rows as [Row]s

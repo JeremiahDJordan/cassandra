@@ -28,6 +28,7 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.BufferDecoratedKey;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
@@ -40,10 +41,12 @@ import org.apache.cassandra.db.UnfilteredValidation;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
+import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -957,6 +960,85 @@ public class TrieTableReader extends SSTableReaderWithFilter
     public IKeyFetcher openKeyFetcher(boolean isForSASI)
     {
         throw new UnsupportedOperationException("TrieTable SSTables do not support SASI/SAI key fetchers");
+    }
+
+    /// Receives the partitions and rows of [#scanRowsForIndexBuild].
+    public interface IndexBuildConsumer
+    {
+        /// @param position an estimate of the position of the partition in the uncompressed data file, from the number
+        ///                 of partitions given so far
+        void startPartition(DecoratedKey key, long position);
+
+        void row(Row row);
+    }
+
+    /// Gives every partition of this sstable and the rows [TrieBackedPartition.RowWalker] finds in it, in the order
+    /// [TrieTableWriter] gave them to its observers. Cells of columns dropped from `targetMetadata` are left out, and a
+    /// row that only held such cells is given as an empty row, so that index builds number rows as the writer did.
+    /// Callers must hold a [Ref] to this reader.
+    public void scanRowsForIndexBuild(TableMetadata targetMetadata, IndexBuildConsumer consumer)
+    {
+        // Always walk the full rawTrie (ignoring MOVED_START) so row IDs match shared per-SSTable components.
+        DeletionAwareTrie<Object, TrieTombstoneMarker> view = rawTrie;
+        if (view == null)
+            return;
+
+        try (TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<Object, TrieTombstoneMarker, PartitionTail> partitions =
+                 new TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<>(view, Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY)
+                 {
+                     @Override
+                     protected PartitionTail mapContent(Object content, DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie, byte[] bytes, int byteLength)
+                     {
+                         DecoratedKey key = BufferDecoratedKey.fromByteComparable(
+                             ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, bytes, 0, byteLength),
+                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                             metadata().partitioner);
+                         return new PartitionTail(key, tailTrie);
+                     }
+                 })
+        {
+            long length = uncompressedLength();
+            long estimatedKeys = estimatedKeys();
+            long partitionsGiven = 0;
+            while (partitions.hasNext())
+            {
+                PartitionTail partition = partitions.next();
+                long position = (long) ((double) length * partitionsGiven / Math.max(estimatedKeys, partitionsGiven + 1));
+                consumer.startPartition(partition.key, position);
+                ++partitionsGiven;
+                DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = normalizePartitionTrie(partition.trie, targetMetadata);
+                new TrieBackedPartition.RowWalker()
+                {
+                    @Override
+                    protected void onPartition(byte[] path, int keyLength)
+                    {
+                    }
+
+                    @Override
+                    protected void onRow(byte[] path, int rowStart, int rowEnd)
+                    {
+                        Clustering<?> clustering = TrieBackedPartition.clusteringFromPath(targetMetadata.comparator, path, rowStart, rowEnd);
+                        DeletionAwareTrie<Object, TrieTombstoneMarker> rowTrie =
+                            normalized == partition.trie
+                            ? rowTrie()
+                            : normalized.tailTrie(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path, rowStart, rowEnd - rowStart), false);
+                        consumer.row(rowTrie != null ? TrieBackedRow.create(targetMetadata, clustering, rowTrie) : BTreeRow.emptyRow(clustering));
+                    }
+                }.walk(partition.trie);
+            }
+        }
+    }
+
+    private static final class PartitionTail
+    {
+        final DecoratedKey key;
+        final DeletionAwareTrie<Object, TrieTombstoneMarker> trie;
+
+        PartitionTail(DecoratedKey key, DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
+        {
+            this.key = key;
+            this.trie = trie;
+        }
     }
 
     @Override

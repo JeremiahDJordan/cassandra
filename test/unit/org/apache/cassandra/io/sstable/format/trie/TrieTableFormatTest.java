@@ -65,7 +65,6 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
@@ -554,7 +553,7 @@ public class TrieTableFormatTest extends CQLTester
     }
 
     @Test
-    public void testVerifierQuickOwnershipCheckAndSimpleIteratorAndSaiRejection() throws Throwable
+    public void testVerifierQuickOwnershipCheckAndSimpleIterator() throws Throwable
     {
         SSTableFormat<?, ?> prev = DatabaseDescriptor.getSelectedSSTableFormat();
         DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
@@ -562,10 +561,6 @@ public class TrieTableFormatTest extends CQLTester
         {
             createTable("CREATE TABLE %s (pk int, ck int, s text static, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
             disableCompaction();
-
-            // SAI creation must be rejected when trie SSTable format is selected.
-            assertThrows(InvalidRequestException.class,
-                         () -> execute("CREATE INDEX ON %s (v) USING 'sai'"));
 
             execute("INSERT INTO %s (pk, ck, s, v) VALUES (1, 1, 'st', 10) USING TIMESTAMP 100");
             execute("DELETE v FROM %s USING TIMESTAMP 200 WHERE pk = 1 AND ck = 2");

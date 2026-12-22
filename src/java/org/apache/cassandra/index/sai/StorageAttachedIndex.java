@@ -458,19 +458,6 @@ public class StorageAttachedIndex implements Index
     {
         this.baseCfs = baseCfs;
         this.config = config;
-        if (DatabaseDescriptor.getSelectedSSTableFormat() instanceof TrieTableFormat)
-        {
-            throw new ConfigurationException(
-                "Storage-attached indexes (SAI) are not supported with the trie SSTable format on " + baseCfs.metadata());
-        }
-        for (SSTableReader sstable : baseCfs.getLiveSSTables())
-        {
-            if (sstable instanceof TrieTableReader)
-            {
-                throw new ConfigurationException(
-                    "Storage-attached indexes (SAI) are not supported on tables with existing trie SSTables: " + baseCfs.metadata());
-            }
-        }
         TableMetadata tableMetadata = baseCfs.metadata();
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(tableMetadata, config);
         this.indexContext = new IndexContext(tableMetadata.keyspace,
@@ -482,6 +469,22 @@ public class StorageAttachedIndex implements Index
                                              target.right,
                                              config,
                                              baseCfs);
+    }
+
+    private static boolean usesTrieSSTables(TableMetadata metadata)
+    {
+        if (DatabaseDescriptor.getSelectedSSTableFormat() instanceof TrieTableFormat)
+            return true;
+        ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(metadata.id);
+        if (cfs != null)
+        {
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+            {
+                if (sstable instanceof TrieTableReader)
+                    return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -580,23 +583,6 @@ public class StorageAttachedIndex implements Index
             throw new InvalidRequestException("Storage-attached index does not support the following IPartitioner implementations: " + ILLEGAL_PARTITIONERS);
         }
 
-        if (DatabaseDescriptor.getSelectedSSTableFormat() instanceof TrieTableFormat)
-        {
-            throw new InvalidRequestException("Storage-attached indexes (SAI) are not supported with the trie SSTable format");
-        }
-        ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(metadata.id);
-        if (cfs != null)
-        {
-            for (SSTableReader sstable : cfs.getLiveSSTables())
-            {
-                if (sstable instanceof TrieTableReader)
-                {
-                    throw new InvalidRequestException(
-                        "Storage-attached indexes (SAI) are not supported on tables with existing trie SSTables");
-                }
-            }
-        }
-
         String targetColumn = options.get(IndexTarget.TARGET_OPTION_NAME);
 
         if (targetColumn == null)
@@ -614,6 +600,13 @@ public class StorageAttachedIndex implements Index
         if (target == null)
         {
             throw new InvalidRequestException("Failed to retrieve target column for: " + targetColumn);
+        }
+
+        Version version = Version.current(metadata.keyspace).forTable(metadata, Collections.emptyList(), Collections::emptyList);
+        if (!version.onOrAfter(Version.BA) && usesTrieSSTables(metadata))
+        {
+            throw new InvalidRequestException("Storage-attached index version " + version +
+                                              " does not support the trie SSTable format");
         }
 
         // Check for duplicate indexes considering both target and analyzer configuration

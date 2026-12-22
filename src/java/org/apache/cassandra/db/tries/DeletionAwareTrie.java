@@ -655,6 +655,14 @@ extends BaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>>, BasicDe
         return dir -> new DeletionAwareCursor.SwitchableLiveAndDeletionsMergeCursor<>(resolver, cursor(dir));
     }
 
+    /// Returns a cursor over [#mergedTrieSwitchable], which can also give the deletion-aware tail of the trie at its
+    /// position (see [DeletionAwareCursor.LiveAndDeletionsMergeCursor#deletionAwareTail]).
+    default <Z> DeletionAwareCursor.SwitchableLiveAndDeletionsMergeCursor<T, D, Z> mergedCursorSwitchable(BiFunction<T, D, Z> resolver,
+                                                                                                          Direction direction)
+    {
+        return new DeletionAwareCursor.SwitchableLiveAndDeletionsMergeCursor<>(resolver, cursor(direction));
+    }
+
     static <T, D extends RangeState<D>>
     DeletionAwareTrie<T, D> empty(ByteComparable.Version byteComparableVersion)
     {

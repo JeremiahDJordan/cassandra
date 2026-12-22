@@ -61,6 +61,7 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.index.IndexBuildDecider;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
@@ -79,6 +80,7 @@ import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableWriter;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.schema.DroppedColumn;
@@ -469,13 +471,8 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             if (indexes.isEmpty())
                 return false;
 
-            if (sstable instanceof TrieTableReader)
-            {
-                throw new UnsupportedOperationException(
-                    "Storage-attached indexes (SAI) cannot be built on trie format SSTable " + sstable.descriptor);
-            }
-
-            try (RandomAccessReader dataFile = sstable.openDataReaderForScan();
+            // Trie sstables are read through their trie, not as a data file of serialized partitions.
+            try (RandomAccessReader dataFile = sstable instanceof TrieTableReader ? null : sstable.openDataReaderForScan();
                  LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.INDEX_BUILD, sstable))
             {
                 boolean numberEmptyStaticRows;
@@ -1047,6 +1044,12 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                                  StorageAttachedIndexWriter indexWriter,
                                  boolean numberEmptyStaticRows) throws IOException
     {
+        if (sstable instanceof TrieTableReader)
+        {
+            indexTrieTable((TrieTableReader) sstable, indexWriter, indexDescriptor);
+            return;
+        }
+
         long previousBytesRead = 0;
 
         // The key reader already knows the data position of each partition. Looking it up with sstable#getPosition would
@@ -1056,11 +1059,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         {
             while (!keys.isExhausted())
             {
-                if (isStopRequested())
-                {
-                    logger.debug(indexDescriptor.logMessage("Index build has been stopped. Reason: {}"), trigger());
-                    throw new CompactionInterruptedException(getProgress(), trigger());
-                }
+                checkStopRequested(indexDescriptor);
 
                 DecoratedKey key = sstable.decorateKey(keys.key());
                 long position = keys.dataPosition();
@@ -1107,7 +1106,8 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         // Without static columns, there are no static rows to number. (If every static column of the table was
         // dropped, the build can't read the static rows any more: if the components numbered them, the row count
         // check fails the build.)
-        if (!metadata.hasStaticColumns())
+        // The components of trie sstables never number them.
+        if (!metadata.hasStaticColumns() || sstable instanceof TrieTableReader)
             return false;
 
         OnDiskFormat format = components.onDiskFormat();
@@ -1185,6 +1185,41 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         try (PrimaryKeyMap.Factory factory = format.newPrimaryKeyMapFactory(components, keyFactory, sstable))
         {
             return factory.count();
+        }
+    }
+
+    /**
+     * Gives the index writer the rows of a trie sstable in the order its writer numbered them, including the rows
+     * that only held dropped columns, so that the row ids match the existing per-SSTable components.
+     */
+    private void indexTrieTable(TrieTableReader sstable, StorageAttachedIndexWriter indexWriter, IndexDescriptor indexDescriptor)
+    {
+        long bytesBefore = bytesProcessed;
+        sstable.scanRowsForIndexBuild(metadata, new TrieTableReader.IndexBuildConsumer()
+        {
+            @Override
+            public void startPartition(DecoratedKey key, long position)
+            {
+                checkStopRequested(indexDescriptor);
+                bytesProcessed = bytesBefore + position;
+                indexWriter.startPartition(key, 0L, 0L);
+            }
+
+            @Override
+            public void row(Row row)
+            {
+                TrieTableWriter.notifyRow(indexWriter, row);
+            }
+        });
+        bytesProcessed = bytesBefore + sstable.uncompressedLength();
+    }
+
+    private void checkStopRequested(IndexDescriptor indexDescriptor)
+    {
+        if (isStopRequested())
+        {
+            logger.debug(indexDescriptor.logMessage("Index build has been stopped. Reason: {}"), trigger());
+            throw new CompactionInterruptedException(getProgress(), trigger());
         }
     }
 
