@@ -347,11 +347,12 @@ public class DsePreflightTest
     @Test
     public void aPeerAlreadyUpgradedIsReportedNotRefused() throws IOException
     {
-        DseNodeFixture node = DseNodeFixture.create(temporaryFolder.newFolder().toPath(), DseFixtures.nodesDirectoryMixed());
+        DseNodeFixture node = DseNodeFixture.createMixed(temporaryFolder.newFolder().toPath());
+        String release = DseNodeFixture.UPGRADED_RELEASE;
         Run run = assertReady(run(node));
         assertThat(run.report.node.broadcastAddress).isEqualTo("192.168.57.12");
-        assertThat(run.report.peers).anyMatch(p -> p.upgraded && "192.168.57.13".equals(p.address) && "5.0.7.0-SNAPSHOT".equals(p.releaseVersion));
-        assertThat(run.messages("UPGRADED_PEERS")).contains("192.168.57.13 (release 5.0.7.0-SNAPSHOT)");
+        assertThat(run.report.peers).anyMatch(p -> p.upgraded && "192.168.57.13".equals(p.address) && release.equals(p.releaseVersion));
+        assertThat(run.messages("UPGRADED_PEERS")).contains("192.168.57.13 (release " + release + ')');
         assertThat(run.codes(Finding.Severity.BLOCKING)).doesNotContain("MIXED_RELEASES");
     }
 
@@ -2807,8 +2808,8 @@ public class DsePreflightTest
     @Test
     public void theMajorReleaseOfUpgradedPeersIsThatOfThisBuild()
     {
-        assertThat(NodeInspector.upgradedMajor("6.1.0")).isEqualTo(6);
-        assertThat(NodeInspector.upgradedMajor("Unknown")).as("a build that does not know its release").isEqualTo(NodeInspector.HCD_20_MAJOR);
+        assertThat(NodeInspector.upgradedMajor("7.1.0")).isEqualTo(7);
+        assertThat(NodeInspector.upgradedMajor("Unknown")).as("a build that does not know its release").isEqualTo(6);
         assertThat(NodeInspector.upgradedMajor()).isEqualTo(NodeInspector.upgradedMajor(FBUtilities.getReleaseVersionString()));
     }
 

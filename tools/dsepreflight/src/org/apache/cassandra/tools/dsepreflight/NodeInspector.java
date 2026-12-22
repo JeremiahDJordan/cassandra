@@ -115,8 +115,8 @@ final class NodeInspector
     /** The EC2 snitches: DSE has no {@code ec2_naming_scheme} and always uses the legacy names. */
     static final Set<String> EC2_SNITCHES = Set.of("Ec2Snitch", "Ec2MultiRegionSnitch");
     static final String LOCATOR_PACKAGE = "org.apache.cassandra.locator.";
-    /** The major version of HCD 2.0's releases, for a build whose release is not known (no version.properties). */
-    static final int HCD_20_MAJOR = 5;
+    /** The major version of this software's releases, for a build whose release is not known (no version.properties). */
+    static final int RELEASE_MAJOR = 6;
     /** The longest parameters the header of a DSE hints file is taken to hold; a longer length is a damaged header. */
     static final int MAX_HINTS_PARAMETERS_BYTES = 64 * 1024;
     /** The tables DSE encrypts while system_info_encryption is enabled in dse.yaml. */
@@ -1903,7 +1903,7 @@ final class NodeInspector
     /**
      * Whether a release recorded for a peer has the major version of this build ({@link #upgradedMajor}): a node
      * already upgraded. Any other release that is not a DSE 6 one (DSE 5.1's {@code 3.11.x}, HCD 1.2's
-     * {@code 4.0.11.x}, ...) is a node that cannot be in the cluster at the upgrade.
+     * {@code 4.0.11.x}, HCD 2.0's {@code 5.0.x}, ...) is a node that cannot be in the cluster at the upgrade.
      */
     static boolean isUpgradedRelease(CassandraVersion release)
     {
@@ -1911,7 +1911,7 @@ final class NodeInspector
     }
 
     /**
-     * The major version of the release of this build, or {@link #HCD_20_MAJOR} when the build does not know its
+     * The major version of the release of this build, or {@link #RELEASE_MAJOR} when the build does not know its
      * release.
      */
     static int upgradedMajor()
@@ -1927,7 +1927,7 @@ final class NodeInspector
     static int upgradedMajor(@Nullable String buildRelease)
     {
         CassandraVersion build = parse(buildRelease);
-        return build == null ? HCD_20_MAJOR : build.major;
+        return build == null ? RELEASE_MAJOR : build.major;
     }
 
     private void inspectCommitLog()

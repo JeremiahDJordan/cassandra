@@ -127,7 +127,7 @@ public class ClusterAggregateTest
     {
         Path reports = temporaryFolder.newFolder("reports").toPath();
         DseNodeFixture first = DseNodeFixture.create(temporaryFolder.newFolder().toPath());
-        DseNodeFixture second = DseNodeFixture.create(temporaryFolder.newFolder().toPath(), DseFixtures.nodesDirectoryMixed());
+        DseNodeFixture second = DseNodeFixture.createMixed(temporaryFolder.newFolder().toPath());
         assertThat(DsePreflightTest.run(reports.resolve("node2.json"), second.args()).exitCode).isEqualTo(DsePreflight.EXIT_READY);
         assertThat(DsePreflightTest.run(reports.resolve("node1.json"), first.args()).exitCode).isEqualTo(DsePreflight.EXIT_READY);
 
@@ -143,7 +143,7 @@ public class ClusterAggregateTest
         first.editLocal(local -> local.put("schema_version", uuidAsDseWritesIt(secondReport.node.schemaVersion)));
         first.editPeers(peers -> peers.forEach(peer -> {
             if (secondReport.peers.stream().anyMatch(p -> p.upgraded && p.hostId.equals(hostId(peer))))
-                peer.put("release_version", "5.0.7.0-SNAPSHOT");
+                peer.put("release_version", DseNodeFixture.UPGRADED_RELEASE);
             else
                 peer.put("schema_version", uuidAsDseWritesIt(secondReport.node.schemaVersion));
         }));

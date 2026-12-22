@@ -114,6 +114,23 @@ final class DseNodeFixture
         return create(root, nodesSource, false);
     }
 
+    /** The release of the peer that already upgraded, see {@link #createMixed(Path)}. */
+    static final String UPGRADED_RELEASE = "6.0.0";
+
+    /**
+     * The node of {@link DseFixtures#nodesDirectoryMixed()}, whose peer already upgraded, at release 5.0.7 there, runs
+     * {@link #UPGRADED_RELEASE}.
+     */
+    static DseNodeFixture createMixed(Path root) throws IOException
+    {
+        DseNodeFixture node = create(root, DseFixtures.nodesDirectoryMixed());
+        node.editPeers(peers -> peers.forEach(peer -> {
+            if ("5.0.7.0-SNAPSHOT".equals(peer.get("release_version")))
+                peer.put("release_version", UPGRADED_RELEASE);
+        }));
+        return node;
+    }
+
     /** As {@link #create(Path, Path)}, keeping the materialized view of the fixture with {@code withView}. */
     private static DseNodeFixture create(Path root, Path nodesSource, boolean withView) throws IOException
     {
