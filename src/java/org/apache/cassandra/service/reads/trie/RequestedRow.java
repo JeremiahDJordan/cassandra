@@ -106,12 +106,17 @@ final class RequestedRow
             for (byte b : path)
                 cellPath.addPathByte(b);
             int[] columnEnd = new int[1];
+            long position = cursor.encodedPosition();
             while (true)
             {
-                T content = cursor.advanceToContent(cellPath);
-                if (content == null || Cursor.depth(cursor.encodedPosition()) <= path.length)
+                long next = cursor.advanceMultiple(cellPath);
+                if (Cursor.isExhausted(next) || Cursor.depth(next) <= path.length)
                     return;
-                long timestamp = timestamps.applyAsLong(content);
+                TrieReadMergeResolver.advancePath(cellPath, position, next);
+                position = next;
+
+                T content = cursor.content();
+                long timestamp = content != null ? timestamps.applyAsLong(content) : Long.MIN_VALUE;
                 if (timestamp == Long.MIN_VALUE)
                     continue;
                 int column = TrieSchemaNormalizer.decodeColumnIndexAndEnd(cellPath.keyBytes, path.length, cellPath.keyPos, columnEnd);

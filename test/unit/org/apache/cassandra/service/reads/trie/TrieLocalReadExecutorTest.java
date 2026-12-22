@@ -996,6 +996,9 @@ public class TrieLocalReadExecutorTest extends CQLTester
         }
     }
 
+    /// Of different lengths, and with bytes that can be taken for the index of a column.
+    private static final String[] CLUSTERINGS = { "row0", "row0\1\1\1\1", "row1", "row1\1\0\1\0\1" };
+
     @Test
     public void testReadsOfOneRowMatchCompactedSstable() throws Throwable
     {
@@ -1013,7 +1016,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
                     for (int ck = 0; ck < 4; ck++)
                         commands.add(SinglePartitionReadCommand.create(meta, nowInSec, columns, RowFilter.none(), DataLimits.NONE,
                                                                        meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)),
-                                                                       new ClusteringIndexNamesFilter(FBUtilities.singleton(clustering("row" + ck), meta.comparator), false)));
+                                                                       new ClusteringIndexNamesFilter(FBUtilities.singleton(clustering(CLUSTERINGS[ck]), meta.comparator), false)));
 
         Random random = new Random(20261223);
         long timestamp = 1000;
@@ -1038,7 +1041,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
     private void writeSimpleColumnsAtRandom(Random random, long timestamp) throws Throwable
     {
         int pk = random.nextInt(3);
-        String ck = "row" + random.nextInt(4);
+        String ck = CLUSTERINGS[random.nextInt(4)];
         int value = (int) timestamp;
         switch (random.nextInt(13))
         {
@@ -1072,7 +1075,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
                 execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", timestamp, pk, ck);
                 break;
             case 11:
-                execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck >= ? AND ck <= ?", timestamp, pk, ck, "row" + random.nextInt(4));
+                execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck >= ? AND ck <= ?", timestamp, pk, ck, CLUSTERINGS[random.nextInt(4)]);
                 break;
             case 12:
                 if (random.nextInt(3) == 0)
@@ -1107,6 +1110,28 @@ public class TrieLocalReadExecutorTest extends CQLTester
             assertThrows(RuntimeException.class, () -> countRows(4));
             flush();
         }
+    }
+
+    @Test
+    public void testOlderColumnsOfRowBeforeLongerClustering() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck1 text, ck2 int, s int static, a int, b int, PRIMARY KEY (pk, ck1, ck2)) WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        Clustering<?> row = meta.comparator.make("a", 1);
+        ReadCommand cmd = SinglePartitionReadCommand.create(meta, FBUtilities.nowInSeconds(), ColumnFilter.all(meta), RowFilter.none(), DataLimits.NONE,
+                                                            meta.partitioner.decorateKey(Int32Type.instance.decompose(0)),
+                                                            new ClusteringIndexNamesFilter(FBUtilities.singleton(row, meta.comparator), false));
+        execute("INSERT INTO %s (pk, ck1, ck2, s, a, b) VALUES (0, 'a', 1, 1, 1, 1) USING TIMESTAMP 10");
+        flush();
+        execute("INSERT INTO %s (pk, ck1, ck2, s, a) VALUES (0, 'a', 1, 2, 2) USING TIMESTAMP 20");
+        execute("INSERT INTO %s (pk, ck1, ck2, a, b) VALUES (0, 'abc', 1, 2, 2) USING TIMESTAMP 20");
+        List<List<String>> expected = readAll(Collections.singletonList(cmd), cfs);
+        flush();
+        assertEquals(expected, readAll(Collections.singletonList(cmd), cfs));
+        compact();
+        assertEquals(expected, readAll(Collections.singletonList(cmd), cfs));
     }
 
     @Test
