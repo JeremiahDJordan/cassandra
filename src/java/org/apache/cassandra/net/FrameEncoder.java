@@ -20,6 +20,7 @@ package org.apache.cassandra.net;
 import java.nio.ByteBuffer;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.CompositeByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
@@ -30,6 +31,10 @@ import org.apache.cassandra.utils.memory.BufferPools;
 public abstract class FrameEncoder extends ChannelOutboundHandlerAdapter
 {
     protected static final BufferPool bufferPool = BufferPools.forNetworking();
+
+    /** The spare bytes a message needs before and after it to be framed in place by {@link #encodeMessage(ByteBuf)} */
+    public static final int MAX_HEADER_LENGTH = 8;
+    public static final int MAX_TRAILER_LENGTH = 4;
 
     /**
      * An abstraction useful for transparently allocating buffers that can be written to upstream
@@ -125,8 +130,55 @@ public abstract class FrameEncoder extends ChannelOutboundHandlerAdapter
      */
     abstract ByteBuf encode(boolean isSelfContained, ByteBuffer buffer);
 
+    /**
+     * Encodes a whole message into frames of its own, on the calling thread. Without compression the frames share the
+     * memory of the message and hold their own reference to it. A message that fits in a frame is then framed in place,
+     * so the buffer must have {@link #MAX_HEADER_LENGTH} bytes before its reader index and {@link #MAX_TRAILER_LENGTH}
+     * after its writer index for this to overwrite. A larger message is split into frames that aren't self contained.
+     *
+     * @return the frames, to be written to a channel as they are
+     */
+    public final ByteBuf encodeMessage(ByteBuf message)
+    {
+        int length = message.readableBytes();
+        if (length < Payload.MAX_SIZE)
+            return encodeFrame(true, message, message.readerIndex(), length, true);
+
+        int maxLength = Payload.MAX_SIZE - 1;
+        int frames = (length + maxLength - 1) / maxLength;
+        CompositeByteBuf encoded = message.alloc().compositeBuffer(frames);
+        try
+        {
+            for (int offset = 0; offset < length; offset += maxLength)
+                encoded.addComponent(true, encodeFrame(false, message, message.readerIndex() + offset, Math.min(maxLength, length - offset), false));
+            return encoded;
+        }
+        catch (Throwable t)
+        {
+            encoded.release();
+            throw t;
+        }
+    }
+
+    /**
+     * Encodes {@code length} bytes of {@code message} from {@code index} into one frame.
+     *
+     * @param inPlace whether the bytes around the payload may be overwritten with the header and trailer
+     */
+    ByteBuf encodeFrame(boolean isSelfContained, ByteBuf message, int index, int length, boolean inPlace)
+    {
+        throw new UnsupportedOperationException();
+    }
+
     public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception
     {
+        // already encoded by encodeMessage
+        if (msg instanceof ByteBuf)
+        {
+            ctx.write(msg, promise);
+            return;
+        }
+
         if (!(msg instanceof Payload))
             throw new IllegalStateException("Unexpected type: " + msg);
 

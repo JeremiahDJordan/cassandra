@@ -21,11 +21,14 @@ import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.Map;
 
+import org.assertj.core.api.Assertions;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DataStorageSpec;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.cql3.BatchQueryOptions;
 import org.apache.cassandra.cql3.CQLStatement;
@@ -52,6 +55,8 @@ public class MessagePayloadTest extends CQLTester
 {
     public static Map<String, ByteBuffer> requestPayload;
     public static Map<String, ByteBuffer> responsePayload;
+    // set on the response to a query without a payload
+    private static volatile Map<String, ByteBuffer> unrequestedPayload;
 
     @BeforeClass
     public static void setUpClass()
@@ -282,6 +287,35 @@ public class MessagePayloadTest extends CQLTester
         }
     }
 
+    /**
+     * V3 has no payloads, so the response can't be encoded.
+     */
+    @Test
+    public void testLargeResponseWithPayloadVersion3() throws Throwable
+    {
+        QueryProcessor.executeOnceInternal("CREATE TABLE " + KEYSPACE + ".atable (pk int PRIMARY KEY, v blob)");
+        QueryProcessor.executeOnceInternal("INSERT INTO " + KEYSPACE + ".atable (pk, v) VALUES (1, ?)", ByteBuffer.allocate(100_000));
+        DatabaseDescriptor.setNativeTransportLargeResponseThreshold(new DataStorageSpec.IntBytesBound(4096));
+
+        try (SimpleClient client = new SimpleClient(nativeAddr.getHostAddress(), nativePort, ProtocolVersion.V3))
+        {
+            client.connect(false);
+
+            QueryMessage queryMessage = new QueryMessage("SELECT * FROM " + KEYSPACE + ".atable", QueryOptions.DEFAULT);
+            ResultMessage.Rows rows = (ResultMessage.Rows) client.execute(queryMessage);
+            Assert.assertEquals(1, rows.result.size());
+
+            unrequestedPayload = Collections.singletonMap("bar", bytes(42));
+            Assertions.assertThatThrownBy(() -> client.execute(queryMessage))
+                      .hasCauseInstanceOf(ProtocolException.class);
+        }
+        finally
+        {
+            unrequestedPayload = null;
+            DatabaseDescriptor.setNativeTransportLargeResponseThreshold(null);
+        }
+    }
+
     private static void payloadEquals(Map<String, ByteBuffer> map1, Map<String, ByteBuffer> map2)
     {
         Assert.assertNotNull(map1);
@@ -330,6 +364,8 @@ public class MessagePayloadTest extends CQLTester
             if (customPayload != null)
                 requestPayload = customPayload;
             ResultMessage result = QueryProcessor.instance.process(statement, state, options, customPayload, requestTime);
+            if (unrequestedPayload != null)
+                result.setCustomPayload(unrequestedPayload);
             if (customPayload != null)
             {
                 result.setCustomPayload(responsePayload);

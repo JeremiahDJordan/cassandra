@@ -286,8 +286,7 @@ public class PipelineConfigurator
         String compression = options.get(StartupMessage.COMPRESSION);
         FrameDecoder frameDecoder = frameDecoder(compression, allocator);
         FrameEncoder frameEncoder = frameEncoder(compression);
-        FrameEncoder.PayloadAllocator payloadAllocator = frameEncoder.allocator();
-        ChannelInboundHandlerAdapter exceptionHandler = ExceptionHandlers.postV5Handler(payloadAllocator, version);
+        ChannelInboundHandlerAdapter exceptionHandler = ExceptionHandlers.postV5Handler(frameEncoder.allocator(), version);
 
         // CQL level encoders/decoders
         Message.Decoder<Message.Request> messageDecoder = messageDecoder();
@@ -322,7 +321,7 @@ public class PipelineConfigurator
                                     envelopeDecoder,
                                     messageDecoder,
                                     messageConsumer,
-                                    payloadAllocator,
+                                    frameEncoder,
                                     queueCapacity,
                                     queueBackpressure,
                                     resourceProvider,
@@ -340,7 +339,7 @@ public class PipelineConfigurator
         // Handles delivering event messages to registered clients
         ctx.channel()
            .attr(Dispatcher.EVENT_DISPATCHER)
-           .set(dispatcher.eventDispatcher(ctx.channel(), version, payloadAllocator));
+           .set(dispatcher.eventDispatcher(ctx.channel(), version, frameEncoder));
         onNegotiationComplete(pipeline);
     }
 

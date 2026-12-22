@@ -3431,6 +3431,21 @@ public class DatabaseDescriptor
         conf.native_transport_receive_queue_capacity = new DataStorageSpec.IntBytesBound(queueSize);
     }
 
+    /**
+     * @return the size in bytes from which a response is encoded on the request thread, Integer.MAX_VALUE if none is
+     */
+    public static int getNativeTransportLargeResponseThreshold()
+    {
+        DataStorageSpec.IntBytesBound threshold = conf == null ? null : conf.native_transport_large_response_threshold;
+        return threshold == null ? Integer.MAX_VALUE : threshold.toBytes();
+    }
+
+    @VisibleForTesting
+    public static void setNativeTransportLargeResponseThreshold(DataStorageSpec.IntBytesBound threshold)
+    {
+        conf.native_transport_large_response_threshold = threshold;
+    }
+
     public static long getNativeTransportMaxRequestDataInFlightPerIpInBytes()
     {
         return conf.native_transport_max_request_data_in_flight_per_ip.toBytes();

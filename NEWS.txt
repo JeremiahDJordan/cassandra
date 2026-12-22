@@ -110,6 +110,11 @@ New features
       and uuid columns. Strings are ordered by their bytes (code points, no collation). Indexes with an analyzer
       ('case_sensitive': false, 'normalize', 'ascii', 'index_analyzer', 'query_analyzer') don't serve these
       restrictions. No index rebuild, new index version or messaging change is needed.
+    - native_transport_large_response_threshold makes a node encode, compress and frame native protocol responses of at
+      least that size (16KiB is a good value) on the request thread instead of the event loop of the connection, which
+      raises the throughput of large reads over few connections. With LZ4 compression it can raise the p99 latency of
+      medium sized responses (around 50KiB) on a fully loaded node. It isn't set by default, which keeps the previous
+      behaviour.
 
 Upgrading
 ---------

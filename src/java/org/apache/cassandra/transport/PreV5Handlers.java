@@ -89,10 +89,34 @@ public class PreV5Handlers
         // Acts as a Dispatcher.FlushItemConverter
         private Flusher.FlushItem.Unframed toFlushItem(Channel channel, Message.Request request, Message.Response response)
         {
-            return new Flusher.FlushItem.Unframed(channel, response, request.getSource(), this::releaseItem);
+            return new Flusher.FlushItem.Unframed(channel, encodeIfLarge(request, response), request.getSource(), this::releaseItem);
         }
 
-        private void releaseItem(Flusher.FlushItem<Message.Response> item)
+        /**
+         * Encodes and compresses a response of at least native_transport_large_response_threshold, on the request thread.
+         * The pipeline encodes a smaller one, and one that fails to encode here, so that it reports the error.
+         */
+        private Object encodeIfLarge(Message.Request request, Message.Response response)
+        {
+            int threshold = DatabaseDescriptor.getNativeTransportLargeResponseThreshold();
+            if (threshold == Integer.MAX_VALUE)
+                return response;
+
+            ProtocolVersion version = request.connection().getVersion();
+            try
+            {
+                if (response.encodedSize(version) < threshold)
+                    return response;
+
+                return Envelope.Compressor.compress(response.encode(version), request.connection());
+            }
+            catch (Throwable t)
+            {
+                return response;
+            }
+        }
+
+        private void releaseItem(Flusher.FlushItem<Object> item)
         {
             // Note: in contrast to the equivalent for V5 protocol, CQLMessageHandler::release(FlushItem item),
             // this does not release the FlushItem's Message.Response. In V4, the buffers for the response's body

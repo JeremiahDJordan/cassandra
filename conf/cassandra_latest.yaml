@@ -1048,6 +1048,18 @@ native_transport_port: 9042
 # The default is true, which means all supported protocols will be honored.
 native_transport_allow_older_protocols: true
 
+# Responses of at least this size are encoded, compressed and framed on the request thread that produced them.
+# Otherwise most of that work runs on the event loop of the connection, where a large response holds up the other
+# responses of all the connections of that event loop. Setting it raises the throughput of large reads when event
+# loops limit it, which happens when clients read over few connections; with many connections it makes little
+# difference. With LZ4 compression it can raise the p99 latency of medium sized responses (around 50KiB) on a fully
+# loaded node.
+# Values below 16KiB can lower the throughput of protocol v5: it puts several small responses into one frame, which
+# a response encoded on the request thread doesn't share.
+# When not set, which is the default, no response is encoded this way.
+# Min unit: B
+# native_transport_large_response_threshold: 16KiB
+
 # Controls when idle client connections are closed. Idle connections are ones that had neither reads
 # nor writes for a time period.
 #

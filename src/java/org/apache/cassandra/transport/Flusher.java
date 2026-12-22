@@ -35,7 +35,6 @@ import io.netty.channel.EventLoop;
 import org.apache.cassandra.net.FrameEncoder;
 import org.apache.cassandra.net.FrameEncoderCrc;
 import org.apache.cassandra.net.FrameEncoderLZ4;
-import org.apache.cassandra.transport.Message.Response;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.memory.BufferPool;
 
@@ -76,20 +75,46 @@ abstract class Flusher implements Runnable
         static class Framed extends FlushItem<Envelope>
         {
             final FrameEncoder.PayloadAllocator allocator;
+            // the frames of a response encoded on the request thread, otherwise null
+            final ByteBuf frames;
+
             Framed(Channel channel,
                    Envelope response,
                    Envelope request,
-                   FrameEncoder.PayloadAllocator allocator,
+                   FrameEncoder encoder,
                    Consumer<FlushItem<Envelope>> tidy)
             {
                 super(Kind.FRAMED, channel, response, request, tidy);
-                this.allocator = allocator;
+                this.allocator = encoder.allocator();
+                this.frames = encodeFrames(encoder);
+            }
+
+            /**
+             * @return null if the flusher is to frame the response: a smaller one, one that fails to be framed here, or an
+             * event, as events are sent in order
+             */
+            private ByteBuf encodeFrames(FrameEncoder encoder)
+            {
+                if (request == null)
+                    return null;
+
+                try
+                {
+                    return response.encodeFrames(encoder);
+                }
+                catch (Throwable t)
+                {
+                    return null;
+                }
             }
         }
 
-        static class Unframed extends FlushItem<Response>
+        /**
+         * The response is a {@link Message.Response}, or an {@link Envelope} if it was encoded on the request thread.
+         */
+        static class Unframed extends FlushItem<Object>
         {
-            Unframed(Channel channel, Response response, Envelope request, Consumer<FlushItem<Response>> tidy)
+            Unframed(Channel channel, Object response, Envelope request, Consumer<FlushItem<Object>> tidy)
             {
                 super(Kind.UNFRAMED, channel, response, request, tidy);
             }
@@ -143,12 +168,25 @@ abstract class Flusher implements Runnable
 
     private void processUnframedResponse(FlushItem.Unframed flush)
     {
+        // the pipeline, which releases the envelopes written to it, may be gone
+        if (flush.response instanceof Envelope && !flush.channel.isOpen())
+        {
+            ((Envelope) flush.response).release();
+            return;
+        }
+
         flush.channel.write(flush.response, flush.channel.voidPromise());
         channels.add(flush.channel);
     }
 
     private void processFramedResponse(FlushItem.Framed flush)
     {
+        if (flush.frames != null)
+        {
+            writeFrames(flush);
+            return;
+        }
+
         Envelope outbound = flush.response;
         if (envelopeSize(outbound.header) >= MAX_FRAMED_PAYLOAD_SIZE)
         {
@@ -159,6 +197,18 @@ abstract class Flusher implements Runnable
             payloads.computeIfAbsent(flush.channel, channel -> new FlushBuffer(channel, flush.allocator, 5))
                     .add(flush.response);
         }
+    }
+
+    private void writeFrames(FlushItem.Framed flush)
+    {
+        if (!flush.channel.isOpen())
+        {
+            flush.frames.release();
+            return;
+        }
+
+        flush.channel.write(flush.frames, flush.channel.voidPromise());
+        channels.add(flush.channel);
     }
 
     private void flushLargeMessage(Channel channel, Envelope outbound, FrameEncoder.PayloadAllocator allocator)
@@ -225,7 +275,7 @@ abstract class Flusher implements Runnable
 
     protected void flushWrittenChannels()
     {
-        // flush the channels pre-V5 to which messages were written in writeSingleResponse
+        // flush the channels to which pre-V5 messages, or frames encoded on the request thread, were written
         for (Channel channel : channels)
             channel.flush();
 
@@ -244,7 +294,8 @@ abstract class Flusher implements Runnable
         // Those reserves are used to determine if capacity is available for any inbound message
         // or whether we should attempt to shed load or apply backpressure.
         // The response buffers are handled differently though. In V5, CQL message envelopes are
-        // collated into frames, and so their buffers can be released immediately after flushing.
+        // collated into frames, and so their buffers can be released immediately after flushing;
+        // frames encoded on the request thread hold their own reference to them.
         // In V4 however, the buffers containing each CQL envelope are emitted from Envelope.Encoder
         // and so releasing them is handled by Netty internally.
         for (FlushItem<?> item : processed)

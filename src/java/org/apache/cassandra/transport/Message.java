@@ -401,6 +401,22 @@ public abstract class Message
         {
             return warnings;
         }
+
+        /**
+         * @return the size of the envelope of this response without compression
+         */
+        @SuppressWarnings("unchecked")
+        int encodedSize(ProtocolVersion version)
+        {
+            int size = Envelope.Header.LENGTH + ((Codec<Message>) type.codec).encodedSize(this, version);
+            if (tracingId != null)
+                size += TimeUUID.sizeInBytes();
+            if (warnings != null)
+                size += CBUtil.sizeOfStringList(warnings);
+            if (getCustomPayload() != null)
+                size += CBUtil.sizeOfBytesMap(getCustomPayload());
+            return size;
+        }
     }
 
     public Envelope encode(ProtocolVersion version)
@@ -439,7 +455,7 @@ public abstract class Message
                         throw new ProtocolException("Must not send frame with CUSTOM_PAYLOAD flag for native protocol version < 4");
                     messageSize += CBUtil.sizeOfBytesMap(customPayload);
                 }
-                body = CBUtil.allocator.buffer(messageSize);
+                body = Envelope.allocateBody(version, messageSize);
                 if (tracingId != null)
                 {
                     CBUtil.writeUUID(tracingId, body);

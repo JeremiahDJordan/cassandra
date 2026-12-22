@@ -564,12 +564,12 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
     static final AttributeKey<Consumer<EventMessage>> EVENT_DISPATCHER = AttributeKey.valueOf("EVTDISP");
     Consumer<EventMessage> eventDispatcher(final Channel channel,
                                            final ProtocolVersion version,
-                                           final FrameEncoder.PayloadAllocator allocator)
+                                           final FrameEncoder encoder)
     {
         return eventMessage -> flush(new FlushItem.Framed(channel,
                                                           eventMessage.encode(version),
                                                           null,
-                                                          allocator,
+                                                          encoder,
                                                           f -> f.response.release()));
     }
 }

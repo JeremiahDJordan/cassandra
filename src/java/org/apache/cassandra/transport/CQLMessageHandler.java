@@ -90,7 +90,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
     private final QueueBackpressure queueBackpressure;
     private final Envelope.Decoder envelopeDecoder;
     private final Message.Decoder<M> messageDecoder;
-    private final FrameEncoder.PayloadAllocator payloadAllocator;
+    private final FrameEncoder frameEncoder;
     private final MessageConsumer<M> dispatcher;
     private final ErrorHandler errorHandler;
     private final boolean throwOnOverload;
@@ -120,7 +120,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
                       Envelope.Decoder envelopeDecoder,
                       Message.Decoder<M> messageDecoder,
                       MessageConsumer<M> dispatcher,
-                      FrameEncoder.PayloadAllocator payloadAllocator,
+                      FrameEncoder frameEncoder,
                       int queueCapacity,
                       QueueBackpressure queueBackpressure,
                       ClientResourceLimits.ResourceProvider resources,
@@ -140,7 +140,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
         this.serverConnection = serverConnection;
         this.envelopeDecoder    = envelopeDecoder;
         this.messageDecoder     = messageDecoder;
-        this.payloadAllocator   = payloadAllocator;
+        this.frameEncoder       = frameEncoder;
         this.dispatcher         = dispatcher;
         this.queueBackpressure  = queueBackpressure;
         this.errorHandler       = errorHandler;
@@ -498,7 +498,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
         return new Framed(channel,
                           responseFrame,
                           request.getSource(),
-                          payloadAllocator,
+                          frameEncoder,
                           this::release);
     }
 

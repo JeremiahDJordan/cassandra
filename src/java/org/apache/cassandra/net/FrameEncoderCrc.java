@@ -22,6 +22,7 @@ import java.nio.ByteOrder;
 import java.util.zip.CRC32;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.CompositeByteBuf;
 import io.netty.channel.ChannelHandler;
 
 import static org.apache.cassandra.net.Crc.*;
@@ -60,6 +61,26 @@ public class FrameEncoderCrc extends FrameEncoder
         frame.put(index    , (byte) put3b        );
         frame.put(index + 1, (byte)(put3b >>> 8) );
         frame.put(index + 2, (byte)(put3b >>> 16));
+    }
+
+    ByteBuf encodeFrame(boolean isSelfContained, ByteBuf message, int index, int length, boolean inPlace)
+    {
+        int header3b = isSelfContained ? length | 1 << 17 : length;
+        int crc = computeCrc32(message, index, index + length);
+
+        if (inPlace)
+        {
+            ByteBuf frame = message.retainedSlice(index - HEADER_LENGTH, length + HEADER_AND_TRAILER_LENGTH);
+            frame.setMediumLE(0, header3b);
+            frame.setMediumLE(3, crc24(header3b, 3));
+            frame.setIntLE(HEADER_LENGTH + length, crc);
+            return frame;
+        }
+
+        CompositeByteBuf frame = message.alloc().compositeBuffer(3);
+        ByteBuf headerAndTrailer = message.alloc().buffer(HEADER_AND_TRAILER_LENGTH);
+        headerAndTrailer.writeMediumLE(header3b).writeMediumLE(crc24(header3b, 3)).writeIntLE(crc);
+        return frame.addComponents(true, headerAndTrailer.readRetainedSlice(HEADER_LENGTH), message.retainedSlice(index, length), headerAndTrailer);
     }
 
     ByteBuf encode(boolean isSelfContained, ByteBuffer frame)

@@ -37,6 +37,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.buffer.UnpooledByteBufAllocator;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -143,6 +146,73 @@ public class FramingTest
     public void testRandomCrc()
     {
         testSomeFrames(FrameEncoderCrc.instance, FrameDecoderCrc.create(GlobalBufferPoolAllocator.instance));
+    }
+
+    @Test
+    public void testWholeMessageLZ4()
+    {
+        testWholeMessages(FrameEncoderLZ4.fastInstance, FrameDecoderLZ4.fast(GlobalBufferPoolAllocator.instance));
+    }
+
+    @Test
+    public void testWholeMessageCrc()
+    {
+        testWholeMessages(FrameEncoderCrc.instance, FrameDecoderCrc.create(GlobalBufferPoolAllocator.instance));
+    }
+
+    private void testWholeMessages(FrameEncoder encoder, FrameDecoder decoder)
+    {
+        int maxPayload = FrameEncoder.Payload.MAX_SIZE - 1;
+        Random random = new Random(0);
+        int[] lengths = { 1, 1000, maxPayload, maxPayload + 1, 3 * maxPayload, 3 * maxPayload + 1 };
+        int[] frames = { 1, 1, 1, 2, 3, 4 };
+        for (int i = 0; i < lengths.length; i++)
+        {
+            int length = lengths[i];
+            byte[] incompressible = new byte[length];
+            random.nextBytes(incompressible);
+            byte[] halfCompressible = Arrays.copyOf(new byte[length / 2], length);
+            System.arraycopy(incompressible, 0, halfCompressible, length / 2, length - length / 2);
+            for (ByteBufAllocator allocator : new ByteBufAllocator[]{ PooledByteBufAllocator.DEFAULT, new UnpooledByteBufAllocator(false) })
+            {
+                testWholeMessage(new byte[length], frames[i], allocator, encoder, decoder);
+                testWholeMessage(incompressible, frames[i], allocator, encoder, decoder);
+                testWholeMessage(halfCompressible, frames[i], allocator, encoder, decoder);
+            }
+        }
+    }
+
+    private void testWholeMessage(byte[] bytes, int expectedFrames, ByteBufAllocator allocator, FrameEncoder encoder, FrameDecoder decoder)
+    {
+        ByteBuf message = allocator.buffer(FrameEncoder.MAX_HEADER_LENGTH + bytes.length + FrameEncoder.MAX_TRAILER_LENGTH);
+        message.setIndex(FrameEncoder.MAX_HEADER_LENGTH, FrameEncoder.MAX_HEADER_LENGTH).writeBytes(bytes);
+        ByteBuf encoded = encoder.encodeMessage(message);
+        Assert.assertEquals(bytes.length, message.readableBytes());
+
+        List<FrameDecoder.Frame> frames = new ArrayList<>();
+        while (encoded.isReadable())
+        {
+            ByteBuffer read = BufferPools.forNetworking().getAtLeast(min(encoded.readableBytes(), 1 << 16), BufferType.OFF_HEAP);
+            read.limit(min(encoded.readableBytes(), read.capacity()));
+            encoded.readBytes(read);
+            read.flip();
+            decoder.decode(frames, wrap(read));
+        }
+
+        Assert.assertEquals(expectedFrames, frames.size());
+        int offset = 0;
+        for (FrameDecoder.Frame frame : frames)
+        {
+            Assert.assertEquals(expectedFrames == 1, frame.isSelfContained);
+            verify(bytes, offset, offset + frame.frameSize, ((FrameDecoder.IntactFrame) frame).contents);
+            offset += frame.frameSize;
+            frame.release();
+        }
+        Assert.assertEquals(bytes.length, offset);
+
+        encoded.release();
+        Assert.assertEquals(1, message.refCnt());
+        message.release();
     }
 
     private void testSomeFrames(FrameEncoder encoder, FrameDecoder decoder)

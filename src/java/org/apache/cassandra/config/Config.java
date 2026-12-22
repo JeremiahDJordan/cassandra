@@ -318,6 +318,8 @@ public class Config
     public volatile int native_transport_max_requests_per_second = 1000000;
     @Replaces(oldName = "native_transport_receive_queue_capacity_in_bytes", converter = Converters.BYTES_DATASTORAGE, deprecated = true)
     public IntBytesBound native_transport_receive_queue_capacity = new IntBytesBound("1MiB");
+    /** Null turns it off, see cassandra.yaml */
+    public volatile IntBytesBound native_transport_large_response_threshold = null;
 
     /**
      * Max size of values in SSTables, in MebiBytes.

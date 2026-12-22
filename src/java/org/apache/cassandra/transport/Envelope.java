@@ -35,12 +35,15 @@ import io.netty.handler.codec.MessageToMessageEncoder;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.metrics.ClientMessageSizeMetrics;
+import org.apache.cassandra.net.FrameEncoder;
 import org.apache.cassandra.transport.messages.ErrorMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 public class Envelope
 {
     public static final byte PROTOCOL_VERSION_MASK = 0x7f;
+
+    private static final int FRAME_HEADROOM = FrameEncoder.MAX_HEADER_LENGTH + Header.LENGTH;
 
     public final Header header;
     public final ByteBuf body;
@@ -83,6 +86,35 @@ public class Envelope
     {
         Header header = new Header(version, flags, streamId, type, body.readableBytes());
         return new Envelope(header, body);
+    }
+
+    /**
+     * Allocates the buffer of a response's body. That of a V5 or later response to encode on the request thread has room
+     * around the body for the envelope header and a frame's header and trailer, see {@link #encodeFrames(FrameEncoder)}.
+     */
+    static ByteBuf allocateBody(ProtocolVersion version, int size)
+    {
+        if (version.isSmallerThan(ProtocolVersion.V5) || Header.LENGTH + size < DatabaseDescriptor.getNativeTransportLargeResponseThreshold())
+            return CBUtil.allocator.buffer(size);
+
+        return CBUtil.allocator.buffer(FRAME_HEADROOM + size + FrameEncoder.MAX_TRAILER_LENGTH)
+                               .setIndex(FRAME_HEADROOM, FRAME_HEADROOM);
+    }
+
+    /**
+     * Encodes a response of V5 or later into frames of its own, see {@link FrameEncoder#encodeMessage(ByteBuf)}.
+     *
+     * @return the frames, or null if the flusher is to frame the response
+     */
+    ByteBuf encodeFrames(FrameEncoder encoder)
+    {
+        if (body.readerIndex() != FRAME_HEADROOM)
+            return null;
+
+        body.ensureWritable(FrameEncoder.MAX_TRAILER_LENGTH);
+        int start = FRAME_HEADROOM - Header.LENGTH;
+        encodeHeaderInto(body.internalNioBuffer(start, Header.LENGTH));
+        return encoder.encodeMessage(body.duplicate().readerIndex(start));
     }
 
     // used by V4 and earlier in Encoder.encode
@@ -513,25 +545,26 @@ public class Envelope
 
         public void encode(ChannelHandlerContext ctx, Envelope source, List<Object> results)
         {
-            Connection connection = ctx.channel().attr(Connection.attributeKey).get();
+            results.add(compress(source, ctx.channel().attr(Connection.attributeKey).get()));
+        }
 
+        /**
+         * Compresses the envelope if the connection uses compression, unless it is compressed already.
+         */
+        static Envelope compress(Envelope source, Connection connection)
+        {
             // Never compress STARTUP messages
             if (source.header.type == Message.Type.STARTUP || connection == null)
-            {
-                results.add(source);
-                return;
-            }
+                return source;
 
             org.apache.cassandra.transport.Compressor compressor = connection.getCompressor();
-            if (compressor == null)
-            {
-                results.add(source);
-                return;
-            }
+            if (compressor == null || source.header.flags.contains(Header.Flag.COMPRESSED))
+                return source;
+
             source.header.flags.add(Header.Flag.COMPRESSED);
             try
             {
-                results.add(compressor.compress(source));
+                return compressor.compress(source);
             }
             catch (Throwable t)
             {

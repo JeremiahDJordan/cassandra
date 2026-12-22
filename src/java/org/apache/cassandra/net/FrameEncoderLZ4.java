@@ -49,19 +49,54 @@ class FrameEncoderLZ4 extends FrameEncoder
     private static final int HEADER_LENGTH = 8;
     public static final int HEADER_AND_TRAILER_LENGTH = 12;
 
-    private static void writeHeader(ByteBuffer frame, boolean isSelfContained, long compressedLength, long uncompressedLength)
+    private static long header8b(boolean isSelfContained, long compressedLength, long uncompressedLength)
     {
         long header5b = compressedLength | (uncompressedLength << 17);
         if (isSelfContained)
             header5b |= 1L << 34;
 
         long crc = crc24(header5b, 5);
+        return header5b | (crc << 40);
+    }
 
-        long header8b = header5b | (crc << 40);
+    private static void writeHeader(ByteBuffer frame, boolean isSelfContained, long compressedLength, long uncompressedLength)
+    {
+        long header8b = header8b(isSelfContained, compressedLength, uncompressedLength);
         if (frame.order() == ByteOrder.BIG_ENDIAN)
             header8b = Long.reverseBytes(header8b);
 
         frame.putLong(0, header8b);
+    }
+
+    ByteBuf encodeFrame(boolean isSelfContained, ByteBuf message, int index, int length, boolean inPlace)
+    {
+        int maxCompressedLength = compressor.maxCompressedLength(length);
+        ByteBuf frame = message.alloc().buffer(HEADER_AND_TRAILER_LENGTH + maxCompressedLength);
+        try
+        {
+            ByteBuffer in = message.internalNioBuffer(index, length);
+            ByteBuffer out = frame.internalNioBuffer(HEADER_LENGTH, maxCompressedLength);
+            int compressedLength = compressor.compress(in, in.position(), length, out, out.position(), maxCompressedLength);
+            int uncompressedLength = length;
+
+            if (compressedLength >= uncompressedLength)
+            {
+                frame.setBytes(HEADER_LENGTH, message, index, length);
+                compressedLength = length;
+                uncompressedLength = 0;
+            }
+
+            frame.setLongLE(0, header8b(isSelfContained, compressedLength, uncompressedLength));
+            frame.setIntLE(HEADER_LENGTH + compressedLength, computeCrc32(frame, HEADER_LENGTH, HEADER_LENGTH + compressedLength));
+            frame.writerIndex(HEADER_AND_TRAILER_LENGTH + compressedLength);
+            // the frame is held until the client has read it, so don't keep the memory that isn't used
+            return frame.capacity(frame.writerIndex());
+        }
+        catch (Throwable t)
+        {
+            frame.release();
+            throw t;
+        }
     }
 
     public ByteBuf encode(boolean isSelfContained, ByteBuffer in)

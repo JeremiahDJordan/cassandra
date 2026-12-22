@@ -21,6 +21,8 @@ import java.nio.ByteBuffer;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DataStorageSpec;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -39,6 +41,8 @@ import static org.junit.Assert.assertTrue;
 
 public class LargeCompressedResponseTest extends CQLTester
 {
+    private static final String ON_REQUEST_THREAD = "Thread.currentThread().getName().startsWith(\"Native-Transport-Requests\")";
+
     @BeforeClass
     public static void setUpClass()
     {
@@ -49,6 +53,23 @@ public class LargeCompressedResponseTest extends CQLTester
     @Test
     public void testErrorWhileCompressing() throws Throwable
     {
+        testErrorWhileCompressing(null, "TRUE", true);
+        testErrorWhileCompressing(new DataStorageSpec.IntBytesBound(4096), "TRUE", true);
+    }
+
+    @Test
+    public void testCompressionThread() throws Throwable
+    {
+        testErrorWhileCompressing(null, "!" + ON_REQUEST_THREAD, true);
+        testErrorWhileCompressing(new DataStorageSpec.IntBytesBound(4096), "!" + ON_REQUEST_THREAD, false);
+
+        // the event loop compresses a response that can't be compressed on the request thread
+        testErrorWhileCompressing(new DataStorageSpec.IntBytesBound(4096), ON_REQUEST_THREAD, false);
+    }
+
+    private void testErrorWhileCompressing(DataStorageSpec.IntBytesBound threshold, String condition, boolean expectError) throws Throwable
+    {
+        DatabaseDescriptor.setNativeTransportLargeResponseThreshold(threshold);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v blob)");
         execute("INSERT INTO %s (k, v) VALUES (1, ?)", ByteBuffer.allocate(100_000));
 
@@ -59,7 +80,7 @@ public class LargeCompressedResponseTest extends CQLTester
                                                              .onMethod("compress"))
                                       .add(ActionBuilder.newActionBuilder()
                                                         .conditions()
-                                                        .when("$1.body.readableBytes() >= 100000")
+                                                        .when("$1.body.readableBytes() >= 100000").and().when(condition)
                                                         .actions()
                                                         .doThrow(InternalError.class, Expression.quote("injected")))
                                       .build();
@@ -72,6 +93,11 @@ public class LargeCompressedResponseTest extends CQLTester
 
             Injections.inject(failure);
             Message.Response response = client.execute(query, false);
+            if (!expectError)
+            {
+                assertTrue(response instanceof ResultMessage.Rows);
+                return;
+            }
             assertEquals(ExceptionCode.SERVER_ERROR, ((ErrorMessage) response).error.code());
             assertEquals(7, response.getStreamId());
         }

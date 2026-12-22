@@ -451,7 +451,6 @@ public class SimpleClient implements Closeable
             Message.Decoder<Message.Response> messageDecoder = Message.responseDecoder();
             FrameDecoder frameDecoder = frameDecoder(ctx, allocator);
             FrameEncoder frameEncoder = frameEncoder(ctx);
-            FrameEncoder.PayloadAllocator payloadAllocator = frameEncoder.allocator();
 
             CQLMessageHandler.MessageConsumer<Message.Response> responseConsumer = new CQLMessageHandler.MessageConsumer<Message.Response>()
             {
@@ -517,7 +516,7 @@ public class SimpleClient implements Closeable
                                         envelopeDecoder,
                                         messageDecoder,
                                         responseConsumer,
-                                        payloadAllocator,
+                                        frameEncoder,
                                         queueCapacity,
                                         QueueBackpressure.NO_OP,
                                         resources,
