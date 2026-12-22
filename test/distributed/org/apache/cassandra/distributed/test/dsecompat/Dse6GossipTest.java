@@ -24,7 +24,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -51,78 +50,28 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDse6Mode;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
- * Gossip between nodes of this software in the DSE 6 mode: they publish the {@code NET_VERSION} DSE can parse (12) and
- * a {@code DSE_GOSSIP_STATE} with DSE version 6.8.1, and still negotiate their real messaging version with each other,
- * through a restart and a schema change. Gossip with a node speaking the DSE dialect is covered by the unit test
- * {@code DseGossipTest}, against the DSE gossip states of {@code test/data/dse-compat}. No HCD 1.2 node takes part: the
- * class is a plain in-JVM dtest, which needs no HCD 1.2 dtest jar and runs with the other in-JVM dtests; it uses the
- * DSE 6 configuration and the {@code compatstatus} helper of {@link DseDialectTestBase}. Why no HCD 1.2 node can join
- * such nodes is in {@code Dse6DialectSmokeTest}.
+ * Gossip between nodes of this software in the DSE 6 mode that take each other for DSE nodes by the release they have
+ * stored: they publish the {@code NET_VERSION} DSE can parse (12) and still come to negotiate their real messaging
+ * version with each other. What they gossip is asserted in {@link Dse6ModeToMetadataServiceTest}, and gossip with a node
+ * speaking the DSE dialect in the unit test {@code DseGossipTest}, against the DSE gossip states of
+ * {@code test/data/dse-compat}. No HCD 1.2 node takes part: the class is a plain in-JVM dtest, which needs no HCD 1.2
+ * dtest jar and runs with the other in-JVM dtests. Why no HCD 1.2 node can join such nodes is in
+ * {@code Dse6DialectSmokeTest}.
  */
-@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse6GossipTest extends TestBaseImpl
 {
-    private static final String PUBLISHED_NET_VERSION = "12";
-    private static final String PUBLISHED_DSE_VERSION = "6.8.1";
-
-    @Test
-    public void dse6NodesGossipTheDseVersionAndNegotiateTheirOwn() throws Throwable
-    {
-        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
-        // the DSE 6 mode sets the trie sstable version as a JVM-wide system property: restored at the end
-        // a subnet of its own: in-JVM clusters of other suites on 127.0.0.x must not reach these nodes
-        try (WithProperties trieVersion = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION);
-             Cluster cluster = formerDseNodes(Cluster.build(3)
-                                                     .withSubnet(8)
-                                                     .withConfig(Dse6GossipTest::formerDseNode)))
-        {
-            try (WithProperties ddl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
-            {
-                cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".t (k int PRIMARY KEY, v text)");
-            }
-            for (int node = 1; node <= 3; node++)
-            {
-                assertGossipsPublishedNetVersion(cluster, node);
-                awaitPeersAtCurrentVersion(cluster, node);
-            }
-
-            // a restarted node gossips 12 again to peers that had negotiated the current version with it, and
-            // the peers negotiate it again
-            cluster.get(3).shutdown().get();
-            cluster.get(3).startup();
-            awaitNewGeneration(cluster, 3);
-            for (int node = 1; node <= 3; node++)
-            {
-                assertGossipsPublishedNetVersion(cluster, node);
-                awaitPeersAtCurrentVersion(cluster, node);
-            }
-            ClusterUtils.awaitGossipSchemaMatch(cluster);
-            try (WithProperties ddl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
-            {
-                cluster.schemaChange("ALTER TABLE " + KEYSPACE + ".t ADD w int");
-            }
-            ClusterUtils.awaitGossipSchemaMatch(cluster);
-            cluster.coordinator(3).execute("INSERT INTO " + KEYSPACE + ".t (k, v, w) VALUES (1, 'one', 1)",
-                                           ConsistencyLevel.ALL);
-            assertThat(cluster.coordinator(1).execute("SELECT v, w FROM " + KEYSPACE + ".t WHERE k = 1",
-                                                      ConsistencyLevel.ALL))
-            .isEqualTo(new Object[][]{ { "one", 1 } });
-
-            // peers of this software are not DSE peers, whatever they gossip
-            for (int node = 1; node <= 3; node++)
-                assertThat(DseDialectTestBase.compatStatus(cluster, node)).contains("DSE peers                    : 0");
-        }
-    }
-
     /** The settings of the DSE 6 mode without the mode itself, the storage a DSE 6 node can read, and gossip. */
     private static void formerDseNode(IInstanceConfig config)
     {
@@ -134,7 +83,7 @@ public class Dse6GossipTest extends TestBaseImpl
     /**
      * As on a real upgrade, the nodes enter the mode on a restart, on data they wrote before. The nodes of
      * {@code builder}, configured with {@link #formerDseNode}, first start without the mode, with the trie sstable
-     * version DSE reads, and the test keyspace is created; then each node restarts in the DSE 6 mode.
+     * version DSE reads, and the test keyspace is created; then all stop and each starts in the DSE 6 mode.
      */
     private static Cluster formerDseNodes(Cluster.Builder builder) throws Throwable
     {
@@ -147,12 +96,7 @@ public class Dse6GossipTest extends TestBaseImpl
                 cluster.startup();
                 init(cluster);
             }
-            for (IInvokableInstance instance : cluster)
-            {
-                instance.shutdown().get();
-                DseDialectTestBase.configureDse6(instance.config());
-                instance.startup();
-            }
+            restartInDse6Mode(cluster, "DSE_6_8");
             return cluster;
         }
         catch (Throwable t)
@@ -258,6 +202,9 @@ public class Dse6GossipTest extends TestBaseImpl
                     assertThat(release).doesNotStartWith("4.0.0.");
                 });
             }
+            // peers of this software are not DSE peers, whatever they gossip
+            for (int node = 1; node <= 3; node++)
+                assertThat(DseDialectTestBase.compatStatus(cluster, node)).contains("DSE peers                    : 0");
         }
     }
 
@@ -307,7 +254,11 @@ public class Dse6GossipTest extends TestBaseImpl
                 marks[node - 1] = cluster.get(node).logs().mark();
                 cluster.get(node).shutdown().get();
             }
-            cluster.get(1).startup();
+            // no node answers the first: one short attempt is enough
+            try (WithProperties alone = new WithProperties().set(TCM_SHADOW_ROUND_MAX_ATTEMPTS, 1).set(TCM_SHADOW_ROUND_TIMEOUT, 2000))
+            {
+                cluster.get(1).startup();
+            }
             cluster.get(2).startup();
 
             for (int node = 1; node <= 2; node++)
@@ -352,22 +303,6 @@ public class Dse6GossipTest extends TestBaseImpl
         catch (UnknownHostException e)
         {
             throw new AssertionError(e);
-        }
-    }
-
-    /** Every node of the cluster is seen by {@code node} with {@code NET_VERSION} 12 in gossip. */
-    private static void assertGossipsPublishedNetVersion(Cluster cluster, int node)
-    {
-        for (int peer = 1; peer <= cluster.size(); peer++)
-        {
-            String address = cluster.get(peer).broadcastAddress().getAddress().getHostAddress();
-            String state = gossipState(cluster, node, address);
-            assertThat(state).as("NET_VERSION gossiped by " + address)
-                             .containsPattern("NET_VERSION:\\d+:" + PUBLISHED_NET_VERSION + "\\b");
-            // DSE_GOSSIP_STATE, with a DSE version below the one that groups the range reads of an index query
-            assertThat(state).as("DSE_GOSSIP_STATE gossiped by " + address)
-                             .containsPattern("X_11_PADDING:\\d+:\\{.*\"dse_version\":\"" + PUBLISHED_DSE_VERSION +
-                                              "\"");
         }
     }
 

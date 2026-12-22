@@ -23,7 +23,6 @@ import java.util.stream.Collectors;
 
 import org.awaitility.Awaitility;
 import org.junit.After;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -48,6 +47,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDse6Mode;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -73,7 +73,6 @@ public class DsePaxosStateTest extends TestBaseImpl
         TRIE_INDEX_FORMAT_VERSION.clearValue(); // checkstyle: suppress nearby 'clearValueSystemPropertyUsage'
     }
 
-    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void paxosV1InDse6() throws Throwable
     {
@@ -151,13 +150,7 @@ public class DsePaxosStateTest extends TestBaseImpl
             if (dse6)
             {
                 // the schema is in place: every node enters the mode on a restart, on the state above
-                // (each start waits for gossip to settle, so every node sees the others up before the reads below)
-                for (IInvokableInstance node : cluster)
-                {
-                    node.shutdown().get();
-                    node.config().set("storage_compatibility_mode", "DSE_6_8");
-                    node.startup();
-                }
+                restartInDse6Mode(cluster, "DSE_6_8");
             }
 
             // Paxos repair of every key, then the other repairs with their Paxos step (in DSE_6 the test runs no

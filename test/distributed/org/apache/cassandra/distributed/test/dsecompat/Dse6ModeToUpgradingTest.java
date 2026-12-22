@@ -18,13 +18,11 @@ package org.apache.cassandra.distributed.test.dsecompat;
 
 import java.util.List;
 
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
 import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.distributed.Cluster;
-import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
@@ -34,12 +32,12 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDse6Mode;
 
 /**
  * {@code DSE_6_9} -> {@code UPGRADING} -> {@code NONE}, one node at a time (see {@link DseModeToUpgradingTestBase}),
  * and the startup check of the DSE 6 mode refusing the files of a node that ran outside it.
  */
-@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse6ModeToUpgradingTest extends DseModeToUpgradingTestBase
 {
@@ -64,12 +62,11 @@ public class Dse6ModeToUpgradingTest extends DseModeToUpgradingTestBase
                 cluster.startup();
                 init(cluster, NODES);
                 createTables(cluster);
-                for (IInvokableInstance instance : cluster)
-                    restart(instance, "DSE_6_9");
+                restartInDse6Mode(cluster, "DSE_6_9");
             }
 
             rollToUpgradingThenNone(cluster, () -> List.of(DseUpgradeMarker.path().toString()),
-                                    "DSE_6_9", "da-[0-9]+-bti-Data\\.db");
+                                    "DSE_6_9", "ea-[0-9]+-bti-Data\\.db");
         }
     }
 }

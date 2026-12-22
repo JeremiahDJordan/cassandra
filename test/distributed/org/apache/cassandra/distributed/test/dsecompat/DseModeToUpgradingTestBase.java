@@ -34,6 +34,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableCallable;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.schema.Schema;
@@ -76,7 +77,7 @@ public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
      * Rolls the nodes of {@code cluster}, all in {@code dseMode}, to UPGRADING (each stopped, its files of the upgrade
      * named by {@code upgradeFiles} deleted, started in UPGRADING), then to NONE. Once node 1 runs UPGRADING, before
      * the other nodes move, the startup check of {@code dseMode} refuses the files of node 1: a commit log segment of
-     * version 110 and, unless null, a {@code system.local} data file matching {@code systemLocalData}.
+     * version 120 and, unless null, a {@code system.local} data file matching {@code systemLocalData}.
      */
     static void rollToUpgradingThenNone(Cluster cluster, SerializableCallable<List<String>> upgradeFiles,
                                         String dseMode, String systemLocalData)
@@ -165,7 +166,7 @@ public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
         });
         assertThat(refusal).startsWith("cannot enter storage_compatibility_mode " + storage + ": the node already " +
                                        "ran without it")
-                           .contains("/CommitLog-110-");
+                           .contains("/CommitLog-120-");
         if (systemLocalData != null)
             assertThat(refusal).containsPattern("/system/local-[0-9a-f]+/" + systemLocalData);
     }
@@ -193,9 +194,11 @@ public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
         assertThat(instance.executeInternal("SELECT hints_dropped FROM system.peer_events")).isNotEmpty();
     }
 
-    /** Writes and reads at ALL and lightweight transactions through every node, once the schema agrees. */
+    /** Writes and reads at ALL and lightweight transactions through every node, once all are up and the schema agrees. */
     private static void check(Cluster cluster, int[] key)
     {
+        for (IInvokableInstance instance : cluster)
+            ClusterUtils.awaitRingHealthy(instance);
         awaitSchemaAgreement(cluster);
         for (int node = 1; node <= NODES; node++)
         {

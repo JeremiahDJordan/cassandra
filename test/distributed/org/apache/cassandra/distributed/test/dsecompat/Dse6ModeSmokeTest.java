@@ -26,7 +26,6 @@ import java.util.stream.Collectors;
 import org.awaitility.Awaitility;
 import org.junit.After;
 import org.junit.FixMethodOrder;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.junit.runners.MethodSorters;
@@ -47,6 +46,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_CURREN
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.config.DseCompatibilityConfig.DSE_6_TRIE_INDEX_FORMAT_VERSION;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartStoppedInDse6Mode;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -74,7 +74,6 @@ public class Dse6ModeSmokeTest extends TestBaseImpl
         TRIE_INDEX_FORMAT_VERSION.clearValue(); // checkstyle: suppress nearby 'clearValueSystemPropertyUsage'
     }
 
-    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void formerDse69NodeWritesCaIndexes() throws Throwable
     {
@@ -93,7 +92,6 @@ public class Dse6ModeSmokeTest extends TestBaseImpl
         }
     }
 
-    @Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
     @Test
     public void formerDseNodeWritesWhatItsDseReleaseReads() throws Throwable
     {
@@ -178,9 +176,8 @@ public class Dse6ModeSmokeTest extends TestBaseImpl
                 init(cluster);
             }
             cluster.get(1).shutdown().get();
-            cluster.get(1).config().set("storage_compatibility_mode", mode)
-                                   .set("uuid_sstable_identifiers_enabled", true); // forced off by the mode
-            cluster.get(1).startup();
+            cluster.get(1).config().set("uuid_sstable_identifiers_enabled", true); // forced off by the mode
+            restartStoppedInDse6Mode(cluster.get(1), mode);
             return cluster;
         }
         catch (Throwable t)

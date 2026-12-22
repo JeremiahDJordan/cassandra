@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.distributed.test.dsecompat;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.file.Files;
@@ -45,6 +46,7 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.NodeToolResult;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.dsecompat.DseFixtures;
@@ -71,6 +73,8 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_ADDRESS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.config.DseCompatibilityConfig.DSE_6_TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.distributed.api.TokenSupplier.evenlyDistributedTokens;
@@ -137,8 +141,8 @@ public class Dse6GuardsTest extends TestBaseImpl
     }
 
     /**
-     * Starts the nodes without the mode on DSE-readable storage settings, creates the test keyspace, then restarts each
-     * node in DSE_6 mode.
+     * Starts the nodes without the mode on DSE-readable storage settings, creates the test keyspace, then restarts the
+     * cluster in DSE_6 mode.
      */
     static Cluster formerDseNodes(int nodes, Consumer<Cluster.Builder> more) throws Throwable
     {
@@ -154,8 +158,7 @@ public class Dse6GuardsTest extends TestBaseImpl
                 cluster.startup();
                 init(cluster);
             }
-            for (int node = 1; node <= nodes; node++)
-                restartInDse6Mode(cluster.get(node));
+            restartInDse6Mode(cluster, "DSE_6_8");
             return cluster;
         }
         catch (Throwable t)
@@ -165,18 +168,38 @@ public class Dse6GuardsTest extends TestBaseImpl
         }
     }
 
-    private static void restartInDse6Mode(IInvokableInstance node) throws Throwable
+    /** Starts the node in the mode as a former DSE node, which has no record of a start in another mode. */
+    static void restartStoppedInDse6Mode(IInvokableInstance node) throws IOException
     {
-        node.shutdown().get();
-        restartStoppedInDse6Mode(node);
+        restartStoppedInDse6Mode(node, "DSE_6_8");
     }
 
-    /** Starts the node in the mode as a former DSE node, which has no record of a start in another mode. */
-    static void restartStoppedInDse6Mode(IInvokableInstance node) throws Throwable
+    static void restartStoppedInDse6Mode(IInvokableInstance node, String mode) throws IOException
     {
         Files.deleteIfExists(Paths.get(node.config().getString("metadata_directory"), UpgradeSourceRecord.FILE));
-        node.config().set("storage_compatibility_mode", "DSE_6_8");
+        node.config().set("storage_compatibility_mode", mode);
         node.startup();
+    }
+
+    /** Stops every node, as DSE nodes of an upgraded cluster, and starts each in the mode. */
+    static void restartInDse6Mode(Cluster cluster, String mode) throws Exception
+    {
+        for (IInvokableInstance node : cluster)
+            node.shutdown().get();
+        startStoppedInDse6Mode(cluster, mode);
+    }
+
+    /** Starts every node in the mode, until each sees the others up. No node answers the first: one short attempt is enough. */
+    static void startStoppedInDse6Mode(Cluster cluster, String mode) throws IOException
+    {
+        try (WithProperties alone = new WithProperties().set(TCM_SHADOW_ROUND_MAX_ATTEMPTS, 1).set(TCM_SHADOW_ROUND_TIMEOUT, 2000))
+        {
+            restartStoppedInDse6Mode(cluster.get(1), mode);
+        }
+        for (int node = 2; node <= cluster.size(); node++)
+            restartStoppedInDse6Mode(cluster.get(node), mode);
+        for (IInvokableInstance node : cluster)
+            ClusterUtils.awaitRingHealthy(node);
     }
 
     @Test
@@ -448,6 +471,7 @@ public class Dse6GuardsTest extends TestBaseImpl
             {
                 node.startup();
             }
+            ClusterUtils.awaitRingHealthy(cluster.get(other));
             cluster.coordinator(other).execute("DELETE FROM system_auth.role_permissions WHERE role = 'analyst'",
                                                ConsistencyLevel.ALL);
             node.shutdown().get();
