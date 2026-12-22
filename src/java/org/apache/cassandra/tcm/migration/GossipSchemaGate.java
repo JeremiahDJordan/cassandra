@@ -109,7 +109,7 @@ public final class GossipSchemaGate
             return;
         if (table.params.compression.isDictionaryCompressionEnabled())
             throw refused(table.params.compression.getSstableCompressor().getClass().getSimpleName() + " compression");
-        if (layout == StorageCompatibilityMode.HCD_1 && !table.params.memtable.hasCC4Form())
+        if (layout.storesMemtableAsMap() && !table.params.memtable.hasCC4Form())
             throw refused("Memtable configuration '" + table.params.memtable.configurationKey() + "', which has no DataStax 4.0 form,");
         for (IndexMetadata index : table.indexes)
         {

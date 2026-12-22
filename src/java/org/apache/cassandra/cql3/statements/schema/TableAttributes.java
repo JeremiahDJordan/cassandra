@@ -143,8 +143,8 @@ public final class TableAttributes extends PropertyDefinitions
             throw new ConfigurationException("auto_repair option is not supported while storage_compatibility_mode is "
                                              + mode + "; set storage_compatibility_mode to UPGRADING or NONE");
 
-        // the schema tables of Cassandra 4.1 and CC4, which these modes roll back to, have no column for them
-        if (mode == StorageCompatibilityMode.CASSANDRA_4 || mode == StorageCompatibilityMode.HCD_1)
+        // the schema tables of Cassandra 4.1, CC4 and DSE, which these modes roll back to, have no column for them
+        if (mode.isBefore(5))
         {
             for (Option option : new Option[]{ ALLOW_AUTO_SNAPSHOT, INCREMENTAL_BACKUPS })
             {

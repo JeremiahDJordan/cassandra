@@ -508,10 +508,14 @@ public class GossipSchemaCoordinatorTest
             assertCheckRefused(family, dictionary, "ZstdDictionaryCompressor");
             assertCheckRefused(family, shards, "shards");
         }
-        assertCheckRefused(StorageCompatibilityMode.HCD_1, sharded, "skiplist_sharded");
-        assertCheckRefused(StorageCompatibilityMode.HCD_1, stage2, "trie_stage2");
-        for (TableMetadata accepted : new TableMetadata[]{ table.build(), withIndex(table.build(), Map.of("class_name", sai, "target", "v")), stage1 })
-            GossipSchemaGate.checkValues(StorageCompatibilityMode.HCD_1, created(accepted));
+        // the layouts with the memtable as a map
+        for (StorageCompatibilityMode layout : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
+        {
+            assertCheckRefused(layout, sharded, "skiplist_sharded");
+            assertCheckRefused(layout, stage2, "trie_stage2");
+            for (TableMetadata accepted : new TableMetadata[]{ table.build(), withIndex(table.build(), Map.of("class_name", sai, "target", "v")), stage1 })
+                GossipSchemaGate.checkValues(layout, created(accepted));
+        }
         for (TableMetadata accepted : new TableMetadata[]{ sharded, stage2 })
             GossipSchemaGate.checkValues(StorageCompatibilityMode.HCD_2, created(accepted));
         for (TableMetadata accepted : new TableMetadata[]{ dictionary, shards, sharded, stage2 })

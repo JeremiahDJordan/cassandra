@@ -177,13 +177,13 @@ public class ColumnMask
     }
 
     /**
-     * Refuses new masks in the storage compatibility modes whose rollback targets, Cassandra 4.1 and CC4, have no
-     * column masks. Only done where the statement is submitted.
+     * Refuses new masks in the storage compatibility modes whose rollback targets, Cassandra 4.1, CC4 and DSE, have
+     * no column masks. Only done where the statement is submitted.
      */
     public static void validateStorageCompatibility()
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (mode == StorageCompatibilityMode.CASSANDRA_4 || mode == StorageCompatibilityMode.HCD_1)
+        if (mode.isBefore(5))
             throw new InvalidRequestException("Column masks are not supported while storage_compatibility_mode is "
                                               + mode + "; set storage_compatibility_mode to UPGRADING or NONE");
     }

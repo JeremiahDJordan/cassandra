@@ -855,9 +855,12 @@ public class CreateTest extends CQLTester
     public void testOptionsFourZeroCannotStore() throws Throwable
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        try
+        // the DSE modes refuse every schema change without it
+        try (WithProperties allowDdl = new WithProperties().set(CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
         {
-            for (StorageCompatibilityMode fourZero : new StorageCompatibilityMode[]{ StorageCompatibilityMode.CASSANDRA_4, StorageCompatibilityMode.HCD_1 })
+            for (StorageCompatibilityMode fourZero : new StorageCompatibilityMode[]{ StorageCompatibilityMode.CASSANDRA_4, StorageCompatibilityMode.HCD_1,
+                                                                                     StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9,
+                                                                                     StorageCompatibilityMode.DSE_5_1 })
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(fourZero);
                 for (String option : new String[]{ "allow_auto_snapshot", "incremental_backups" })

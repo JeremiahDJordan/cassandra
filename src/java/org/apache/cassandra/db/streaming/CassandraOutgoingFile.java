@@ -420,6 +420,11 @@ public class CassandraOutgoingFile implements OutgoingStream
                     return new Receiver(null, MessagingService.VERSION_50);
                 case HCD_1:
                     return new Receiver(null, MessagingService.VERSION_DS_12);
+                case DSE_6_8:
+                case DSE_6_9:
+                case DSE_5_1:
+                    // a node in one of them refuses an entire sstable that DSE doesn't read, such as big nb
+                    return PARTITIONS;
                 default:
                     // Even in NONE the loader can target older nodes. Keep bti da and big pa by partitions.
                     return new Receiver(null, MessagingService.VERSION_DS_20);

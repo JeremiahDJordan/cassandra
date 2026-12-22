@@ -33,6 +33,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -150,6 +151,8 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     {
         if (mode == StorageCompatibilityMode.HCD_1)
             return STORAGE_COMPATIBILITY_HCD_1_VERSION;
+        if (mode.isDse6())
+            return DseCompatibilityConfig.DSE_6_TRIE_INDEX_FORMAT_VERSION;
         return mode.isBefore(6) ? "da" : BtiVersion.latest_supported_version;
     }
 

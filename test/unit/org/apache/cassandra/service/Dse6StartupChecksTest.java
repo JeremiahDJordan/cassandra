@@ -32,7 +32,6 @@ import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.LoggerFactory;
@@ -255,7 +254,6 @@ public class Dse6StartupChecksTest
         assertThat(DseUpgradeMarker.exists()).isFalse();
     }
 
-    @Ignore("this release checks the sstable versions of the mode before the DSE artefacts")
     @Test
     public void dse6RefusalComesBeforeTheSSTableFormatCheck() throws Exception
     {
@@ -265,7 +263,7 @@ public class Dse6StartupChecksTest
         // in this JVM, as in DSE_6 mode, trie cc is unreadable by the node itself
         assertThatThrownBy(() -> StartupChecks.checkSSTablesFormat.execute(OPTIONS))
         .isInstanceOf(StartupException.class)
-        .hasMessageContaining("Detected unreadable sstables");
+        .hasMessageContaining("cc-2-bti-Data.db of versions newer than storage_compatibility_mode DSE_6_8 reads");
         // in the daemon order the operator gets the DSE-specific explanation
         StartupChecks daemonOrder = new StartupChecks();
         for (StartupCheck check : new StartupChecks().withDefaultTests().getPreFlightChecks())

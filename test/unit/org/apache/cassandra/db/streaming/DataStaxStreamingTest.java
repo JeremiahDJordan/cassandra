@@ -216,6 +216,18 @@ public class DataStaxStreamingTest extends SAITester
         assertLoaderStreamsEntire(table, MessagingService.VERSION_DS_20);
     }
 
+    /** Before the handshake a sender in a DSE 6 mode plans no entire sstable: a node in the mode refuses big nb. */
+    @Test
+    public void testUnknownPeerInDse6Modes() throws Throwable
+    {
+        SSTableReader table = bigTable("nb", false);
+        for (StorageCompatibilityMode dse6 : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(dse6);
+            assertThat(plannedFiles(table, null)).isEqualTo(1);
+        }
+    }
+
     @Test
     public void testLoaderToApache50WithoutDigest() throws Throwable
     {

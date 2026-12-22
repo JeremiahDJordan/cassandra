@@ -44,6 +44,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static java.util.Collections.emptyList;
+import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
 import static org.apache.cassandra.cql3.functions.masking.ColumnMask.DISABLED_ERROR_MESSAGE;
 
@@ -563,6 +564,30 @@ public class ColumnMaskTest extends ColumnMaskTester
         alterTable("ALTER TABLE %s ALTER r DROP MASKED");
         DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
         assertRowsNet(executeNet("SELECT * FROM %s"), row(1, 2, 3, 4));
+    }
+
+    @Test
+    public void testDseModes() throws Throwable
+    {
+        // DSE, which these modes roll back to, has no column masks
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        // the DSE modes refuse every schema change without it
+        try (WithProperties allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
+        {
+            for (StorageCompatibilityMode dse : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9, StorageCompatibilityMode.DSE_5_1 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(dse);
+                String message = "Column masks are not supported while storage_compatibility_mode is " + dse +
+                                 "; set storage_compatibility_mode to UPGRADING or NONE";
+                assertInvalidThrowMessage(message, InvalidRequestException.class, format("CREATE TABLE %s.t (k int PRIMARY KEY, v text MASKED WITH DEFAULT)", KEYSPACE));
+                assertInvalidThrowMessage(message, InvalidRequestException.class, "ALTER TABLE %s ALTER v MASKED WITH DEFAULT");
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test
