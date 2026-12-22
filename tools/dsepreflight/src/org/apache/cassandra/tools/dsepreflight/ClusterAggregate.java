@@ -282,7 +282,8 @@ final class ClusterAggregate
             findings.add(blocking("MISSING_REPORT", "DSE nodes without a report: " + list(items)));
         }
         if (!upgraded.isEmpty())
-            findings.add(info("UPGRADED_PEERS", "nodes already running HCD 2.0 (no report needed): " + list(upgraded)));
+            findings.add(info("UPGRADED_PEERS", "nodes already running DataStax 6.0 (no report needed): " +
+                                                list(upgraded)));
     }
 
     /** Whether every section and entry the checks read is there. */

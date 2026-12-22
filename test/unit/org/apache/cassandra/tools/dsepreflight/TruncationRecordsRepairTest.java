@@ -53,7 +53,6 @@ import org.junit.runner.RunWith;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.nodes.Dse6TruncationRecords;
 import org.apache.cassandra.nodes.NodesPersistence;
 import org.apache.cassandra.nodes.TruncationRecord;
@@ -98,7 +97,6 @@ public class TruncationRecordsRepairTest
     @BeforeClass
     public static void initialise()
     {
-        DseFixtures.assumeDsePreflightShipped();
         try (WithProperties properties = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, "bb"))
         {
             DatabaseDescriptor.clientInitialization();
@@ -352,7 +350,7 @@ public class TruncationRecordsRepairTest
         Run run = run(node);
         assertThat(run.exitCode).isEqualTo(DsePreflight.EXIT_ERROR);
         assertThat(run.err).startsWith("the truncation records were not copied: ")
-                           .contains(":9042 accepts connections, so HCD 2.0 or DSE runs on this node: stop it first");
+                           .contains(":9042 accepts connections, so DataStax 6.0 or DSE runs on this node: stop it first");
         assertThat(Files.readAllBytes(local)).isEqualTo(before);
     }
 
@@ -391,8 +389,8 @@ public class TruncationRecordsRepairTest
         Files.write(node.commitLog.resolve("CommitLog-6-1790300000000.log"), new byte[0]);
         Run run = run(node);
         assertThat(run.exitCode).isEqualTo(DsePreflight.EXIT_READY);
-        assertThat(run.out).contains("Note: " + node.commitLog + " holds 1 commit log segment(s) of HCD 2.0, which " +
-                                     "this copy does not read: a TRUNCATE HCD 2.0 had not acknowledged when it " +
+        assertThat(run.out).contains("Note: " + node.commitLog + " holds 1 commit log segment(s) of DataStax 6.0, which " +
+                                     "this copy does not read: a TRUNCATE DataStax 6.0 had not acknowledged when it " +
                                      "stopped may be only there; run such a TRUNCATE again on DSE after the rollback");
     }
 

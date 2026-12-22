@@ -39,7 +39,6 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.tools.dsepreflight.DsePreflight;
 
@@ -72,7 +71,6 @@ public class PaxosRollbackReadsTest extends TestBaseImpl
     @BeforeClass
     public static void beforeClass() throws Throwable
     {
-        DseFixtures.assumeDsePreflightShipped();
         PAXOS_USE_SELF_EXECUTION.setBoolean(false);
         TestBaseImpl.beforeClass();
     }
@@ -81,7 +79,7 @@ public class PaxosRollbackReadsTest extends TestBaseImpl
     {
         Cluster cluster = init(Cluster.build(nodes)
                                       .withConfig(c -> c.with(NETWORK, GOSSIP)
-                                                        // a rollback to DSE starts from HCD 2.0's mode
+                                                        // a rollback to DSE starts from DataStax 6.0's mode
                                                         .set("storage_compatibility_mode", "HCD_2")
                                                         .set("paxos_variant", "v1")
                                                         .set("write_request_timeout", "1000ms")

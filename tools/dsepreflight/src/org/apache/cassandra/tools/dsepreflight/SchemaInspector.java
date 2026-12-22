@@ -370,7 +370,7 @@ final class SchemaInspector
                                   "DSE Graph keyspaces: " + list(graphTraces)));
         if (!unloadable.isEmpty())
             findings.add(blocking("UNLOADABLE_KEYSPACE",
-                                  "keyspaces whose replication HCD 2.0 cannot load: " + list(unloadable)));
+                                  "keyspaces whose replication DataStax 6.0 cannot load: " + list(unloadable)));
     }
 
     /** Whether the keyspace of {@code row} is on {@code LocalStrategy}, as DSE 5.1's Graph creates its private one. */
@@ -560,7 +560,7 @@ final class SchemaInspector
         }
         if (!unloadable.isEmpty())
             findings.add(blocking("UNLOADABLE_TYPE",
-                                  "user types HCD 2.0 cannot load: " + list(unloadable)));
+                                  "user types DataStax 6.0 cannot load: " + list(unloadable)));
         return result;
     }
 
@@ -617,11 +617,11 @@ final class SchemaInspector
                                           list(systemInfoEncrypted)));
         if (!unloadableClasses.isEmpty())
             findings.add(blocking("UNLOADABLE_CLASS",
-                                  "tables with a compaction or compression class HCD 2.0 cannot load: " +
+                                  "tables with a compaction or compression class DataStax 6.0 cannot load: " +
                                           list(unloadableClasses)));
         if (!unloadableTables.isEmpty())
             findings.add(blocking("UNLOADABLE_TABLE",
-                                  "tables HCD 2.0 cannot load: " + list(unloadableTables)));
+                                  "tables DataStax 6.0 cannot load: " + list(unloadableTables)));
         if (!compact.isEmpty())
             findings.add(blocking("COMPACT_STORAGE",
                                   "tables with COMPACT STORAGE: " + list(compact)));
@@ -793,7 +793,7 @@ final class SchemaInspector
                                   "DSE Search indexes: " + list(search)));
         if (!unloadable.isEmpty())
             findings.add(blocking("UNLOADABLE_CLASS",
-                                  "indexes of a class HCD 2.0 cannot load: " + list(unloadable)));
+                                  "indexes of a class DataStax 6.0 cannot load: " + list(unloadable)));
     }
 
     /**
@@ -803,7 +803,7 @@ final class SchemaInspector
     @Nullable
     private static String indexClassProblem(String className)
     {
-        String unusable = " is not an index class HCD 2.0 can load";
+        String unusable = " is not an index class DataStax 6.0 can load";
         Class<?> type;
         try
         {
@@ -1040,7 +1040,7 @@ final class SchemaInspector
         }
         if (!unloadable.isEmpty())
             findings.add(blocking("UNLOADABLE_TABLE",
-                                  "dropped columns of a type HCD 2.0 cannot load: " + list(unloadable)));
+                                  "dropped columns of a type DataStax 6.0 cannot load: " + list(unloadable)));
     }
 
     // ---- functions and triggers ----
@@ -1068,7 +1068,7 @@ final class SchemaInspector
                                   "user-defined functions written in JavaScript: " + list(javascript)));
         if (!other.isEmpty())
             findings.add(blocking("UDF_LANGUAGE",
-                                  "user-defined functions in a language HCD 2.0 does not run: " + list(other)));
+                                  "user-defined functions in a language DataStax 6.0 does not run: " + list(other)));
     }
 
     private void checkTriggers()
@@ -1186,10 +1186,10 @@ final class SchemaInspector
                                  "DSE UPDATE or TRUNCATE granted alone: " + list(lone)));
         if (!unknownPermissions.isEmpty())
             findings.add(warning("DSE_ONLY_PERMISSION",
-                                 "DSE permissions HCD 2.0 does not have: " + list(unknownPermissions)));
+                                 "DSE permissions DataStax 6.0 does not have: " + list(unknownPermissions)));
         if (!unknownResources.isEmpty())
             findings.add(warning("DSE_ONLY_RESOURCE",
-                                 "grants on DSE resources HCD 2.0 does not have: " + list(unknownResources)));
+                                 "grants on DSE resources DataStax 6.0 does not have: " + list(unknownResources)));
         if (!rows.rows.isEmpty())
             findings.add(info("AUTH_REPLICA",
                               "system_auth.role_permissions read from this node's replica: " + rows.rows.size() +

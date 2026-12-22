@@ -97,7 +97,6 @@ public class Dse51PreflightTest
     @BeforeClass
     public static void initialise()
     {
-        DseFixtures.assumeDsePreflightShipped();
         DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         // the sstables the tests add next to DSE's are written at big me, as a client in the DSE 5.1 mode writes them
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
@@ -282,7 +281,7 @@ public class Dse51PreflightTest
         // the scratch copies of the big sstables read are gone
         assertThat(scratchDirectories()).isEqualTo(scratchBefore);
 
-        assertThat(run.out).startsWith("DSE 5.1 preflight inspection for the upgrade to HCD 2.0")
+        assertThat(run.out).startsWith("DSE 5.1 preflight inspection for the upgrade to DataStax 6.0")
                            .contains("DSE release: DSE 5.1.51 (release 3.11.3.5151, installation 5.1.51)")
                            .contains("Peers in system.peers: 2")
                            .contains("storage_compatibility_mode to set: DSE_5_1");
@@ -567,7 +566,7 @@ public class Dse51PreflightTest
         assertThat(run.messages("NON_CORE_WORKLOAD"))
         .isEqualTo("peer 127.0.51.17 (system.peers) records DSE workloads other than Cassandra: workloads [Search]");
         assertThat(run.messages("PEER_RELEASE"))
-        .isEqualTo("peers recorded with a release that is neither DSE 5.1 nor HCD 2.0: 127.0.51.20 (release " +
+        .isEqualTo("peers recorded with a release that is neither DSE 5.1 nor DataStax 6.0: 127.0.51.20 (release " +
                    "3.0.15.5015), 127.0.51.13 (release 4.0.0.6926)");
         assertThat(run.messages("UPGRADED_PEERS")).contains("127.0.51.14 (release " + release + ')');
         assertThat(run.report.peers).filteredOn(p -> p.upgraded)
@@ -1095,7 +1094,7 @@ public class Dse51PreflightTest
         assertThat(run.messages("COMPACT_STORAGE"))
         .isEqualTo("tables with COMPACT STORAGE: test_ks.compact_dense (flags [dense]), test_ks.compact_static " +
                    "(flags [])");
-        assertThat(run.messages("UNLOADABLE_CLASS")).startsWith("indexes of a class HCD 2.0 cannot load: " +
+        assertThat(run.messages("UNLOADABLE_CLASS")).startsWith("indexes of a class DataStax 6.0 cannot load: " +
                                                                 "test_ks.sasi_t.sasi_t_v (");
         assertThat(run.report.findings).filteredOn(f -> f.code.equals("ROW_LEVEL_ACCESS") &&
                                                         f.severity == Finding.Severity.BLOCKING)
@@ -1180,7 +1179,7 @@ public class Dse51PreflightTest
         assertThat(run.codes(Finding.Severity.BLOCKING)).containsExactlyInAnyOrder("NON_CORE_KEYSPACE",
                                                                                    "GRAPH_KEYSPACE",
                                                                                    "UNLOADABLE_KEYSPACE");
-        assertThat(run.messages("UNLOADABLE_KEYSPACE")).startsWith("keyspaces whose replication HCD 2.0 cannot " +
+        assertThat(run.messages("UNLOADABLE_KEYSPACE")).startsWith("keyspaces whose replication DataStax 6.0 cannot " +
                                                                    "load: broken_pvt: ");
         assertThat(run.report.findings).filteredOn(f -> f.code.equals("NON_CORE_KEYSPACE"))
                                        .extracting(f -> f.message)
@@ -1273,7 +1272,7 @@ public class Dse51PreflightTest
         // a type HCD 2.0 does not have makes the table one it cannot load
         writeColumn(node, "t", "bad", "'org.apache.cassandra.db.marshal.NoSuchType'");
         assertThat(assertBlocked(run(node), "UNLOADABLE_TABLE").messages("UNLOADABLE_TABLE"))
-        .startsWith("tables HCD 2.0 cannot load: test_ks.t: ");
+        .startsWith("tables DataStax 6.0 cannot load: test_ks.t: ");
     }
 
     /** The LOCAL_QUORUM of system_auth is checked against the data centers of system.local and system.peers. */

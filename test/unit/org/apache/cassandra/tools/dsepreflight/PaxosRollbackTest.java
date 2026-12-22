@@ -162,7 +162,6 @@ public class PaxosRollbackTest
     @BeforeClass
     public static void initialise()
     {
-        DseFixtures.assumeDsePreflightShipped();
         // the sstables are written in DSE 6's trie version, as DSE 6.8 and a node upgraded from it write them
         try (WithProperties properties = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, "bb"))
         {
@@ -633,7 +632,7 @@ public class PaxosRollbackTest
         assertThat(two.rowsListed).hasSize(1);
         PaxosRollbackReport.ListedRow row = two.rowsListed.get(0);
         assertThat(row.source).isEqualTo("data directory");
-        assertThat(row.writtenBy).isEqualTo("HCD 2.0");
+        assertThat(row.writtenBy).isEqualTo("DataStax 6.0");
         assertThat(row.version).isEqualTo(version);
         assertThat(row.emptyProposal).isFalse();
         assertThat(row.note).isNull();
@@ -667,14 +666,14 @@ public class PaxosRollbackTest
         assertThat(run.report.cqlLocalSerialFile).isEqualTo(local.toAbsolutePath().toString());
         assertThat(new String(Files.readAllBytes(temporaryFolder.getRoot().toPath().resolve("reads-after-start.cql")), StandardCharsets.UTF_8))
             .endsWith("-- No read is needed after DSE starts.\n");
-        assertThat(run.out).contains("Precondition, not verified by the tool: HCD 2.0 stopped after a successful drain")
+        assertThat(run.out).contains("Precondition, not verified by the tool: DataStax 6.0 stopped after a successful drain")
                            .contains("Result: READS_LISTED (7 partitions listed; reads listed: 7 at SERIAL, 0 at LOCAL_SERIAL, 0 after DSE starts; 0 need no read, " +
                                      "0 cannot be protected, 0 need their serial consistency, 0 to handle by hand)")
                            .contains("  rf3.px\n    READ at SERIAL: keyspace rf3: SimpleStrategy, replication factor 3; ")
                            .contains("    \"id\" = 3: READ at SERIAL\n")
                            .contains("open in data directory, " + new File(run.report.sstables.get(0).path).name() +
-                                     ", written by HCD 2.0 (version " + version + "): empty proposal " + p2 + ", no commit")
-                           .contains("commit in data directory, " + new File(run.report.sstables.get(0).path).name() + ", written by HCD 2.0 (version " +
+                                     ", written by DataStax 6.0 (version " + version + "): empty proposal " + p2 + ", no commit")
+                           .contains("commit in data directory, " + new File(run.report.sstables.get(0).path).name() + ", written by DataStax 6.0 (version " +
                                      version + "): " + timeUuid(base + 1) + ", which the snapshot does not hold")
                            .contains("cqlsh input written to " + cql.toAbsolutePath() + " (7 reads at SERIAL) and " +
                                      local.toAbsolutePath() + " (0 reads at LOCAL_SERIAL)")
@@ -768,13 +767,13 @@ public class PaxosRollbackTest
                 // open in DSE's sstable of the snapshot and in HCD 2.0's compaction of it, written by DSE
                 assertThat(rows).extracting(r -> r.source + " " + r.writtenBy + " " + r.version + " " + r.emptyProposal + " " + r.commitNotInSnapshot)
                                 .containsExactlyInAnyOrder("data directory DSE 1024 false null", "snapshot " + TAG + " DSE 1024 false null",
-                                                           "data directory HCD 2.0 12 null true");
+                                                           "data directory DataStax 6.0 12 null true");
             }
             else
             {
-                List<String> expected = new ArrayList<>(List.of("data directory HCD 2.0 12 " + (id >= 100) + " null"));
+                List<String> expected = new ArrayList<>(List.of("data directory DataStax 6.0 12 " + (id >= 100) + " null"));
                 if (id == 20)
-                    expected.add("data directory HCD 2.0 12 null true");
+                    expected.add("data directory DataStax 6.0 12 null true");
                 assertThat(rows).extracting(r -> r.source + " " + r.writtenBy + " " + r.version + " " + r.emptyProposal + " " + r.commitNotInSnapshot)
                                 .containsExactlyInAnyOrderElementsOf(expected);
             }
@@ -949,7 +948,7 @@ public class PaxosRollbackTest
         assertThat(only(committed).action).isEqualTo(Action.READ);
         assertThat(committed.rowsListed)
         .extracting(r -> r.source + ' ' + r.writtenBy + ' ' + r.commitNotInSnapshot + ' ' + r.proposalBallot)
-        .containsExactly("data directory HCD 2.0 true null");
+        .containsExactly("data directory DataStax 6.0 true null");
     }
 
     /**
@@ -1053,7 +1052,7 @@ public class PaxosRollbackTest
         assertThat(row.mostRecentCommitAt).isEqualTo(c2.toString());
         assertThat(row.proposalBallot).isNull();
         assertThat(row.emptyProposal).isNull();
-        assertThat(row.writtenBy).isEqualTo("HCD 2.0");
+        assertThat(row.writtenBy).isEqualTo("DataStax 6.0");
         assertThat(row.version).isEqualTo(HCD_VERSION);
         assertThat(row.note).isNull();
         assertThat(run.partition(RF3, hex(intKey(4))).rowsListed.get(0).note)
@@ -1064,7 +1063,7 @@ public class PaxosRollbackTest
         assertThat(run.out).startsWith("DSE 6 rollback: open Paxos rounds of this node and the commits the restore drops (")
                            .contains(run.report.sstables.get(0).path + " (" + run.report.sstables.get(0).format + ", 6 rows, 4 listed)\n");
         assertThat(run.out).contains("    \"id\" = 2: READ at SERIAL\n      commit in data directory, " + new File(run.report.sstables.get(0).path).name() +
-                                     ", written by HCD 2.0 (version " + HCD_VERSION + "): " + c2 + ", which the snapshot does not hold\n");
+                                     ", written by DataStax 6.0 (version " + HCD_VERSION + "): " + c2 + ", which the snapshot does not hold\n");
         assertThat(PaxosRollback.cql(run.report, PaxosRollback.SERIAL)).endsWith("CONSISTENCY SERIAL;\n" +
                                                                                  "SELECT \"id\" FROM \"rf3\".\"px\" WHERE \"id\" = 2 LIMIT 1;\n" +
                                                                                  "SELECT \"id\" FROM \"rf3\".\"px\" WHERE \"id\" = 4 LIMIT 1;\n" +
@@ -1219,7 +1218,7 @@ public class PaxosRollbackTest
         PaxosRollbackReport.ListedRow unknownVersion = run.partition(RF3, hex(intKey(2))).rowsListed.get(0);
         assertThat(unknownVersion.writtenBy).isEqualTo("DSE");
         assertThat(unknownVersion.emptyProposal).isNull();
-        assertThat(unknownVersion.note).isEqualTo("proposal_version 2048 is not a known DSE 6 or HCD 2.0 version: whether the proposal is empty is unknown");
+        assertThat(unknownVersion.note).isEqualTo("proposal_version 2048 is not a known DSE 6 or DataStax 6.0 version: whether the proposal is empty is unknown");
         PaxosRollbackReport.ListedRow undecodable = run.partition(RF3, hex(intKey(3))).rowsListed.get(0);
         assertThat(undecodable.emptyProposal).isNull();
         assertThat(undecodable.note).startsWith("the proposal cannot be decoded (").endsWith("): whether it is empty is unknown");
@@ -1980,11 +1979,11 @@ public class PaxosRollbackTest
         assertThat(run.report.partitions).extracting(p -> p.where).containsExactly("\"id\" = 1", "\"id\" = 5");
         PaxosRollbackReport.ListedRow expiring = run.partition(RF3, hex(intKey(1))).rowsListed.get(0);
         assertThat(expiring.note).startsWith("the later commit expires at ").endsWith(", before the proposal");
-        assertThat(expiring.writtenBy).isEqualTo("HCD 2.0");
+        assertThat(expiring.writtenBy).isEqualTo("DataStax 6.0");
         PaxosRollbackReport.ListedRow old = run.partition(RF3, hex(intKey(5))).rowsListed.get(0);
         assertThat(old.writtenBy).isEqualTo("unknown");
         assertThat(old.emptyProposal).isNull();
-        assertThat(old.note).isEqualTo("proposal_version 11 is not a known DSE 6 or HCD 2.0 version: whether the proposal is empty is unknown");
+        assertThat(old.note).isEqualTo("proposal_version 11 is not a known DSE 6 or DataStax 6.0 version: whether the proposal is empty is unknown");
         String validity = "Run the tool again if DSE does not start before " + run.report.validUntil + '.';
         assertThat(Instant.parse(run.report.validUntil)).isAfter(FBUtilities.now().plus(23, ChronoUnit.HOURS)).isBefore(FBUtilities.now().plus(25, ChronoUnit.HOURS));
         assertThat(run.out).contains(validity);

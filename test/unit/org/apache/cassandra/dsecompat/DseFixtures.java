@@ -80,16 +80,6 @@ public final class DseFixtures
                           mode.isSupported());
     }
 
-    /**
-     * Skips a test of dsepreflight while this release doesn't ship the tool ({@code tools/bin/dsepreflight}): it is
-     * left out until this release runs the DSE modes.
-     */
-    public static void assumeDsePreflightShipped()
-    {
-        Assume.assumeTrue("dsepreflight is left out of this release until it runs the DSE modes",
-                          Files.exists(Paths.get("tools", "bin", "dsepreflight")));
-    }
-
     /** The size of DSE's hints file header without parameters: version, timestamp, host id, length, two CRC32s. */
     private static final int HINTS_HEADER_SIZE = 4 + 8 + 16 + 4 + 4 + 4;
 

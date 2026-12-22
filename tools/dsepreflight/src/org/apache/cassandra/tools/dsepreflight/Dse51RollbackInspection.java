@@ -291,7 +291,7 @@ final class Dse51RollbackInspection
                 for (File table : listed(keyspace, File::isDirectory))
                     scanTableFiles(table, transactionLogs, saiFiles);
         if (!transactionLogs.isEmpty())
-            findings.add(blocking("TRANSACTION_LOG", "transaction logs of an operation HCD 2.0 did not finish, " +
+            findings.add(blocking("TRANSACTION_LOG", "transaction logs of an operation DataStax 6.0 did not finish, " +
                                                      "which DSE 5.1 would replay: " + list(transactionLogs)));
         if (!saiFiles.isEmpty())
             findings.add(warning("SAI_FILES", "SAI component files, which DSE 5.1 ignores: " + list(saiFiles)));

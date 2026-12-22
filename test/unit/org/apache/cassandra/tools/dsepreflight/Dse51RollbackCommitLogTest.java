@@ -54,9 +54,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class Dse51RollbackCommitLogTest extends CQLTester
 {
     @BeforeClass
-    public static void assumeShipped()
+    public static void assumeSupported()
     {
-        DseFixtures.assumeDsePreflightShipped();
         DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
     }
 

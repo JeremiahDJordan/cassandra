@@ -40,7 +40,6 @@ import org.junit.rules.TemporaryFolder;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.tools.ToolRunner;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JsonUtils;
@@ -63,7 +62,6 @@ public class ClusterAggregateTest
     @BeforeClass
     public static void initialise()
     {
-        DseFixtures.assumeDsePreflightShipped();
         try (WithProperties properties = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, "bb"))
         {
             DatabaseDescriptor.clientInitialization();
@@ -361,7 +359,7 @@ public class ClusterAggregateTest
             }));
         Aggregate upgraded = aggregate(reports);
         assertThat(upgraded.exitCode).as(upgraded.out).isEqualTo(DsePreflight.EXIT_READY);
-        assertThat(upgraded.messages("UPGRADED_PEERS")).isEqualTo("nodes already running HCD 2.0 (no report needed): " +
+        assertThat(upgraded.messages("UPGRADED_PEERS")).isEqualTo("nodes already running DataStax 6.0 (no report needed): " +
                                                                   "10.0.0.3 (host id 00000000-0000-0000-0000-000000000003)");
 
         // a peer recorded without a host id is matched by address

@@ -86,7 +86,6 @@ public class Dse51RollbackInPlaceOfAFlushedNodeTest extends DseFlushedSystemTabl
     {
         // the schema is frozen in the mode: the table of the writers and its TRUNCATE need the property
         allowDdl = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true);
-        DseFixtures.assumeDsePreflightShipped();
         DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         Config config = DatabaseDescriptor.loadConfig();
         config.storage_compatibility_mode = StorageCompatibilityMode.DSE_5_1;

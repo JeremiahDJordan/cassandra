@@ -704,9 +704,9 @@ final class NodeInspector
         }
         if (!notSource.isEmpty())
             findings.add(blocking("PEER_RELEASE", "peers recorded with a release that is neither " + report.source +
-                                                  " nor HCD 2.0: " + list(notSource)));
+                                                  " nor DataStax 6.0: " + list(notSource)));
         if (!upgraded.isEmpty())
-            findings.add(info("UPGRADED_PEERS", "peers already running HCD 2.0 (the cluster is in the mixed " +
+            findings.add(info("UPGRADED_PEERS", "peers already running DataStax 6.0 (the cluster is in the mixed " +
                                                 "phase): " + list(upgraded)));
         if (!unknown.isEmpty())
             findings.add(warning("PEER_RELEASE_UNKNOWN", "peers whose release " + peersSource + " does not record " +
@@ -777,8 +777,8 @@ final class NodeInspector
             findings.add(dse51 ? warning("ROW_LEVEL_ACCESS", rlac) : blocking("ROW_LEVEL_ACCESS", rlac));
         if (!dse51 && isTrue(get(yaml, "system_keyspaces_filtering")))
             findings.add(blocking("SYSTEM_KEYSPACES_FILTERING",
-                                  "system_keyspaces_filtering is true in DSE's cassandra.yaml; HCD 2.0 does not have " +
-                                  "the setting and does not filter system and system_schema by permissions"));
+                                  "system_keyspaces_filtering is true in DSE's cassandra.yaml; DataStax 6.0 does not " +
+                                  "have the setting and does not filter system and system_schema by permissions"));
         checkSnitch(yaml, dse);
         if (dse51)
             checkNativePorts(yaml);
@@ -793,7 +793,8 @@ final class NodeInspector
             }
             catch (RuntimeException e)
             {
-                findings.add(blocking("UNLOADABLE_CLASS", "the partitioner " + partitioner + " is not in HCD 2.0: " +
+                findings.add(blocking("UNLOADABLE_CLASS", "the partitioner " + partitioner +
+                                                          " is not in DataStax 6.0: " +
                                                           e.getMessage()));
             }
         }
@@ -912,7 +913,7 @@ final class NodeInspector
         else if (authenticator != null && !loadable(authenticator, "org.apache.cassandra.auth."))
         {
             findings.add(warning("UNSUPPORTED_AUTH_CLASS", "the authenticator " + authenticator +
-                                                           " is not in HCD 2.0"));
+                                                           " is not in DataStax 6.0"));
         }
 
         if (isDseClass(roleManager))
@@ -941,10 +942,11 @@ final class NodeInspector
             }
         }
         if (!blocked.isEmpty())
-            findings.add(blocking("AUTH_SCHEME", "DSE authentication or role management HCD 2.0 does not have: " +
+            findings.add(blocking("AUTH_SCHEME", "DSE authentication or role management DataStax 6.0 does not have: " +
                                                  list(blocked)));
         else if (!changes.isEmpty())
-            findings.add(warning("AUTH_CONFIG_CHANGE", "DSE security classes HCD 2.0 does not have: " + list(changes)));
+            findings.add(warning("AUTH_CONFIG_CHANGE", "DSE security classes DataStax 6.0 does not have: " +
+                                                       list(changes)));
     }
 
     /** {@code endpoint_snitch}, or dse.yaml's {@code delegated_snitch} for {@code DseDelegateSnitch}; null if unset. */
@@ -981,9 +983,10 @@ final class NodeInspector
                     : !configured.endsWith(DSE_DELEGATE_SNITCH) ? configured
                     : configured + " delegating to " + (snitch == null ? "an unknown snitch" : snitch);
         if (target.equals(snitch) && !loadable(snitch, LOCATOR_PACKAGE))
-            findings.add(warning("SNITCH", "the snitch " + runs + " is not in HCD 2.0"));
+            findings.add(warning("SNITCH", "the snitch " + runs + " is not in DataStax 6.0"));
         else if (configured == null || configured.endsWith(DSE_DELEGATE_SNITCH) || !target.equals(snitch))
-            findings.add(warning("SNITCH", "the snitch " + runs + " is not in HCD 2.0; target " + target + " with " +
+            findings.add(warning("SNITCH", "the snitch " + runs + " is not in DataStax 6.0; target " + target +
+                                           " with " +
                                            dcAndRack));
         if (snitch != null && snitch.endsWith(GOSSIPING_PROPERTY_FILE_SNITCH) && local != null)
         {
@@ -1664,7 +1667,7 @@ final class NodeInspector
             InetAddress address = peer.address();
             if (peer.hostId != null)
                 targets.put(peer.hostId.toString(), (address == null ? "(no address)" : address.getHostAddress()) +
-                                                    (isUpgraded(peer) ? ", upgraded to HCD 2.0" : ", DSE"));
+                                                    (isUpgraded(peer) ? ", upgraded to DataStax 6.0" : ", DSE"));
         }
         if (local != null && local.hostId != null)
             targets.put(local.hostId.toString(), "this node");
@@ -1754,14 +1757,15 @@ final class NodeInspector
             findings.add(warning("HINTS_UNREADABLE", "DSE hints files whose header cannot be read: " +
                                                      list(unreadableHeaders)));
         if (!damaged.isEmpty())
-            findings.add(warning("HINTS_DAMAGED", "hints files of HCD 2.0 that cannot be read to their end, which " +
-                                                  "DSE does not deliver whole: " + list(damaged)));
+            findings.add(warning("HINTS_DAMAGED", "hints files of DataStax 6.0 that cannot be read to their end, " +
+                                                  "which DSE does not deliver whole: " + list(damaged)));
         // not known to be damaged: blocking, so that they are not moved out of the hints directory as damaged ones
         if (!unverified.isEmpty())
-            findings.add(blocking("HINTS_UNVERIFIED", "hints files of HCD 2.0 this check cannot read to their end: " +
+            findings.add(blocking("HINTS_UNVERIFIED", "hints files of DataStax 6.0 this check cannot read to their " +
+                                                      "end: " +
                                                       list(unverified)));
         if (!truncated.isEmpty())
-            findings.add(warning("HINTS_TRUNCATED", "hints files of HCD 2.0 of which DSE drops some hints: " +
+            findings.add(warning("HINTS_TRUNCATED", "hints files of DataStax 6.0 of which DSE drops some hints: " +
                                                     list(truncated)));
         // DSE 5.1 never delivers another version and blocks the later files of the target; DSE 6 delivers its own
         // and those of version 1 HCD 2.0 writes in the DSE 6 modes, never another version
@@ -1996,7 +2000,7 @@ final class NodeInspector
         if (nodes.isDirectory() && isImportMarker(importMarker))
         {
             findings.add(info("NODE_RAN_HCD", "the metadata directory " + directory +
-                                              " holds files of an earlier run of HCD 2.0"));
+                                              " holds files of an earlier run of DataStax 6.0"));
             if (!dse51)
                 checkTruncationRecords();
         }

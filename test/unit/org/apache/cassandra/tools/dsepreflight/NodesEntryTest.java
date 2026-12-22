@@ -50,7 +50,6 @@ public class NodesEntryTest
     @BeforeClass
     public static void initialise()
     {
-        DseFixtures.assumeDsePreflightShipped();
         DatabaseDescriptor.clientInitialization();
     }
 

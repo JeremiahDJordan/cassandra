@@ -105,7 +105,6 @@ public class Dse51PaxosRollbackTest
     @BeforeClass
     public static void initialise()
     {
-        DseFixtures.assumeDsePreflightShipped();
         DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         // the sstables written here are big me, as a client in the DSE 5.1 mode writes them
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
@@ -411,7 +410,7 @@ public class Dse51PaxosRollbackTest
         assertThat(atTen.version).isEqualTo(MessagingService.VERSION_30);
         assertThat(atTen.emptyProposal).isTrue();
         PaxosRollbackReport.ListedRow ofHcd = run.open(ByteBufferUtil.bytes(13));
-        assertThat(ofHcd.writtenBy).isEqualTo("HCD 2.0");
+        assertThat(ofHcd.writtenBy).isEqualTo("DataStax 6.0");
         assertThat(ofHcd.source).isEqualTo("data directory");
         assertThat(ofHcd.emptyProposal).isTrue();
         // a DSE 6 version, which neither release of the cluster writes: listed, not decoded
@@ -419,7 +418,7 @@ public class Dse51PaxosRollbackTest
         assertThat(ofDse6.writtenBy).isEqualTo("unknown");
         assertThat(ofDse6.emptyProposal).isNull();
         assertThat(ofDse6.note).isEqualTo("proposal_version " + DseCompat.DSE_68_VERSION + " is not a known DSE 5.1 " +
-                                          "or HCD 2.0 version: whether the proposal is empty is unknown");
+                                          "or DataStax 6.0 version: whether the proposal is empty is unknown");
 
         assertThat(run.report.partitions).hasSize(5).allSatisfy(p -> {
             assertThat(p.keyspace).isEqualTo("test_ks");
@@ -440,7 +439,7 @@ public class Dse51PaxosRollbackTest
                            .contains("; data center: Cassandra (system.local of the snapshot " + TAG + "); one data " +
                                      "center in the system tables of the snapshot")
                            .contains(", written by DSE 5.1 (version 11): proposal ")
-                           .contains(", written by HCD 2.0 (version 12): empty proposal ");
+                           .contains(", written by DataStax 6.0 (version 12): empty proposal ");
     }
 
     /** Without the snapshot's system.peers the data centers are unknown, and the problem says where it looked. */
@@ -566,7 +565,7 @@ public class Dse51PaxosRollbackTest
         PaxosRollbackReport.ListedRow old = other.open(ByteBufferUtil.bytes(10));
         assertThat(old.writtenBy).isEqualTo("unknown");
         assertThat(old.emptyProposal).isNull();
-        assertThat(old.note).isEqualTo("proposal_version " + belowThree + " is not a known DSE 5.1 or HCD 2.0 " +
+        assertThat(old.note).isEqualTo("proposal_version " + belowThree + " is not a known DSE 5.1 or DataStax 6.0 " +
                                        "version: whether the proposal is empty is unknown");
 
         try (Stream<Path> tables = Files.list(node.data.resolve("system")))
@@ -705,7 +704,7 @@ public class Dse51PaxosRollbackTest
                                                                     "test_ks " + hex(21), "test_ks " + hex(23),
                                                                     "two " + hex(30));
         assertThat(run.open(ByteBufferUtil.bytes(20)).commitNotInSnapshot).isTrue();
-        assertThat(run.open(ByteBufferUtil.bytes(20)).writtenBy).isEqualTo("HCD 2.0");
+        assertThat(run.open(ByteBufferUtil.bytes(20)).writtenBy).isEqualTo("DataStax 6.0");
         assertThat(run.open(ByteBufferUtil.bytes(23)).writtenBy).isEqualTo("DSE 5.1");
         assertThat(run.open(ByteBufferUtil.bytes(21)).source).isEqualTo("data directory");
 

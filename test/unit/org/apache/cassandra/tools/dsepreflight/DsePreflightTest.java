@@ -133,7 +133,6 @@ public class DsePreflightTest
     @BeforeClass
     public static void initialise()
     {
-        DseFixtures.assumeDsePreflightShipped();
         // the sstables the tests add next to DSE's are written in DSE 6's trie version, as an upgraded node writes them
         try (WithProperties properties = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, "bb"))
         {
@@ -1292,13 +1291,13 @@ public class DsePreflightTest
         Files.write(file, Arrays.copyOf(whole, whole.length - 10));
         Run cut = assertReady(run(node));
         assertThat(cut.messages("HINTS_TRUNCATED"))
-        .startsWith("hints files of HCD 2.0 of which DSE drops some hints: " + name + " (a partial entry at byte ");
+        .startsWith("hints files of DataStax 6.0 of which DSE drops some hints: " + name + " (a partial entry at byte ");
         assertThat(cut.codes(Finding.Severity.WARNING)).doesNotContain("HINTS_DAMAGED");
 
         Path renamed = node.hints.resolve(name.replaceFirst("-\\d+-1\\.hints$", "-1-1.hints"));
         Files.move(file, renamed);
         assertThat(assertReady(run(node)).messages("HINTS_DAMAGED"))
-        .isEqualTo("hints files of HCD 2.0 that cannot be read to their end, which DSE does not deliver whole: " +
+        .isEqualTo("hints files of DataStax 6.0 that cannot be read to their end, which DSE does not deliver whole: " +
                    renamed.getFileName() + " (its descriptor names it " + name + ')');
         Files.delete(renamed);
 
@@ -1307,28 +1306,28 @@ public class DsePreflightTest
         header[5] ^= 1;
         Files.write(file, header);
         assertThat(assertReady(run(node)).messages("HINTS_DAMAGED"))
-        .isEqualTo("hints files of HCD 2.0 that cannot be read to their end, which DSE does not deliver whole: " +
+        .isEqualTo("hints files of DataStax 6.0 that cannot be read to their end, which DSE does not deliver whole: " +
                    name + " (IOException: the checksum of its header does not match)");
         byte[] parameters = whole.clone();
         parameters[36] ^= 1;
         Files.write(file, parameters);
         assertThat(assertReady(run(node)).messages("HINTS_DAMAGED"))
-        .isEqualTo("hints files of HCD 2.0 that cannot be read to their end, which DSE does not deliver whole: " +
+        .isEqualTo("hints files of DataStax 6.0 that cannot be read to their end, which DSE does not deliver whole: " +
                    name + " (IOException: the checksum of its parameters does not match)");
         // an empty file, a descriptor of another version, and parameters over 64 KiB
         Files.write(file, new byte[0]);
         assertThat(assertReady(run(node)).messages("HINTS_DAMAGED"))
-        .isEqualTo("hints files of HCD 2.0 that cannot be read to their end, which DSE does not deliver whole: " +
+        .isEqualTo("hints files of DataStax 6.0 that cannot be read to their end, which DSE does not deliver whole: " +
                    name + " (empty)");
         UUID hostId = UUID.fromString(name.substring(0, 36));
         writeHintsHeader(file, 2, 1790335633208L, hostId, "{}");
         assertThat(assertReady(run(node)).messages("HINTS_DAMAGED"))
-        .isEqualTo("hints files of HCD 2.0 that cannot be read to their end, which DSE does not deliver whole: " +
+        .isEqualTo("hints files of DataStax 6.0 that cannot be read to their end, which DSE does not deliver whole: " +
                    name + " (version 2 by its descriptor)");
         String large = "{\"a\":\"" + "x".repeat(64 * 1024) + "\"}";
         writeHintsHeader(file, 1, 1790335633208L, hostId, large);
         assertThat(assertReady(run(node)).messages("HINTS_DAMAGED"))
-        .isEqualTo("hints files of HCD 2.0 that cannot be read to their end, which DSE does not deliver whole: " +
+        .isEqualTo("hints files of DataStax 6.0 that cannot be read to their end, which DSE does not deliver whole: " +
                    name + " (IOException: its header gives parameters of " + large.length() + " bytes)");
     }
 
@@ -1343,7 +1342,7 @@ public class DsePreflightTest
         UUID hostId = UUID.randomUUID();
         long timestamp = 1790335633208L;
         Path file = node.hints.resolve(hostId + "-" + timestamp + "-1.hints");
-        String prefix = "hints files of HCD 2.0 this check cannot read to their end: " + file.getFileName() + " (";
+        String prefix = "hints files of DataStax 6.0 this check cannot read to their end: " + file.getFileName() + " (";
 
         writeHintsHeader(file, 1, timestamp, hostId, "{\"compression\":{\"class_name\":\"EncryptingLZ4Compressor\"}}");
         Run encrypting = assertBlocked(run(node), "HINTS_UNVERIFIED");
@@ -1374,7 +1373,7 @@ public class DsePreflightTest
         DseNodeFixture node = node();
         UUID hostId = UUID.randomUUID();
         Path file = node.hints.resolve(hostId + "-1790335633208-1.hints");
-        String prefix = "hints files of HCD 2.0 this check cannot read to their end: " + file.getFileName() + " (";
+        String prefix = "hints files of DataStax 6.0 this check cannot read to their end: " + file.getFileName() + " (";
         Files.write(file, new byte[]{ 1 });
         Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("---------"));
         try
@@ -1443,7 +1442,7 @@ public class DsePreflightTest
         assertThat(run.messages("AUDIT_LOGGING")).isEqualTo("audit_logging_options.enabled is true in dse.yaml");
         assertThat(run.messages("CONFIG_ENCRYPTION")).isEqualTo("config_encryption_active is true in dse.yaml");
         assertThat(run.messages("UNSUPPORTED_AUTH_CLASS"))
-        .isEqualTo("the authenticator com.example.NoSuchAuthenticator is not in HCD 2.0");
+        .isEqualTo("the authenticator com.example.NoSuchAuthenticator is not in DataStax 6.0");
         String peer = run.report.peers.stream().filter(p -> p.releaseVersion == null).findFirst().get().address;
         assertThat(run.messages("PEER_RELEASE_UNKNOWN"))
         .isEqualTo("peers whose release nodes/peers does not record or that is not a version: " + peer);
@@ -1772,7 +1771,7 @@ public class DsePreflightTest
                        row("lab", "wide", "old").with("dropped_time", new Date(1)).with("kind", "regular")
                                                 .with("type", "'com.example.marshal.NoSuchType'"));
         Run run = assertBlocked(run(node), "UNLOADABLE_TABLE");
-        assertThat(run.messages("UNLOADABLE_TABLE")).contains("dropped columns of a type HCD 2.0 cannot load").contains("lab.wide.old");
+        assertThat(run.messages("UNLOADABLE_TABLE")).contains("dropped columns of a type DataStax 6.0 cannot load").contains("lab.wide.old");
     }
 
     @Test
@@ -1819,7 +1818,7 @@ public class DsePreflightTest
         node.editYaml("cassandra.yaml", yaml -> yaml.put("system_keyspaces_filtering", true));
         Run run = assertBlocked(run(node), "SYSTEM_KEYSPACES_FILTERING");
         assertThat(run.messages("SYSTEM_KEYSPACES_FILTERING"))
-        .isEqualTo("system_keyspaces_filtering is true in DSE's cassandra.yaml; HCD 2.0 does not have the setting and " +
+        .isEqualTo("system_keyspaces_filtering is true in DSE's cassandra.yaml; DataStax 6.0 does not have the setting and " +
                    "does not filter system and system_schema by permissions");
     }
 
@@ -2202,7 +2201,7 @@ public class DsePreflightTest
         Run run = assertReady(run(node));
         assertThat(run.findings("NODE_RAN_HCD")).hasSize(1).allMatch(f -> f.severity == Finding.Severity.INFO);
         assertThat(run.messages("NODE_RAN_HCD"))
-        .isEqualTo("the metadata directory " + node.metadata + " holds files of an earlier run of HCD 2.0");
+        .isEqualTo("the metadata directory " + node.metadata + " holds files of an earlier run of DataStax 6.0");
 
         // a directory of that name is no marker, as for HCD 2.0
         Files.delete(marker);
@@ -2402,9 +2401,9 @@ public class DsePreflightTest
                        customIndex("package_index", PackageIndex.class.getName()),
                        customIndex("no_constructor_index", NoConstructorIndex.class.getName()));
         Run run = assertBlocked(run(node), "UNLOADABLE_CLASS");
-        String cannotLoad = " is not an index class HCD 2.0 can load)";
+        String cannotLoad = " is not an index class DataStax 6.0 can load)";
         assertThat(run.messages("UNLOADABLE_CLASS"))
-        .startsWith("indexes of a class HCD 2.0 cannot load: ")
+        .startsWith("indexes of a class DataStax 6.0 cannot load: ")
         .contains("lab.wide.package_index (" + PackageIndex.class.getName() + cannotLoad)
         .contains("lab.wide.no_constructor_index (" + NoConstructorIndex.class.getName() + cannotLoad)
         .doesNotContain("lab.wide.stub_index")
@@ -2538,7 +2537,7 @@ public class DsePreflightTest
         DseNodeFixture custom = node();
         custom.editYaml("cassandra.yaml", yaml -> yaml.put("endpoint_snitch", "com.example.NoSuchSnitch"));
         Run customRun = assertReady(run(custom));
-        assertThat(customRun.messages("SNITCH")).isEqualTo("the snitch com.example.NoSuchSnitch is not in HCD 2.0");
+        assertThat(customRun.messages("SNITCH")).isEqualTo("the snitch com.example.NoSuchSnitch is not in DataStax 6.0");
     }
 
     @Test
@@ -2550,7 +2549,7 @@ public class DsePreflightTest
         Run run = assertReady(run(node));
         assertThat(run.messages("SNITCH"))
         .isEqualTo("the snitch com.datastax.bdp.snitch.DseDelegateSnitch delegating to com.example.NoSuchSnitch " +
-                   "is not in HCD 2.0");
+                   "is not in DataStax 6.0");
     }
 
     @Test
@@ -2828,7 +2827,7 @@ public class DsePreflightTest
         absent.editYaml("cassandra.yaml", yaml -> yaml.remove("endpoint_snitch"));
         Run noSnitch = assertReady(run(absent));
         assertThat(noSnitch.messages("SNITCH"))
-        .isEqualTo("the snitch DseSimpleSnitch (no endpoint_snitch) is not in HCD 2.0; " +
+        .isEqualTo("the snitch DseSimpleSnitch (no endpoint_snitch) is not in DataStax 6.0; " +
                    "target GossipingPropertyFileSnitch with dc=" + noSnitch.report.node.dataCenter +
                    ", rack=" + noSnitch.report.node.rack);
 
@@ -3151,7 +3150,7 @@ public class DsePreflightTest
         assertThat(help.out.replaceAll("\\s+", " "))
         .contains("dsepreflight --rollback-check [options] check a node to roll back to DSE 5.1 (--in-place: " +
                   "without the restore)")
-        .contains("With --rollback-check, checks a node of HCD 2.0 to roll back to DSE 5.1, from the snapshot or, " +
+        .contains("With --rollback-check, checks a node of DataStax 6.0 to roll back to DSE 5.1, from the snapshot or, " +
                   "with --in-place, in place.")
         .contains("With --rollback-check: 0 the node can go back to DSE 5.1 (warnings allowed), 1 blocking findings, " +
                   "2 usage or inspection error.");

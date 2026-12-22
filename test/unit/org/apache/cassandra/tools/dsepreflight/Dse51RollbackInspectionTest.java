@@ -108,7 +108,6 @@ public class Dse51RollbackInspectionTest
     @BeforeClass
     public static void initialise() throws IOException
     {
-        DseFixtures.assumeDsePreflightShipped();
         DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
         // the sstables written here are big me, as a client in the DSE 5.1 mode writes them
         try (WithProperties properties = new WithProperties().clear(TRIE_INDEX_FORMAT_VERSION)
@@ -450,7 +449,7 @@ public class Dse51RollbackInspectionTest
         Path log = DseFixtures.dse51().transactionLog(false);
         Path copy = tables.resolve(log.getFileName());
         Files.copy(log, copy);
-        String message = "transaction logs of an operation HCD 2.0 did not finish, which DSE 5.1 would replay: " +
+        String message = "transaction logs of an operation DataStax 6.0 did not finish, which DSE 5.1 would replay: " +
                          copy;
         assertThat(assertBlocked(node, "TRANSACTION_LOG").messages("TRANSACTION_LOG")).isEqualTo(message);
         // in place, the table's sstables are checked as the log leaves them, and only the log blocks

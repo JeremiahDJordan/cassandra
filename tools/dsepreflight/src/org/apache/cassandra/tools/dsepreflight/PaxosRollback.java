@@ -99,7 +99,7 @@ final class PaxosRollback
     static final String SERIAL = "SERIAL";
     static final String LOCAL_SERIAL = "LOCAL_SERIAL";
     private static final String DATA_DIRECTORY = "data directory";
-    private static final String HCD = "HCD 2.0";
+    private static final String HCD = "DataStax 6.0";
     private static final String DSE = "DSE";
     private static final String DSE_51 = NodeReport.DSE_51;
     private static final String NODES_FILES = "the nodes files";
@@ -982,7 +982,7 @@ final class PaxosRollback
         else if (decodingVersion < 0)
         {
             notes.add("proposal_version " + proposalVersion + " is not a known " + (dse51 ? DSE_51 : "DSE 6") +
-                      " or HCD 2.0 version: whether the proposal is empty is unknown");
+                      " or DataStax 6.0 version: whether the proposal is empty is unknown");
         }
         else
         {
@@ -1693,7 +1693,7 @@ final class PaxosRollback
         String nodesSource = nodesSource(dse51);
         out.println((dse51 ? DSE_51 : "DSE 6") + " rollback: open Paxos rounds of this node and the commits the " +
                     "restore drops (" + NodeReport.TOOL + ' ' + report.softwareVersion + ')');
-        out.println("Precondition, not verified by the tool: HCD 2.0 stopped after a successful drain, " +
+        out.println("Precondition, not verified by the tool: DataStax 6.0 stopped after a successful drain, " +
                     "DSE not started.");
         out.println(validity(report));
         out.println("Host: " + report.hostname + "; data center: " +

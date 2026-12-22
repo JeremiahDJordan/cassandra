@@ -453,8 +453,8 @@ public final class DsePreflight
         InetSocketAddress running = TruncationRecordsRepair.running(layout.cassandraConf);
         if (running != null)
         {
-            err.println("the truncation records were not copied: " + running + " accepts connections, so HCD 2.0 or " +
-                        "DSE runs on this node: stop it first");
+            err.println("the truncation records were not copied: " + running + " accepts connections, so DataStax " +
+                        "6.0 or DSE runs on this node: stop it first");
             return EXIT_ERROR;
         }
         try
@@ -474,8 +474,8 @@ public final class DsePreflight
         int segments = TruncationRecordsRepair.hcdSegments(layout.commitLogDirectory);
         if (segments > 0)
             out.println("Note: " + layout.commitLogDirectory + " holds " + segments + " commit log segment(s) of " +
-                        "HCD 2.0, which this copy does not read: a TRUNCATE HCD 2.0 had not acknowledged when it " +
-                        "stopped may be only there; run such a TRUNCATE again on DSE after the rollback");
+                        "DataStax 6.0, which this copy does not read: a TRUNCATE DataStax 6.0 had not acknowledged " +
+                        "when it stopped may be only there; run such a TRUNCATE again on DSE after the rollback");
         return EXIT_READY;
     }
 
@@ -521,7 +521,7 @@ public final class DsePreflight
     static void printNodeReport(NodeReport report, PrintStream out)
     {
         NodeReport.Node node = report.node;
-        out.println(report.source + " preflight inspection for the upgrade to HCD 2.0 (" + NodeReport.TOOL + ' ' +
+        out.println(report.source + " preflight inspection for the upgrade to DataStax 6.0 (" + NodeReport.TOOL + ' ' +
                     report.softwareVersion + ')');
         out.println("Node: " + (node.broadcastAddress != null ? node.broadcastAddress : report.hostname) +
                     " (host " + report.hostname + ", host id " + node.hostId + ", data center " + node.dataCenter +
@@ -691,17 +691,17 @@ public final class DsePreflight
                                       "instead of inspecting this node").build());
         options.addOption(Option.builder().longOpt("paxos-rollback")
                                 .desc("instead of inspecting a DSE node: on a node to roll back to DSE, after the " +
-                                      "drain of HCD 2.0 and before the restore of system, list the partitions with " +
-                                      "an open Paxos round, and those with a commit of HCD 2.0 the snapshot does not " +
-                                      "hold, and write the serial reads that protect them").build());
+                                      "drain of DataStax 6.0 and before the restore of system, list the partitions " +
+                                      "with an open Paxos round, and those with a commit of DataStax 6.0 the " +
+                                      "snapshot does not hold, and write the serial reads that protect them").build());
         options.addOption(Option.builder().longOpt("snapshot").hasArg().argName("tag")
                                 .desc("with --paxos-rollback or --rollback-check (not with --in-place): the " +
                                       "snapshot the rollback restores; default the only pre-hcd-* snapshot of the " +
                                       "node").build());
         options.addOption(Option.builder().longOpt("in-place")
                                 .desc("with --rollback-check: check the rollback in place, which starts DSE 5.1 on " +
-                                      "system and system_schema as HCD 2.0 left them, instead of the rollback that " +
-                                      "restores them from the snapshot").build());
+                                      "system and system_schema as DataStax 6.0 left them, instead of the rollback " +
+                                      "that restores them from the snapshot").build());
         options.addOption(Option.builder().longOpt("dc").hasArg().argName("name")
                                 .desc("with --paxos-rollback: this node's data center; default from nodes/local " +
                                       "(DSE 6) or system.local of the snapshot (DSE 5.1), else " +
@@ -717,15 +717,15 @@ public final class DsePreflight
                                       ".cql (--cql reads.cql: reads-local-serial.cql, reads-after-start.cql), for " +
                                       "cqlsh -f").build());
         options.addOption(Option.builder().longOpt("rollback-check")
-                                .desc("instead of inspecting a DSE node: on a node to roll back to DSE 5.1, HCD 2.0 " +
-                                      "stopped after its drain, system and system_schema not restored and DSE 5.1 " +
-                                      "not started, check that DSE 5.1 can start on the files HCD 2.0 left, and list " +
-                                      "those the rollback removes and keeps, for the rollback from the snapshot or, " +
-                                      "with --in-place, in place")
+                                .desc("instead of inspecting a DSE node: on a node to roll back to DSE 5.1, DataStax " +
+                                      "6.0 stopped after its drain, system and system_schema not restored and DSE " +
+                                      "5.1 not started, check that DSE 5.1 can start on the files DataStax 6.0 left, " +
+                                      "and list those the rollback removes and keeps, for the rollback from the " +
+                                      "snapshot or, with --in-place, in place")
                                 .build());
         options.addOption(Option.builder().longOpt("truncation-records")
-                                .desc("instead of inspecting a DSE node: on a node to roll back to DSE 6, HCD 2.0 " +
-                                      "and DSE stopped and system not restored, copy the truncation records of " +
+                                .desc("instead of inspecting a DSE node: on a node to roll back to DSE 6, DataStax " +
+                                      "6.0 and DSE stopped and system not restored, copy the truncation records of " +
                                       "system.local that nodes/local lacks into nodes/local").build());
         options.addOption(Option.builder("h").longOpt("help").desc("print this help").build());
         return options;
@@ -736,14 +736,14 @@ public final class DsePreflight
         PrintWriter writer = new PrintWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8));
         new HelpFormatter().printHelp(writer, 120, USAGE,
                                       "\nInspects a DSE 6.8/6.9 or DSE 5.1 node, read-only, before its upgrade to " +
-                                      "HCD 2.0. " +
+                                      "DataStax 6.0. " +
                                       "With --aggregate, checks the JSON reports of the nodes of a cluster " +
                                       "together. With --paxos-rollback, lists the open Paxos rounds of a node to " +
                                       "roll back to DSE and the commits its restore drops, and writes their serial " +
-                                      "reads. With --rollback-check, checks a node of HCD 2.0 to roll back to DSE " +
-                                      "5.1, from the snapshot or, with --in-place, in place. With " +
-                                      "--truncation-records, copies the truncation records of a node of HCD 2.0 to " +
-                                      "roll back to DSE 6 into nodes/local.\n\n",
+                                      "reads. With --rollback-check, checks a node of DataStax 6.0 to roll back to " +
+                                      "DSE 5.1, from the snapshot or, with --in-place, in place. With " +
+                                      "--truncation-records, copies the truncation records of a node of DataStax 6.0 " +
+                                      "to roll back to DSE 6 into nodes/local.\n\n",
                                       options, 2, 2,
                                       "\nExit codes: 0 ready (warnings allowed), " +
                                       "1 blocking findings or cluster not ready, " +
