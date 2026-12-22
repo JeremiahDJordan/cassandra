@@ -140,6 +140,8 @@ public final class DseCompatibilityConfig
                 if (storageMode.isDse6())
                     checkDseCompression("commitlog_compression", conf.commitlog_compression, storageMode);
             }
+            // a tool or client checks it where it writes (checkToolSSTableOutput)
+            checkDseChecksumType(storageMode);
         }
         if (storageMode.isDse6())
             applyDse6SSTableOutput(conf, storageMode);
@@ -283,15 +285,9 @@ public final class DseCompatibilityConfig
         }
     }
 
-    /**
-     * The on-disk half of the DSE 5.1 mode: big format (selected for a client), the checksum type CRC32 of the
-     * digest DSE 5.1 reads, generations, compressors.
-     */
+    /** The on-disk half of the DSE 5.1 mode: big format (selected for a client), generations, compressors. */
     private static void applyDse51SSTableOutput(Config conf, StorageCompatibilityMode storageMode)
     {
-        // a tool or client checks it where it writes (checkToolSSTableOutput)
-        if (!isClientOrToolInitialized())
-            checkDse51ChecksumType(storageMode);
         String selectedFormat = selectedFormat(conf);
         if (!BigFormat.NAME.equals(selectedFormat))
         {
@@ -309,17 +305,18 @@ public final class DseCompatibilityConfig
         applyDseFlushAndGenerations(conf, storageMode);
     }
 
-    private static void checkDse51ChecksumType(StorageCompatibilityMode storageMode)
+    private static void checkDseChecksumType(StorageCompatibilityMode storageMode)
     {
         String checksumType = SSTABLE_CHECKSUM_TYPE.getString();
         if (!ChecksumType.CRC32.name().equalsIgnoreCase(checksumType))
             throw new ConfigurationException(String.format("storage_compatibility_mode %s requires the sstable " +
-                                                           "checksum type CRC32, found %s: DSE 5.1 only reads the " +
+                                                           "checksum type CRC32, found %s: %s only reads the " +
                                                            "digest Digest.crc32; remove -D%s from the JVM options " +
                                                            "(conf/jvm-server.options or JVM_EXTRA_OPTS for the " +
                                                            "node, conf/jvm-clients.options or JVM_OPTS for a tool), " +
                                                            "then restart the node or run the tool again",
-                                                           storageMode, checksumType, SSTABLE_CHECKSUM_TYPE.getKey()),
+                                                           storageMode, checksumType, dseRelease(storageMode),
+                                                           SSTABLE_CHECKSUM_TYPE.getKey()),
                                              false);
     }
 
@@ -370,8 +367,8 @@ public final class DseCompatibilityConfig
 
     /**
      * The checks of the on-disk storage mode of a tool or client on the sstable version its format was initialised
-     * with when a mode is configured, and in a DSE mode on its JVM options (the compression selector, the trie version
-     * property of DSE 6, the checksum type of DSE 5.1), made where it builds the writer of a data file rather than at
+     * with when a mode is configured, and in a DSE mode on its JVM options (the compression selector, the checksum
+     * type, the trie version property of DSE 6), made where it builds the writer of a data file rather than at
      * its initialization: {@code nodetool} and the tools that only read sstables initialise as tools too, with JVM
      * options of their own. The node makes them at startup.
      */
@@ -383,10 +380,9 @@ public final class DseCompatibilityConfig
         if (storageMode.isDse())
         {
             checkDseCompressionSelector(storageMode);
+            checkDseChecksumType(storageMode);
             if (storageMode.isDse6())
                 checkDse6TrieVersionProperty(storageMode);
-            else
-                checkDse51ChecksumType(storageMode);
         }
         if (checksTheVersion())
             checkLatestVersion(storageMode, getSelectedSSTableFormat());

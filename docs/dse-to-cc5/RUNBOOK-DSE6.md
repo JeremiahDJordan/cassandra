@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# <a id="header"></a>Runbook: in-place upgrade from DSE 6.8/6.9 to HCD 2.0 (version 2.33)
+# <a id="header"></a>Runbook: in-place upgrade from DSE 6.8/6.9 to HCD 2.0 (version 2.34)
 
-> **Version 2.33, not for production.** It is the operator's text for the upgrade from DSE 6.8 or 6.9: what to do, how
+> **Version 2.34, not for production.** It is the operator's text for the upgrade from DSE 6.8 or 6.9: what to do, how
 > to check it, and when to stop.
 >
 > **Upgrading from DSE 5.1?** This runbook covers the upgrade from DSE 6.8 and 6.9 only. The upgrade from DSE 5.1
@@ -890,9 +890,9 @@ DSE 6 mode refuses `adaptive` and `none`). `commitlog_compression` and `hints_co
 `LZ4Compressor`, `SnappyCompressor` or `DeflateCompressor` with options DSE supports (appendix A.1). Nothing to add in
 `conf/jvm-server.options`: no `-Dcassandra.trie_index_format_version` line (the DSE 6 mode sets `bb` itself and refuses
 another value; a line `=bb` is harmless in the mode and is removed at the switch to `UPGRADING`, section 5), no SAI line
-(section 2), and no `-Dcassandra.sstable.compression.selector.class` (refused in the mode, appendix A.1). Do not change
-the seed list. With several data centers the node keeps the data center and rack DSE recorded (DSE's
-`cassandra-rackdc.properties`, `prefer_local` included, with `GossipingPropertyFileSnitch`); with
+(section 2), and no `-Dcassandra.sstable.compression.selector.class` or `-Dcassandra.sstable.checksums.type` (refused in
+the mode, appendix A.1). Do not change the seed list. With several data centers the node keeps the data center and rack
+DSE recorded (DSE's `cassandra-rackdc.properties`, `prefer_local` included, with `GossipingPropertyFileSnitch`); with
 `Ec2MultiRegionSnitch`, the private and broadcast addresses as DSE had them.
 
    **Internode TLS** (the same settings on every node of every data center): carry the keys DSE sets in
@@ -1977,6 +1977,9 @@ under `Requests refused (upgrade)` by `<what>`. Override properties go into `con
   cassandra.sstable.compression.selector.class=<class>: …` — remove that `-D` option from the JVM options.
 * `storage_compatibility_mode <mode> requires flush_compression fast or table, found <value>: …` — set
   `flush_compression: fast`, or remove the line (section 3b step 3).
+* `storage_compatibility_mode <mode> requires the sstable checksum type CRC32, found <type>: DSE 6 only reads the digest
+  Digest.crc32; remove -Dcassandra.sstable.checksums.type …` — remove `-Dcassandra.sstable.checksums.type` from the JVM
+  options. An offline tool or a client (`CQLSSTableWriter`) refuses it where it writes an sstable, not at its own start.
 * `storage_compatibility_mode <mode> requires trie index format version bb, but
   cassandra.trie_index_format_version=<value>: DSE 6 cannot read newer trie indexes` — remove the property: the mode
   sets `bb` itself. `… requires trie index format version bb, but the format was already initialised with <version>;
@@ -2005,6 +2008,12 @@ expected only with the fallback of section 3b step 6b. With `partition_denylist_
 
 ### <a id="a2"></a>A.2 Startup checks, refused at startup
 
+* `storage_compatibility_mode <mode> refuses starting with compressors DSE 6 does not read: DSE could not read what it
+  writes after a rollback; found: [<keyspace>.<table> (<class>[, encrypted])]` — a table is encrypted, which this
+  upgrade does not support, or uses a class other than `LZ4Compressor`, `SnappyCompressor` and `DeflateCompressor`. Roll
+  the node back (section 4). If no other node runs HCD 2.0, change the table's compression on DSE as appendix B says,
+  run section 1 item 0 again (the new schema version written down, which P9 compares against), then upgrade the node
+  again from 3a. Otherwise make no change on DSE, upgrade no further node and report.
 * `cannot enter storage_compatibility_mode <mode>: the node already ran without it; DSE 6 could not read these files
   after a rollback: <files>. Restore the node from its pre-upgrade snapshot` — the node ran HCD 2.0, or an offline tool,
   outside the mode and wrote the files listed, which DSE cannot read and section 4 does not remove (section 4 step 5's
@@ -2135,6 +2144,11 @@ Refused in the DSE 6 mode only:
   storage_compatibility_mode <mode> writes only the permissions DSE has`, and a `REVOKE ALL` the client warning `Role
   '<role>' was not granted UNMASK, SELECT_MASKED on <resource>` (those two are never written in the mode): nothing to
   do.
+* `compressors DSE 6 does not read`, with its own reason: `… refuses compressors DSE 6 does not read: DSE could not read
+  what it writes after a rollback; found: [<keyspace>.<table> (<class>[, encrypted])]`. Refused are a schema change with
+  `allow_ddl` after which a table has such a compressor, a change of a table's compression over JMX
+  (`setCompressionParameters` or `setCompressionParametersJson` of the table's MBean), and a `CQLSSTableWriter` in the
+  DSE 6 mode whose table has one — use `LZ4Compressor`, `SnappyCompressor` or `DeflateCompressor`.
 * `CREATE MATERIALIZED VIEW` (with or without `allow_ddl`; with `materialized_views_enabled: false`, the default, the
   client gets `Materialized views are disabled. Enable in cassandra.yaml to use.` instead, not counted) — section 0, "No
   materialized views".
@@ -2350,8 +2364,9 @@ Everything below is done on DSE, before section 1 item 0. "Blocks" means the pre
 | `RESTRICT`, row-level access control, scheme permissions, `system_keyspaces_filtering` | "Security first" | blocks [`RESTRICT`, `ROW_LEVEL_ACCESS`, `SCHEME_PERMISSIONS`, `SYSTEM_KEYSPACES_FILTERING`], refuses (the first two) |
 | LDAP or Kerberos, LDAP role management, other DSE security classes | internal authentication (`authentication_options.default_scheme: internal` without `other_schemes`, `role_management_options.mode: internal`) | blocks [`AUTH_SCHEME`] |
 | NodeSync | the service off for good (section 1 item 3); the per-table flag off (section 1 item 6); regular repairs after the upgrade (section 5) | warns [`NODESYNC`] (the service and the per-table flag are not checked: P4 and section 1 item 6) |
-| Encrypted tables, transparent data encryption | decrypt (`ALTER TABLE … WITH compression = {'class': 'LZ4Compressor'}`, then `nodetool upgradesstables -a` on every node); `transparent_data_encryption_options.enabled: false` and a restart of every node with the keystore it names still in place; `system_info_encryption` off in `dse.yaml` (`enabled: false`), a restart of DSE on every node with its whole `system_key_directory` still in place, `system/system_table_keytab` included, then, once DSE runs with it off on every node, `nodetool upgradesstables -a system batches paxos` and `nodetool upgradesstables -a system_backups` on every node, and, with that directory still in place, the wait until the hints files written before are delivered (`HINTS_COMPRESSION`); the four system tables are not altered (section 1, "Required DSE release": what happens without the directory's original keytab) | blocks [`TDE_TABLE`, `TDE_COMMITLOG`] |
+| Encrypted tables, transparent data encryption | decrypt (`ALTER TABLE … WITH compression = {'class': 'LZ4Compressor'}`, then `nodetool upgradesstables -a` on every node); `transparent_data_encryption_options.enabled: false` and a restart of every node with the keystore it names still in place; `system_info_encryption` off in `dse.yaml` (`enabled: false`), a restart of DSE on every node with its whole `system_key_directory` still in place, `system/system_table_keytab` included, then, once DSE runs with it off on every node, `nodetool upgradesstables -a system batches paxos` and `nodetool upgradesstables -a system_backups` on every node, and, with that directory still in place, the wait until the hints files written before are delivered (`HINTS_COMPRESSION`); the four system tables are not altered (section 1, "Required DSE release": what happens without the directory's original keytab) | blocks [`TDE_TABLE`, `TDE_COMMITLOG`], refuses (encrypted tables) |
 | Tiered storage, DSE-only compaction or compression classes | `ALTER TABLE … WITH compaction = {'class': 'SizeTieredCompactionStrategy'}` (or `LeveledCompactionStrategy`); remove `tiered_storage_options` | blocks [`TIERED_STORAGE`, `UNLOADABLE_CLASS`] |
+| A compression class other than `LZ4Compressor`, `SnappyCompressor` or `DeflateCompressor`, such as one of your own | `ALTER TABLE … WITH compression = {'class': 'LZ4Compressor'}`, then `nodetool upgradesstables -a <keyspace> <table>` on every node | blocks when HCD 2.0 cannot load the class [`UNLOADABLE_CLASS`], refuses |
 | Indexes of a class HCD 2.0 cannot load (other than Search; SASI among them) | `DROP INDEX`; recreate as SAI after the switch to `UPGRADING` if needed | blocks [`UNLOADABLE_CLASS`] |
 | `VECTOR` columns and ANN workloads (DSE 6.9) | not supported by this upgrade: remove the columns (after dropping the indexes on them; a column of the primary key with its table) or their tables, or move that data by other means; after dropping a column, `nodetool upgradesstables -a <keyspace> <table>` on every node | blocks [`VECTOR_COLUMN`]; warns on dropped vector columns |
 | Materialized views | `DROP MATERIALIZED VIEW` (section 1 item 2); the base tables keep their data | blocks [`MATERIALIZED_VIEW`], refuses |
