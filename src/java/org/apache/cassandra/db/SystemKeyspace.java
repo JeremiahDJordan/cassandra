@@ -162,9 +162,12 @@ import static org.apache.cassandra.cql3.QueryProcessor.executeOnceInternalWithPa
 import static org.apache.cassandra.gms.ApplicationState.DC;
 import static org.apache.cassandra.gms.ApplicationState.HOST_ID;
 import static org.apache.cassandra.gms.ApplicationState.INTERNAL_ADDRESS_AND_PORT;
+import static org.apache.cassandra.gms.ApplicationState.INTERNAL_IP;
 import static org.apache.cassandra.gms.ApplicationState.NATIVE_ADDRESS_AND_PORT;
 import static org.apache.cassandra.gms.ApplicationState.RACK;
 import static org.apache.cassandra.gms.ApplicationState.RELEASE_VERSION;
+import static org.apache.cassandra.gms.ApplicationState.RPC_ADDRESS;
+import static org.apache.cassandra.gms.ApplicationState.STATUS;
 import static org.apache.cassandra.gms.ApplicationState.STATUS_WITH_PORT;
 import static org.apache.cassandra.gms.ApplicationState.TOKENS;
 import static org.apache.cassandra.service.paxos.Commit.latest;
@@ -2239,6 +2242,17 @@ public final class SystemKeyspace
         return null;
     }
 
+    /** The states of a stored peer that DSE 5.1 nodes read, which this node relays to them. */
+    private static void addDse51States(EndpointState epstate, IPeerInfo peer, VersionedValue.VersionedValueFactory vf)
+    {
+        if (epstate.getApplicationState(STATUS_WITH_PORT) != null)
+            epstate.addApplicationState(STATUS, vf.normal(peer.getTokens()));
+        if (epstate.getApplicationState(INTERNAL_ADDRESS_AND_PORT) != null)
+            epstate.addApplicationState(INTERNAL_IP, vf.internalIP(peer.getPreferredAddressAndPort().getAddress()));
+        if (peer.getNativeTransportAddressAndPort() != null)
+            epstate.addApplicationState(RPC_ADDRESS, vf.rpcaddress(peer.getNativeTransportAddressAndPort().getAddress()));
+    }
+
     /**
      * The gossip states of the stored peers, for a start in gossip mode whose peers can't be asked. A peer without a
      * host id, datacenter or rack, which the gossip-mode metadata can't place, is left out; a peer without tokens gets
@@ -2270,6 +2284,8 @@ public final class SystemKeyspace
                 epstate.addApplicationState(INTERNAL_ADDRESS_AND_PORT, vf.internalAddressAndPort(peer.getPreferredAddressAndPort()));
             if (peer.getNativeTransportAddressAndPort() != null)
                 epstate.addApplicationState(NATIVE_ADDRESS_AND_PORT, vf.nativeaddressAndPort(peer.getNativeTransportAddressAndPort()));
+            if (DseCompat.isDse51())
+                addDse51States(epstate, peer, vf);
             epstates.put(peer.getPeerAddressAndPort(), epstate);
         });
         return epstates;

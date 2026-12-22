@@ -638,13 +638,14 @@ public class StartupAdmissionTest
 
     /**
      * Nodes of this release in a DSE 6 mode gossip 12, with or without DSE's gossip state, or the DSE version they sent
-     * their DSE peers at a drain: a node that upgrades from a DSE mode starts next to them in UPGRADING and NONE, as
+     * their DSE peers at a drain, and those in DSE_5_1 their own version with DSE's state: a node that upgrades from a DSE mode starts next to them in UPGRADING and NONE, as
      * they are of this release, and a node in a DSE mode too. A node of another source, and a new node, doesn't.
      */
     @Test
     public void testNodesInADseModeOfThisRelease()
     {
-        EndpointState[] inDseMode = { dseMode6(), withDseState(dseMode6(), "6.8.1"), ring(DIGEST, DseCompat.DSE_681_VERSION, "6.0.0.0") };
+        EndpointState[] inDseMode = { dseMode6(), withDseState(dseMode6(), "6.8.1"), ring(DIGEST, DseCompat.DSE_681_VERSION, "6.0.0.0"),
+                                      withDseState(ring60(), "5.1.51") };
         for (EndpointState dseMode : inDseMode)
         {
             Evidence seen = evidence().state(seed1, ring60()).state(peer, dseMode).build();

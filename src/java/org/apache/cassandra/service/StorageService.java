@@ -873,6 +873,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         {
             Map<ApplicationState, VersionedValue> dseStates = new EnumMap<>(ApplicationState.class);
             dseStates.put(ApplicationState.NET_VERSION, valueFactory.networkVersion());
+            // DSE 5.1 doesn't read INTERNAL_ADDRESS_AND_PORT; for DSE 6 it is translated
+            if (DseCompat.isDse51())
+                dseStates.put(ApplicationState.INTERNAL_IP, valueFactory.internalIP(FBUtilities.getJustLocalAddress()));
             DseCompat.addDseState(dseStates, valueFactory);
             List<Pair<ApplicationState, VersionedValue>> states = new ArrayList<>();
             for (Map.Entry<ApplicationState, VersionedValue> state : dseStates.entrySet())

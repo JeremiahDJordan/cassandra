@@ -283,6 +283,9 @@ public class EndpointState
 
     void removeMajorVersion3LegacyApplicationStates()
     {
+        // in DSE_5_1 a node can roll back to DSE 5.1, which reads only the pre-4.0 states of its peers
+        if (DseCompat.isDse51())
+            return;
         while (hasLegacyFields())
         {
             View view = ref.get();

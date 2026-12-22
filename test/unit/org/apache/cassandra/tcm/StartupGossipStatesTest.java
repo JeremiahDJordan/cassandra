@@ -322,6 +322,32 @@ public class StartupGossipStatesTest
         QueryProcessor.executeInternal("UPDATE system.local SET release_version = ? WHERE key = 'local'", release);
     }
 
+    /** A node that starts from its stored peers relays them to DSE 5.1 nodes, which read the pre-4.0 states only. */
+    @Test
+    public void testStoredStatesHaveThoseOfDse51() throws Exception
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        InetAddressAndPort preferred = InetAddressAndPort.getByName("127.0.0.60");
+        InetAddressAndPort nativeAddress = InetAddressAndPort.getByName("127.0.0.61:9042");
+        Token token = DatabaseDescriptor.getPartitioner().getRandomToken();
+        Nodes.peers().update(leaving, peer -> peer.setHostId(UUID.randomUUID()).setTokens(Collections.singleton(token)).setDataCenter("dc1").setRack("rack1")
+                                                  .setPreferredAddressAndPort(preferred).setNativeTransportAddressAndPort(nativeAddress), true);
+        try
+        {
+            EndpointState state = GossipHelper.storedEpstate(1).get(leaving);
+            assertNull(state.getApplicationState(ApplicationState.STATUS));
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+            state = GossipHelper.storedEpstate(1).get(leaving);
+            assertEquals(state.getApplicationState(ApplicationState.STATUS_WITH_PORT).value, state.getApplicationState(ApplicationState.STATUS).value);
+            assertEquals("127.0.0.60", state.getApplicationState(ApplicationState.INTERNAL_IP).value);
+            assertEquals("127.0.0.61", state.getApplicationState(ApplicationState.RPC_ADDRESS).value);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
     private static void storeAsDse51(InetAddressAndPort peer, String rack)
     {
         QueryProcessor.executeInternal("INSERT INTO system.peers (peer, data_center, rack, host_id, release_version, rpc_address, tokens) VALUES (?, 'dc1', ?, ?, '3.11.3.5151', ?, ?)",

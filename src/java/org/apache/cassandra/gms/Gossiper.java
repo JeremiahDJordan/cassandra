@@ -2760,8 +2760,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                             newValue = valueFactory.nativeaddressAndPort(addresses.nativeAddress);
                             break;
                         case STATUS:
-                            // only publish/add STATUS if there are non-upgraded hosts
-                            if (metadata.directory.versions.values().stream().allMatch(NodeVersion::isUpgraded))
+                            // only publish/add STATUS if there are non-upgraded hosts, or a node can roll back to DSE 5.1
+                            if (!DseCompat.isDse51() && metadata.directory.versions.values().stream().allMatch(NodeVersion::isUpgraded))
                                 break;
                         case STATUS_WITH_PORT:
                             // if StorageService.instance.shouldJoinRing() == false, the node was started with

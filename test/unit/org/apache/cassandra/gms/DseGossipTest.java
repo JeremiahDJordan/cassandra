@@ -702,6 +702,46 @@ public class DseGossipTest
         }
     }
 
+    /** A node rolled back to DSE 5.1 learns the upgraded nodes from the pre-4.0 states alone. */
+    @Test
+    public void thePre40StatesOfUpgradedNodesStayInDse51ModeOnly() throws Exception
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.212:7000");
+        try
+        {
+            for (StorageCompatibilityMode mode : List.of(StorageCompatibilityMode.DSE_5_1,
+                                                         StorageCompatibilityMode.DSE_6_8,
+                                                         StorageCompatibilityMode.NONE))
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                applyLocally(peer, withPre40States(peer));
+                EndpointState applied = Gossiper.instance.getEndpointStateForEndpoint(peer);
+                for (ApplicationState pre40 : List.of(ApplicationState.STATUS, ApplicationState.INTERNAL_IP, ApplicationState.RPC_ADDRESS))
+                    assertThat(applied.getApplicationState(pre40) != null).as(mode + " " + pre40).isEqualTo(mode == StorageCompatibilityMode.DSE_5_1);
+                Gossiper.instance.endpointStateMap.remove(peer);
+            }
+        }
+        finally
+        {
+            Gossiper.instance.endpointStateMap.remove(peer);
+            Gossiper.instance.liveEndpoints.remove(peer);
+        }
+    }
+
+    private static EndpointState withPre40States(InetAddressAndPort peer)
+    {
+        String address = peer.getHostAddress(false);
+        String status = VersionedValue.HIBERNATE + VersionedValue.DELIMITER + "true";
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.STATUS, VersionedValue.unsafeMakeVersionedValue(status, 1));
+        states.put(ApplicationState.STATUS_WITH_PORT, VersionedValue.unsafeMakeVersionedValue(status, 2));
+        states.put(ApplicationState.INTERNAL_IP, VersionedValue.unsafeMakeVersionedValue(address, 3));
+        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue(peer.getHostAddressAndPort(), 4));
+        states.put(ApplicationState.RPC_ADDRESS, VersionedValue.unsafeMakeVersionedValue(address, 5));
+        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue(address + ":9042", 6));
+        return new EndpointState(new HeartBeatState((int) FBUtilities.now().getEpochSecond(), 6), states);
+    }
+
     @Test
     public void addressAndPortOfAnotherGenerationAreNotCombined() throws Exception
     {
