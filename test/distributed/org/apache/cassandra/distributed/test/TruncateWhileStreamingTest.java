@@ -45,6 +45,8 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.streaming.StreamPlan;
+import org.apache.cassandra.streaming.StreamResultFuture;
 import org.apache.cassandra.utils.Shared;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
@@ -72,6 +74,7 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
         Hold.received = null;
         Hold.truncation = null;
         Hold.waiting = null;
+        Hold.plan = false;
     }
 
     @Test
@@ -213,6 +216,22 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
         try (Cluster cluster = startWithRows(1))
         {
             truncateDuring(() -> truncate(cluster), () -> cluster.get(2).nodetoolResult("decommission", "--force")).asserts().success();
+            assertNoRows(cluster, "tbl");
+        }
+    }
+
+    /**
+     * The sender has chosen its data before the TRUNCATE, and connects to the receiver after it.
+     */
+    @Test
+    public void testDecommissionPlannedBeforeTruncate() throws Exception
+    {
+        try (Cluster cluster = startWithRows(1))
+        {
+            Hold.plan = true;
+            truncateDuring(() -> truncate(cluster), () -> cluster.get(2).nodetoolResult("decommission", "--force")).asserts().failure();
+            assertNoRows(cluster, "tbl");
+            cluster.get(2).nodetoolResult("decommission", "--force").asserts().success();
             assertNoRows(cluster, "tbl");
         }
     }
@@ -404,6 +423,7 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
         public static volatile CountDownLatch proceed;
         public static volatile CountDownLatch waiting;
         public static volatile Runnable truncation;
+        public static volatile boolean plan;
         public static volatile CompletableFuture<NodeToolResult> operation;
     }
 
@@ -418,6 +438,11 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
                            .load(cl, ClassLoadingStrategy.Default.INJECTION);
             if (nodeNumber != 2)
                 return;
+            new ByteBuddy().rebase(StreamPlan.class)
+                           .method(named("execute"))
+                           .intercept(MethodDelegation.to(BBHelper.class))
+                           .make()
+                           .load(cl, ClassLoadingStrategy.Default.INJECTION);
             new ByteBuddy().rebase(ColumnFamilyStore.class)
                            .method(named("discardSSTables").and(takesArguments(long.class)).or(named("awaitTruncation")))
                            .intercept(MethodDelegation.to(BBHelper.class))
@@ -429,6 +454,17 @@ public class TruncateWhileStreamingTest extends TestBaseImpl
         {
             if (Hold.waiting != null)
                 Hold.waiting.countDown();
+            return zuper.call();
+        }
+
+        public static StreamResultFuture execute(@SuperCall Callable<StreamResultFuture> zuper) throws Exception
+        {
+            CountDownLatch received = Hold.received;
+            if (received != null && Hold.plan)
+            {
+                received.countDown();
+                Hold.proceed.await();
+            }
             return zuper.call();
         }
 

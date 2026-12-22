@@ -341,11 +341,13 @@ Upgrading
     - Data of a table that is being streamed to a node while the table is truncated is not added any more. A bootstrap,
       rebuild, decommission or move discards it and goes on. It fails if the data is complete while the node is still
       truncating the table, and that truncation then fails or the node has to wait for it longer than
-      truncate_request_timeout. A repair or bulk load (sstableloader) of the table always fails. An operation that
-      failed has to be resumed or run again. Before, the truncated rows came back in all of these cases. They still do
-      on nodes that are not upgraded yet, and can when the data to stream was chosen before the TRUNCATE and starts to
-      be streamed once the receiving node is truncated. A view update that was sent before the TRUNCATE and arrives
-      after it can also leave a row in a materialized view.
+      truncate_request_timeout. A repair or bulk load (sstableloader) of the table always fails. A decommission, move
+      or repair also fails if the table is truncated between the start of the operation and the sending of its data. An
+      operation that failed has to be resumed or run again. Before, the truncated rows came back in all of these cases.
+      They still do while the node that sends the data or the one that receives it is not upgraded yet, and can when
+      the node that sends the data is truncated later than the one that receives it, or with the files of a bulk load
+      that starts to send them after the TRUNCATE. A view update that was sent before the TRUNCATE and arrives after it
+      can also leave a row in a materialized view.
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first

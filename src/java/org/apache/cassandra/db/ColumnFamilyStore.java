@@ -1827,7 +1827,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         truncationLock.readLock().lock();
         try
         {
-            if (runningTruncations > 0 || isTruncatedSince(sinceNanos))
+            if (isTruncatedSince(sinceNanos))
                 return false;
 
             addData.run();
@@ -1863,9 +1863,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
     }
 
-    private boolean isTruncatedSince(long sinceNanos)
+    /**
+     * @return whether a truncation of this table is running, or one that succeeded has ended since the given time
+     */
+    public boolean isTruncatedSince(long sinceNanos)
     {
-        return lastTruncationNanos != NEVER_TRUNCATED && lastTruncationNanos - sinceNanos >= 0;
+        truncationLock.readLock().lock();
+        try
+        {
+            return runningTruncations > 0 || lastTruncationNanos != NEVER_TRUNCATED && lastTruncationNanos - sinceNanos >= 0;
+        }
+        finally
+        {
+            truncationLock.readLock().unlock();
+        }
     }
 
     private void truncationStarted()
