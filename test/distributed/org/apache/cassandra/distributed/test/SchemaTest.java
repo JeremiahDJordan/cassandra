@@ -23,12 +23,18 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Test;
 
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
+import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -64,6 +70,9 @@ import org.awaitility.Awaitility;
 import org.awaitility.core.ConditionFactory;
 
 import static java.time.Duration.ofSeconds;
+import static net.bytebuddy.matcher.ElementMatchers.named;
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -322,6 +331,69 @@ public class SchemaTest extends TestBaseImpl
         return columns.toString();
     }
 
+    /**
+     * A node builds a new view once its peers have the view, so that they can take the rows it sends them, also when
+     * it updates its schema version late.
+     */
+    @Test
+    public void viewBuildWaitsForPeersToHaveTheView() throws Throwable
+    {
+        int rows = 100;
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK)
+                                                             .set("materialized_views_enabled", true))
+                                           .withInstanceInitializer(DelayedVersionUpdate::install)
+                                           .start(), 1))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            // keyed by v, half of the view's rows are on the other node than their base row
+            for (int i = 0; i < rows; i++)
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, ?)"), ConsistencyLevel.ALL, i, rows + i);
+
+            cluster.get(1).runOnInstance(() -> DelayedVersionUpdate.enabled = true);
+            cluster.coordinator(1).execute(withKeyspace("CREATE MATERIALIZED VIEW %s.mv AS SELECT k, v FROM %<s.tbl " +
+                                                        "WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)"), ConsistencyLevel.ONE);
+            for (IInvokableInstance instance : cluster)
+            {
+                await(60).until(() -> isViewBuilt(instance));
+                assertEquals(0, instance.logs().grep("Failed to get schema to converge|UnknownTableException").getResult().size());
+            }
+            // the rows for the other node are written asynchronously
+            await(60).until(() -> cluster.coordinator(1).execute(withKeyspace("SELECT k FROM %s.mv"), ConsistencyLevel.ALL).length == rows);
+        }
+    }
+
+    /**
+     * While a peer doesn't have the schema, the builds queued in other keyspaces don't hold up a schema change for the
+     * wait of each of their tasks.
+     */
+    @Test
+    public void schemaChangeWhileViewBuildsWaitForPeers() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withTokenCount(16)
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK)
+                                                             .set("materialized_views_enabled", true))
+                                           .start(), 1))
+        {
+            cluster.schemaChange("CREATE KEYSPACE other WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+            for (String keyspace : new String[]{ KEYSPACE, "other" })
+                cluster.schemaChange("CREATE TABLE " + keyspace + ".tbl (k int PRIMARY KEY, v int)");
+
+            // applied on the first node only
+            IInvokableInstance node = cluster.get(1);
+            String view = "CREATE MATERIALIZED VIEW %s AS SELECT k, v FROM %s.tbl WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)";
+            node.schemaChangeInternal(String.format(view, KEYSPACE + ".mv", KEYSPACE));
+            node.schemaChangeInternal(String.format(view, "other.mv1", "other"));
+            // stops the build of mv1, queued behind the one in the first keyspace
+            long start = System.nanoTime();
+            node.schemaChangeInternal(String.format(view, "other.mv2", "other"));
+            assertTrue(System.nanoTime() - start < TimeUnit.MINUTES.toNanos(1));
+            await(60).until(() -> isViewBuilt(node));
+            assertEquals(1, node.logs().grep("Failed to get schema to converge before building view " + KEYSPACE + ".mv").getResult().size());
+        }
+    }
+
     private static ConditionFactory await(int seconds)
     {
         return Awaitility.await().atMost(ofSeconds(seconds)).pollDelay(ofSeconds(1));
@@ -333,5 +405,39 @@ public class SchemaTest extends TestBaseImpl
             return (Schema.instance.getTableMetadata(KEYSPACE, TABLE_ONE) != null ^ !one)
                    && (Schema.instance.getTableMetadata(KEYSPACE, TABLE_TWO) != null ^ !two);
         });
+    }
+
+    private static boolean isViewBuilt(IInvokableInstance node)
+    {
+        return node.executeInternal("SELECT view_name FROM system.built_views WHERE keyspace_name = ? AND view_name = 'mv'", KEYSPACE).length == 1;
+    }
+
+    public static class DelayedVersionUpdate
+    {
+        static volatile boolean enabled = false;
+
+        public static void install(ClassLoader classLoader, Integer num)
+        {
+            if (num != 1)
+                return;
+
+            new ByteBuddy().rebase(Schema.class)
+                           .method(named("updateVersion"))
+                           .intercept(MethodDelegation.to(DelayedVersionUpdate.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        @SuppressWarnings("unused")
+        public static void updateVersion(UUID version, @SuperCall Callable<Void> zuper) throws Exception
+        {
+            // update the schema version, and gossip it, after the build of a new view has started
+            if (enabled)
+            {
+                enabled = false;
+                Uninterruptibles.sleepUninterruptibly(3, TimeUnit.SECONDS);
+            }
+            zuper.call();
+        }
     }
 }
