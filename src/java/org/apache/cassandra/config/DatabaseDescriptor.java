@@ -2535,17 +2535,8 @@ public class DatabaseDescriptor
         conf.native_transport_max_backoff_on_queue_overload = new DurationSpec.LongMillisecondsBound(maxBackoffMillis, timeUnit);
     }
 
-    private static long native_transport_timeout_nanos_cached = -1;
-
     public static long getNativeTransportTimeout(TimeUnit timeUnit)
     {
-        if (timeUnit == TimeUnit.NANOSECONDS)
-        {
-            if (native_transport_timeout_nanos_cached == -1)
-                native_transport_timeout_nanos_cached = conf.native_transport_timeout.to(TimeUnit.NANOSECONDS);
-
-            return native_transport_timeout_nanos_cached;
-        }
         return conf.native_transport_timeout.to(timeUnit);
     }
 
