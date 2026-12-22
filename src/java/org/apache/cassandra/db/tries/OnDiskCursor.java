@@ -21,6 +21,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
+import org.apache.cassandra.io.util.ByteBufferRebufferer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
@@ -160,7 +161,7 @@ public class OnDiskCursor<T> implements Cursor<T>
 
         ByteBuffer currentBufferSlice(int length)
         {
-            if (!buffer.isDirect() || buffer.remaining() < length)
+            if ((!buffer.isDirect() && !(rebuffererFactory instanceof ByteBufferRebufferer)) || buffer.remaining() < length)
                 return null;
             int pos = buffer.position();
             ByteBuffer slice = buffer.duplicate().asReadOnlyBuffer();
@@ -342,6 +343,15 @@ public class OnDiskCursor<T> implements Cursor<T>
     public T content()
     {
         return content;
+    }
+
+    /// Repositions this open forward cursor as a depth-0 tail cursor rooted at its current node, reusing its active
+    /// [Rebufferer] and current buffer holder so the current chunk is not re-read.
+    public long resetAsTailInPlace()
+    {
+        assert direction() == Direction.FORWARD;
+        stackLength = 0;
+        return descendInto(Cursor.rootPosition(Direction.FORWARD), currentFullNodePostCodePos, currentFullNodeCode);
     }
 
     @Override

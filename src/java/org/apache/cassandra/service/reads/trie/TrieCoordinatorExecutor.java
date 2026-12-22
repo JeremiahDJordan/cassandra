@@ -756,29 +756,66 @@ public final class TrieCoordinatorExecutor
         final Throwable[] localError = new Throwable[1];
         final WarningContext[] warningContextHolder = new WarningContext[1];
         final Verb internalRespVerb = verb == Verb.TRIE_RANGE_REQ ? Verb.TRIE_RANGE_RSP : Verb.TRIE_READ_RSP;
+        final boolean allowInlineLocal = !(dynamicSpeculate || logInsufficientReplicas);
 
         boolean speculated = alwaysSpeculate;
         try
         {
+            // Dispatch remote replicas first so a local inline read (Stage.READ.maybeExecuteImmediately) does not
+            // delay network I/O, matching AbstractReadExecutor#makeRequests. When dynamic speculation is active,
+            // dispatch the local replica asynchronously so a slow local read cannot block speculative retry.
             for (int i = 0; i < initialCount; i++)
             {
-                dispatchSlot(i,
-                             initialReplicas.get(i),
-                             initialCommands.get(i),
-                             verb,
-                             internalRespVerb,
-                             requestTime,
-                             deadlineNanos,
-                             monitor,
-                             finished,
-                             results,
-                             failures,
-                             counters,
-                             localError,
-                             warningContextHolder);
+                Replica replica = initialReplicas.get(i);
+                if (!replica.isSelf())
+                {
+                    dispatchSlot(i,
+                                 replica,
+                                 initialCommands.get(i),
+                                 verb,
+                                 internalRespVerb,
+                                 requestTime,
+                                 deadlineNanos,
+                                 allowInlineLocal,
+                                 monitor,
+                                 finished,
+                                 results,
+                                 failures,
+                                 counters,
+                                 localError,
+                                 warningContextHolder);
+                }
+            }
+            for (int i = 0; i < initialCount; i++)
+            {
+                Replica replica = initialReplicas.get(i);
+                if (replica.isSelf())
+                {
+                    dispatchSlot(i,
+                                 replica,
+                                 initialCommands.get(i),
+                                 verb,
+                                 internalRespVerb,
+                                 requestTime,
+                                 deadlineNanos,
+                                 allowInlineLocal,
+                                 monitor,
+                                 finished,
+                                 results,
+                                 failures,
+                                 counters,
+                                 localError,
+                                 warningContextHolder);
+                }
             }
 
-            boolean canSpeculateNow = (dynamicSpeculate || logInsufficientReplicas) && cfs != null;
+            boolean alreadySatisfied;
+            synchronized (monitor)
+            {
+                alreadySatisfied = counters[0] >= required && (!requireData || counters[2] > 0);
+            }
+
+            boolean canSpeculateNow = !alreadySatisfied && (dynamicSpeculate || logInsufficientReplicas) && cfs != null;
             if (canSpeculateNow)
             {
                 long sampleLatencyNanos = MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros);
@@ -826,6 +863,7 @@ public final class TrieCoordinatorExecutor
                                              internalRespVerb,
                                              requestTime,
                                              deadlineNanos,
+                                             false,
                                              monitor,
                                              finished,
                                              results,
@@ -843,7 +881,8 @@ public final class TrieCoordinatorExecutor
                 }
             }
 
-            awaitUntil(monitor, counters, required, requireData, deadlineNanos, false);
+            if (!alreadySatisfied)
+                awaitUntil(monitor, counters, required, requireData, deadlineNanos, false);
         }
         catch (Throwable t)
         {
@@ -950,6 +989,7 @@ public final class TrieCoordinatorExecutor
                                      Verb internalRespVerb,
                                      Dispatcher.RequestTime requestTime,
                                      long deadlineNanos,
+                                     boolean allowInlineLocal,
                                      Object monitor,
                                      boolean[] finished,
                                      TrieReadResponse[] results,
@@ -965,7 +1005,7 @@ public final class TrieCoordinatorExecutor
 
         if (replica.isSelf())
         {
-            Stage.READ.execute(() -> {
+            Runnable localTask = () -> {
                 if (Clock.Global.nanoTime() >= deadlineNanos)
                 {
                     synchronized (monitor)
@@ -986,12 +1026,27 @@ public final class TrieCoordinatorExecutor
                 try
                 {
                     localRsp = executeLocally(cmd, requestTime, deadlineNanos);
-                    Map<ParamType, Object> params = MessageParams.addToMessage(Message.internalResponse(internalRespVerb, localRsp)).header.params();
+                    if (Clock.Global.nanoTime() >= deadlineNanos)
+                    {
+                        synchronized (monitor)
+                        {
+                            if (!finished[0])
+                            {
+                                failures.put(self, RequestFailureReason.TIMEOUT);
+                                counters[1]++;
+                                monitor.notifyAll();
+                            }
+                        }
+                        return;
+                    }
+                    Map<ParamType, Object> params = MessageParams.isEmpty()
+                        ? Collections.emptyMap()
+                        : MessageParams.addToMessage(Message.internalResponse(internalRespVerb, localRsp)).header.params();
                     synchronized (monitor)
                     {
                         if (finished[0])
                             return;
-                        if (WarningContext.isSupported(params.keySet()))
+                        if (!params.isEmpty() && WarningContext.isSupported(params.keySet()))
                         {
                             RequestFailureReason reason = getWarningContext(warningContextHolder).updateCounters(params, self);
                             if (reason != null)
@@ -1040,13 +1095,15 @@ public final class TrieCoordinatorExecutor
                     else if (cmd.isTrackingWarnings())
                     {
                         logger.error(e.getMessage());
-                        Map<ParamType, Object> params = MessageParams.addToMessage(Message.internalResponse(internalRespVerb, NoPayload.noPayload)).header.params();
+                        Map<ParamType, Object> params = MessageParams.isEmpty()
+                            ? Collections.emptyMap()
+                            : MessageParams.addToMessage(Message.internalResponse(internalRespVerb, NoPayload.noPayload)).header.params();
                         synchronized (monitor)
                         {
                             if (!finished[0])
                             {
                                 RequestFailureReason reason = null;
-                                if (WarningContext.isSupported(params.keySet()))
+                                if (!params.isEmpty() && WarningContext.isSupported(params.keySet()))
                                     reason = getWarningContext(warningContextHolder).updateCounters(params, self);
                                 failures.put(self, reason != null ? reason : RequestFailureReason.UNKNOWN);
                                 counters[1]++;
@@ -1089,7 +1146,11 @@ public final class TrieCoordinatorExecutor
                         releaseResponse(localRsp);
                     MessageParams.reset();
                 }
-            });
+            };
+            if (allowInlineLocal)
+                Stage.READ.maybeExecuteImmediately(localTask);
+            else
+                Stage.READ.execute(localTask);
             return;
         }
 

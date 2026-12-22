@@ -62,7 +62,15 @@ public class MessageParams
 
     public static void reset()
     {
-        get().clear();
+        Map<ParamType, Object> instance = local.getIfExists();
+        if (instance != null && !instance.isEmpty())
+            instance.clear();
+    }
+
+    public static boolean isEmpty()
+    {
+        Map<ParamType, Object> instance = local.getIfExists();
+        return instance == null || instance.isEmpty();
     }
 
     public static <T> Message<T> addToMessage(Message<T> message)
