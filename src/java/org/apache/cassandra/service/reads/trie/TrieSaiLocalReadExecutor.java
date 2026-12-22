@@ -120,6 +120,7 @@ final class TrieSaiLocalReadExecutor
         {
             List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
                 key, slices, ColumnFilter.all(metadata), null, null, view, metadata, true, true);
+            ctx.cfs.metric.updateSSTableIterated(TrieSourceCollector.countSSTables(sources), 0, 0L);
             byte[] pkPrefix = ctx.singlePartition ? EMPTY_BYTES : TrieReadMergeResolver.toOss50Bytes(key);
             return new CandidatePartition(this, key, pkPrefix, sources);
         }

@@ -27,6 +27,8 @@ import java.util.PriorityQueue;
 import java.util.UUID;
 import javax.annotation.Nullable;
 
+import com.google.common.collect.Iterables;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -75,6 +77,7 @@ import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
@@ -151,6 +154,26 @@ public final class TrieLocalReadExecutor
                                             boolean describesDeletions)
     {
         assert controller != null;
+        boolean isSinglePartition = command instanceof SinglePartitionReadCommand;
+        (isSinglePartition ? cfs.metric.readRequests : cfs.metric.rangeRequests).inc();
+        long startNanos = Clock.Global.nanoTime();
+        try
+        {
+            return executeUnrecorded(command, cfs, controller, digestOnly, describesDeletions, startNanos);
+        }
+        finally
+        {
+            (isSinglePartition ? cfs.metric.readLatency : cfs.metric.rangeLatency).addNano(Clock.Global.nanoTime() - startNanos);
+        }
+    }
+
+    private static TrieReadResponse executeUnrecorded(ReadCommand command,
+                                                      ColumnFamilyStore cfs,
+                                                      ReadExecutionController controller,
+                                                      boolean digestOnly,
+                                                      boolean describesDeletions,
+                                                      long startNanos)
+    {
         if (command.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan)
         {
             TrieReadResponse.TrieDataResponse rsp = TrieSaiReadExecutor.executeData(command, cfs, controller);
@@ -166,7 +189,7 @@ public final class TrieLocalReadExecutor
             }
         }
         if (command instanceof SinglePartitionReadCommand)
-            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, describesDeletions);
+            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, describesDeletions, startNanos);
         if (command instanceof PartitionRangeReadCommand)
             return executeRange((PartitionRangeReadCommand) command, cfs, controller, digestOnly, describesDeletions);
         throw new UnsupportedOperationException("Unsupported read command for trie read path: " + command.getClass().getName());
@@ -176,7 +199,8 @@ public final class TrieLocalReadExecutor
                                                            ColumnFamilyStore cfs,
                                                            ReadExecutionController controller,
                                                            boolean digestOnly,
-                                                           boolean describesDeletions)
+                                                           boolean describesDeletions,
+                                                           long startNanos)
     {
         DecoratedKey key = command.partitionKey();
         TableMetadata currentMeta = cfs.metadata();
@@ -194,8 +218,15 @@ public final class TrieLocalReadExecutor
             {
                 try
                 {
+                    int sstablesRead = TrieSourceCollector.countSSTables(sources);
                     if (!sources.isEmpty())
+                    {
+                        cfs.metric.topReadPartitionFrequency.addSample(key.getKey(), 1);
+                        cfs.metric.topReadPartitionSSTableCount.addSample(key.getKey(), sstablesRead);
                         ctx.processPartition(key, EMPTY_BYTES, command.clusteringIndexFilter(), sources);
+                    }
+                    cfs.metric.updateSSTableIterated(sstablesRead, view.sstables.size(), Clock.Global.nanoTime() - startNanos);
+                    controller.updateSstablesIteratedPerRow(sstablesRead);
                     long tokenAfter = viewToken(cfs, view, key, describesDeletions);
                     if (tokenBefore == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
                         || tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
@@ -245,6 +276,7 @@ public final class TrieLocalReadExecutor
                                                              false, null, null, view, null, digestOnly, true, describesDeletions))
             {
                 List<TrieSourceCollector.RangeSourceCursor> cursors = TrieSourceCollector.openRangeSourceCursors(command, keyRange, view, currentMeta);
+                cfs.metric.updateSSTableIteratedInRangeRead(cursors.size() - Iterables.size(view.memtables));
                 Throwable closeError = null;
                 try
                 {
@@ -553,6 +585,20 @@ public final class TrieLocalReadExecutor
                               byte[] pkPrefix,
                               ClusteringIndexFilter clusteringFilter,
                               List<TrieSourceCollector.PartitionSource> sources)
+        {
+            int rowsBefore = limitTracker.rowCount;
+            int tombstonesBefore = limitTracker.visitedTombstones;
+            readPartition(dk, pkPrefix, clusteringFilter, sources);
+            if (limitTracker.rowCount > rowsBefore)
+                cfs.metric.topReadPartitionRowCount.addSample(dk.getKey(), limitTracker.rowCount - rowsBefore);
+            if (limitTracker.visitedTombstones > tombstonesBefore)
+                cfs.metric.topReadPartitionTombstoneCount.addSample(dk.getKey(), limitTracker.visitedTombstones - tombstonesBefore);
+        }
+
+        private void readPartition(DecoratedKey dk,
+                                   byte[] pkPrefix,
+                                   ClusteringIndexFilter clusteringFilter,
+                                   List<TrieSourceCollector.PartitionSource> sources)
         {
             limitTracker.currentPartitionKey = dk;
             Slices slices = clusteringFilter.getSlices(currentMeta);

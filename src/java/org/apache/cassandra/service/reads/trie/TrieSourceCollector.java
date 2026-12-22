@@ -61,6 +61,27 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 /// Collects and wraps [TrieMemtable], [TrieTableReader], and legacy partition/range sources for local trie reads.
 final class TrieSourceCollector
 {
+    private static final SSTableReadsListener READ_COUNTER = new SSTableReadsListener()
+    {
+        @Override
+        public void onSSTablePartitionIndexAccessed(SSTableReader sstable)
+        {
+            sstable.incrementIndexReadCount();
+        }
+
+        @Override
+        public void onSSTableSelected(SSTableReader sstable, SelectionReason reason)
+        {
+            sstable.incrementReadCount();
+        }
+
+        @Override
+        public void onScanningStarted(SSTableReader sstable)
+        {
+            sstable.incrementReadCount();
+        }
+    };
+
     private TrieSourceCollector()
     {
     }
@@ -124,7 +145,7 @@ final class TrieSourceCollector
                         continue;
                     if (newer != null && newer.shadow(ttr))
                         break;
-                    TrieTableReader.OpenedPartition opened = ttr.openPartitionForRead(key, currentMeta, zeroCopySlices);
+                    TrieTableReader.OpenedPartition opened = ttr.openPartitionForRead(key, currentMeta, zeroCopySlices, READ_COUNTER);
                     ps = opened == null ? null : wrapTrieTablePartition(ttr, opened);
                 }
                 else
@@ -133,7 +154,7 @@ final class TrieSourceCollector
                         continue;
                     if (newer != null && newer.shadow(sstable))
                         break;
-                    UnfilteredRowIterator iter = sstable.rowIterator(key, slices, columnFilter, false, SSTableReadsListener.NOOP_LISTENER);
+                    UnfilteredRowIterator iter = sstable.rowIterator(key, slices, columnFilter, false, READ_COUNTER);
                     ps = fromConverted(LegacySourceToTrieAdapter.convertSinglePartition(iter, currentMeta), false, sstable.getMaxTimestamp());
                 }
                 if (ps != null)
@@ -248,13 +269,14 @@ final class TrieSourceCollector
                     if (!sstableIntersectsCommand(ttr, requestedSlices, command))
                         continue;
                     boolean zeroCopySlices = !command.isReversed() && !ttr.needsSchemaNormalization(currentMeta);
+                    READ_COUNTER.onScanningStarted(ttr);
                     cursors.add(new TrieTableRangeCursor(ttr, ttr.partitions(keyRange, zeroCopySlices)));
                 }
                 else
                 {
                     if (!sstableIntersectsCommand(sstable, requestedSlices, command))
                         continue;
-                    UnfilteredPartitionIterator it = sstable.partitionIterator(command.columnFilter(), forwardRange, SSTableReadsListener.NOOP_LISTENER);
+                    UnfilteredPartitionIterator it = sstable.partitionIterator(command.columnFilter(), forwardRange, READ_COUNTER);
                     cursors.add(new LegacyRangeCursor(it, false, sstable.getMaxTimestamp(), currentMeta));
                 }
             }
@@ -348,6 +370,17 @@ final class TrieSourceCollector
         ps.sstable = ttr;
         ps.liveSummary = tpd != null ? tpd.liveSummary : null;
         return ps;
+    }
+
+    static int countSSTables(List<PartitionSource> sources)
+    {
+        int count = 0;
+        for (int i = 0; i < sources.size(); i++)
+        {
+            if (!sources.get(i).fromMemtable)
+                count++;
+        }
+        return count;
     }
 
     static void closeSources(@Nullable List<PartitionSource> sources)

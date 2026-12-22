@@ -85,11 +85,15 @@ import org.apache.cassandra.io.compress.DeflateCompressor;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.ReplicaUtils;
+import org.apache.cassandra.metrics.ClearableHistogram;
+import org.apache.cassandra.metrics.LatencyMetrics;
+import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -1406,6 +1410,45 @@ public class TrieLocalReadExecutorTest extends CQLTester
         {
             return TrieLocalReadExecutor.executeData(cmd, cfs, controller).rowCount;
         }
+    }
+
+    @Test
+    public void testReadsAreRecorded() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        for (int i = 0; i < 2; i++)
+        {
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, 1)", i);
+            flush();
+        }
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 2, 1)");
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetrics metric = cfs.metric;
+        LatencyMetrics readLatency = metric.readLatency.tableOrKeyspaceMetric();
+        LatencyMetrics rangeLatency = metric.rangeLatency.tableOrKeyspaceMetric();
+        long reads = readLatency.latency.getCount();
+        long ranges = rangeLatency.latency.getCount();
+        long readRequests = metric.readRequests.getCount();
+        long rangeRequests = metric.rangeRequests.getCount();
+        long truePositives = cfs.getBloomFilterTruePositiveCount();
+        ((ClearableHistogram) metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram()).clear();
+        ((ClearableHistogram) metric.sstablesPerRangeReadHistogram.tableOrKeyspaceHistogram()).clear();
+
+        assertEquals(3, countRows(0));
+        assertEquals(reads + 1, readLatency.latency.getCount());
+        assertEquals(readRequests + 1, metric.readRequests.getCount());
+        assertEquals(2, metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax());
+        assertEquals(truePositives + 2, cfs.getBloomFilterTruePositiveCount());
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+            assertEquals(1, sstable.getReadMeter().count());
+
+        readAll(Collections.singletonList(PartitionRangeReadCommand.allDataRead(cfs.metadata(), FBUtilities.nowInSeconds())), cfs);
+        assertEquals(ranges + 1, rangeLatency.latency.getCount());
+        assertEquals(rangeRequests + 1, metric.rangeRequests.getCount());
+        assertEquals(2, metric.sstablesPerRangeReadHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax());
+        assertEquals(reads + 1, readLatency.latency.getCount());
     }
 
     @Test

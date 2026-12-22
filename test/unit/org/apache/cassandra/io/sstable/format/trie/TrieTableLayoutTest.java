@@ -1323,7 +1323,7 @@ public class TrieTableLayoutTest extends CQLTester
         DecoratedKey key = cfs.decorateKey(Int32Type.instance.decompose(1));
         int maxValueSize = DatabaseDescriptor.getMaxValueSize();
         DatabaseDescriptor.setMaxValueSize(1 << 20);
-        try (TrieTableReader.OpenedPartition partition = reader.openPartitionForRead(key, cfs.metadata(), true))
+        try (TrieTableReader.OpenedPartition partition = reader.openPartitionForRead(key, cfs.metadata(), true, SSTableReadsListener.NOOP_LISTENER))
         {
             assertNotNull(partition);
             try (Cursor<ByteBuffer> cursor = partition.claimRawForwardCursor())
@@ -1436,7 +1436,7 @@ public class TrieTableLayoutTest extends CQLTester
     private static int walkRawPartitionPayloads(TrieTableReader reader, DecoratedKey key, TableMetadata metadata)
     {
         int count = 0;
-        try (TrieTableReader.OpenedPartition partition = reader.openPartitionForRead(key, metadata, true))
+        try (TrieTableReader.OpenedPartition partition = reader.openPartitionForRead(key, metadata, true, SSTableReadsListener.NOOP_LISTENER))
         {
             assertNotNull(partition);
             try (Cursor<ByteBuffer> cursor = partition.claimRawForwardCursor())

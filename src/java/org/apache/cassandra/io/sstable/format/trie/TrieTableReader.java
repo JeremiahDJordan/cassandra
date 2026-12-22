@@ -609,12 +609,18 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Nullable
     public OpenedPartition openPartitionForRead(DecoratedKey key,
                                                 TableMetadata targetMetadata,
-                                                boolean zeroCopyValueSlices)
+                                                boolean zeroCopyValueSlices,
+                                                SSTableReadsListener listener)
     {
         boolean needsNorm = needsSchemaNormalization(targetMetadata);
+        listener.onSSTablePartitionIndexAccessed(this);
         OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positioned = openPartition(key, zeroCopyValueSlices && !needsNorm);
         if (positioned == null)
+        {
+            notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, Operator.EQ, true);
             return null;
+        }
+        notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, Operator.EQ, true, new TrieRowIndexEntry(OnDiskDeletionAwareTrie.rootOfTail(positioned.tailTrie)));
         if (!needsNorm)
             return new OpenedPartition(positioned.tailTrie, positioned.rootContent, positioned);
 
@@ -651,7 +657,10 @@ public class TrieTableReader extends SSTableReaderWithFilter
             return false;
         if (getLast() != null && key.compareTo(getLast()) > 0)
             return false;
-        return inBloomFilter(key);
+        if (inBloomFilter(key))
+            return true;
+        notifySkipped(SkippingReason.BLOOM_FILTER, SSTableReadsListener.NOOP_LISTENER, Operator.EQ, true);
+        return false;
     }
 
     public boolean filterFirst()

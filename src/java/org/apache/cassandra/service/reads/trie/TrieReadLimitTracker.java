@@ -259,11 +259,11 @@ final class TrieReadLimitTracker
 
     void recordMetricsAndWarnings()
     {
-        cfs.metric.liveScannedHistogram.update(rowCount);
-        cfs.metric.tombstoneScannedHistogram.update(visitedTombstones);
-        if (tombstoneCounter.checkAndTriggerWarning())
+        boolean isTombstoneWarningTriggered = tombstoneCounter.checkAndTriggerWarning();
+        cfs.metric.incLiveRows(rowCount);
+        cfs.metric.incTombstones(visitedTombstones, isTombstoneWarningTriggered);
+        if (isTombstoneWarningTriggered)
         {
-            cfs.metric.tombstoneWarnings.inc();
             MessageParams.add(ParamType.TOMBSTONE_WARNING, visitedTombstones);
             logger.warn("Read {} live rows and {} tombstone cells for query {}",
                         rowCount, visitedTombstones, command.toCQLString(Redaction.REDACT));
