@@ -46,6 +46,7 @@ import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
@@ -1866,6 +1867,39 @@ public class ReadCommandTest
                 .isExactlyInstanceOf(IllegalStateException.class)
                 .hasMessage(THRIFT_FLAG_REFUSAL);
                 assertEquals(refused + 1, DseCompatRefusals.count(DseCompat.REFUSED_DSE51_THRIFT_READ));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(before);
+        }
+    }
+
+    /** A DSE peer is sent the LIKE patterns it evaluates as this node does, whether or not SAI filters the read. */
+    @Test
+    public void likeIsSentToAPre40Peer() throws Exception
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF2);
+        StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+        try
+        {
+            for (Operator like : new Operator[]{ Operator.LIKE_PREFIX, Operator.LIKE_SUFFIX, Operator.LIKE_CONTAINS })
+            {
+                RowFilter filter = Util.cmd(cfs, Util.dk("key")).filterOn("a", like, "x").build().rowFilter();
+                for (boolean filteredBySAI : new boolean[]{ false, true })
+                {
+                    try (DataOutputBuffer out = new DataOutputBuffer())
+                    {
+                        RowFilter.serializer.serialize(filter, out, MessagingService.VERSION_3014, filteredBySAI);
+                        try (DataInputBuffer in = new DataInputBuffer(out.toByteArray()))
+                        {
+                            RowFilter read = RowFilter.serializer.deserialize(in, MessagingService.VERSION_3014, cfs.metadata(), false);
+                            assertEquals(filter.expressions(), read.expressions());
+                        }
+                    }
+                }
             }
         }
         finally

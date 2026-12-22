@@ -3244,7 +3244,8 @@ public class RowFilter
              */
             private static void checkSerializable(Expression expression, int version)
             {
-                String feature = unsupportedFeature(expression, version, true, false);
+                // DseReadGuard refuses the LIKE patterns that the DSE peers of a DSE mode evaluate differently
+                String feature = unsupportedFeature(expression, version, !DseCompat.isPre40Layout(version), false);
                 if (feature != null)
                     throw incompatibleVersion(version, feature);
 
@@ -4301,7 +4302,7 @@ public class RowFilter
         {
             if (filteredBySAI && version < MessagingService.VERSION_DS_30)
             {
-                String feature = filter.unsupportedFeature(version, true);
+                String feature = filter.unsupportedFeature(version, !DseCompat.isPre40Layout(version), true);
                 if (feature != null)
                     throw incompatibleVersion(version, feature);
             }
