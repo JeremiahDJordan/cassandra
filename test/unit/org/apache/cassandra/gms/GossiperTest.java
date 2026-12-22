@@ -54,12 +54,18 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SeedProvider;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MockMessagingService;
+import org.apache.cassandra.net.NoPayload;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.StubClusterMetadataService;
 import org.apache.cassandra.utils.CassandraGenerators;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_DISABLE_THREAD_VALIDATION;
+import static org.apache.cassandra.net.MockMessagingService.verb;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -229,6 +235,34 @@ public class GossiperTest
             Gossiper.instance.endpointStateMap.clear();
             if (stateChangeListener != null)
                 Gossiper.instance.unregister(stateChangeListener);
+        }
+    }
+
+    @Test
+    public void testPeerIsUnreachableUntilItAnswersEcho() throws Exception
+    {
+        Gossiper.instance.clearUnsafe();
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
+        ClusterMetadataTestHelper.register(peer);
+        try
+        {
+            MockMessagingService.when(verb(Verb.ECHO_REQ)).dontReply();
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(peer, new EndpointState(new HeartBeatState(2))));
+            assertFalse(Gossiper.instance.getLiveMembers().contains(peer));
+            assertTrue(Gossiper.instance.getUnreachableMembers().contains(peer));
+            Util.spinAssertEquals(true, () -> Gossiper.instance.getEndpointDowntime(peer) > 0, 10);
+
+            MockMessagingService.cleanup();
+            MockMessagingService.when(verb(Verb.ECHO_REQ)).respondWithPayloadForEachReceiver((Message<NoPayload> echo) -> NoPayload.noPayload, Verb.ECHO_RSP);
+            Gossiper.instance.applyStateLocally(ImmutableMap.of(peer, new EndpointState(new HeartBeatState(3))));
+            Util.spinAssertEquals(false, () -> Gossiper.instance.getUnreachableMembers().contains(peer), 10);
+            assertTrue(Gossiper.instance.getLiveMembers().contains(peer));
+            assertEquals(0, Gossiper.instance.getEndpointDowntime(peer));
+        }
+        finally
+        {
+            MockMessagingService.cleanup();
+            Gossiper.instance.clearUnsafe();
         }
     }
 

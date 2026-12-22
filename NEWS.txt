@@ -260,6 +260,8 @@ Upgrading
     - TRUNCATE is refused while a node that owns data is down ("Cannot achieve consistency level ALL"), also on a node
       that started after the other one went down. Before, it could succeed there without the node that is down. The
       error counts the nodes that own data. It is also refused if no node has joined the ring.
+    - A node that starts while a peer is down shows that peer as DN in `nodetool status`, instead of ?N, and stops
+      storing hints for it after max_hint_window.
 
 Deprecation
 -----------
