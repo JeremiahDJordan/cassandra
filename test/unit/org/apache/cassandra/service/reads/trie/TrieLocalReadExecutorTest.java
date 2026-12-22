@@ -1126,6 +1126,37 @@ public class TrieLocalReadExecutorTest extends CQLTester
     }
 
     @Test
+    public void testPartiallyIteratedResultReleasesBuffersOnClose() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        for (int pk = 0; pk < 3; pk++)
+        {
+            for (int ck = 0; ck < 3; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, "v" + ck);
+        }
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        ReadCommand cmd = PartitionRangeReadCommand.allDataRead(meta, FBUtilities.nowInSeconds());
+        long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+        long activeBefore = RefCountedTrieBuffer.activePooledCount();
+        TrieReadResponse.TrieDataResponse rsp;
+        try (ReadExecutionController controller = cmd.executionController(false))
+        {
+            rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.execute(cmd, cfs, controller);
+        }
+        try (PartitionIterator pi = TrieReadResult.single(cmd, meta, rsp).toPartitionIterator())
+        {
+            assertTrue(pi.hasNext());
+            RowIterator ri = pi.next();
+            assertTrue(ri.hasNext());
+            assertNotNull(ri.next());
+        }
+        assertEquals(activeBefore, RefCountedTrieBuffer.activePooledCount());
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+    }
+
+    @Test
     public void testInlineForwardStaticRowParityWithComplexTombstonesAndLimits() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, s1 text static, sm map<text, int> static, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");

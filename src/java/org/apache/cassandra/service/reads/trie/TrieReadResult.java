@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 
@@ -69,6 +70,7 @@ public final class TrieReadResult implements AutoCloseable
     @Nullable
     private final int[] rowOrder;
     private final AtomicBoolean released = new AtomicBoolean();
+    private final AtomicBoolean converted = new AtomicBoolean();
 
     public TrieReadResult(ReadCommand command,
                           TableMetadata metadata,
@@ -136,19 +138,38 @@ public final class TrieReadResult implements AutoCloseable
 
     /// Converts all segments to a Cassandra [PartitionIterator], applying the static-only partition rule
     /// (`command.selectsFullPartition()` / `returnStaticContentOnPartitionWithNoRows`) and omitting unqueried columns.
+    ///
+    /// Without a row order the partitions and their rows are decoded as they are iterated, and the segments are
+    /// released when the iterator is closed. A result converts once.
     public PartitionIterator toPartitionIterator()
     {
         if (released.get())
             throw new IllegalStateException("TrieReadResult has already been released");
+        if (!converted.compareAndSet(false, true))
+            throw new IllegalStateException("TrieReadResult has already been converted");
+        if (rowOrder == null)
+            return new LazyPartitionIterator();
         try
         {
             List<MaterializedPartition> partitions = new ArrayList<>();
             boolean selectsFullPartition = command.selectsFullPartition();
-
             for (int i = 0; i < segments.size(); i++)
-                decodeSegmentInto(segments.get(i), selectsFullPartition, partitions);
-
-            return new ListPartitionIterator(rowOrder == null ? partitions : reorder(partitions, rowOrder));
+            {
+                SegmentDecoder decoder = SegmentDecoder.open(this, segments.get(i), selectsFullPartition);
+                if (decoder == null)
+                    continue;
+                try
+                {
+                    LazyPartition partition;
+                    while ((partition = decoder.nextPartition()) != null)
+                        partitions.add(partition.materialize());
+                }
+                finally
+                {
+                    decoder.close();
+                }
+            }
+            return new ListPartitionIterator(reorder(partitions, rowOrder));
         }
         finally
         {
@@ -197,93 +218,159 @@ public final class TrieReadResult implements AutoCloseable
         return out;
     }
 
-    private void decodeSegmentInto(TrieReadResponse.TrieDataResponse segment,
-                                   boolean selectsFullPartition,
-                                   List<MaterializedPartition> out)
+    /// Decodes the partitions of one segment in order, one at a time.
+    private static final class SegmentDecoder implements AutoCloseable
     {
-        if (segment.liveTrieLength() == 0 || segment.liveTrieRootPos <= 0)
-            return;
+        private final TrieReadResult result;
+        private final Trie<Object> trie;
+        private final boolean reversed;
+        private final boolean selectsFullPartition;
+        @Nullable
+        private final Int2IntHashMap staticMap;
+        @Nullable
+        private final Int2IntHashMap regularMap;
+        private final ColumnMetadata[] statics;
+        private final ColumnMetadata[] regulars;
+        @Nullable
+        private final DecoratedKey singleKey;
 
-        SerializationHeader header = new SerializationHeader(false,
-                                                             metadata,
-                                                             metadata.regularAndStaticColumns(),
-                                                             segment.liveEncodingStats);
-        DeserializationHelper desHelper = new DeserializationHelper(metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
-        TrieTableSerDe.ContentSerDe contentSerDe = new TrieTableSerDe.ContentSerDe(header, desHelper, false);
+        /// Partition roots of a multi-partition segment, walked forward and skipping each partition's branch.
+        @Nullable
+        private Cursor<Object> partitions;
+        private final TriePathReconstructor path = new TriePathReconstructor();
+        private long pos;
+        private boolean exhausted;
+        @Nullable
+        private LazyPartition current;
 
-        Trie<Object> trie = OnDiskTrie.open(segment.liveTrieBuffer(),
-                                            contentSerDe,
-                                            TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                            false,
-                                            segment.liveTrieRootPos);
-
-        Int2IntHashMap staticMap = TrieReadMergeResolver.buildColumnIndexRemap(
-            segment.staticColumnNames, segment.staticColumnIndexes, metadata.regularAndStaticColumns().statics);
-        Int2IntHashMap regularMap = TrieReadMergeResolver.buildColumnIndexRemap(
-            segment.regularColumnNames, segment.regularColumnIndexes, metadata.regularAndStaticColumns().regulars);
-
-        ColumnMetadata[] statics = columnsArray(metadata.regularAndStaticColumns().statics);
-        ColumnMetadata[] regulars = columnsArray(metadata.regularAndStaticColumns().regulars);
-
-        if (segment.isSinglePartition())
+        private SegmentDecoder(TrieReadResult result, TrieReadResponse.TrieDataResponse segment, boolean selectsFullPartition)
         {
-            DecoratedKey dk = metadata.partitioner.decorateKey(segment.singlePartitionKey);
-            MaterializedPartition part = decodePartitionTrie(dk, trie, segment.isReversed(), staticMap, regularMap, statics, regulars, selectsFullPartition);
-            if (part != null)
-                out.add(part);
-            return;
-        }
-
-        // Multi-partition segment: walk partition roots in ascending order.
-        List<byte[]> partitionPrefixes = new ArrayList<>();
-        try (Cursor<Object> cursor = trie.cursor(Direction.FORWARD))
-        {
-            TriePathReconstructor path = new TriePathReconstructor();
-            long pos = cursor.getPositionAndAssertFresh();
-            while (true)
+            this.result = result;
+            this.reversed = segment.isReversed();
+            this.selectsFullPartition = selectsFullPartition;
+            TableMetadata metadata = result.metadata;
+            SerializationHeader header = new SerializationHeader(false,
+                                                                 metadata,
+                                                                 metadata.regularAndStaticColumns(),
+                                                                 segment.liveEncodingStats);
+            DeserializationHelper desHelper = new DeserializationHelper(metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
+            this.trie = OnDiskTrie.open(segment.liveTrieBuffer(),
+                                        new TrieTableSerDe.ContentSerDe(header, desHelper, false),
+                                        TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                        false,
+                                        segment.liveTrieRootPos);
+            this.staticMap = TrieReadMergeResolver.buildColumnIndexRemap(
+                segment.staticColumnNames, segment.staticColumnIndexes, metadata.regularAndStaticColumns().statics);
+            this.regularMap = TrieReadMergeResolver.buildColumnIndexRemap(
+                segment.regularColumnNames, segment.regularColumnIndexes, metadata.regularAndStaticColumns().regulars);
+            this.statics = columnsArray(metadata.regularAndStaticColumns().statics);
+            this.regulars = columnsArray(metadata.regularAndStaticColumns().regulars);
+            this.singleKey = segment.isSinglePartition() ? metadata.partitioner.decorateKey(segment.singlePartitionKey) : null;
+            if (singleKey == null)
             {
-                Object content = BasicCursor.content(cursor, pos);
-                if (TrieBackedPartition.isPartitionBoundary(content))
-                {
-                    partitionPrefixes.add(Arrays.copyOf(path.keyBytes, path.keyPos));
-                    long next = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
-                    if (Cursor.isExhausted(next))
-                        break;
-                    TrieReadMergeResolver.advancePath(path, pos, next);
-                    pos = next;
-                    continue;
-                }
-                long next = cursor.advanceMultiple(path);
-                if (Cursor.isExhausted(next))
-                    break;
-                TrieReadMergeResolver.advancePath(path, pos, next);
-                pos = next;
+                partitions = trie.cursor(Direction.FORWARD);
+                pos = partitions.getPositionAndAssertFresh();
             }
         }
 
-        for (int i = 0; i < partitionPrefixes.size(); i++)
+        @Nullable
+        static SegmentDecoder open(TrieReadResult result, TrieReadResponse.TrieDataResponse segment, boolean selectsFullPartition)
         {
-            byte[] pkPrefix = partitionPrefixes.get(i);
-            ByteComparable pkBc = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkPrefix);
-            DecoratedKey dk = BufferDecoratedKey.fromByteComparable(pkBc, TrieBackedPartition.BYTE_COMPARABLE_VERSION, metadata.partitioner);
-            Trie<Object> tail = trie.tailTrie(pkBc);
-            if (tail == null)
-                continue;
-            MaterializedPartition part = decodePartitionTrie(dk, tail, segment.isReversed(), staticMap, regularMap, statics, regulars, selectsFullPartition);
-            if (part != null)
-                out.add(part);
+            if (segment.liveTrieLength() == 0 || segment.liveTrieRootPos <= 0)
+                return null;
+            return new SegmentDecoder(result, segment, selectsFullPartition);
+        }
+
+        /// Returns the next partition to return, or null when the segment has no more.
+        @Nullable
+        LazyPartition nextPartition()
+        {
+            closeCurrent();
+            while (!exhausted)
+            {
+                DecoratedKey dk;
+                Trie<Object> partitionTrie;
+                if (singleKey != null)
+                {
+                    exhausted = true;
+                    dk = singleKey;
+                    partitionTrie = trie;
+                }
+                else
+                {
+                    byte[] pkPrefix = nextPartitionPrefix();
+                    if (pkPrefix == null)
+                        return null;
+                    ByteComparable pkBc = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkPrefix);
+                    dk = BufferDecoratedKey.fromByteComparable(pkBc, TrieBackedPartition.BYTE_COMPARABLE_VERSION, result.metadata.partitioner);
+                    partitionTrie = trie.tailTrie(pkBc);
+                    if (partitionTrie == null)
+                        continue;
+                }
+                current = result.openPartition(dk, partitionTrie, reversed, staticMap, regularMap, statics, regulars, selectsFullPartition);
+                if (current != null)
+                    return current;
+            }
+            return null;
+        }
+
+        @Nullable
+        private byte[] nextPartitionPrefix()
+        {
+            while (!Cursor.isExhausted(pos))
+            {
+                Object content = BasicCursor.content(partitions, pos);
+                if (TrieBackedPartition.isPartitionBoundary(content))
+                {
+                    byte[] prefix = Arrays.copyOf(path.keyBytes, path.keyPos);
+                    advance(partitions.skipTo(Cursor.positionForSkippingBranch(pos)));
+                    return prefix;
+                }
+                advance(partitions.advanceMultiple(path));
+            }
+            exhausted = true;
+            return null;
+        }
+
+        private void advance(long next)
+        {
+            if (!Cursor.isExhausted(next))
+                TrieReadMergeResolver.advancePath(path, pos, next);
+            pos = next;
+        }
+
+        private void closeCurrent()
+        {
+            if (current != null)
+            {
+                current.close();
+                current = null;
+            }
+        }
+
+        @Override
+        public void close()
+        {
+            closeCurrent();
+            if (partitions != null)
+            {
+                partitions.close();
+                partitions = null;
+            }
+            exhausted = true;
         }
     }
 
+    /// Opens the partition with the given key, or returns null if it has no rows and isn't returned for its static row.
     @Nullable
-    private MaterializedPartition decodePartitionTrie(DecoratedKey dk,
-                                                      Trie<Object> partitionTrie,
-                                                      boolean reversed,
-                                                      @Nullable Int2IntHashMap staticMap,
-                                                      @Nullable Int2IntHashMap regularMap,
-                                                      ColumnMetadata[] statics,
-                                                      ColumnMetadata[] regulars,
-                                                      boolean selectsFullPartition)
+    private LazyPartition openPartition(DecoratedKey dk,
+                                        Trie<Object> partitionTrie,
+                                        boolean reversed,
+                                        @Nullable Int2IntHashMap staticMap,
+                                        @Nullable Int2IntHashMap regularMap,
+                                        ColumnMetadata[] statics,
+                                        ColumnMetadata[] regulars,
+                                        boolean selectsFullPartition)
     {
         Row staticRow = Rows.EMPTY_STATIC_ROW;
         if (!command.columnFilter().fetchedColumns().statics.isEmpty())
@@ -297,54 +384,17 @@ public final class TrieReadResult implements AutoCloseable
             }
         }
 
-        List<Row> rows = new ArrayList<>();
-        Direction dir = reversed ? Direction.REVERSE : Direction.FORWARD;
-        try (Cursor<Object> cursor = partitionTrie.cursor(dir))
+        LazyPartition partition = new LazyPartition(dk, staticRow, partitionTrie, reversed, regularMap, regulars);
+        if (!partition.hasNext())
         {
-            TriePathReconstructor path = new TriePathReconstructor();
-            long pos = cursor.getPositionAndAssertFresh();
-            while (true)
+            boolean hasStatic = !staticRow.isEmpty();
+            if (!hasStatic || !selectsFullPartition || command.limits().isContinuationPartition(dk))
             {
-                Object content = BasicCursor.content(cursor, pos);
-                if (content instanceof LivenessInfo && path.keyPos > 0)
-                {
-                    if (!TrieBackedPartition.isStaticClusteringPath(path.keyBytes, 0, path.keyPos))
-                    {
-                        byte[] ckBytes = Arrays.copyOf(path.keyBytes, path.keyPos);
-                        Clustering<?> clustering = metadata.comparator.clusteringFromByteComparable(
-                            ByteBufferAccessor.instance,
-                            v -> ByteSource.preencoded(ckBytes, 0, ckBytes.length),
-                            TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-                        Trie<Object> rowTail = partitionTrie.tailTrie(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, ckBytes));
-                        if (rowTail != null)
-                        {
-                            Row row = decodeSingleRow(clustering, rowTail, false, regularMap, regulars);
-                            if (row != null && !row.isEmpty())
-                                rows.add(row);
-                        }
-                    }
-                    long next = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
-                    if (Cursor.isExhausted(next))
-                        break;
-                    TrieReadMergeResolver.advancePath(path, pos, next);
-                    pos = next;
-                    continue;
-                }
-                long next = cursor.advanceMultiple(path);
-                if (Cursor.isExhausted(next))
-                    break;
-                TrieReadMergeResolver.advancePath(path, pos, next);
-                pos = next;
+                partition.close();
+                return null;
             }
         }
-
-        boolean hasStatic = staticRow != null && !staticRow.isEmpty();
-        if (rows.isEmpty())
-        {
-            if (!hasStatic || !selectsFullPartition || command.limits().isContinuationPartition(dk))
-                return null;
-        }
-        return new MaterializedPartition(metadata, dk, staticRow, rows, reversed);
+        return partition;
     }
 
     @Nullable
@@ -418,6 +468,215 @@ public final class TrieReadResult implements AutoCloseable
         for (ColumnMetadata c : cols)
             arr[i++] = c;
         return arr;
+    }
+
+    /// The rows of one partition, decoded as they are iterated.
+    private final class LazyPartition implements RowIterator
+    {
+        private final DecoratedKey key;
+        private final Row staticRow;
+        private final Trie<Object> partitionTrie;
+        private final boolean reversed;
+        @Nullable
+        private final Int2IntHashMap regularMap;
+        private final ColumnMetadata[] regulars;
+        @Nullable
+        private Cursor<Object> cursor;
+        private final TriePathReconstructor path = new TriePathReconstructor();
+        private long pos;
+        @Nullable
+        private Row next;
+
+        LazyPartition(DecoratedKey key,
+                      Row staticRow,
+                      Trie<Object> partitionTrie,
+                      boolean reversed,
+                      @Nullable Int2IntHashMap regularMap,
+                      ColumnMetadata[] regulars)
+        {
+            this.key = key;
+            this.staticRow = staticRow;
+            this.partitionTrie = partitionTrie;
+            this.reversed = reversed;
+            this.regularMap = regularMap;
+            this.regulars = regulars;
+            this.cursor = partitionTrie.cursor(reversed ? Direction.REVERSE : Direction.FORWARD);
+            this.pos = cursor.getPositionAndAssertFresh();
+        }
+
+        @Nullable
+        private Row computeNext()
+        {
+            while (cursor != null)
+            {
+                Object content = BasicCursor.content(cursor, pos);
+                Row row = null;
+                long nextPos;
+                if (content instanceof LivenessInfo && path.keyPos > 0)
+                {
+                    if (!TrieBackedPartition.isStaticClusteringPath(path.keyBytes, 0, path.keyPos))
+                    {
+                        byte[] ckBytes = Arrays.copyOf(path.keyBytes, path.keyPos);
+                        Clustering<?> clustering = metadata.comparator.clusteringFromByteComparable(
+                            ByteBufferAccessor.instance,
+                            v -> ByteSource.preencoded(ckBytes, 0, ckBytes.length),
+                            TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+                        Trie<Object> rowTail = partitionTrie.tailTrie(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, ckBytes));
+                        if (rowTail != null)
+                            row = decodeSingleRow(clustering, rowTail, false, regularMap, regulars);
+                    }
+                    nextPos = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
+                }
+                else
+                {
+                    nextPos = cursor.advanceMultiple(path);
+                }
+                if (Cursor.isExhausted(nextPos))
+                {
+                    cursor.close();
+                    cursor = null;
+                }
+                else
+                {
+                    TrieReadMergeResolver.advancePath(path, pos, nextPos);
+                    pos = nextPos;
+                }
+                if (row != null && !row.isEmpty())
+                    return row;
+            }
+            return null;
+        }
+
+        MaterializedPartition materialize()
+        {
+            List<Row> rows = new ArrayList<>();
+            while (hasNext())
+                rows.add(next());
+            return new MaterializedPartition(metadata, key, staticRow, rows, reversed);
+        }
+
+        @Override
+        public TableMetadata metadata()
+        {
+            return metadata;
+        }
+
+        @Override
+        public boolean isReverseOrder()
+        {
+            return reversed;
+        }
+
+        @Override
+        public RegularAndStaticColumns columns()
+        {
+            return metadata.regularAndStaticColumns();
+        }
+
+        @Override
+        public DecoratedKey partitionKey()
+        {
+            return key;
+        }
+
+        @Override
+        public Row staticRow()
+        {
+            return staticRow;
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            if (next == null)
+                next = computeNext();
+            return next != null;
+        }
+
+        @Override
+        public Row next()
+        {
+            if (!hasNext())
+                throw new NoSuchElementException();
+            Row row = next;
+            next = null;
+            return row;
+        }
+
+        @Override
+        public void close()
+        {
+            if (cursor != null)
+            {
+                cursor.close();
+                cursor = null;
+            }
+        }
+    }
+
+    /// Iterates the partitions of all segments, decoding each as it is reached, and releases the segments on close.
+    private final class LazyPartitionIterator implements PartitionIterator
+    {
+        private final boolean selectsFullPartition = command.selectsFullPartition();
+        private int segmentIndex;
+        @Nullable
+        private SegmentDecoder decoder;
+        @Nullable
+        private LazyPartition next;
+        private boolean closed;
+
+        @Override
+        public boolean hasNext()
+        {
+            if (closed)
+                return false;
+            while (next == null)
+            {
+                if (decoder == null)
+                {
+                    if (segmentIndex >= segments.size())
+                        return false;
+                    decoder = SegmentDecoder.open(TrieReadResult.this, segments.get(segmentIndex++), selectsFullPartition);
+                    continue;
+                }
+                next = decoder.nextPartition();
+                if (next == null)
+                {
+                    decoder.close();
+                    decoder = null;
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public RowIterator next()
+        {
+            if (!hasNext())
+                throw new NoSuchElementException();
+            RowIterator partition = next;
+            next = null;
+            return partition;
+        }
+
+        @Override
+        public void close()
+        {
+            if (closed)
+                return;
+            closed = true;
+            next = null;
+            try
+            {
+                if (decoder != null)
+                    decoder.close();
+            }
+            finally
+            {
+                decoder = null;
+                release();
+            }
+        }
     }
 
     private static final class MaterializedPartition implements RowIterator
