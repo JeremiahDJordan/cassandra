@@ -186,7 +186,7 @@ public final class TrieLocalReadExecutor
         {
             long tokenBefore = viewToken(cfs, view, key, describesDeletions);
             long truncGen = cfs.getTrieTruncateGeneration();
-            RequestedRows requestedRows = RequestedRows.of(command, currentMeta);
+            RequestedRows requestedRows = RequestedRows.of(command, currentMeta, describesDeletions);
             List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
                 key, forwardSlices, command.columnFilter(), command, requestedRows, view, currentMeta, !command.isReversed(), false);
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,

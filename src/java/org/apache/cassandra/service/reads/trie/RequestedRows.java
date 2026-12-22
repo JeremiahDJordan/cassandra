@@ -24,9 +24,9 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.LivenessInfo;
-import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.TrieBackedRow;
@@ -47,9 +47,9 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 /// result.
 ///
 /// Like the names reads of [SinglePartitionReadCommand], this needs the liveness of each row to know that it exists. Unlike
-/// those, it needs all the fetched columns and not only the queried ones, because the cells of the others can also keep a
-/// row alive, and are part of the digest. Of a collection or UDT, it needs the deletion that replacing it leaves, because
-/// it does not know all the elements.
+/// those, it needs all the fetched columns and not only the queried ones if the liveness has expired, because the cells of
+/// the others can also keep a row alive, and if the response is merged, because they are part of its digest. Of a collection
+/// or UDT, it needs the deletion that replacing it leaves, because it does not know all the elements.
 final class RequestedRows
 {
     /// The static or regular columns of the table by their index.
@@ -57,30 +57,33 @@ final class RequestedRows
     {
         final boolean isStatic;
         final boolean[] isFetched;
+        final boolean[] isQueried;
         final boolean[] isComplex;
 
-        ReadColumns(boolean isStatic, Columns all, Columns fetched)
+        ReadColumns(boolean isStatic, Columns all, ColumnFilter filter)
         {
             this.isStatic = isStatic;
             this.isFetched = new boolean[all.size()];
+            this.isQueried = new boolean[all.size()];
             this.isComplex = new boolean[all.size()];
             int i = 0;
             for (ColumnMetadata column : all)
             {
-                isFetched[i] = fetched.contains(column);
+                isFetched[i] = filter.fetches(column);
+                isQueried[i] = isFetched[i] && filter.fetchedColumnIsQueried(column);
                 isComplex[i++] = column.isComplex();
             }
         }
     }
 
     /// The newest timestamps of a row.
-    private static final class RowTimestamps
+    private final class RowTimestamps
     {
         final byte[] path;
         final ReadColumns columns;
         /// Of the cell of each simple column, and of the deletion of each complex one.
         final long[] columnTimestamps;
-        long liveness = Long.MIN_VALUE;
+        LivenessInfo liveness = LivenessInfo.EMPTY;
         long deletion = Long.MIN_VALUE;
         /// The number of sources examined for the liveness and deletion of the row, and for its columns.
         private int examinedForRow;
@@ -103,7 +106,7 @@ final class RequestedRows
             {
                 examineForRow(sources);
                 completeSince = Math.max(completeSince, deletion);
-                if (completeSince <= timestamp && (columns.isStatic || liveness > timestamp))
+                if (completeSince <= timestamp && (columns.isStatic || liveness.timestamp() > timestamp))
                     completeSince(sources);
             }
             return completeSince > timestamp;
@@ -115,10 +118,11 @@ final class RequestedRows
             for (; examinedForColumns < sources.size(); examinedForColumns++)
                 addColumns(sources.get(examinedForColumns));
 
-            long since = columns.isStatic ? Long.MAX_VALUE : liveness;
+            boolean[] isNeeded = isResponseMerged || !liveness.isLive(nowInSec) ? columns.isFetched : columns.isQueried;
+            long since = columns.isStatic ? Long.MAX_VALUE : liveness.timestamp();
             for (int i = 0; i < columnTimestamps.length; i++)
             {
-                if (columns.isFetched[i])
+                if (isNeeded[i])
                     since = Math.min(since, columnTimestamps[i]);
             }
             completeSince = Math.max(since, deletion);
@@ -143,7 +147,7 @@ final class RequestedRows
 
                 Object content = source.trie.get(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path));
                 if (content instanceof LivenessInfo)
-                    liveness = Math.max(liveness, ((LivenessInfo) content).timestamp());
+                    liveness = LivenessInfo.merge(liveness, (LivenessInfo) content);
             }
         }
 
@@ -192,7 +196,7 @@ final class RequestedRows
             }
         }
 
-        private static long timestampOf(Object content, boolean isComplexColumn)
+        private long timestampOf(Object content, boolean isComplexColumn)
         {
             if (content instanceof CellData)
                 return isComplexColumn ? Long.MIN_VALUE : ((CellData<?, ?>) content).timestamp();
@@ -212,41 +216,44 @@ final class RequestedRows
 
     private final TableMetadata metadata;
     private final NavigableSet<Clustering<?>> clusterings;
-    private final RegularAndStaticColumns fetched;
+    private final ColumnFilter columnFilter;
+    private final long nowInSec;
+    private final boolean isResponseMerged;
     /// Created when first needed, with the static row first, which most often has nothing new.
     @Nullable
     private RowTimestamps[] rows;
     /// The rows before this one are known to be newer than the last timestamp asked for.
     private int next;
 
-    private RequestedRows(TableMetadata metadata, NavigableSet<Clustering<?>> clusterings, RegularAndStaticColumns fetched)
+    private RequestedRows(SinglePartitionReadCommand command, NavigableSet<Clustering<?>> clusterings, TableMetadata metadata, boolean isResponseMerged)
     {
         this.metadata = metadata;
         this.clusterings = clusterings;
-        this.fetched = fetched;
+        this.columnFilter = command.columnFilter();
+        this.nowInSec = command.nowInSec();
+        this.isResponseMerged = isResponseMerged;
     }
 
     /// Returns null if the command does not read rows by their clusterings, or reads counters.
     @Nullable
-    static RequestedRows of(SinglePartitionReadCommand command, TableMetadata metadata)
+    static RequestedRows of(SinglePartitionReadCommand command, TableMetadata metadata, boolean isResponseMerged)
     {
         if (!(command.clusteringIndexFilter() instanceof ClusteringIndexNamesFilter) || metadata.isCounter())
             return null;
         NavigableSet<Clustering<?>> clusterings = ((ClusteringIndexNamesFilter) command.clusteringIndexFilter()).requestedRows();
-        RegularAndStaticColumns fetched = command.columnFilter().fetchedColumns();
-        return clusterings.isEmpty() ? null : new RequestedRows(metadata, clusterings, fetched);
+        return clusterings.isEmpty() ? null : new RequestedRows(command, clusterings, metadata, isResponseMerged);
     }
 
     private RowTimestamps[] rows()
     {
         if (rows == null)
         {
-            int i = fetched.statics.isEmpty() ? 0 : 1;
+            int i = columnFilter.fetchedColumns().statics.isEmpty() ? 0 : 1;
             RowTimestamps[] created = new RowTimestamps[i + clusterings.size()];
             if (i > 0)
                 created[0] = new RowTimestamps(TrieReadMergeResolver.toOss50Bytes(TrieBackedPartition.STATIC_CLUSTERING_PATH),
-                                               new ReadColumns(true, metadata.staticColumns(), fetched.statics));
-            ReadColumns regulars = new ReadColumns(false, metadata.regularColumns(), fetched.regulars);
+                                               new ReadColumns(true, metadata.staticColumns(), columnFilter));
+            ReadColumns regulars = new ReadColumns(false, metadata.regularColumns(), columnFilter);
             for (Clustering<?> clustering : clusterings)
                 created[i++] = new RowTimestamps(TrieReadMergeResolver.toOss50Bytes(metadata.comparator.asByteComparable(clustering)), regulars);
             rows = created;

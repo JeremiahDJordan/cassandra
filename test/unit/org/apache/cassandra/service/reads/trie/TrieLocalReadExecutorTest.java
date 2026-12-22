@@ -1062,12 +1062,55 @@ public class TrieLocalReadExecutorTest extends CQLTester
                     writer.write(random, ++timestamp);
             }
             List<List<String>> expected = readAll(commands, cfs);
+            List<List<String>> expectedRows = readQueriedData(commands, cfs, false);
+            assertEquals(expectedRows, readQueriedData(commands, cfs, true));
             flush();
             assertEquals(expected, readAll(commands, cfs));
+            assertEquals(expectedRows, readQueriedData(commands, cfs, true));
             compact();
             assertEquals(1, cfs.getLiveSSTables().size());
             assertEquals(expected, readAll(commands, cfs));
+            assertEquals(expectedRows, readQueriedData(commands, cfs, true));
         }
+    }
+
+    /// The rows that the client gets.
+    private static List<List<String>> readQueriedData(List<ReadCommand> commands, ColumnFamilyStore cfs, boolean isSingleResponse)
+    {
+        List<List<String>> results = new ArrayList<>();
+        for (ReadCommand cmd : commands)
+        {
+            TrieReadResponse.TrieDataResponse rsp;
+            try (ReadExecutionController controller = cmd.executionController(false))
+            {
+                rsp = isSingleResponse ? (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller)
+                                       : TrieLocalReadExecutor.executeData(cmd, cfs, controller);
+            }
+            List<String> rows = new ArrayList<>();
+            try (PartitionIterator pi = TrieReadResult.single(cmd, cfs.metadata(), rsp).toPartitionIterator())
+            {
+                while (pi.hasNext())
+                {
+                    try (RowIterator ri = pi.next())
+                    {
+                        while (ri.hasNext())
+                        {
+                            Row row = ri.next();
+                            rows.add(row.clustering().toString(cfs.metadata()) + ' ' + queriedCells(ri.staticRow(), cmd.columnFilter())
+                                     + ' ' + queriedCells(row, cmd.columnFilter()));
+                        }
+                    }
+                }
+            }
+            results.add(rows);
+        }
+        return results;
+    }
+
+    private static String queriedCells(Row row, ColumnFilter columnFilter)
+    {
+        Row queried = row.withOnlyQueriedData(columnFilter);
+        return queried == null ? "[]" : cells(queried);
     }
 
     private void writeCollectionsAtRandom(Random random, long timestamp) throws Throwable
@@ -1214,6 +1257,41 @@ public class TrieLocalReadExecutorTest extends CQLTester
         assertEquals(expected, readAll(Collections.singletonList(cmd), cfs));
         compact();
         assertEquals(expected, readAll(Collections.singletonList(cmd), cfs));
+    }
+
+    @Test
+    public void testOlderSstablesAreNotReadForColumnsThatAreNotQueried() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, a int, b int) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        for (int pk = 0; pk < 3; pk++)
+            execute("INSERT INTO %s (pk, a, b) VALUES (?, 0, 0) USING TIMESTAMP 10", pk);
+        flush();
+        overwriteData((TrieTableReader) Iterables.getOnlyElement(cfs.getLiveSSTables()));
+
+        execute("INSERT INTO %s (pk, a) VALUES (0, 1) USING TIMESTAMP 20");
+        // The other column can keep these rows alive.
+        execute("INSERT INTO %s (pk, a) VALUES (1, 1) USING TIMESTAMP 20 AND TTL 100");
+        execute("UPDATE %s USING TIMESTAMP 20 SET a = 1 WHERE pk = 2");
+
+        ColumnFilter oneColumn = ColumnFilter.selection(meta, RegularAndStaticColumns.of(meta.getColumn(ByteBufferUtil.bytes("a"))), true);
+        long now = FBUtilities.nowInSeconds();
+        List<List<ReadCommand>> commands = new ArrayList<>();
+        for (int pk = 0; pk < 3; pk++)
+            commands.add(Collections.singletonList(SinglePartitionReadCommand.create(meta, now + 200, oneColumn, RowFilter.none(), DataLimits.NONE,
+                                                                                     meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)),
+                                                                                     new ClusteringIndexNamesFilter(FBUtilities.singleton(Clustering.EMPTY, meta.comparator), false))));
+        for (int i = 0; i < 2; i++)
+        {
+            assertEquals(1, readQueriedData(commands.get(0), cfs, true).get(0).size());
+            assertThrows(RuntimeException.class, () -> readQueriedData(commands.get(1), cfs, true));
+            assertThrows(RuntimeException.class, () -> readQueriedData(commands.get(2), cfs, true));
+            // The digest covers all columns.
+            assertThrows(RuntimeException.class, () -> readQueriedData(commands.get(0), cfs, false));
+            flush();
+        }
     }
 
     @Test
