@@ -146,4 +146,10 @@ public class StartupChecksConfiguration
         assert startupChecks != null;
         startupChecks.verify(this);
     }
+
+    /** See {@link StartupChecks#verifyLocation}. */
+    public void verifyLocation() throws StartupException
+    {
+        startupChecks.verifyLocation(this);
+    }
 }

@@ -157,14 +157,17 @@ public class StartupChecks
                                                                       checkTokenMetadataProvider,
                                                                       new DataResurrectionCheck());
 
+    // Not pre-flight checks: see verifyLocation.
+    private final List<StartupCheck> locationChecks = ImmutableList.of(checkDatacenter, checkRack);
+
     public List<StartupCheck> getChecks()
     {
-        return List.copyOf(preFlightChecks);
+        return ImmutableList.<StartupCheck>builder().addAll(preFlightChecks).addAll(locationChecks).build();
     }
 
     public StartupCheck getCheck(String name)
     {
-        for (StartupCheck startupCheck : preFlightChecks)
+        for (StartupCheck startupCheck : getChecks())
         {
             if (startupCheck.name().equals(name))
                 return startupCheck;
@@ -210,7 +213,7 @@ public class StartupChecks
 
         for (StartupCheck customCheck : customChecks)
         {
-            for (StartupCheck preFlightCheck : preFlightChecks)
+            for (StartupCheck preFlightCheck : getChecks())
             {
                 if (preFlightCheck.name().equals(customCheck.name()))
                 {
@@ -263,6 +266,17 @@ public class StartupChecks
                 logger.warn("Failed to run startup check post-action on " + test.name());
             }
         }
+    }
+
+    /**
+     * Checks the configured data center and rack against the ones this node ran in, for a start in the gossip mode of a
+     * node that ran before. A node with a cluster metadata log, or that catches up with an initialized metadata service,
+     * takes its location from the cluster metadata.
+     */
+    public void verifyLocation(StartupChecksConfiguration options) throws StartupException
+    {
+        for (StartupCheck check : locationChecks)
+            check.execute(options);
     }
 
     // https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1057843
@@ -1002,6 +1016,85 @@ public class StartupChecks
             }
         }
     };
+
+    public static final StartupCheck checkDatacenter = new LocationCheck("check_dc", CassandraRelevantProperties.IGNORE_DC)
+    {
+        @Override
+        void check() throws StartupException
+        {
+            String storedDc = SystemKeyspace.getDatacenter();
+            if (storedDc == null)
+                return;
+            String currentDc = DatabaseDescriptor.getInitialLocationProvider().initialLocation().datacenter;
+            if (!storedDc.equals(currentDc))
+            {
+                String formatMessage = "Cannot start node if snitch's data center (%s) differs from previous data center (%s). " +
+                                       "Please fix the snitch configuration, decommission and rebootstrap this node or use the flag -Dcassandra.ignore_dc=true.";
+
+                throw new StartupException(StartupException.ERR_WRONG_CONFIG, String.format(formatMessage, currentDc, storedDc));
+            }
+        }
+    };
+
+    public static final StartupCheck checkRack = new LocationCheck("check_rack", CassandraRelevantProperties.IGNORE_RACK)
+    {
+        @Override
+        void check() throws StartupException
+        {
+            String storedRack = SystemKeyspace.getRack();
+            if (storedRack == null)
+                return;
+            String currentRack = DatabaseDescriptor.getInitialLocationProvider().initialLocation().rack;
+            if (!storedRack.equals(currentRack))
+            {
+                String formatMessage = "Cannot start node if snitch's rack (%s) differs from previous rack (%s). " +
+                                       "Please fix the snitch configuration, decommission and rebootstrap this node or use the flag -Dcassandra.ignore_rack=true.";
+
+                throw new StartupException(StartupException.ERR_WRONG_CONFIG, String.format(formatMessage, currentRack, storedRack));
+            }
+        }
+    };
+
+    /** A check of {@link #verifyLocation}. */
+    private static abstract class LocationCheck implements StartupCheck
+    {
+        private final String name;
+        private final CassandraRelevantProperties ignore;
+
+        LocationCheck(String name, CassandraRelevantProperties ignore)
+        {
+            this.name = name;
+            this.ignore = ignore;
+        }
+
+        abstract void check() throws StartupException;
+
+        @Override
+        public String name()
+        {
+            return name;
+        }
+
+        @Override
+        public boolean isConfigurable()
+        {
+            return true;
+        }
+
+        @Override
+        public void execute(StartupChecksConfiguration configuration) throws StartupException
+        {
+            boolean enabled = configuration.isEnabled(name());
+            if (ignore.isPresent())
+            {
+                logger.warn("Cassandra system property flag {} is deprecated and you should use startup check configuration in cassandra.yaml",
+                            ignore.getKey());
+                enabled = !ignore.getBoolean();
+            }
+            if (enabled)
+                check();
+        }
+    }
 
     public static final StartupCheck checkTokenMetadataProvider = new StartupCheck()
     {

@@ -27,6 +27,7 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.locator.SimpleLocationProvider;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -43,11 +44,13 @@ import static org.apache.cassandra.distributed.test.FreshNodeAdmissionTest.asser
 import static org.apache.cassandra.distributed.test.GossipModeClusterTest.awaitPeersUp;
 import static org.apache.cassandra.distributed.test.GossipModeClusterTest.restartInNone;
 import static org.awaitility.Awaitility.await;
+import static org.junit.Assert.assertEquals;
 
 public class IgnoredNodeCatchUpTest extends TestBaseImpl
 {
     /**
-     * An ignored node without a metadata log cannot restart in HCD_2. It catches up when started in NONE.
+     * An ignored node without a metadata log cannot restart in HCD_2. It catches up when started in NONE, and takes its
+     * data center from the metadata whatever its configuration names.
      */
     @Test
     public void testIgnoredNodeRefusedInSourceMode() throws Throwable
@@ -71,9 +74,11 @@ public class IgnoredNodeCatchUpTest extends TestBaseImpl
 
             cluster.coordinator(1).execute(withKeyspace("CREATE TABLE %s.after_init (k int PRIMARY KEY)"), ConsistencyLevel.ONE);
             // Only the returning node has restarted since initialization. Its peers still have Accord disabled.
-            ignored.config().set("storage_compatibility_mode", "NONE").set("accord.enabled", true);
+            ignored.config().set("storage_compatibility_mode", "NONE").set("accord.enabled", true)
+                            .set("initial_location_provider", SimpleLocationProvider.class.getName());
             ignored.startup();
             awaitPeersUp(cluster);
+            assertEquals("datacenter0", ignored.callOnInstance(() -> ClusterMetadata.current().locator.local().datacenter));
             assertRows(cluster.coordinator(3).execute(withKeyspace("SELECT k FROM %s.before_init"), ConsistencyLevel.ALL), row(1));
             cluster.coordinator(3).execute(withKeyspace("INSERT INTO %s.after_init (k) VALUES (2)"), ConsistencyLevel.ALL);
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT k FROM %s.after_init"), ConsistencyLevel.ALL), row(2));

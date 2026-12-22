@@ -1704,8 +1704,10 @@ endpoint_snitch: SimpleSnitch
 # The initial location provider supplies the datacenter and rack for a new node joining the
 # cluster for the first time. This DC/rack is used to register the node with the cluster and
 # is then persisted in and propagated by cluster metadata. The initial location provider is
-# not used after this initial phase of the node lifecycle is complete. Cassandra provides the
-# following implementations:
+# not used after this initial phase of the node lifecycle is complete, but until the cluster
+# metadata service is initialized a node doesn't start if it supplies another DC/rack than the
+# node ran in (check_dc and check_rack in startup_checks). Cassandra provides the following
+# implementations:
 #
 # SimpleLocationProvider:
 #    Hardcoded to supply a static location of `datacenter1/rack1`. Replicates the behaviour of
@@ -2965,6 +2967,14 @@ max_security_label_length: 48
 #    enabled: false
 #    ownership_token: "sometoken" # (overridden by "CassandraOwnershipToken" system property)
 #    ownership_filename: ".cassandra_fs_ownership" # (overridden by "cassandra.fs_ownership_filename")
+# Until the cluster metadata service is initialized, prevents a node from starting if the configured data center differs
+# from the one it ran in. If disabled, the node still keeps the one it has in the ring: it takes the configured one only
+# if other nodes answer and none of them knows it.
+#  check_dc:
+#    enabled: true # (overridden by cassandra.ignore_dc system property)
+# The same for the rack.
+#  check_rack:
+#    enabled: true # (overridden by cassandra.ignore_rack system property)
 # Enable this property to fail startup if the node is down for longer than max(gc_grace_seconds, minimum_threshold),
 # to potentially prevent data resurrection on tables with deletes.
 # By default, this will run against all keyspaces and tables except the

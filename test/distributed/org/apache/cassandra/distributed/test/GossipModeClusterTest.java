@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -35,6 +37,7 @@ import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.distributed.Cluster;
@@ -50,14 +53,18 @@ import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SimpleLocationProvider;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.sequences.BootstrapAndJoin;
+import org.apache.cassandra.tcm.transformations.cms.PreInitialize;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -485,6 +492,64 @@ public class GossipModeClusterTest extends TestBaseImpl
     {
         assertEquals(new Location(datacenter, rack).toString(), node.callOnInstance(() -> ClusterMetadata.current().locator.local().toString()));
         assertRows(node.executeInternal("SELECT data_center, rack FROM system.local"), row(datacenter, rack));
+    }
+
+    /**
+     * A node whose configuration names another data center than the one it ran in doesn't start until the metadata
+     * service is initialized, nor when it discards an incomplete initialization; then it starts and keeps its data center.
+     */
+    @Test
+    public void testChangedDatacenter() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK)
+                                                             .set("storage_compatibility_mode", "HCD_2")
+                                                             .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
+                                           .start()))
+        {
+            cluster.setUncaughtExceptionsFilter(t -> t.getMessage() != null && t.getMessage().contains(StartupException.class.getName()));
+            IInvokableInstance node = cluster.get(2);
+            Object provider = node.config().get("initial_location_provider");
+            node.shutdown().get();
+            node.config().set("initial_location_provider", SimpleLocationProvider.class.getName());
+            assertStartupRefused(node, "Cannot start node if snitch's data center (datacenter1) differs from previous data center (datacenter0)");
+            node.config().set("initial_location_provider", provider);
+            node.startup();
+            awaitPeersUp(cluster);
+            assertLocation(node, "datacenter0", "rack0");
+
+            restartInNone(cluster, 1, 2);
+            // the first entry of an initialization that the node started
+            node.runOnInstance(() -> {
+                try
+                {
+                    PreInitialize preInitialize = PreInitialize.withFirstCMS(FBUtilities.getBroadcastAddressAndPort(), DatabaseDescriptor.getLocalDataCenter());
+                    QueryProcessor.executeInternal("INSERT INTO system.local_metadata_log (epoch, entry_id, transformation, kind) VALUES (1, 1, ?, ?)",
+                                                   Transformation.Kind.PRE_INITIALIZE_CMS.toVersionedBytes(preInitialize), Transformation.Kind.PRE_INITIALIZE_CMS.id);
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+            });
+            node.flush(SchemaConstants.SYSTEM_KEYSPACE_NAME);
+            node.shutdown().get();
+            node.config().set("initial_location_provider", SimpleLocationProvider.class.getName());
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.DISCARD_INCOMPLETE_CMS_INITIALIZATION, true))
+            {
+                assertStartupRefused(node, "Cannot start node if snitch's data center (datacenter1) differs from previous data center (datacenter0)");
+            }
+            node.config().set("initial_location_provider", provider);
+            node.startup();
+            awaitPeersUp(cluster);
+
+            cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
+            await().atMost(1, MINUTES).until(() -> node.callOnInstance(() -> ClusterMetadata.current().epoch.isAfter(Epoch.FIRST)));
+            node.shutdown().get();
+            node.config().set("initial_location_provider", SimpleLocationProvider.class.getName());
+            node.startup();
+            assertEquals("datacenter0", node.callOnInstance(() -> ClusterMetadata.current().locator.local().datacenter));
+        }
     }
 
     // a rolling restart of the nodes in NONE, as a cluster created on this release takes before its initialization

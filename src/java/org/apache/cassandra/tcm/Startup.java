@@ -662,6 +662,8 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                         admitted = Admission.admit(admission, replayed);
                     if (admitted.decision.fromStoredPeers)
                         GossipTopologyDriver.checkStartFromStoredPeers();
+                    if (admitted.decision.outcome != StartupAdmission.Outcome.CATCH_UP)
+                        DatabaseDescriptor.getStartupChecksConfiguration().verifyLocation();
                     CC4UpgradeNodesPersistence.archiveIfDue();
                     if (admitted.decision.outcome == StartupAdmission.Outcome.CATCH_UP)
                         catchUp.set(admitted);

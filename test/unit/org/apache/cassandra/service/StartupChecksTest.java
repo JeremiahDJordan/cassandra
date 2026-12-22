@@ -73,8 +73,11 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileSystems;
+import org.apache.cassandra.nodes.ILocalInfo;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.DataResurrectionCheck.Heartbeat;
+import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -93,6 +96,7 @@ import static org.apache.cassandra.io.util.FileUtils.createTempFile;
 import static org.apache.cassandra.service.DataResurrectionCheck.HEARTBEAT_FILE_CONFIG_PROPERTY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -945,6 +949,58 @@ public class StartupChecksTest
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             DatabaseDescriptor.setSelectedSSTableFormat(selectedSSTableType);
         }
+    }
+
+    @Test
+    public void checkDatacenter() throws Exception
+    {
+        checkLocation(StartupChecks.checkDatacenter, CassandraRelevantProperties.IGNORE_DC, new Location("previous_dc", configuredLocation().rack),
+                      "Cannot start node if snitch's data center (" + configuredLocation().datacenter + ") differs from previous data center (previous_dc)");
+    }
+
+    @Test
+    public void checkRack() throws Exception
+    {
+        checkLocation(StartupChecks.checkRack, CassandraRelevantProperties.IGNORE_RACK, new Location(configuredLocation().datacenter, "previous_rack"),
+                      "Cannot start node if snitch's rack (" + configuredLocation().rack + ") differs from previous rack (previous_rack)");
+    }
+
+    private void checkLocation(StartupCheck check, CassandraRelevantProperties ignore, Location previous, String message) throws Exception
+    {
+        ILocalInfo saved = Nodes.local().get();
+        StartupChecksConfiguration configuration = new StartupChecksConfiguration(startupChecks, new HashMap<>());
+        try
+        {
+            setSavedLocation(configuredLocation().datacenter, configuredLocation().rack);
+            configuration.verifyLocation();
+
+            setSavedLocation(previous.datacenter, previous.rack);
+            assertThatThrownBy(configuration::verifyLocation).isInstanceOf(StartupException.class).hasMessageStartingWith(message);
+            try (WithProperties properties = new WithProperties().set(ignore, true))
+            {
+                configuration.verifyLocation();
+            }
+            configuration.disable(check.name());
+            configuration.verifyLocation();
+            configuration.enable(check.name());
+
+            setSavedLocation(null, null);
+            configuration.verifyLocation();
+        }
+        finally
+        {
+            setSavedLocation(saved.getDataCenter(), saved.getRack());
+        }
+    }
+
+    private static Location configuredLocation()
+    {
+        return DatabaseDescriptor.getInitialLocationProvider().initialLocation();
+    }
+
+    private static void setSavedLocation(String datacenter, String rack)
+    {
+        Nodes.local().update(local -> local.setDataCenter(datacenter).setRack(rack), true);
     }
 
     @Test

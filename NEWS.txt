@@ -756,6 +756,13 @@ Upgrading
     - A node that completed bootstrap refuses to restart if its local metadata log shows it was removed
       from the ring, even if it took part in initialization ("This node was removed from the ring").
       Bootstrap a new node with empty data directories.
+    - Until the cluster metadata service is initialized, a node refuses to start if its configuration names another data
+      center or rack than it ran in ("Cannot start node if snitch's data center (...) differs from previous data center
+      (...)"), as on DataStax 5.0: the startup checks check_dc and check_rack. If a check is disabled in startup_checks
+      or with -Dcassandra.ignore_dc=true or -Dcassandra.ignore_rack=true, the node starts but, unlike on DataStax 5.0,
+      keeps the data center and rack it has in the ring. It takes the configured ones only if other nodes answer and
+      none of them knows it. Once the service is initialized, a node keeps its registered data center and rack whatever
+      its configuration names.
     - If `nodetool cms initialize` fails with "The initialization of the metadata service stopped between its two
       metadata log entries; restart this node and follow the steps it logs", the outcome can't be told from that node
       alone, and the nodes that took part keep waiting for it. Restart the node the command ran on. If its local
