@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -74,6 +75,7 @@ public class ViewBuilderTask extends AbstractTableOperation implements Callable<
     private final View view;
     private final Range<Token> range;
     private final TimeUUID compactionId;
+    private final AtomicBoolean waitedForSchema;
     private volatile Token prevToken;
     private volatile long keysBuilt = 0;
     private volatile boolean isStopped = false;
@@ -82,12 +84,21 @@ public class ViewBuilderTask extends AbstractTableOperation implements Callable<
     @VisibleForTesting
     public ViewBuilderTask(ColumnFamilyStore baseCfs, View view, Range<Token> range, Token lastToken, long keysBuilt)
     {
+        this(baseCfs, view, range, lastToken, keysBuilt, new AtomicBoolean());
+    }
+
+    /**
+     * @param waitedForSchema whether a task has waited for schema agreement, shared by the tasks submitted together
+     */
+    ViewBuilderTask(ColumnFamilyStore baseCfs, View view, Range<Token> range, Token lastToken, long keysBuilt, AtomicBoolean waitedForSchema)
+    {
         this.baseCfs = baseCfs;
         this.view = view;
         this.range = range;
         this.compactionId = nextTimeUUID();
         this.prevToken = lastToken;
         this.keysBuilt = keysBuilt;
+        this.waitedForSchema = waitedForSchema;
     }
 
     private void buildKey(DecoratedKey key)
@@ -132,10 +143,19 @@ public class ViewBuilderTask extends AbstractTableOperation implements Callable<
          * It's possible for view building to start before MV creation got propagated to other nodes. For this reason
          * we should wait for schema to converge before attempting to send any view mutations to other nodes, or else
          * face UnknownTableException upon Mutation deserialization on the nodes that haven't processed the schema change.
+         * One task waits for those submitted with it: a schema change that stops a build waits for its queued tasks, and
+         * those for the ones queued before them, while the other nodes can't have its version yet.
          */
-        boolean schemaConverged = Gossiper.instance.waitForSchemaAgreement(10, TimeUnit.SECONDS, () -> this.isStopped);
-        if (!schemaConverged)
-            logger.warn("Failed to get schema to converge before building view {}.{}", baseCfs.getKeyspaceName(), view.name);
+        synchronized (waitedForSchema)
+        {
+            boolean schemaConverged = waitedForSchema.get() || isStopped || Gossiper.instance.waitForSchemaAgreement(10, TimeUnit.SECONDS, () -> this.isStopped);
+            if (!isStopped)
+            {
+                waitedForSchema.set(true);
+                if (!schemaConverged)
+                    logger.warn("Failed to get schema to converge before building view {}.{}", baseCfs.getKeyspaceName(), view.name);
+            }
+        }
 
         Function<org.apache.cassandra.db.lifecycle.View, Iterable<SSTableReader>> function;
         function = org.apache.cassandra.db.lifecycle.View.select(SSTableSet.CANONICAL, s -> range.intersects(s.getBounds()));
