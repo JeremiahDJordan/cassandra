@@ -30,13 +30,17 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Splitter;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 
+import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -65,6 +69,7 @@ import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.nodes.Dse6UpgradeNodesPersistence;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.tcm.migration.StartupAdmission;
 import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -76,8 +81,8 @@ import org.apache.cassandra.utils.SyncUtil;
  * <ol>
  *     <li>before the node writes anything ({@link #beforeCommitLogStart}): outside the DSE modes, refuse the start while
  *     DSE peers may remain, and in a DSE mode with the marker of the other release
- *     ({@link #checkDsePeersWithoutFlag}); outside the DSE modes, refuse the data of a DSE 6 node
- *     ({@link #checkDse6DataWithoutFlag});</li>
+ *     ({@link #checkDsePeersWithoutFlag}); outside the DSE modes, refuse the data of a DSE node
+ *     ({@link #checkDse6DataWithoutFlag}, {@link #checkDse51DataWithoutFlag});</li>
  *     <li>in the default list of {@link StartupChecks}, before the sstables are checked: in a DSE mode, refuse files
  *     the node wrote without it and write the upgrade marker ({@link #checkDseArtefacts}).</li>
  * </ol>
@@ -92,19 +97,40 @@ public final class DseStartupChecks
     /** Accepted in {@code DSE_5_1}: the nb and oa of earlier builds, which nodetool upgradesstables rewrites at me. */
     private static final String DSE_5_1_MAX_BIG_VERSION = "oa";
 
+    /** A table of each of three keyspaces of DSE 5.1. */
+    private static final Map<String, String> DSE_TABLES = ImmutableMap.of("dse_security", "role_options",
+                                                                          "dse_leases", "leases",
+                                                                          "dse_system", "encrypted_keys");
+
+    /** Tables of the system keyspace that neither DSE 5.1 nor Apache Cassandra 3.11 has. */
+    private static final Set<String> SYSTEM_TABLES_SINCE_4_0 = ImmutableSet.of(SystemKeyspace.AVAILABLE_RANGES_V2,
+                                                                               SystemKeyspace.METADATA_LOG,
+                                                                               SystemKeyspace.PAXOS_REPAIR_HISTORY,
+                                                                               SystemKeyspace.PAXOS_REPAIR_STATE,
+                                                                               SystemKeyspace.PEER_EVENTS_V2,
+                                                                               SystemKeyspace.PEERS_V2,
+                                                                               SystemKeyspace.REPAIRS,
+                                                                               SystemKeyspace.SSTABLE_ACTIVITY_V2,
+                                                                               SystemKeyspace.TABLE_ESTIMATES,
+                                                                               SystemKeyspace.TOP_PARTITIONS,
+                                                                               SystemKeyspace.TRANSFERRED_RANGES_V2,
+                                                                               SystemKeyspace.VIEW_BUILDS_IN_PROGRESS);
+
     private DseStartupChecks()
     {
     }
 
     /**
-     * Runs {@link #checkDsePeersWithoutFlag} and {@link #checkDse6DataWithoutFlag}, which only read, before the daemon
-     * moves system tables between data directories and before {@code CommitLog.start}: segments and sstables written by a
-     * refused start would in turn refuse the start in a DSE mode and could not be read by DSE after a rollback.
+     * Runs {@link #checkDsePeersWithoutFlag}, {@link #checkDse6DataWithoutFlag} and
+     * {@link #checkDse51DataWithoutFlag}, which only read, before the daemon moves system tables between data directories
+     * and before {@code CommitLog.start}: segments and sstables written by a refused start would in turn refuse the start
+     * in a DSE mode and could not be read by DSE after a rollback.
      */
     public static void beforeCommitLogStart(StartupChecksConfiguration configuration) throws StartupException
     {
         checkDsePeersWithoutFlag.execute(configuration);
         checkDse6DataWithoutFlag();
+        checkDse51DataWithoutFlag();
     }
 
     /**
@@ -184,8 +210,8 @@ public final class DseStartupChecks
 
     /**
      * Outside the DSE 6 modes, refuses to start on the node metadata files of DSE 6, or on ones that cannot be read,
-     * unless a start in a DSE 6 mode imported them and was admitted, which {@link UpgradeSourceRecord} shows. The data of
-     * DSE 5.1, which has no such files, is left to {@link StartupAdmission#checkLocal}.
+     * unless a start in a DSE 6 mode imported them and was admitted, which {@link UpgradeSourceRecord} shows. DSE 5.1 has
+     * no such files.
      */
     private static void checkDse6DataWithoutFlag() throws StartupException
     {
@@ -214,6 +240,47 @@ public final class DseStartupChecks
                                                      "(DataStax 5.0) first, and from there to this release in " +
                                                      "storage_compatibility_mode HCD_2",
                                                      release, mode));
+    }
+
+    /**
+     * Outside the DSE modes, refuses to start on the data directories of a DSE 5.1 node: those with a table of DSE's own
+     * and with {@code system.local}, but without a system table that only later releases make, which they do at their
+     * first start. What this misses is left to {@link StartupAdmission#checkLocal}.
+     */
+    private static void checkDse51DataWithoutFlag() throws StartupException
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (mode.isDse())
+            return;
+        boolean started = false;
+        File dseTable = null;
+        for (File dataDirectory : DatabaseDescriptor.getAllDataFileLocations())
+        {
+            File[] systemTables = dataDirectory.resolve(SchemaConstants.SYSTEM_KEYSPACE_NAME).tryList(File::isDirectory);
+            for (File directory : systemTables == null ? new File[0] : systemTables)
+            {
+                String table = StringUtils.substringBefore(directory.name(), "-");
+                if (SYSTEM_TABLES_SINCE_4_0.contains(table))
+                    return;
+                started |= table.equals(SystemKeyspace.LOCAL);
+            }
+            for (Map.Entry<String, String> table : DSE_TABLES.entrySet())
+            {
+                // the id DSE derives from the names, unlike that of a table a user made
+                String id = TableId.unsafeDeterministic(table.getKey(), table.getValue()).toHexString();
+                File directory = dataDirectory.resolve(table.getKey()).resolve(table.getValue() + '-' + id);
+                if (directory.isDirectory())
+                    dseTable = directory;
+            }
+        }
+        if (started && dseTable != null)
+            throw new StartupException(StartupException.ERR_WRONG_CONFIG,
+                                       String.format("The data directories are those of a DSE node, with %s: this release " +
+                                                     "doesn't start on the data of a DSE node in " +
+                                                     "storage_compatibility_mode %s. DSE clusters upgrade to HCD 2.0 " +
+                                                     "(DataStax 5.0) first, and from there to this release in " +
+                                                     "storage_compatibility_mode HCD_2",
+                                                     dseTable, mode));
     }
 
     /** In a DSE mode, refuses a DSE version this node may not gossip ({@link DseCompat#gossipedDseVersion}). */

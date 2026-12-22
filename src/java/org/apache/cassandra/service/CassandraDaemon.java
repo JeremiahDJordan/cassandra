@@ -513,7 +513,7 @@ public class CassandraDaemon
      * Runs {@link DseStartupChecks#beforeCommitLogStart}; a refusal exits, or throws when the daemon runs managed,
      * as with {@link #runStartupChecks}.
      * <p>
-     * DSE compatibility: the refusal of a start while DSE peers may remain, or on the data of a DSE 6 node, comes
+     * DSE compatibility: the refusal of a start while DSE peers may remain, or on the data of a DSE node, comes
      * before system tables move between data directories and before the commit log creates its first segments, which the
      * start in the mode of the DSE upgrade would then refuse ({@link DseStartupChecks#beforeCommitLogStart}).
      */

@@ -303,11 +303,14 @@ public class StartupAdmission
             // HCD 2.0 in a DSE mode replays only the commit log versions of DSE and of the 4.0 line
             int segmentVersion = CommitLogDescriptor.storageVersion(mode);
             String segments = segmentVersion > CommitLogDescriptor.VERSION_40
-                              ? String.format("; it refuses the commit log segments of version %d this start wrote " +
-                                              "(CommitLog-%d-<id>.log), so remove only those before starting it on this " +
-                                              "node, and keep DSE's, which hold writes not replayed yet",
+                              ? String.format("; it refuses what this start wrote, the commit log segments of version %d " +
+                                              "(CommitLog-%d-<id>.log) and the sstables of system/IndexInfo-<id> that aren't of " +
+                                              "DSE's version, so remove only those before starting it on this node, and " +
+                                              "keep DSE's segments, which hold writes not replayed yet",
                                               segmentVersion, segmentVersion)
-                              : "; keep the commit log segments, which hold DSE's writes not replayed yet";
+                              : "; remove the sstables of system/IndexInfo-<id> that aren't of DSE's version, which this start " +
+                                "may have written, before starting it on this node, and keep the commit log segments, which " +
+                                "hold DSE's writes not replayed yet";
             return Decision.refused(Refusal.DSE_DATA,
                                     "system.local names DSE release %s: this release doesn't start on the data of a DSE node " +
                                     "in storage_compatibility_mode %s. DSE clusters upgrade to HCD 2.0 (DataStax 5.0) first, and " +

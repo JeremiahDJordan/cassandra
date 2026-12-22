@@ -72,6 +72,9 @@ public class Dse6StartupRefusalTest
 {
     private static final StartupChecksConfiguration OPTIONS = new StartupChecksConfiguration(new StartupChecks().withDefaultTests(), new HashMap<>());
 
+    private static final StorageCompatibilityMode[] MODES = { StorageCompatibilityMode.HCD_2, StorageCompatibilityMode.HCD_1,
+                                                              StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE };
+
     private static StorageCompatibilityMode storageModeBefore;
 
     @BeforeClass
@@ -304,5 +307,113 @@ public class Dse6StartupRefusalTest
         DatabaseDescriptor.setStorageCompatibilityMode(DSE_6_8);
         DseStartupChecks.beforeCommitLogStart(OPTIONS);
         DseStartupChecks.checkDseArtefacts.execute(OPTIONS);
+    }
+
+    /**
+     * The directories a DSE 5.1.51 node made at its first start, in each of two data directories, as DSE makes them, next to
+     * the separate system directory this release can have.
+     */
+    @Test
+    public void aStartOnDse51DataOutsideTheModeLeavesTheDirectoriesAsTheyWere() throws Exception
+    {
+        inTheDirectoriesOfDse51(data -> {
+            Path fixture = DseFixtures.dse51().tableDirectory(DseFixtures.dse51().systemSSTables(false), "local");
+            Path local = data[1].toPath().resolve("system").resolve(fixture.getFileName());
+            for (Path component : DseFixtures.dse51().sstableComponents(fixture))
+                Files.copy(component, local.resolve(component.getFileName()));
+            // no table directory
+            Files.createFile(data[0].toPath().resolve("system").resolve("repairs-old"));
+            assertRefused();
+            assertStartsIn(StorageCompatibilityMode.DSE_5_1);
+
+            // a copy without the directories that are empty
+            for (File dataDirectory : data)
+                for (String keyspace : new String[]{ "dse_security", "dse_system" })
+                    new File(dataDirectory, keyspace).deleteRecursive();
+            assertRefused();
+        });
+    }
+
+    @Test
+    public void dataOfOtherReleasesIsNotRefusedAsThatOfDse51() throws Exception
+    {
+        // a later release opened the system keyspace, in one directory; a copy of its data can lack the empty table directories
+        for (String table : new String[]{ "repairs-a3d277d1cfaf36f5a2a738d5eea9ad6a", "peers_v2-c4325fbb8e5e3bafbd070f9250ed818e" })
+            inTheDirectoriesOfDse51(data -> {
+                Files.createDirectories(data[0].toPath().resolve("system").resolve(table));
+                assertStartsIn(MODES);
+            });
+        // the keyspaces of a DSE cluster copied to a new node
+        inTheDirectoriesOfDse51(data -> {
+            for (File dataDirectory : data)
+                new File(dataDirectory, "system").deleteRecursive();
+            assertStartsIn(MODES);
+        });
+        // Apache Cassandra 3.11, with a keyspace a user made
+        inTheDirectoriesOfDse51(data -> {
+            for (File dataDirectory : data)
+            {
+                for (File keyspace : dataDirectory.tryList(file -> file.name().startsWith("dse_")))
+                    keyspace.deleteRecursive();
+                Files.createDirectories(dataDirectory.toPath().resolve("dse_security").resolve("role_options-6facf040d9c711f19bf335f92a6d7d8d"));
+            }
+            assertStartsIn(MODES);
+        });
+    }
+
+    private interface Dse51DirectoriesTest
+    {
+        void run(File[] dataDirectories) throws Exception;
+    }
+
+    private static void inTheDirectoriesOfDse51(Dse51DirectoriesTest test) throws Exception
+    {
+        File[] configured = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations();
+        File[] data = { configured[0], new File(configured[0].path() + "_2") };
+        File system = new File(configured[0].path() + "_system");
+        DatabaseDescriptor.setDataDirectories(data);
+        DatabaseDescriptor.setSpecificLocationForLocalSystemData(system);
+        try
+        {
+            emptyDirectories();
+            for (File dataDirectory : data)
+                for (String directory : DseFixtures.dse51().dataDirectories())
+                    Files.createDirectories(dataDirectory.toPath().resolve(directory));
+            test.run(data);
+        }
+        finally
+        {
+            emptyDirectories();
+            data[1].deleteRecursive();
+            system.deleteRecursive();
+            DatabaseDescriptor.setDataDirectories(configured);
+            DatabaseDescriptor.setSpecificLocationForLocalSystemData(null);
+        }
+    }
+
+    private static void assertRefused() throws IOException
+    {
+        Map<String, String> before = content();
+        for (StorageCompatibilityMode mode : MODES)
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            assertThatThrownBy(() -> DseStartupChecks.beforeCommitLogStart(OPTIONS))
+            .isInstanceOf(StartupException.class)
+            .hasMessageStartingWith("The data directories are those of a DSE node, with ")
+            .hasMessageContaining(": this release doesn't start on the data of a DSE node in storage_compatibility_mode " + mode);
+            assertThatThrownBy(() -> new CassandraDaemon(true).setup())
+            .isExactlyInstanceOf(RuntimeException.class)
+            .hasMessageStartingWith("The data directories are those of a DSE node, with ");
+        }
+        assertThat(content()).isEqualTo(before);
+    }
+
+    private static void assertStartsIn(StorageCompatibilityMode... modes) throws StartupException
+    {
+        for (StorageCompatibilityMode mode : modes)
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            DseStartupChecks.beforeCommitLogStart(OPTIONS);
+        }
     }
 }

@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.distributed.test.dsecompat;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
@@ -23,6 +25,7 @@ import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableCallable;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.dsecompat.DseFixtures;
@@ -65,6 +68,9 @@ public class Dse51ModeToUpgradingTest extends DseModeToUpgradingTestBase
             cluster.startup();
             init(cluster, NODES);
             createTables(cluster);
+            // a keyspace of DSE's, whose directory stays
+            for (IInvokableInstance node : cluster)
+                Files.createDirectories(Path.of(((String[]) node.config().get("data_file_directories"))[0], "dse_security"));
             restartInDseMode(cluster, "DSE_5_1");
 
             // the system.local sstables written outside the mode are big nb, which the check of DSE_5_1 accepts

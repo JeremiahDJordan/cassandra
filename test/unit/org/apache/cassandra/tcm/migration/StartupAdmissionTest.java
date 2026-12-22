@@ -162,7 +162,9 @@ public class StartupAdmissionTest
         LocalState dseData = new LocalState(LocalLog.NONE, LOCAL_HOST_ID, false, null, null, "4.0.0.6865");
         assertContains(admission(HCD_2).checkLocal(dseData), "remove only those");
         assertContains(admission(HCD_2).checkLocal(dseData), "(CommitLog-110-<id>.log)");
+        assertContains(admission(HCD_2).checkLocal(dseData), "system/IndexInfo-<id>");
         assertContains(admission(HCD_1).checkLocal(dseData), "keep the commit log segments");
+        assertContains(admission(HCD_1).checkLocal(dseData), "system/IndexInfo-<id>");
     }
 
     @Test

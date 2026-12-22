@@ -566,6 +566,9 @@ node's single file the header lines are `=== compacted/<table dir>/<Data file>` 
 `=== flushed/<table dir>/<Data file>`. `workloads` is a
 `frozen<set<text>>` in both tables.
 
+`system/dse-5.1.51/data-directories.txt` lists the table directories of another node, started once from the
+`dse-server:5.1.51` image as it is (Cassandra workload, no client): `ls -d */*` in its data directory.
+
 ### `sstables/dse-5.1.51-user/`
 
 The user sstables of node 1, one flush each (`nodetool flush test_ks` after the statements), in
