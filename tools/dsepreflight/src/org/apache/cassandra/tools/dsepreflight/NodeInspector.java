@@ -508,7 +508,10 @@ final class NodeInspector
                                                         ? StorageCompatibilityMode.DSE_5_1 : null)
                                                      : dse6StorageMode(localRelease);
         String required = storageMode == null ? null : requiredRelease(local.releaseVersion, local.dseVersion);
-        report.storageCompatibilityMode = storageMode == null || required != null ? null : storageMode.name();
+        // a DSE 5.1 cluster upgrades through DataStax 5.0 as long as this release refuses its mode
+        boolean unsupported = dse51 && storageMode != null && !storageMode.isSupported();
+        report.storageCompatibilityMode = storageMode == null || required != null || unsupported ? null
+                                                                                                 : storageMode.name();
         String name = dse51 && local.dseVersion == null ? "DSE 5.1 (release " + local.releaseVersion + ')'
                                                         : "DSE " + dseVersionOrRelease();
         if (dse51 && storageMode == null)
@@ -519,6 +522,8 @@ final class NodeInspector
         else if (storageMode == null)
             findings.add(blocking("DSE_RELEASE", (local.dseVersion == null ? "" : "DSE " + local.dseVersion + ' ') +
                                                  "(release " + local.releaseVersion + ") is not DSE 6.8 or 6.9"));
+        else if (unsupported)
+            findings.add(blocking("DSE_RELEASE", name + ": " + storageMode.unsupportedReason()));
         else if (required != null)
             findings.add(blocking("DSE_RELEASE", name + " is before " + required + ", the first release of its line " +
                                                  "the upgrade accepts: " + whyRequired()));
@@ -1762,8 +1767,7 @@ final class NodeInspector
         // not known to be damaged: blocking, so that they are not moved out of the hints directory as damaged ones
         if (!unverified.isEmpty())
             findings.add(blocking("HINTS_UNVERIFIED", "hints files of DataStax 6.0 this check cannot read to their " +
-                                                      "end: " +
-                                                      list(unverified)));
+                                                      "end: " + list(unverified)));
         if (!truncated.isEmpty())
             findings.add(warning("HINTS_TRUNCATED", "hints files of DataStax 6.0 of which DSE drops some hints: " +
                                                     list(truncated)));

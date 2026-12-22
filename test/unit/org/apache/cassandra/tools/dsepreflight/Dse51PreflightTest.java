@@ -71,6 +71,7 @@ import ch.qos.logback.core.read.ListAppender;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLIENT_STORAGE_COMPATIBILITY_MODE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JAVA_IO_TMPDIR;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DSE_MODES_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.tools.dsepreflight.DseNodeFixture.row;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -439,6 +440,21 @@ public class Dse51PreflightTest
         .contains("graph true");
         assertThat(run.messages("NO_PEERS"))
         .isEqualTo("system.peers records no peer: this node is counted as a single node");
+    }
+
+    /** Without the DSE 5.1 mode, a DSE 5.1 cluster upgrades to HCD 2.0 first. */
+    @Test
+    public void aNodeIsBlockedWhileItsModeIsNotSupported() throws IOException
+    {
+        Dse51NodeFixture node = thriftOff();
+        try (WithProperties properties = new WithProperties().clear(TEST_DSE_MODES_ENABLED))
+        {
+            DsePreflightTest.Run run = assertBlocked(run(node), "DSE_RELEASE");
+            assertThat(run.messages("DSE_RELEASE")).contains("DSE 5.1.51: storage_compatibility_mode DSE_5_1 is not supported")
+                                                   .contains("upgrade to HCD 2.0 (DataStax 5.0) first");
+            assertThat(run.report.storageCompatibilityMode).isNull();
+            assertThat(run.out).contains("storage_compatibility_mode to set: none (release not supported)");
+        }
     }
 
     /**
@@ -1030,9 +1046,12 @@ public class Dse51PreflightTest
             List<String> command = new ArrayList<>(List.of("tools/bin/dsepreflight"));
             command.addAll(List.of(node.args("--json", json.toString())));
             ToolRunner.ToolResult tool = ToolRunner.invoke(command);
+            // the launcher's JVM doesn't support DSE_5_1, which alone blocks
             assertThat(tool.getExitCode()).as("%s%s", tool.getStdout(), tool.getStderr())
-                                          .isEqualTo(DsePreflight.EXIT_READY);
+                                          .isEqualTo(DsePreflight.EXIT_BLOCKED);
             NodeReport report = JsonUtils.JSON_OBJECT_MAPPER.readValue(Files.readAllBytes(json), NodeReport.class);
+            assertThat(report.findings).filteredOn(f -> f.severity == Finding.Severity.BLOCKING)
+                                       .extracting(f -> f.code).containsExactly("DSE_RELEASE");
             assertThat(report.findings).noneMatch(f -> f.code.equals("MIXED_RELEASES"));
             assertThat(node.fingerprint()).isEqualTo(before);
         }

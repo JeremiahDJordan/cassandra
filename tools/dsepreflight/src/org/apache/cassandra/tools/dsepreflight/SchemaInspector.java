@@ -106,6 +106,12 @@ final class SchemaInspector
     static final String VECTOR_COLUMN = "VECTOR_COLUMN";
     /** The option of a vector SAI index that names its similarity function. */
     private static final String SIMILARITY_FUNCTION_OPTION = "similarity_function";
+    /** The keyspaces of DSE 5.1 that its {@code system_schema} lists and this software defines itself. */
+    private static final Set<String> DSE51_OWN_KEYSPACES = Set.of(SchemaConstants.SYSTEM_KEYSPACE_NAME,
+                                                                  SchemaConstants.SCHEMA_KEYSPACE_NAME);
+    /** This software's keyspaces whose names DSE lets a user keyspace have; it would hide it or take it over. */
+    private static final Set<String> RESERVED_KEYSPACES = Set.of(SchemaConstants.ACCORD_KEYSPACE_NAME,
+                                                                 SchemaConstants.METADATA_KEYSPACE_NAME);
     /** The suffix of the private keyspace of a DSE 5.1 graph, on {@code LocalStrategy}. */
     private static final String DSE51_GRAPH_PRIVATE_SUFFIX = "_pvt";
 
@@ -280,7 +286,7 @@ final class SchemaInspector
             return rows.rows;
         List<UntypedResultSet.Row> kept = new ArrayList<>(rows.rows.size());
         for (UntypedResultSet.Row row : rows.rows)
-            if (!SchemaConstants.LOCAL_SYSTEM_KEYSPACE_NAMES.contains(row.getString("keyspace_name")))
+            if (!DSE51_OWN_KEYSPACES.contains(row.getString("keyspace_name")))
                 kept.add(row);
         return kept;
     }
@@ -329,9 +335,12 @@ final class SchemaInspector
         Map<String, List<String>> nonCore = new TreeMap<>();
         List<String> graph = new ArrayList<>();
         List<String> unloadable = new ArrayList<>();
+        List<String> reserved = new ArrayList<>();
         for (Map.Entry<String, UntypedResultSet.Row> entry : keyspaces.entrySet())
         {
             String name = entry.getKey();
+            if (RESERVED_KEYSPACES.contains(name))
+                reserved.add(name);
             UntypedResultSet.Row row = entry.getValue();
             String feature = nonCoreKeyspaceFeature(name);
             if (feature == null && name.equals(dsefsKeyspace))
@@ -371,6 +380,9 @@ final class SchemaInspector
         if (!unloadable.isEmpty())
             findings.add(blocking("UNLOADABLE_KEYSPACE",
                                   "keyspaces whose replication DataStax 6.0 cannot load: " + list(unloadable)));
+        if (!reserved.isEmpty())
+            findings.add(blocking("RESERVED_KEYSPACE",
+                                  "keyspaces with a name DataStax 6.0 has for its own: " + list(reserved)));
     }
 
     /** Whether the keyspace of {@code row} is on {@code LocalStrategy}, as DSE 5.1's Graph creates its private one. */

@@ -471,6 +471,17 @@ public class DsePreflightTest
     }
 
     @Test
+    public void aUserKeyspaceNamedAsOneOfThisSoftwareBlocks() throws IOException
+    {
+        DseNodeFixture node = node();
+        node.writeRows("system_schema", "keyspaces", KEYSPACES_KEY, List.of(),
+                       row("system_accord").with("durable_writes", true).with("replication", simpleStrategy()),
+                       row("system_cluster_metadata").with("durable_writes", true).with("replication", simpleStrategy()));
+        Run run = assertBlocked(run(node), "RESERVED_KEYSPACE");
+        assertThat(run.messages("RESERVED_KEYSPACE")).contains("system_accord", "system_cluster_metadata");
+    }
+
+    @Test
     public void analyticsDsefsAndAdvancedReplicationKeyspacesBlockEvenEmpty() throws IOException
     {
         DseNodeFixture node = node();
