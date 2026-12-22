@@ -30,6 +30,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.vint.VIntCoding;
 
 /// Shared encoder and decoder for live-branch cell and liveness payloads across trie partition updates,
 /// trie SSTables, trie read responses, and coordinator resolvers.
@@ -47,8 +48,18 @@ public final class TrieCellCodec
     public static final int CELL_IS_DELETED = 0x01;
     public static final int CELL_IS_EXPIRING = 0x02;
 
+    /// The most a cell payload adds to its value: the tag, the flags, and the timestamp, local deletion time and TTL
+    /// as variable-length integers.
+    public static final int MAX_CELL_OVERHEAD = 1 + 1 + 3 * VIntCoding.MAX_SIZE;
+
     private TrieCellCodec()
     {
+    }
+
+    /// The longest payload of a valid cell or liveness, from `max_value_size`.
+    public static int maxPayloadLength()
+    {
+        return (int) Math.min(Integer.MAX_VALUE, (long) DatabaseDescriptor.getMaxValueSize() + MAX_CELL_OVERHEAD);
     }
 
     public static void checkReadToEnd(DataInputPlus in, long start, int length) throws IOException

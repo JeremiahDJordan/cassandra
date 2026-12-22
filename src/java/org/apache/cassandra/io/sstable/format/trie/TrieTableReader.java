@@ -50,6 +50,7 @@ import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.TrieBackedRow;
+import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -120,6 +121,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Nullable
     private final OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> streamingRawTrie;
     private final OnDiskTrie<Long> indexTrie;
+    @Nullable
+    private volatile TrieSchemaNormalizer.Remapping lastRemapping;
 
     public TrieTableReader(Builder builder, SSTable.Owner owner)
     {
@@ -303,22 +306,29 @@ public class TrieTableReader extends SSTableReaderWithFilter
 
     public boolean needsSchemaNormalization(TableMetadata targetMetadata)
     {
-        return TrieSchemaNormalizer.needsNormalization(targetMetadata,
-                                                       header.columns(),
-                                                       footer.staticIndexes,
-                                                       footer.regularIndexes,
-                                                       header.stats().minTimestamp);
+        return !remapping(targetMetadata).isIdentity();
     }
 
     public DeletionAwareTrie<Object, TrieTombstoneMarker> normalizePartitionTrie(DeletionAwareTrie<Object, TrieTombstoneMarker> tail,
                                                                                  TableMetadata targetMetadata)
     {
-        return TrieSchemaNormalizer.normalizePartition(tail,
-                                                       header.columns(),
-                                                       footer.staticIndexes,
-                                                       footer.regularIndexes,
-                                                       header.stats().minTimestamp,
-                                                       targetMetadata);
+        return tail == null ? null : remapping(targetMetadata).apply(tail);
+    }
+
+    /// The remapping of the partitions of this sstable to `targetMetadata`. The minimum timestamp is the one of the
+    /// sstable's statistics, which bounds its data; the one of its serialization header is only an encoding base.
+    TrieSchemaNormalizer.Remapping remapping(TableMetadata targetMetadata)
+    {
+        TrieSchemaNormalizer.Remapping last = lastRemapping;
+        if (last != null && last.target() == targetMetadata)
+            return last;
+        last = TrieSchemaNormalizer.remapping(targetMetadata,
+                                              header.columns(),
+                                              footer.staticIndexes,
+                                              footer.regularIndexes,
+                                              getMinTimestamp());
+        lastRemapping = last;
+        return last;
     }
 
     /// Returns the partition's deletion-aware trie normalized to `targetMetadata` (or the raw on-disk tail trie on the
@@ -378,7 +388,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             if (tail == null)
                 return null;
             this.positionedTail = null;
-            return tail.claimRawForwardCursor();
+            return tail.claimRawForwardCursor(TrieCellCodec.maxPayloadLength());
         }
 
         @Override
@@ -509,13 +519,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                           DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie,
                                           TableMetadata targetMetadata)
     {
-        DeletionAwareTrie<Object, TrieTombstoneMarker> normalized =
-            TrieSchemaNormalizer.normalizePartition(tailTrie,
-                                                    header.columns(),
-                                                    footer.staticIndexes,
-                                                    footer.regularIndexes,
-                                                    header.stats().minTimestamp,
-                                                    targetMetadata);
+        DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = normalizePartitionTrie(tailTrie, targetMetadata);
         Object normalizedRoot = normalized == tailTrie ? rootContent : normalized.get(ByteComparable.EMPTY);
         int rowCount = 0;
         int tombstoneCount = 0;
@@ -723,6 +727,11 @@ public class TrieTableReader extends SSTableReaderWithFilter
         {
             if (operator == Operator.EQ)
             {
+                if (!(key instanceof DecoratedKey))
+                {
+                    notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, operator, updateStats);
+                    return null;
+                }
                 DecoratedKey dk = (DecoratedKey) key;
                 if (filterFirst() && getFirst() != null && dk.compareTo(getFirst()) < 0)
                 {
@@ -823,7 +832,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, Operator.EQ, true);
             return UnfilteredRowIterators.noRowsIterator(metadata(), key, Rows.EMPTY_STATIC_ROW, DeletionTime.LIVE, reversed);
         }
-        if (filterFirst() && getFirst() != null && key.compareTo(getFirst()) < 0)
+        if (getFirst() != null && key.compareTo(getFirst()) < 0)
         {
             notifySkipped(SkippingReason.MIN_MAX_KEYS, listener, Operator.EQ, true);
             return UnfilteredRowIterators.noRowsIterator(metadata(), key, Rows.EMPTY_STATIC_ROW, DeletionTime.LIVE, reversed);
@@ -839,14 +848,17 @@ public class TrieTableReader extends SSTableReaderWithFilter
             return UnfilteredRowIterators.noRowsIterator(metadata(), key, Rows.EMPTY_STATIC_ROW, DeletionTime.LIVE, reversed);
         }
 
+        listener.onSSTablePartitionIndexAccessed(this);
         Ref<SSTableReader> ref = refForRead();
         try
         {
             DeletionAwareTrie<Object, TrieTombstoneMarker> tail = rawTrie.tailTrie(key);
             if (tail == null)
             {
-                if (ref != null)
-                    ref.release();
+                Ref<SSTableReader> toRelease = ref;
+                ref = null;
+                if (toRelease != null)
+                    toRelease.release();
                 notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, Operator.EQ, true);
                 return UnfilteredRowIterators.noRowsIterator(metadata(), key, Rows.EMPTY_STATIC_ROW, DeletionTime.LIVE, reversed);
             }
@@ -911,11 +923,18 @@ public class TrieTableReader extends SSTableReaderWithFilter
     {
         if (ranges == null)
             return getScanner();
+        return getScanner(ranges, metadata());
+    }
+
+    /// A scanner of the partitions in `ranges` that presents them with `metadata` until it is closed, whatever the
+    /// schema changes to.
+    public ISSTableScanner getScanner(Collection<Range<Token>> ranges, TableMetadata metadata)
+    {
         List<AbstractBounds<PartitionPosition>> keyRanges = new ArrayList<>(ranges.size());
         for (Range<Token> r : Range.normalize(ranges))
             keyRanges.add(Range.makeRowRange(r));
         long length = computeLengthForBounds(keyRanges);
-        return new TrieTableScanner(this, ColumnFilter.all(metadata()), null, keyRanges.iterator(), SSTableReadsListener.NOOP_LISTENER, length, true);
+        return new TrieTableScanner(this, metadata, ColumnFilter.all(metadata), null, keyRanges.iterator(), SSTableReadsListener.NOOP_LISTENER, length, true);
     }
 
     @Override
@@ -1277,12 +1296,13 @@ public class TrieTableReader extends SSTableReaderWithFilter
             if (!closed)
             {
                 closed = true;
-                closeCursor();
                 current = null;
+                Throwable err = Throwables.perform((Throwable) null, this::closeCursor);
                 if (ref != null)
-                    ref.release();
+                    err = Throwables.perform(err, ref::release);
                 if (ownedFiles != null)
-                    Throwables.maybeFail(Throwables.close(null, Arrays.asList(ownedFiles)));
+                    err = Throwables.close(err, Arrays.asList(ownedFiles));
+                Throwables.maybeFail(err);
             }
         }
     }

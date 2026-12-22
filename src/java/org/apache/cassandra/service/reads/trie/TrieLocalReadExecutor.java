@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.service.reads.trie;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -25,6 +27,7 @@ import java.util.PriorityQueue;
 import java.util.UUID;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Columns;
@@ -1051,8 +1054,13 @@ public final class TrieLocalReadExecutor
         private long rawCellLogicalBytes(ByteBuffer raw, ColumnMetadata col, byte[] keyBytes, int colEnd, int keyPos)
         {
             int pos = raw.position();
-            int tsVintLen = VIntCoding.computeUnsignedVIntSizeUnchecked(raw, pos + 2);
-            int valLen = Math.max(0, raw.remaining() - 2 - tsVintLen);
+            int tsVintLen = VIntCoding.computeUnsignedVIntSize(raw, pos + 2, raw.limit());
+            if (tsVintLen < 0 || tsVintLen > raw.remaining() - 2)
+                throw new UncheckedIOException(new IOException("Cell payload of " + raw.remaining() + " bytes is too short for its timestamp"));
+            int valLen = raw.remaining() - 2 - tsVintLen;
+            int maxValueSize = DatabaseDescriptor.getMaxValueSize();
+            if (valLen > maxValueSize)
+                throw new UncheckedIOException(new IOException("Cell value size " + valLen + " exceeds max_value_size " + maxValueSize));
             long pathBytes = 0L;
             if (col.isComplex() && colEnd < keyPos)
             {

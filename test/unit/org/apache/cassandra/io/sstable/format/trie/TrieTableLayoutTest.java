@@ -17,6 +17,7 @@
 package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -59,6 +60,7 @@ import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.compress.EncryptorTest;
@@ -1041,6 +1043,88 @@ public class TrieTableLayoutTest extends CQLTester
         PartitionPosition afterLast = reader.getLast().getToken().maxKeyBound();
         assertNull(reader.firstKeyBeyond(afterLast));
         assertEquals(reader.getFirst(), reader.firstKeyBeyond(reader.getPartitioner().getMinimumToken().minKeyBound()));
+    }
+
+    @Test
+    public void testReadAfterColumnsRenumberedAndDropped() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, b int, c text, d int, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        int rows = 3000;
+        execute("UPDATE %s USING TIMESTAMP 100 SET s = 1 WHERE pk = 1");
+        for (int ck = 0; ck < rows; ck++)
+            execute("INSERT INTO %s (pk, ck, b, c, d, m) VALUES (1, ?, ?, ?, ?, ?) USING TIMESTAMP 100", ck, ck, "c" + ck, ck, map(ck, ck));
+        // A row that only has a cell of the column dropped below.
+        execute("UPDATE %s USING TIMESTAMP 100 SET c = 'only' WHERE pk = 1 AND ck = ?", rows);
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+
+        // The added columns sort before the existing ones of their kind, and c is dropped and added again.
+        execute("ALTER TABLE %s ADD a int");
+        execute("ALTER TABLE %s ADD r int static");
+        execute("ALTER TABLE %s DROP c");
+        execute("ALTER TABLE %s ADD c text");
+        execute("UPDATE %s SET c = 'new' WHERE pk = 1 AND ck = 7");
+
+        TableMetadata metadata = cfs.metadata();
+        DecoratedKey key = cfs.decorateKey(Int32Type.instance.decompose(1));
+        assertTrue(reader.needsSchemaNormalization(metadata));
+
+        Object[][] expected = new Object[rows][];
+        for (int ck = 0; ck < rows; ck++)
+            expected[ck] = row(ck, null, 1, null, ck, ck == 7 ? "new" : null, ck, map(ck, ck));
+        boolean trieReadPath = DatabaseDescriptor.isTrieReadPathEnabled();
+        try
+        {
+            for (boolean enabled : new boolean[]{ false, true })
+            {
+                DatabaseDescriptor.setTrieReadPathEnabled(enabled);
+                assertRows(execute("SELECT ck, r, s, a, b, c, d, m FROM %s WHERE pk = 1"), expected);
+                assertRows(execute("SELECT ck, b, c, m FROM %s WHERE pk = 1 AND ck >= 5 AND ck < 9 ORDER BY ck DESC"),
+                           row(8, 8, null, map(8, 8)),
+                           row(7, 7, "new", map(7, 7)),
+                           row(6, 6, null, map(6, 6)),
+                           row(5, 5, null, map(5, 5)));
+                assertEmpty(execute("SELECT ck, a, b, c, d FROM %s WHERE pk = 1 AND ck = ?", rows));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(trieReadPath);
+        }
+    }
+
+    @Test
+    public void testRawReadRefusesPayloadLongerThanMaxValueSize() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, ?)", ByteBuffer.allocate(3 << 19));
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+        DecoratedKey key = cfs.decorateKey(Int32Type.instance.decompose(1));
+        int maxValueSize = DatabaseDescriptor.getMaxValueSize();
+        DatabaseDescriptor.setMaxValueSize(1 << 20);
+        try (TrieTableReader.OpenedPartition partition = reader.openPartitionForRead(key, cfs.metadata(), true))
+        {
+            assertNotNull(partition);
+            try (Cursor<ByteBuffer> cursor = partition.claimRawForwardCursor())
+            {
+                assertNotNull(cursor);
+                assertThrows(UncheckedIOException.class, () -> {
+                    while (cursor.advanceToContent(null) != null)
+                    {
+                        // read every payload
+                    }
+                });
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaxValueSize(maxValueSize);
+        }
     }
 
     @Test

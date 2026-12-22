@@ -53,6 +53,7 @@ import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.concurrent.Ref;
 
@@ -68,6 +69,8 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
     @Nullable
     private final DataRange dataRange;
     private final Iterator<AbstractBounds<PartitionPosition>> rangeIterator;
+    @Nullable
+    private final SSTableReadsListener listener;
     private final long totalLength;
     private final long compressedLength;
     private final boolean isSimpleScanner;
@@ -76,6 +79,7 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
     private TrieBackedPartition nextPartition;
     private ScannerRowIterator activeRowIterator;
     private long partitionsScanned;
+    private boolean started;
     private boolean exhausted;
     private boolean closed;
 
@@ -96,12 +100,26 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
                      long totalLength,
                      boolean isSimpleScanner)
     {
+        this(sstable, sstable.metadata(), columnFilter, dataRange, rangeIterator, listener, totalLength, isSimpleScanner);
+    }
+
+    /// A scanner that presents the partitions with `metadata`, which is kept for the whole scan.
+    TrieTableScanner(TrieTableReader sstable,
+                     TableMetadata metadata,
+                     ColumnFilter columnFilter,
+                     @Nullable DataRange dataRange,
+                     Iterator<AbstractBounds<PartitionPosition>> rangeIterator,
+                     @Nullable SSTableReadsListener listener,
+                     long totalLength,
+                     boolean isSimpleScanner)
+    {
         Ref<SSTableReader> ref = sstable.refForRead();
         try
         {
             this.sstable = sstable;
             this.sstableRef = ref;
-            this.metadata = sstable.metadata();
+            this.metadata = metadata;
+            this.listener = listener;
             this.columnFilter = columnFilter;
             this.dataRange = dataRange;
             this.rangeIterator = rangeIterator;
@@ -151,6 +169,13 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
             return true;
         if (closed || exhausted)
             return false;
+
+        if (!started)
+        {
+            started = true;
+            if (listener != null)
+                listener.onScanningStarted(sstable);
+        }
 
         try
         {
@@ -444,19 +469,19 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
         if (!closed)
         {
             closed = true;
-            if (activeRowIterator != null)
-            {
-                activeRowIterator.close();
-                activeRowIterator = null;
-            }
-            if (currentPartitionIterator != null)
-            {
-                currentPartitionIterator.close();
-                currentPartitionIterator = null;
-            }
+            ScannerRowIterator rowIterator = activeRowIterator;
+            PartitionTailsIterator partitionIterator = currentPartitionIterator;
+            activeRowIterator = null;
+            currentPartitionIterator = null;
             nextPartition = null;
+            Throwable err = null;
+            if (rowIterator != null)
+                err = Throwables.close(err, rowIterator);
+            if (partitionIterator != null)
+                err = Throwables.close(err, partitionIterator);
             if (sstableRef != null)
-                sstableRef.release();
+                err = Throwables.perform(err, sstableRef::release);
+            Throwables.maybeFail(err);
         }
     }
 }

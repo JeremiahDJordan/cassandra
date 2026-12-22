@@ -184,7 +184,11 @@ public class OnDiskCursor<T> implements Cursor<T>
             try
             {
                 if (rawPayloadMode)
+                {
+                    if (len > maxRawPayloadLength)
+                        throw new IOException("Payload of " + len + " bytes at " + startPos + " exceeds the limit of " + maxRawPayloadLength);
                     return (T) readSliceOrCopy(this, len);
+                }
                 return deserializer.deserialize(this, len);
             }
             catch (IOException e)
@@ -235,6 +239,7 @@ public class OnDiskCursor<T> implements Cursor<T>
 
     final SharedStream rdr;
     private boolean rawPayloadMode;
+    private int maxRawPayloadLength;
 
     /// The total length of the payloads this cursor has read.
     long payloadBytesRead()
@@ -359,10 +364,11 @@ public class OnDiskCursor<T> implements Cursor<T>
     }
 
     /// Like [#resetAsTailInPlace()], but switches payload reading to return raw zero-copy payload slices without
-    /// invoking the typed deserializer.
-    public long resetAsRawTailInPlace()
+    /// invoking the typed deserializer. A payload longer than `maxPayloadLength` is refused as corrupt.
+    public long resetAsRawTailInPlace(int maxPayloadLength)
     {
         this.rawPayloadMode = true;
+        this.maxRawPayloadLength = maxPayloadLength;
         return resetAsTailInPlace();
     }
 

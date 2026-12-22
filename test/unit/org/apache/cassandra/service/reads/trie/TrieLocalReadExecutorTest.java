@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.service.reads.trie;
 
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -81,6 +82,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public class TrieLocalReadExecutorTest extends CQLTester
@@ -1305,6 +1307,47 @@ public class TrieLocalReadExecutorTest extends CQLTester
                 }
                 assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
             }
+        }
+    }
+
+    @Test
+    public void testRawPassThroughRefusesValueLongerThanMaxValueSize() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        int maxValueSize = 1 << 20;
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, ?)", ByteBuffer.allocate(maxValueSize));
+        execute("INSERT INTO %s (pk, ck, v) VALUES (2, 1, ?)", ByteBuffer.allocate(maxValueSize + 1));
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        int savedMaxValueSize = DatabaseDescriptor.getMaxValueSize();
+        DatabaseDescriptor.setMaxValueSize(maxValueSize);
+        try
+        {
+            TrieReadResponse.TrieDataResponse rsp = readPartition(cfs, meta, 1);
+            assertEquals(1, rsp.rowCount);
+            assertThrows(UncheckedIOException.class, () -> readPartition(cfs, meta, 2));
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaxValueSize(savedMaxValueSize);
+        }
+    }
+
+    private static TrieReadResponse.TrieDataResponse readPartition(ColumnFamilyStore cfs, TableMetadata meta, int pk)
+    {
+        DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(pk));
+        ReadCommand cmd = SinglePartitionReadCommand.create(meta,
+                                                            FBUtilities.nowInSeconds(),
+                                                            ColumnFilter.all(meta),
+                                                            RowFilter.none(),
+                                                            DataLimits.NONE,
+                                                            dk,
+                                                            new ClusteringIndexSliceFilter(Slices.ALL, false));
+        try (ReadExecutionController controller = cmd.executionController(false))
+        {
+            return (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.execute(cmd, cfs, controller);
         }
     }
 

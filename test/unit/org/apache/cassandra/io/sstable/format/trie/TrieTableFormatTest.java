@@ -615,6 +615,73 @@ public class TrieTableFormatTest extends CQLTester
     }
 
     @Test
+    public void testDroppedColumnBoundByStatsMinTimestamp() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, a int, b int, c int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+
+        execute("INSERT INTO %s (pk, ck, a, b, c) VALUES (1, 1, 10, 20, 30) USING TIMESTAMP 100");
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieMemtable mt = (TrieMemtable) cfs.getTracker().getView().getCurrentMemtable();
+        TableMetadata oldMeta = cfs.metadata();
+
+        File dir = new File(Files.createTempDirectory("trietable-schema-"));
+        try
+        {
+            Descriptor desc = new Descriptor(TrieTableFormat.getInstance().getLatestVersion(),
+                                             dir,
+                                             oldMeta.keyspace,
+                                             oldMeta.name,
+                                             cfs.newSSTableDescriptor(dir).id);
+            // The encoding base of the header is above the timestamps of the data.
+            SerializationHeader header = new SerializationHeader(false, oldMeta, oldMeta.regularAndStaticColumns(),
+                                                                 new EncodingStats(300L, EncodingStats.NO_STATS.minLocalDeletionTime, EncodingStats.NO_STATS.minTTL));
+            TrieTableReader reader;
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.FLUSH, cfs.metadata))
+            {
+                TrieTableWriter writer = (TrieTableWriter) TrieTableFormat.getInstance().getWriterFactory()
+                                                                          .builder(desc)
+                                                                          .setKeyCount(1)
+                                                                          .setTableMetadataRef(cfs.metadata)
+                                                                          .setMetadataCollector(new MetadataCollector(oldMeta.comparator))
+                                                                          .setSerializationHeader(header)
+                                                                          .addDefaultComponents(Collections.emptyList())
+                                                                          .build(txn, cfs);
+                writer.writeTrie(mt.mergedSubtrie(null, null), mt.actualMetadata());
+                reader = (TrieTableReader) writer.finish(true, null);
+                txn.finish();
+            }
+
+            try
+            {
+                assertEquals(100L, reader.getMinTimestamp());
+                execute("ALTER TABLE %s DROP b USING TIMESTAMP 200");
+                execute("ALTER TABLE %s ADD b int");
+
+                TableMetadata newMeta = cfs.metadata();
+                assertTrue(reader.needsSchemaNormalization(newMeta));
+                DecoratedKey dk1 = cfs.decorateKey(Int32Type.instance.decompose(1));
+                List<Integer> values = new ArrayList<>();
+                for (Object content : reader.normalizedPartitionTrie(dk1, newMeta).values())
+                {
+                    if (content instanceof CellData)
+                        values.add(Int32Type.instance.compose(((CellData<?, ?>) content).buffer()));
+                }
+                assertEquals(Arrays.asList(10, 30), values);
+            }
+            finally
+            {
+                reader.selfRef().release();
+            }
+        }
+        finally
+        {
+            dir.deleteRecursive();
+        }
+    }
+
+    @Test
     public void testVerifierQuickOwnershipCheckAndSimpleIterator() throws Throwable
     {
         SSTableFormat<?, ?> prev = DatabaseDescriptor.getSelectedSSTableFormat();

@@ -161,12 +161,199 @@ public final class TrieSchemaNormalizer
             long minTimestamp,
             TableMetadata target)
     {
-        if (partitionTrie == null || !needsNormalization(target, sourceColumns, staticIndexes, regularIndexes, minTimestamp))
-            return partitionTrie;
+        if (partitionTrie == null)
+            return null;
+        return remapping(target, sourceColumns, staticIndexes, regularIndexes, minTimestamp).apply(partitionTrie);
+    }
 
+    /// The remapping of the partitions of a source whose columns are `sourceColumns`, numbered as given by
+    /// `staticIndexes` and `regularIndexes`, and whose data is no older than `minTimestamp`, to `target`.
+    public static Remapping remapping(TableMetadata target,
+                                      RegularAndStaticColumns sourceColumns,
+                                      int[] staticIndexes,
+                                      int[] regularIndexes,
+                                      long minTimestamp)
+    {
+        if (!needsNormalization(target, sourceColumns, staticIndexes, regularIndexes, minTimestamp))
+            return new Remapping(target, null, null, null, null);
         ColumnMapping staticMap = buildMapping(sourceColumns.statics, staticIndexes, target.regularAndStaticColumns().statics, target);
         ColumnMapping regularMap = buildMapping(sourceColumns.regulars, regularIndexes, target.regularAndStaticColumns().regulars, target);
+        boolean unknownTimestamps = minTimestamp == EncodingStats.TIMESTAMP_EPOCH;
+        ColumnBytes staticBytes = ColumnBytes.of(sourceColumns.statics, staticIndexes, staticMap, minTimestamp, unknownTimestamps);
+        ColumnBytes regularBytes = ColumnBytes.of(sourceColumns.regulars, regularIndexes, regularMap, minTimestamp, unknownTimestamps);
+        if (staticBytes == null || regularBytes == null)
+            return new Remapping(target, staticMap, regularMap, null, null);
+        return new Remapping(target, staticMap, regularMap, staticBytes, regularBytes);
+    }
 
+    /// How the partitions of a source are presented with the column numbering and dropped columns of a target table
+    /// metadata, computed once for the source and the target.
+    ///
+    /// If the numbering of the source is that of the target and the source cannot hold data of dropped columns, the
+    /// partitions are given as they are. If the columns keep their order and are numbered below 128, so that each is a
+    /// single byte of the path and renumbering them keeps the order of the paths, the partitions are renumbered and
+    /// filtered as they are walked (see [TrieSchemaRemappingCursor]), with only their deletions rebuilt in memory.
+    /// Otherwise, each partition is rebuilt in memory.
+    public static final class Remapping
+    {
+        final TableMetadata target;
+        @Nullable
+        private final ColumnMapping staticMap;
+        @Nullable
+        private final ColumnMapping regularMap;
+        @Nullable
+        final ColumnBytes staticBytes;
+        @Nullable
+        final ColumnBytes regularBytes;
+
+        private Remapping(TableMetadata target,
+                          @Nullable ColumnMapping staticMap,
+                          @Nullable ColumnMapping regularMap,
+                          @Nullable ColumnBytes staticBytes,
+                          @Nullable ColumnBytes regularBytes)
+        {
+            this.target = target;
+            this.staticMap = staticMap;
+            this.regularMap = regularMap;
+            this.staticBytes = staticBytes;
+            this.regularBytes = regularBytes;
+        }
+
+        public TableMetadata target()
+        {
+            return target;
+        }
+
+        /// Whether the partitions are given as they are.
+        public boolean isIdentity()
+        {
+            return staticMap == null;
+        }
+
+        /// Whether the partitions are renumbered and filtered as they are walked.
+        public boolean isLazy()
+        {
+            return staticBytes != null;
+        }
+
+        public DeletionAwareTrie<Object, TrieTombstoneMarker> apply(DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie)
+        {
+            if (isIdentity())
+                return partitionTrie;
+            if (isLazy())
+                return new TrieSchemaRemappingCursor.RemappedTrie(partitionTrie, this);
+            return materialize(partitionTrie, staticMap, regularMap, target);
+        }
+
+        /// The deletion branch of `partitionTrie` renumbered and filtered, or null if none is left.
+        @Nullable
+        InMemoryRangeTrie<TrieTombstoneMarker> remapDeletions(DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie)
+        {
+            try
+            {
+                return TrieSchemaNormalizer.remapDeletions(partitionTrie, staticMap, regularMap, target);
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new IllegalStateException("Partition deletions exceeded in-memory trie capacity during schema normalization", e);
+            }
+        }
+    }
+
+    /// The column numbering of a source as single path bytes: for each byte, the byte of the column in the target or
+    /// -1 if the column is not presented, and the time the column was dropped at, or `Long.MIN_VALUE` if none of its
+    /// data can be that old.
+    static final class ColumnBytes
+    {
+        final int[] targetBySource;
+        final long[] droppedTimeBySource;
+        /// For each target byte `t`, the smallest source byte presented at `t` or after, 256 if none.
+        final int[] ceilingSource;
+        /// For each target byte `t`, the largest source byte presented at `t` or before, -1 if none; at index `t + 1`.
+        final int[] floorSource;
+        /// Whether rows or complex columns may lose all their content.
+        final boolean mayRemove;
+
+        private ColumnBytes(int[] targetBySource, long[] droppedTimeBySource, boolean mayRemove)
+        {
+            this.targetBySource = targetBySource;
+            this.droppedTimeBySource = droppedTimeBySource;
+            this.mayRemove = mayRemove;
+            int[] sourceByTarget = new int[256];
+            Arrays.fill(sourceByTarget, -1);
+            for (int source = 0; source < 256; ++source)
+            {
+                if (targetBySource[source] >= 0)
+                    sourceByTarget[targetBySource[source]] = source;
+            }
+            this.ceilingSource = new int[257];
+            int next = 256;
+            for (int t = 256; t >= 0; --t)
+            {
+                if (t < 256 && sourceByTarget[t] >= 0)
+                    next = sourceByTarget[t];
+                ceilingSource[t] = next;
+            }
+            this.floorSource = new int[257];
+            int previous = -1;
+            floorSource[0] = previous;
+            for (int t = 0; t < 256; ++t)
+            {
+                if (sourceByTarget[t] >= 0)
+                    previous = sourceByTarget[t];
+                floorSource[t + 1] = previous;
+            }
+        }
+
+        /// The bytes of `mapping`, or null if a column of the source or the target is not a single byte or the
+        /// columns change order.
+        @Nullable
+        static ColumnBytes of(Columns sourceColumns, int[] sourceIndexes, ColumnMapping mapping, long minTimestamp, boolean unknownTimestamps)
+        {
+            boolean mayRemove = false;
+            int i = 0;
+            for (ColumnMetadata ignored : sourceColumns)
+            {
+                int source = sourceIndexes[i++];
+                if (source == MISSING_COLUMN_INDEX)
+                    continue;
+                if (source >= 128)
+                    return null;
+                if (mapping.bySourceIndex.get(source) == null)
+                    mayRemove = true;
+            }
+            int[] targetBySource = new int[256];
+            long[] droppedTimeBySource = new long[256];
+            Arrays.fill(targetBySource, -1);
+            Arrays.fill(droppedTimeBySource, Long.MIN_VALUE);
+            int lastTarget = -1;
+            for (int source = 0; source < 128; ++source)
+            {
+                ColumnEntry entry = mapping.bySourceIndex.get(source);
+                if (entry == null)
+                    continue;
+                if (entry.targetEncodedIndex.length != 1)
+                    return null;
+                int target = entry.targetEncodedIndex[0] & 0xFF;
+                if (target <= lastTarget)
+                    return null;
+                lastTarget = target;
+                targetBySource[source] = target;
+                if (entry.droppedTime != Long.MIN_VALUE && (unknownTimestamps || minTimestamp <= entry.droppedTime))
+                {
+                    droppedTimeBySource[source] = entry.droppedTime;
+                    mayRemove = true;
+                }
+            }
+            return new ColumnBytes(targetBySource, droppedTimeBySource, mayRemove);
+        }
+    }
+
+    private static DeletionAwareTrie<Object, TrieTombstoneMarker> materialize(DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie,
+                                                                              ColumnMapping staticMap,
+                                                                              ColumnMapping regularMap,
+                                                                              TableMetadata target)
+    {
         InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> out = TrieBackedRow.newTrie();
         InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker>.Mutator<Object, TrieTombstoneMarker> mutator =
             out.mutator((existing, ed, update, id) -> update != null ? update : existing,
@@ -184,89 +371,14 @@ public final class TrieSchemaNormalizer
                 rootContent = TrieBackedPartition.PARTITION_MARKER;
             out.putSingleton(ByteComparable.EMPTY, rootContent, (a, b) -> b);
 
-            // 2. Rebuild the deletion branch: preserve partition, range, and row deletions verbatim, and reapply
-            //    remapped column-level and cell-level deletions via the range-aware mutator so enclosing ranges
-            //    and structural row/column level markers stay consistent even when column indexes reorder.
-            InMemoryRangeTrie<TrieTombstoneMarker> rebuiltDel = InMemoryRangeTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-            InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> delMutator =
-                rebuiltDel.mutator(TrieBackedPartition.mergeTombstoneRanges(), Predicates.alwaysFalse());
-            boolean hasRebuiltDel = false;
-            List<RemappedColumnDeletion> remappedColDeletions = new ArrayList<>();
-            List<RemappedCellDeletion> remappedCellDeletions = new ArrayList<>();
-
-            try (DeletionAwareCursor<Object, TrieTombstoneMarker> rootCursor = partitionTrie.cursor(Direction.FORWARD))
-            {
-                long rootPos = rootCursor.getPositionAndAssertFresh();
-                try (RangeCursor<TrieTombstoneMarker> delCursor = DeletionAwareCursor.deletionBranchCursor(rootCursor, rootPos))
-                {
-                    if (delCursor != null)
-                    {
-                        TriePathReconstructor path = new TriePathReconstructor();
-                        long dpos = delCursor.getPositionAndAssertFresh();
-                        while (true)
-                        {
-                            TrieTombstoneMarker marker = BasicCursor.content(delCursor, dpos);
-                            if (marker != null)
-                            {
-                                boolean isReturn = Cursor.isOnReturnPath(dpos);
-                                if (!isColumnOrCellMarker(marker))
-                                {
-                                    // Partition, range, or row boundary. Drop bare ROW level markers that have no
-                                    // covering sides; surviving column/cell deletions below reconstruct ROW markers.
-                                    TrieTombstoneMarker kept = stripBareLevelMarker(marker);
-                                    if (kept != null)
-                                    {
-                                        ByteComparable key = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                                                       Arrays.copyOf(path.keyBytes, path.keyPos));
-                                        rebuiltDel.putSingleton(key, kept, isReturn, TrieBackedPartition.mergeTombstoneRanges());
-                                        hasRebuiltDel = true;
-                                    }
-                                }
-                                else if (!isReturn || (marker.pointDeletion() != null && marker.pointDeletion().deletionKind() == TrieTombstoneMarker.Kind.CELL))
-                                {
-                                    collectRemappedColumnOrCellDeletion(path.keyBytes, path.keyPos, marker,
-                                                                        staticMap, regularMap, target,
-                                                                        remappedColDeletions, remappedCellDeletions);
-                                }
-                            }
-                            long next = delCursor.advanceMultiple(path);
-                            if (Cursor.isExhausted(next))
-                                break;
-                            advancePath(path, dpos, next);
-                            dpos = next;
-                        }
-                    }
-                }
-            }
-
-            // Reapply surviving remapped column-level deletions and their parent ROW level markers.
-            for (RemappedColumnDeletion cd : remappedColDeletions)
-            {
-                ByteComparable colKey = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, cd.colPath);
-                delMutator.apply(RangeTrie.branch(colKey, TrieBackedPartition.BYTE_COMPARABLE_VERSION, cd.covering));
-                applyLevelMarkerBothSides(delMutator, cd.rowPath, TrieTombstoneMarker.LevelMarker.ROW);
-                hasRebuiltDel = true;
-            }
-
-            // Reapply surviving remapped cell-level point deletions and their parent ROW/COLUMN level markers.
-            for (RemappedCellDeletion pt : remappedCellDeletions)
-            {
-                ByteComparable cellKey = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pt.cellPath);
-                delMutator.apply(RangeTrie.point(cellKey,
-                                                 TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                 true,
-                                                 TrieTombstoneMarker.point(pt.covering, TrieTombstoneMarker.Kind.CELL)));
-                applyLevelMarkerBothSides(delMutator, pt.rowPath, TrieTombstoneMarker.LevelMarker.ROW);
-                if (pt.complexColPath != null)
-                    applyLevelMarkerBothSides(delMutator, pt.complexColPath, TrieTombstoneMarker.LevelMarker.COLUMN);
-                hasRebuiltDel = true;
-            }
+            // 2. Rebuild the deletion branch.
+            InMemoryRangeTrie<TrieTombstoneMarker> rebuiltDel = remapDeletions(partitionTrie, staticMap, regularMap, target);
 
             int delBranchMarkers = 0;
             int flags = 0;
             boolean hasMaxDelTs = false;
             long maxDelTs = Long.MIN_VALUE;
-            if (hasRebuiltDel)
+            if (rebuiltDel != null)
             {
                 flags |= TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH;
                 try (RangeCursor<TrieTombstoneMarker> rc = rebuiltDel.cursor(Direction.FORWARD))
@@ -430,6 +542,92 @@ public final class TrieSchemaNormalizer
         }
 
         return out;
+    }
+
+    /// Rebuilds the deletion branch of `partitionTrie`: preserves partition, range, and row deletions verbatim, and
+    /// reapplies remapped column-level and cell-level deletions via the range-aware mutator so enclosing ranges and
+    /// structural row/column level markers stay consistent even when column indexes reorder. Returns null if the
+    /// partition has no deletions left.
+    @Nullable
+    private static InMemoryRangeTrie<TrieTombstoneMarker> remapDeletions(DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie,
+                                                                         ColumnMapping staticMap,
+                                                                         ColumnMapping regularMap,
+                                                                         TableMetadata target) throws TrieSpaceExhaustedException
+    {
+        InMemoryRangeTrie<TrieTombstoneMarker> rebuiltDel = InMemoryRangeTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+        InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> delMutator =
+            rebuiltDel.mutator(TrieBackedPartition.mergeTombstoneRanges(), Predicates.alwaysFalse());
+        boolean hasRebuiltDel = false;
+        List<RemappedColumnDeletion> remappedColDeletions = new ArrayList<>();
+        List<RemappedCellDeletion> remappedCellDeletions = new ArrayList<>();
+
+        try (DeletionAwareCursor<Object, TrieTombstoneMarker> rootCursor = partitionTrie.cursor(Direction.FORWARD))
+        {
+            long rootPos = rootCursor.getPositionAndAssertFresh();
+            try (RangeCursor<TrieTombstoneMarker> delCursor = DeletionAwareCursor.deletionBranchCursor(rootCursor, rootPos))
+            {
+                if (delCursor == null)
+                    return null;
+                TriePathReconstructor path = new TriePathReconstructor();
+                long dpos = delCursor.getPositionAndAssertFresh();
+                while (true)
+                {
+                    TrieTombstoneMarker marker = BasicCursor.content(delCursor, dpos);
+                    if (marker != null)
+                    {
+                        boolean isReturn = Cursor.isOnReturnPath(dpos);
+                        if (!isColumnOrCellMarker(marker))
+                        {
+                            // Partition, range, or row boundary. Drop bare ROW level markers that have no
+                            // covering sides; surviving column/cell deletions below reconstruct ROW markers.
+                            TrieTombstoneMarker kept = stripBareLevelMarker(marker);
+                            if (kept != null)
+                            {
+                                ByteComparable key = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                                               Arrays.copyOf(path.keyBytes, path.keyPos));
+                                rebuiltDel.putSingleton(key, kept, isReturn, TrieBackedPartition.mergeTombstoneRanges());
+                                hasRebuiltDel = true;
+                            }
+                        }
+                        else if (!isReturn || (marker.pointDeletion() != null && marker.pointDeletion().deletionKind() == TrieTombstoneMarker.Kind.CELL))
+                        {
+                            collectRemappedColumnOrCellDeletion(path.keyBytes, path.keyPos, marker,
+                                                                staticMap, regularMap, target,
+                                                                remappedColDeletions, remappedCellDeletions);
+                        }
+                    }
+                    long next = delCursor.advanceMultiple(path);
+                    if (Cursor.isExhausted(next))
+                        break;
+                    advancePath(path, dpos, next);
+                    dpos = next;
+                }
+            }
+        }
+
+        // Reapply surviving remapped column-level deletions and their parent ROW level markers.
+        for (RemappedColumnDeletion cd : remappedColDeletions)
+        {
+            ByteComparable colKey = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, cd.colPath);
+            delMutator.apply(RangeTrie.branch(colKey, TrieBackedPartition.BYTE_COMPARABLE_VERSION, cd.covering));
+            applyLevelMarkerBothSides(delMutator, cd.rowPath, TrieTombstoneMarker.LevelMarker.ROW);
+            hasRebuiltDel = true;
+        }
+
+        // Reapply surviving remapped cell-level point deletions and their parent ROW/COLUMN level markers.
+        for (RemappedCellDeletion pt : remappedCellDeletions)
+        {
+            ByteComparable cellKey = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pt.cellPath);
+            delMutator.apply(RangeTrie.point(cellKey,
+                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                             true,
+                                             TrieTombstoneMarker.point(pt.covering, TrieTombstoneMarker.Kind.CELL)));
+            applyLevelMarkerBothSides(delMutator, pt.rowPath, TrieTombstoneMarker.LevelMarker.ROW);
+            if (pt.complexColPath != null)
+                applyLevelMarkerBothSides(delMutator, pt.complexColPath, TrieTombstoneMarker.LevelMarker.COLUMN);
+            hasRebuiltDel = true;
+        }
+        return hasRebuiltDel ? rebuiltDel : null;
     }
 
     public static void applyLevelMarkerBothSides(InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> delMutator,
