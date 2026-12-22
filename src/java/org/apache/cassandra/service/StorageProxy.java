@@ -112,6 +112,7 @@ import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
+import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.hints.Hint;
 import org.apache.cassandra.hints.HintsService;
@@ -137,6 +138,7 @@ import org.apache.cassandra.net.MessageFlag;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.PartitionDenylist;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -177,6 +179,7 @@ import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
@@ -3092,25 +3095,56 @@ public class StorageProxy implements StorageProxyMBean
     public static void truncateBlocking(String keyspace, String cfname) throws UnavailableException, TimeoutException
     {
         logger.debug("Starting a blocking truncate operation on keyspace {}, CF {}", keyspace, cfname);
-        if (isAnyStorageHostDown())
+        Set<InetAddressAndPort> liveEndpoints = new HashSet<>();
+        Set<InetAddressAndPort> downEndpoints = new HashSet<>();
+        Set<InetAddressAndPort> joiningEndpoints = new HashSet<>();
+        Set<InetAddressAndPort> unreachableEndpoints = Gossiper.instance.getUnreachableMembers();
+        ClusterMetadata metadata = ClusterMetadata.current();
+        // empty for a node-local keyspace, which has no placements
+        Optional<KeyspaceMetadata> keyspaceMetadata = metadata.schema.maybeGetKeyspaceMetadata(keyspace);
+        Directory directory = metadata.directory;
+        for (NodeId nodeId : directory.peerIds())
         {
-            logger.info("Cannot perform truncate, some hosts are down");
+            NodeState state = directory.peerState(nodeId);
+            boolean joining = NodeState.isBootstrap(state);
+            if (!joining && state != NodeState.JOINED && state != NodeState.MOVING && state != NodeState.LEAVING)
+                continue;
+
+            InetAddressAndPort endpoint = directory.endpoint(nodeId);
+            // a joining node serves reads before its state is JOINED, and is required from then on
+            if (joining && keyspaceMetadata.isPresent() && metadata.placement(keyspaceMetadata.get().params.replication).reads.byEndpoint().containsKey(endpoint))
+                joining = false;
+
+            // a node that hasn't answered this node's echo yet isn't alive, but may not be unreachable either
+            boolean alive = FailureDetector.instance.isAlive(endpoint) && !unreachableEndpoints.contains(endpoint);
+            if (!joining)
+                (alive ? liveEndpoints : downEndpoints).add(endpoint);
+            else if (alive)
+                joiningEndpoints.add(endpoint);
+        }
+
+        if (!downEndpoints.isEmpty())
+        {
+            logger.info("Cannot perform truncate, some hosts are down: {}", downEndpoints);
             // Since the truncate operation is so aggressive and is typically only
             // invoked by an admin, for simplicity we require that all nodes are up
             // to perform the operation.
-            int liveMembers = Gossiper.instance.getLiveMembers().size();
-            throw UnavailableException.create(ConsistencyLevel.ALL, liveMembers + Gossiper.instance.getUnreachableMembers().size(), liveMembers);
+            throw UnavailableException.create(ConsistencyLevel.ALL, liveEndpoints.size() + downEndpoints.size(), liveEndpoints.size());
         }
 
-        Set<InetAddressAndPort> allEndpoints = StorageService.instance.getLiveRingMembers(true);
+        if (liveEndpoints.isEmpty())
+            throw UnavailableException.create(ConsistencyLevel.ALL, 1, 0);
 
-        int blockFor = allEndpoints.size();
+        // a joining node doesn't own its tokens yet, but can have streamed the rows
+        liveEndpoints.addAll(joiningEndpoints);
+
+        int blockFor = liveEndpoints.size();
         final TruncateResponseHandler responseHandler = new TruncateResponseHandler(blockFor);
 
         // Send out the truncate calls and track the responses with the callbacks.
-        Tracing.trace("Enqueuing truncate messages to hosts {}", allEndpoints);
+        Tracing.trace("Enqueuing truncate messages to hosts {}", liveEndpoints);
         Message<TruncateRequest> message = Message.out(TRUNCATE_REQ, new TruncateRequest(keyspace, cfname));
-        for (InetAddressAndPort endpoint : allEndpoints)
+        for (InetAddressAndPort endpoint : liveEndpoints)
             MessagingService.instance().sendWithCallback(message, endpoint, responseHandler);
 
         // Wait for all
@@ -3123,15 +3157,6 @@ public class StorageProxy implements StorageProxyMBean
             Tracing.trace("Timed out");
             throw e;
         }
-    }
-
-    /**
-     * Asks the gossiper if there are any nodes that are currently down.
-     * @return true if the gossiper thinks all nodes are up.
-     */
-    private static boolean isAnyStorageHostDown()
-    {
-        return !Gossiper.instance.getUnreachableTokenOwners().isEmpty();
     }
 
     public interface WritePerformer

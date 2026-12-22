@@ -333,6 +333,9 @@ Upgrading
           read timeout or have it applied with the old schema, or an INVALID error if none of its stale statements was
           prepared. Nothing of the batch is applied.
       (CASSANDRA-XXXXX)
+    - TRUNCATE is refused while a node that owns data is down ("Cannot achieve consistency level ALL"), also on a node
+      that started after the other one went down. Before, it could succeed there without the node that is down. The
+      error counts the nodes that own data. It is also refused if no node has joined the ring.
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
