@@ -234,6 +234,89 @@ public class DsePaxosRowsTest extends CQLTester
         assertEquals(115, fromDse);
     }
 
+    /**
+     * In a DSE mode the updates of {@code system.paxos} are stored as DSE stores them, with nothing after the update:
+     * DSE's own bytes at messaging version 4.0, whose layout lacks the maximum timestamp DSE 6.8 writes after the table id.
+     * They are read in the mode and in the modes that follow it.
+     */
+    @Test
+    public void savesPaxosStateAsDseDoes() throws Throwable
+    {
+        DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_6_8);
+        PaxosRow lwt = firstRow(r -> r.cfId.equals(DseFixtures.PAXOS_LWT_TABLE_ID));
+        PaxosRow open = firstRow(r -> r.cfId.equals(DseFixtures.PAXOS_LWT_TABLE_ID) && r.key() != lwt.key());
+        PaxosRow emptyRound = firstRow(r -> r.proposalBallot != null);
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8,
+                                                                             StorageCompatibilityMode.DSE_6_9,
+                                                                             StorageCompatibilityMode.DSE_5_1 })
+        {
+            Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.PAXOS).truncateBlocking();
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            SystemKeyspace.savePaxosCommit(new Commit(Ballot.fromUuid(lwt.mostRecentCommitAt),
+                                                      PartitionUpdate.fromBytes(lwt.mostRecentCommit.duplicate(), MessagingService.VERSION_DSE_68)));
+            // a commit of DSE's, accepted and not committed
+            SystemKeyspace.savePaxosProposal(new Commit(Ballot.fromUuid(open.mostRecentCommitAt),
+                                                        PartitionUpdate.fromBytes(open.mostRecentCommit.duplicate(), MessagingService.VERSION_DSE_68)));
+            SystemKeyspace.savePaxosProposal(new Commit(Ballot.fromUuid(emptyRound.proposalBallot),
+                                                        PartitionUpdate.fromBytes(emptyRound.proposal.duplicate(), MessagingService.VERSION_DSE_68)));
+
+            String select = "SELECT * FROM system.paxos WHERE row_key = ? AND cf_id = ?";
+            UntypedResultSet.Row commit = QueryProcessor.executeInternal(select, lwt.rowKey, lwt.cfId).one();
+            assertEquals(MessagingService.VERSION_40, commit.getInt("most_recent_commit_version"));
+            assertEquals(withoutMaxTimestamp(lwt.mostRecentCommit), commit.getBytes("most_recent_commit"));
+            UntypedResultSet.Row proposal = QueryProcessor.executeInternal(select, emptyRound.rowKey, emptyRound.cfId).one();
+            assertEquals(MessagingService.VERSION_40, proposal.getInt("proposal_version"));
+            assertEquals(withoutMaxTimestamp(emptyRound.proposal), proposal.getBytes("proposal"));
+
+            for (StorageCompatibilityMode reader : new StorageCompatibilityMode[]{ mode, StorageCompatibilityMode.UPGRADING,
+                                                                                   StorageCompatibilityMode.NONE })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(reader);
+                PaxosState.Snapshot committed = paxosState(lwt, lwt.mostRecentCommitAt);
+                assertEquals(Ballot.fromUuid(lwt.mostRecentCommitAt), committed.committed.ballot);
+                assertEquals(values(lwt), committedValues(committed.committed.update));
+                assertNull(committed.accepted);
+                assertKeyState(lwt, lwt.mostRecentCommitAt, true);
+
+                PaxosState.Snapshot accepted = paxosState(open, open.mostRecentCommitAt);
+                assertEquals(Ballot.none(), accepted.committed.ballot);
+                assertEquals(Ballot.fromUuid(open.mostRecentCommitAt), accepted.accepted.ballot);
+                assertEquals(values(open), committedValues(accepted.accepted.update));
+                assertKeyState(open, open.mostRecentCommitAt, false);
+
+                PaxosState.Snapshot empty = paxosState(emptyRound, emptyRound.proposalBallot);
+                assertEquals(Ballot.fromUuid(emptyRound.proposalBallot), empty.accepted.ballot);
+                assertTrue(empty.accepted.update.isEmpty());
+                assertKeyState(emptyRound, emptyRound.proposalBallot, true);
+            }
+        }
+    }
+
+    /** The stored Paxos state of the key of {@code row}, as a node reads it an hour after {@code ballot}. */
+    private static PaxosState.Snapshot paxosState(PaxosRow row, UUID ballot)
+    {
+        return SystemKeyspace.loadPaxosState(decorate(row), Schema.instance.getTableMetadata(TableId.fromUUID(row.cfId)),
+                                             TimeUnit.MICROSECONDS.toSeconds(Ballot.fromUuid(ballot).unixMicros()) + 3600);
+    }
+
+    /** What the uncommitted tracker and Paxos repair see of the key of {@code row}. */
+    private static void assertKeyState(PaxosRow row, UUID ballot, boolean committed)
+    {
+        DecoratedKey key = decorate(row);
+        PaxosKeyState state = PaxosRows.getCommitState(key, paxosRow(key, row.cfId), null);
+        assertNotNull(state);
+        assertEquals(Ballot.fromUuid(ballot), state.ballot);
+        assertEquals(committed, state.committed);
+    }
+
+    private static ByteBuffer withoutMaxTimestamp(ByteBuffer dse68Update)
+    {
+        ByteBuffer update = ByteBuffer.allocate(dse68Update.remaining() - Long.BYTES);
+        update.put(dse68Update.duplicate().limit(dse68Update.position() + 16));
+        update.put(dse68Update.duplicate().position(dse68Update.position() + 16 + Long.BYTES));
+        return update.flip();
+    }
+
     @Test
     public void loadsDse68PaxosStateInNone() throws Throwable
     {

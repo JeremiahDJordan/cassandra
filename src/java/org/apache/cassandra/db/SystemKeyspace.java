@@ -1430,6 +1430,9 @@ public final class SystemKeyspace
 
     private static ByteBuffer paxosPartitionUpdate(Commit commit, int version)
     {
+        // DSE, which a DSE mode can roll back to, stores the update without the ballot and the footer
+        if (StorageCompatibilityMode.current().isDse())
+            return PartitionUpdate.toBytes(commit.update, version);
         return PaxosPartitionUpdateBlob.encode(commit.update,
                                                version,
                                                commit.update.partitionKey().getKey(),

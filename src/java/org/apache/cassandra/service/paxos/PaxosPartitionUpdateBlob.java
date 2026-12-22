@@ -70,7 +70,8 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
  * Support for the raw PartitionUpdate encoding can be dropped once no supported release can leave
  * a raw PartitionUpdate in system.paxos. That requires every supported release to write this
  * format, and paxos state written in the raw encoding to have been repaired or purged (especially
- * if paxos_state_purging=repaired).
+ * if paxos_state_purging=repaired). This release writes the raw encoding in the DSE storage
+ * compatibility modes.
  * <p/>
  * Serialization layout:
  *   [N bytes: serialized PartitionUpdate at pu_messaging_version]
