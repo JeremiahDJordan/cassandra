@@ -31,6 +31,7 @@ import java.util.function.Supplier;
 import java.util.zip.CRC32C;
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import org.slf4j.Logger;
@@ -108,6 +109,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
+import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -138,15 +140,19 @@ import static org.apache.cassandra.io.util.FileHandle.Builder.NO_LENGTH_OVERRIDE
 /// 3. [SSTableWriter#append(UnfilteredRowIterator)] and the [org.apache.cassandra.db.compaction.writers.SSTableDataSink]
 ///    methods take rows and range tombstone markers.
 ///
-/// None of them holds a partition's data in memory except for its deletions (and, in `append()` when flush observers
-/// are attached, its rows until the partition finishes so `resetAndTruncate()` cannot leave orphaned rows in
-/// observers).
+/// None of them holds a partition's data in memory except for its deletions. The observers are given the rows of a
+/// partition once it is finished, as they cannot take back the ones of a partition that is truncated: the third way
+/// holds the rows of a small partition until then, and reads the ones of a larger partition back.
 ///
 /// The writer uses the table metadata as it is when the writer is created for all it writes, as it numbers the
 /// columns in the footer with it.
 public class TrieTableWriter extends SSTableWriter
 {
     private static final Logger logger = LoggerFactory.getLogger(TrieTableWriter.class);
+
+    /// How much of a partition is flushed when its rows are no longer held for the observers.
+    @VisibleForTesting
+    static final int MAX_HELD_ROWS_BYTES = 1 << 20;
 
     private final TableMetadata writeMetadata;
     private final boolean isInternalKeyspace;
@@ -190,7 +196,8 @@ public class TrieTableWriter extends SSTableWriter
     private int activeRowCount;
     private int activeTombstoneCount;
     private RangeTombstoneMarker activeOpenMarker;
-    /// The rows of the partition being appended, for the observers, which are only given partitions once written.
+    /// The rows of the partition being appended, for the observers. Null if there are none or the partition is too large.
+    @Nullable
     private List<Row> activeObserverRows;
 
     // Mark state for resetAndTruncate().
@@ -1079,6 +1086,8 @@ public class TrieTableWriter extends SSTableWriter
                     activeObserverRows.add(TrieBackedRow.create(writeMetadata, rowClustering, rowTrie()));
                 }
             }.walk(rowTrie);
+            if (dataWriter.getLastFlushOffset() - activeFrameStart > MAX_HELD_ROWS_BYTES)
+                activeObserverRows = null;
         }
         return hasLiveContent;
     }
@@ -1213,16 +1222,20 @@ public class TrieTableWriter extends SSTableWriter
         maybeCompleteEarlyOpen();
 
         // Observers only see partitions once written, so that resetAndTruncate() never leaves them rows it removed.
-        if (observerRows != null)
+        if (!observers.isEmpty())
         {
             try
             {
                 for (SSTableFlushObserver observer : observers)
                     observer.startPartition(key, frameStart, frameStart);
-                for (Row row : observerRows)
+                if (observerRows != null)
                 {
-                    for (SSTableFlushObserver observer : observers)
-                        notifyRow(observer, row);
+                    for (Row row : observerRows)
+                        notifyObservers(row);
+                }
+                else
+                {
+                    notifyObserversOfWrittenRows(root);
                 }
             }
             catch (Throwable t)
@@ -1232,6 +1245,48 @@ public class TrieTableWriter extends SSTableWriter
             }
         }
         return new TrieTableReader.TrieRowIndexEntry(frameStart);
+    }
+
+    private void notifyObservers(Row row)
+    {
+        for (SSTableFlushObserver observer : observers)
+            notifyRow(observer, row);
+    }
+
+    /// Gives the observers the rows of the partition whose root is at `root`, reading them back from what is written.
+    private void notifyObserversOfWrittenRows(long root) throws IOException
+    {
+        ByteBuffer unflushed = dataWriter.unflushedContent();
+        long flushedLength = dataWriter.position() - unflushed.remaining();
+        try (CompressionMetadata compressionMetadata = compression ? ((CompressedSequentialWriter) dataWriter).open(flushedLength) : null;
+             FileHandle flushed = StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.DATA)
+                                                          .withCompressionMetadata(compressionMetadata)
+                                                          .withCrcCheckChance(crcCheckChanceSupplier)
+                                                          .bufferSize(WrittenDataRebufferer.BLOCK_SIZE)
+                                                          .withLengthOverride(flushedLength)
+                                                          .complete();
+             RandomAccessReader reader = flushed.createReader())
+        {
+            new TrieBackedPartition.RowWalker()
+            {
+                @Override
+                protected void onPartition(byte[] path, int keyLength)
+                {
+                }
+
+                @Override
+                protected void onRow(byte[] path, int rowStart, int rowEnd)
+                {
+                    Clustering<?> clustering = TrieBackedPartition.clusteringFromPath(writeMetadata.comparator, path, rowStart, rowEnd);
+                    notifyObservers(TrieBackedRow.toBTreeRow(writeMetadata, clustering, rowTrie(), null));
+                }
+            }.walk(TrieTableReader.openTrie(new WrittenDataRebufferer(reader, flushedLength, unflushed),
+                                            root,
+                                            header,
+                                            writeMetadata,
+                                            descriptor.version.correspondingMessagingVersion(),
+                                            false));
+        }
     }
 
     @Override

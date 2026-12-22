@@ -190,12 +190,12 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return openTrie(rebuffererFactory, footer.rootPosition, header, metadata, messagingVersion, zeroCopyValueSlices);
     }
 
-    private static OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> openTrie(RebuffererFactory rebuffererFactory,
-                                                                                 long root,
-                                                                                 SerializationHeader header,
-                                                                                 TableMetadata metadata,
-                                                                                 int messagingVersion,
-                                                                                 boolean zeroCopyValueSlices)
+    static OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> openTrie(RebuffererFactory rebuffererFactory,
+                                                                         long root,
+                                                                         SerializationHeader header,
+                                                                         TableMetadata metadata,
+                                                                         int messagingVersion,
+                                                                         boolean zeroCopyValueSlices)
     {
         DeserializationHelper desHelper = new DeserializationHelper(metadata, messagingVersion, DeserializationHelper.Flag.LOCAL);
         TrieTableSerDe.ContentSerDe contentSerDe = new TrieTableSerDe.ContentSerDe(header, desHelper, metadata.isCounter(), zeroCopyValueSlices);
