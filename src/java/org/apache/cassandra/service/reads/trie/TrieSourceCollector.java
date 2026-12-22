@@ -66,11 +66,13 @@ final class TrieSourceCollector
     }
 
     /// Collects what the memtables and sstables have for a partition. For a command, sstables whose data is too old to
-    /// change its result are left out, most of them without looking the partition up.
+    /// change its result are left out, most of them without looking the partition up. If it reads rows by their clusterings,
+    /// `requestedRows` is given.
     static List<PartitionSource> collectPartitionSources(DecoratedKey key,
                                                          Slices slices,
                                                          ColumnFilter columnFilter,
                                                          @Nullable SinglePartitionReadCommand commandForIntersection,
+                                                         @Nullable RequestedRows requestedRows,
                                                          ColumnFamilyStore.ViewFragment view,
                                                          TableMetadata currentMeta,
                                                          boolean zeroCopySlices,
@@ -104,7 +106,7 @@ final class TrieSourceCollector
             NewerSources newer = null;
             if (commandForIntersection != null)
             {
-                newer = new NewerSources(sources, commandForIntersection, currentMeta);
+                newer = new NewerSources(sources, requestedRows);
                 if (view.sstables.size() > 1)
                     view.sstables.sort(SSTableReader.maxTimestampDescending);
             }
@@ -156,44 +158,31 @@ final class TrieSourceCollector
     private static final class NewerSources
     {
         private final List<PartitionSource> sources;
-        private final SinglePartitionReadCommand command;
-        private final TableMetadata metadata;
         @Nullable
-        private RequestedRow row;
+        private final RequestedRows requestedRows;
         private int examined;
-        /// The timestamp such that nothing older matters.
-        private long relevantSince = Long.MIN_VALUE;
+        private long partitionDeletion = Long.MIN_VALUE;
 
-        NewerSources(List<PartitionSource> sources, SinglePartitionReadCommand command, TableMetadata metadata)
+        NewerSources(List<PartitionSource> sources, @Nullable RequestedRows requestedRows)
         {
             this.sources = sources;
-            this.command = command;
-            this.metadata = metadata;
-        }
-
-        /// Like [#shadow], but only uses the sources that were examined before.
-        boolean areKnownToShadow(SSTableReader sstable)
-        {
-            return relevantSince > sstable.getMaxTimestamp();
+            this.requestedRows = requestedRows;
         }
 
         /// Whether nothing in the given sstable or in older ones matters.
         boolean shadow(SSTableReader sstable)
         {
-            if (examined == sources.size())
-                return false;
-            if (examined == 0)
-                row = RequestedRow.of(command, metadata);
             for (; examined < sources.size(); examined++)
-            {
-                PartitionSource source = sources.get(examined);
-                relevantSince = Math.max(relevantSince, source.partitionDeletionTimestamp());
-                if (row != null)
-                    row.add(source);
-            }
-            if (row != null)
-                relevantSince = Math.max(relevantSince, row.completeSince());
-            return areKnownToShadow(sstable);
+                partitionDeletion = Math.max(partitionDeletion, sources.get(examined).partitionDeletionTimestamp());
+            return partitionDeletion > sstable.getMaxTimestamp()
+                   || (requestedRows != null && requestedRows.areNewerThan(sstable.getMaxTimestamp(), sources));
+        }
+
+        /// Like [#shadow], but only uses what was examined before.
+        boolean areKnownToShadow(SSTableReader sstable)
+        {
+            return partitionDeletion > sstable.getMaxTimestamp()
+                   || (requestedRows != null && requestedRows.areKnownToBeNewerThan(sstable.getMaxTimestamp()));
         }
     }
 

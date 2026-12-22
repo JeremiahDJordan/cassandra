@@ -27,7 +27,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.NavigableSet;
 import java.util.Random;
+import java.util.TreeSet;
 import java.util.UUID;
 
 import org.junit.AfterClass;
@@ -1000,7 +1002,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
     private static final String[] CLUSTERINGS = { "row0", "row0\1\1\1\1", "row1", "row1\1\0\1\0\1" };
 
     @Test
-    public void testReadsOfOneRowMatchCompactedSstable() throws Throwable
+    public void testReadsOfRowsMatchCompactedSstable() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck text, s int static, a int, b int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
         disableCompaction();
@@ -1008,15 +1010,20 @@ public class TrieLocalReadExecutorTest extends CQLTester
         TableMetadata meta = cfs.metadata();
         ColumnFilter withoutStatics = ColumnFilter.selection(new RegularAndStaticColumns(Columns.NONE, meta.regularColumns()));
         ColumnFilter oneColumn = ColumnFilter.selection(meta, RegularAndStaticColumns.of(meta.getColumn(ByteBufferUtil.bytes("a"))), true);
+        List<ClusteringIndexFilter> filters = new ArrayList<>();
+        for (String ck : CLUSTERINGS)
+            filters.add(rowsFilter(meta, false, ck));
+        filters.add(rowsFilter(meta, false, CLUSTERINGS[0], CLUSTERINGS[2]));
+        filters.add(rowsFilter(meta, false, CLUSTERINGS));
+        filters.add(rowsFilter(meta, true, CLUSTERINGS[1], CLUSTERINGS[2], CLUSTERINGS[3]));
         List<ReadCommand> commands = new ArrayList<>();
         long now = FBUtilities.nowInSeconds();
         for (long nowInSec : new long[]{ now, now + 20000 })
             for (ColumnFilter columns : new ColumnFilter[]{ ColumnFilter.all(meta), withoutStatics, oneColumn })
                 for (int pk = 0; pk < 3; pk++)
-                    for (int ck = 0; ck < 4; ck++)
+                    for (ClusteringIndexFilter filter : filters)
                         commands.add(SinglePartitionReadCommand.create(meta, nowInSec, columns, RowFilter.none(), DataLimits.NONE,
-                                                                       meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)),
-                                                                       new ClusteringIndexNamesFilter(FBUtilities.singleton(clustering(CLUSTERINGS[ck]), meta.comparator), false)));
+                                                                       meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)), filter));
 
         Random random = new Random(20261223);
         long timestamp = 1000;
@@ -1135,6 +1142,33 @@ public class TrieLocalReadExecutorTest extends CQLTester
     }
 
     @Test
+    public void testOlderSstablesAreNotReadForSeveralNewerRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, a int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        for (int pk = 0; pk < 3; pk++)
+            for (int ck = 0; ck < 3; ck++)
+                execute("INSERT INTO %s (pk, ck, a) VALUES (?, ?, 0) USING TIMESTAMP 10", pk, "row" + ck);
+        flush();
+        overwriteData((TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables()));
+
+        execute("INSERT INTO %s (pk, ck, a) VALUES (0, 'row0', 1) USING TIMESTAMP 20");
+        execute("INSERT INTO %s (pk, ck, a) VALUES (0, 'row1', 1) USING TIMESTAMP 20");
+        execute("INSERT INTO %s (pk, ck, a) VALUES (1, 'row0', 1) USING TIMESTAMP 20");
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 1 AND ck >= 'row1'");
+        execute("INSERT INTO %s (pk, ck, a) VALUES (2, 'row0', 1) USING TIMESTAMP 20");
+        execute("UPDATE %s USING TIMESTAMP 20 SET a = 1 WHERE pk = 2 AND ck = 'row1'");
+        for (int i = 0; i < 2; i++)
+        {
+            assertEquals(2, countRows(0, "row0", "row1"));
+            assertThrows(RuntimeException.class, () -> countRows(0, "row0", "row1", "row2"));
+            assertEquals(1, countRows(1, "row0", "row1", "row2"));
+            assertThrows(RuntimeException.class, () -> countRows(2, "row0", "row1"));
+            flush();
+        }
+    }
+
+    @Test
     public void testSstablesOlderThanPartitionDeletionAreNotRead() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, a text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND compression = {'enabled': false}");
@@ -1168,14 +1202,22 @@ public class TrieLocalReadExecutorTest extends CQLTester
             ChunkCache.instance.invalidateFileNow(sstable.descriptor.fileFor(SSTableFormat.Components.DATA));
     }
 
-    /// The number of rows of a partition, read as by a query that only restricts the partition key.
-    private int countRows(int pk)
+    private static ClusteringIndexFilter rowsFilter(TableMetadata meta, boolean isReversed, String... cks)
+    {
+        NavigableSet<Clustering<?>> clusterings = new TreeSet<>(meta.comparator);
+        for (String ck : cks)
+            clusterings.add(clustering(ck));
+        return new ClusteringIndexNamesFilter(clusterings, isReversed);
+    }
+
+    /// The number of rows of a partition with the given clusterings, or of all if there are none.
+    private int countRows(int pk, String... cks)
     {
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         TableMetadata meta = cfs.metadata();
         ClusteringIndexFilter filter = meta.comparator.size() == 0
                                        ? new ClusteringIndexNamesFilter(FBUtilities.singleton(Clustering.EMPTY, meta.comparator), false)
-                                       : new ClusteringIndexSliceFilter(Slices.ALL, false);
+                                       : cks.length > 0 ? rowsFilter(meta, false, cks) : new ClusteringIndexSliceFilter(Slices.ALL, false);
         ReadCommand cmd = SinglePartitionReadCommand.create(meta, FBUtilities.nowInSeconds(), ColumnFilter.all(meta), RowFilter.none(), DataLimits.NONE,
                                                             meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)), filter);
         try (ReadExecutionController controller = cmd.executionController(false))

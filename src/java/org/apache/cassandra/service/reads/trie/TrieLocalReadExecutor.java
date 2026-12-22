@@ -186,10 +186,11 @@ public final class TrieLocalReadExecutor
         {
             long tokenBefore = viewToken(cfs, view, key, describesDeletions);
             long truncGen = cfs.getTrieTruncateGeneration();
+            RequestedRows requestedRows = RequestedRows.of(command, currentMeta);
             List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
-                key, forwardSlices, command.columnFilter(), command, view, currentMeta, !command.isReversed(), false);
+                key, forwardSlices, command.columnFilter(), command, requestedRows, view, currentMeta, !command.isReversed(), false);
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             true, key, view, sources, digestOnly, true, describesDeletions))
+                                                             true, key, requestedRows, view, sources, digestOnly, true, describesDeletions))
             {
                 try
                 {
@@ -241,7 +242,7 @@ public final class TrieLocalReadExecutor
             long tokenBefore = viewToken(cfs, view, null, describesDeletions);
             long truncGen = cfs.getTrieTruncateGeneration();
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             false, null, view, null, digestOnly, true, describesDeletions))
+                                                             false, null, null, view, null, digestOnly, true, describesDeletions))
             {
                 List<TrieSourceCollector.RangeSourceCursor> cursors = TrieSourceCollector.openRangeSourceCursors(command, keyRange, view, currentMeta);
                 Throwable closeError = null;
@@ -373,6 +374,8 @@ public final class TrieLocalReadExecutor
         final boolean singlePartition;
         @Nullable
         final DecoratedKey singlePartitionKey;
+        @Nullable
+        private final RequestedRows requestedRows;
         final long nowInSec;
         final long purgeBefore;
         final boolean digestOnly;
@@ -415,6 +418,7 @@ public final class TrieLocalReadExecutor
                          long truncGen,
                          boolean singlePartition,
                          @Nullable DecoratedKey singlePartitionKey,
+                         @Nullable RequestedRows requestedRows,
                          ColumnFamilyStore.ViewFragment view,
                          @Nullable List<TrieSourceCollector.PartitionSource> singlePartitionSources,
                          boolean digestOnly,
@@ -429,6 +433,7 @@ public final class TrieLocalReadExecutor
             this.truncGen = truncGen;
             this.singlePartition = singlePartition;
             this.singlePartitionKey = singlePartitionKey;
+            this.requestedRows = requestedRows;
             this.nowInSec = command.nowInSec();
             long gcBefore = cfs.gcBefore(nowInSec);
             long oldestUnrepaired = computeOldestUnrepaired(cfs, view);
@@ -843,7 +848,7 @@ public final class TrieLocalReadExecutor
                     TrieBackedPartition.BYTE_COMPARABLE_VERSION);
                 delSlices = slices.forPaging(currentMeta.comparator, lastCk, true, !clusteringFilter.isReversed());
             }
-            deletionSummaryBuilder.recordPartitionDeletions(pkPrefix, delSlices, sources, deletions, requestedRow(deletions));
+            deletionSummaryBuilder.recordPartitionDeletions(pkPrefix, delSlices, sources, deletions, requestedRows);
         }
 
         private static DeletionAwareTrie<Object, TrieTombstoneMarker> mergeTries(List<DeletionAwareTrie<Object, TrieTombstoneMarker>> tries,
@@ -909,20 +914,12 @@ public final class TrieLocalReadExecutor
             return TrieBackedRow.cellPath(col, ByteSource.peekable(ByteSource.preencoded(keyBytes, colEndScratch[0], keyLen - colEndScratch[0])));
         }
 
-        /// The row requested if it is only one, to be used with the given deletions of its partition.
-        @Nullable
-        private RequestedRow requestedRow(@Nullable PartitionDeletions partitionDeletions)
-        {
-            if (!singlePartition || (partitionDeletions != null && partitionDeletions.size() == 0))
-                return null;
-            return RequestedRow.of((SinglePartitionReadCommand) command, currentMeta);
-        }
-
         private void recordDeletions(byte[] pkPrefix, Slices slices, List<TrieSourceCollector.PartitionSource> sources)
         {
             List<PartitionDeletions> sourceDeletions = readDeletions(sources);
-            PartitionDeletions merged = sourceDeletions != null ? PartitionDeletions.merge(sourceDeletions) : null;
-            deletionSummaryBuilder.recordPartitionDeletions(pkPrefix, slices, sources, merged, requestedRow(merged));
+            deletionSummaryBuilder.recordPartitionDeletions(pkPrefix, slices, sources,
+                                                            sourceDeletions != null ? PartitionDeletions.merge(sourceDeletions) : null,
+                                                            requestedRows);
         }
 
         @Nullable

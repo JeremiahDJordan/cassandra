@@ -88,7 +88,7 @@ final class TrieSaiLocalReadExecutor
             this.ctx = new TrieLocalReadExecutor.ExecutionContext(command, cfs, controller, metadata,
                                                                   TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN,
                                                                   cfs.getTrieTruncateGeneration(),
-                                                                  singlePartition, key, view, null, false, false, true);
+                                                                  singlePartition, key, null, view, null, false, false, true);
             this.inspectedStatics = new boolean[ctx.staticByIdx.length];
             this.inspectedRegulars = new boolean[ctx.regularByIdx.length];
             for (ColumnMetadata column : inspectedColumns)
@@ -119,7 +119,7 @@ final class TrieSaiLocalReadExecutor
         CandidatePartition open(DecoratedKey key, Slices slices)
         {
             List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
-                key, slices, ColumnFilter.all(metadata), null, view, metadata, true, true);
+                key, slices, ColumnFilter.all(metadata), null, null, view, metadata, true, true);
             byte[] pkPrefix = ctx.singlePartition ? EMPTY_BYTES : TrieReadMergeResolver.toOss50Bytes(key);
             return new CandidatePartition(this, key, pkPrefix, sources);
         }

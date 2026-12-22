@@ -174,9 +174,9 @@ final class TrieDeletionSummaryBuilder
 
     /// The deletions in the given bounds of a partition whose deletions were not listed, or null if there are too many.
     @Nullable
-    private PartitionDeletions readDeletions(List<TrieSourceCollector.PartitionSource> sources, byte[][] bounds, boolean isOneRow)
+    private PartitionDeletions readDeletions(List<TrieSourceCollector.PartitionSource> sources, byte[][] bounds, boolean areRowsRequested)
     {
-        if (!isOneRow && estimatedDeletionMarkers(sources) > exactMaxEntries)
+        if (!areRowsRequested && estimatedDeletionMarkers(sources) > exactMaxEntries)
             return null;
         ByteComparable[] boundaries = new ByteComparable[bounds.length];
         for (int i = 0; i < bounds.length; i++)
@@ -196,13 +196,13 @@ final class TrieDeletionSummaryBuilder
     /// Records the deletions in the given slices of a partition. `deletions` has the ones of all its sources, or is null
     /// if they were not listed (see [#admitsListOfDeletions]).
     ///
-    /// If only one row was read, `row` is given. Deletions that are too old to matter to it are left out, as they can be
-    /// in sstables that some replicas have and others did not need to read.
+    /// If rows were read by their clusterings, `requestedRows` is given. Deletions that are too old to matter to them are left
+    /// out, as they can be in sstables that some replicas have and others did not need to read.
     void recordPartitionDeletions(byte[] pkPrefix,
                                   Slices slices,
                                   List<TrieSourceCollector.PartitionSource> sources,
                                   @Nullable PartitionDeletions deletions,
-                                  @Nullable RequestedRow row)
+                                  @Nullable RequestedRows requestedRows)
     {
         if (describesDeletions)
         {
@@ -212,19 +212,13 @@ final class TrieDeletionSummaryBuilder
         }
         byte[][] bounds = bounds(slices);
         if (deletions == null)
-            deletions = readDeletions(sources, bounds, row != null);
+            deletions = readDeletions(sources, bounds, requestedRows != null);
         if (deletions == null && describesDeletions)
             switchToSummarized();
         if (deletions == null || deletions.size() == 0)
             return;
 
-        irrelevantBefore = Long.MIN_VALUE;
-        if (row != null && describesDeletions)
-        {
-            for (int i = 0; i < sources.size(); i++)
-                row.add(sources.get(i));
-            irrelevantBefore = row.completeSince();
-        }
+        irrelevantBefore = requestedRows != null && describesDeletions ? requestedRows.completeSince(sources) : Long.MIN_VALUE;
 
         TrieTombstoneMarker.Covering partitionDeletion = deletions.partitionDeletion();
         if (partitionDeletion != null
