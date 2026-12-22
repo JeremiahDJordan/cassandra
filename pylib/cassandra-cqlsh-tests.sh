@@ -30,9 +30,15 @@ WORKSPACE=$1
 [ "x${WORKSPACE}" != "x" ] || WORKSPACE="$(readlink -f $(dirname "$0")/..)"
 [ "x${BUILD_DIR}" != "x" ] || BUILD_DIR="${WORKSPACE}/build"
 [ "x${DIST_DIR}" != "x" ] || DIST_DIR="${WORKSPACE}/build"
-[ "x${TMPDIR}" != "x" ] || TMPDIR="$(mktemp -d ${DIST_DIR}/run-python-dtest.XXXXXX)"
-
-mkdir -p "${TMPDIR}"
+# a work directory of its own, deleted at the end, in TMPDIR if one is given (as CI does)
+WORK_PARENT="${TMPDIR:-${DIST_DIR}}"
+mkdir -p "${WORK_PARENT}" && WORK_PARENT="$(CDPATH= cd -- "${WORK_PARENT}" && pwd)" || exit 1
+# avoid Xmx/Xms/Xmn in the name, cassandra-env.sh treats them in the gc log path as heap flags
+TMPDIR="$(mktemp -d "${WORK_PARENT}/run-python-dtest.XXXXXX")" || exit 1
+while [[ "${TMPDIR##*/}" == *Xm[xsn]* ]] ; do
+    rmdir "${TMPDIR}"
+    TMPDIR="$(mktemp -d "${WORK_PARENT}/run-python-dtest.XXXXXX")" || exit 1
+done
 export TMPDIR
 export PYTHONIOENCODING="utf-8"
 export PYTHONUNBUFFERED=true
@@ -130,16 +136,16 @@ pytest --junitxml=${BUILD_DIR}/test/output/cqlshlib.xml
 RETURN="$?"
 
 # don't do inline sed for linux+mac compat
-sed "s/testsuite name=\"pytest\"/testsuite name=\"${TESTSUITE_NAME}\"/g" ${BUILD_DIR}/test/output/cqlshlib.xml > ${TMPDIR}/cqlshlib.xml
-cat ${TMPDIR}/cqlshlib.xml > ${BUILD_DIR}/test/output/cqlshlib.xml
-sed "s/testcase classname=\"cqlshlib./testcase classname=\"${TESTSUITE_NAME}./g" ${BUILD_DIR}/test/output/cqlshlib.xml > ${TMPDIR}/cqlshlib.xml
-cat ${TMPDIR}/cqlshlib.xml > ${BUILD_DIR}/test/output/cqlshlib.xml
+sed "s/testsuite name=\"pytest\"/testsuite name=\"${TESTSUITE_NAME}\"/g" ${BUILD_DIR}/test/output/cqlshlib.xml > "${TMPDIR}/cqlshlib.xml"
+cat "${TMPDIR}/cqlshlib.xml" > ${BUILD_DIR}/test/output/cqlshlib.xml
+sed "s/testcase classname=\"cqlshlib./testcase classname=\"${TESTSUITE_NAME}./g" ${BUILD_DIR}/test/output/cqlshlib.xml > "${TMPDIR}/cqlshlib.xml"
+cat "${TMPDIR}/cqlshlib.xml" > ${BUILD_DIR}/test/output/cqlshlib.xml
 
 # tar up any ccm logs for easy retrieval
-if ls ${TMPDIR}/.ccm/test/*/logs/* &>/dev/null ; then
+if ls "${TMPDIR}"/.ccm/test/*/logs/* &>/dev/null ; then
     mkdir -p ${DIST_DIR}/test/logs
-    pushd ${TMPDIR}/.ccm/test >/dev/null
-    tar -C ${TMPDIR}/.ccm/test -cJf ${DIST_DIR}/test/logs/ccm_logs.tar.xz */logs/*
+    pushd "${TMPDIR}/.ccm/test" >/dev/null
+    tar -C "${TMPDIR}/.ccm/test" -cJf ${DIST_DIR}/test/logs/ccm_logs.tar.xz */logs/*
     popd >/dev/null
 fi
 
@@ -151,7 +157,7 @@ ccm remove
 #
 ################################
 
-rm -rf ${TMPDIR}
+rm -rf "${TMPDIR}"
 unset TMPDIR
 deactivate
 popd >/dev/null
