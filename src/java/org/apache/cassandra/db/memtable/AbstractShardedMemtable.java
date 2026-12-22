@@ -25,6 +25,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MBeanWrapper;
@@ -79,7 +80,15 @@ public abstract class AbstractShardedMemtable extends AbstractAllocatorMemtable
     {
         super(commitLogLowerBound, metadataRef, owner);
         int shardCount = shardCountOption != null ? shardCountOption : getDefaultShardCount();
-        this.boundaries = owner.localRangeSplits(shardCount);
+        this.boundaries = shardBoundaries(metadataRef.get(), owner, shardCount);
+    }
+
+    /**
+     * Chooses the shards of a new memtable. Called by the constructor.
+     */
+    protected ShardBoundaries shardBoundaries(TableMetadata metadata, Owner owner, int shardCount)
+    {
+        return owner.localRangeSplits(shardCount);
     }
 
     private static class ShardedMemtableConfig implements ShardedMemtableConfigMXBean

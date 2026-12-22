@@ -51,6 +51,7 @@ import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -91,6 +92,7 @@ import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.metrics.TrieMemtableMetricsView;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -145,8 +147,8 @@ public class TrieMemtable extends AbstractShardedMemtable
     private final AtomicBoolean switchRequested = new AtomicBoolean(false);
 
     /// Sharded memtable sections. Each is responsible for a contiguous range of the token space (between `boundaries[i]`
-    /// and `boundaries[i+1]`) and is written to by one thread at a time, while reads are carried out concurrently
-    /// (including with any write).
+    /// and `boundaries[i+1]`), except in the batchlog (see [#shardBoundaries]), and is written to by one thread at a
+    /// time, while reads are carried out concurrently (including with any write).
     private final MemtableShard[] shards;
 
     /// A merged view of the memtable map. Used for partition range queries and flush.
@@ -179,6 +181,18 @@ public class TrieMemtable extends AbstractShardedMemtable
         this.shards = generatePartitionShards(boundaries.shardCount(), actualMetadata, metrics, owner.readOrdering());
         this.mergedTrie = makeMergedTrie(shards);
         logger.trace("Created memtable with {} shards", this.shards.length);
+    }
+
+    /// Every logged batch writes to the batchlog twice, with keys that are in time order, so shards that are ranges would
+    /// not spread these writes. The shards of a trie memtable are read merged and need not be ranges.
+    @Override
+    protected ShardBoundaries shardBoundaries(TableMetadata metadata, Owner owner, int shardCount)
+    {
+        boolean isBatchlog = metadata.keyspace.equals(SchemaConstants.SYSTEM_KEYSPACE_NAME)
+                             && metadata.name.equals(SystemKeyspace.BATCHES);
+        return isBatchlog && shardCount > 1
+               ? ShardBoundaries.hashed(shardCount)
+               : super.shardBoundaries(metadata, owner, shardCount);
     }
 
     private static MemtableShard[] generatePartitionShards(int splits,
