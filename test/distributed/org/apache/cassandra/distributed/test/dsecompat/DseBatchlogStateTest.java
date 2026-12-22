@@ -45,7 +45,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
-import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDse6Mode;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDseMode;
 import static org.apache.cassandra.utils.TimeUUID.Generator.atUnixMillis;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -113,7 +113,7 @@ public class DseBatchlogStateTest extends TestBaseImpl
             if (dse6)
             {
                 // the schema is in place: every node enters the mode on a restart
-                restartInDse6Mode(cluster, "DSE_6_8");
+                restartInDseMode(cluster, "DSE_6_8");
                 for (IInvokableInstance node : cluster)
                     assertThat(node.callOnInstance(() -> DseCompat.enabled())).describedAs("node " + node.config().num()).isTrue();
             }

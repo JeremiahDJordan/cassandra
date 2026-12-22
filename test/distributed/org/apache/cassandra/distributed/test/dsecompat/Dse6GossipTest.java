@@ -56,7 +56,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
-import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDse6Mode;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDseMode;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
@@ -96,7 +96,7 @@ public class Dse6GossipTest extends TestBaseImpl
                 cluster.startup();
                 init(cluster);
             }
-            restartInDse6Mode(cluster, "DSE_6_8");
+            restartInDseMode(cluster, "DSE_6_8");
             return cluster;
         }
         catch (Throwable t)

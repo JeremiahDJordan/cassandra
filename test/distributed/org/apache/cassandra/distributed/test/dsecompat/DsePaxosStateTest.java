@@ -47,7 +47,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
-import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDse6Mode;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDseMode;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -150,7 +150,7 @@ public class DsePaxosStateTest extends TestBaseImpl
             if (dse6)
             {
                 // the schema is in place: every node enters the mode on a restart, on the state above
-                restartInDse6Mode(cluster, "DSE_6_8");
+                restartInDseMode(cluster, "DSE_6_8");
             }
 
             // Paxos repair of every key, then the other repairs with their Paxos step (in DSE_6 the test runs no

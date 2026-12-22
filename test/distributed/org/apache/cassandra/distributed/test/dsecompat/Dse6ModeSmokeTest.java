@@ -46,7 +46,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_CURREN
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.config.DseCompatibilityConfig.DSE_6_TRIE_INDEX_FORMAT_VERSION;
-import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartStoppedInDse6Mode;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartStoppedInDseMode;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -177,7 +177,7 @@ public class Dse6ModeSmokeTest extends TestBaseImpl
             }
             cluster.get(1).shutdown().get();
             cluster.get(1).config().set("uuid_sstable_identifiers_enabled", true); // forced off by the mode
-            restartStoppedInDse6Mode(cluster.get(1), mode);
+            restartStoppedInDseMode(cluster.get(1), mode);
             return cluster;
         }
         catch (Throwable t)

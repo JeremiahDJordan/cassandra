@@ -19,7 +19,6 @@ package org.apache.cassandra.distributed.test.dsecompat;
 import java.io.IOException;
 import java.util.Map;
 
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -35,6 +34,7 @@ import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDseMode;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -44,7 +44,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * first runs without the mode, on the storage settings the mode requires, then is restarted in it. In the mode a
  * {@code CREATE TABLE} with such a compressor is refused when it runs, {@code allow_ddl} or not.
  */
-@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse51CompressorsStartupTest extends TestBaseImpl
 {
@@ -57,8 +56,7 @@ public class Dse51CompressorsStartupTest extends TestBaseImpl
             init(cluster);
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.zstd (k int PRIMARY KEY, v int) " +
                                               "WITH compression = {'class': 'ZstdCompressor'}"));
-            IInvokableInstance node = restartedInTheMode(cluster, false);
-            assertThatThrownBy(node::startup)
+            assertThatThrownBy(() -> restartInDseMode(cluster, "DSE_5_1"))
             .hasStackTraceContaining("storage_compatibility_mode DSE_5_1 refuses starting with compressors DSE 5.1 " +
                                      "does not read: DSE could not read what it writes after a rollback; found: [" +
                                      KEYSPACE + ".zstd (ZstdCompressor)]");
@@ -76,7 +74,7 @@ public class Dse51CompressorsStartupTest extends TestBaseImpl
         try (Cluster cluster = dse51ReadyCluster())
         {
             init(cluster);
-            restartedInTheMode(cluster, true);
+            restartInDseMode(cluster, "DSE_5_1");
             try (WithProperties properties = new WithProperties().set(STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
             {
                 String zstd = withKeyspace("CREATE TABLE %s.zstd (k int PRIMARY KEY, v int) " +
@@ -111,7 +109,8 @@ public class Dse51CompressorsStartupTest extends TestBaseImpl
                 cluster.schemaChange(withKeyspace("CREATE TABLE %s." + compressor.toLowerCase() +
                                                   " (k int PRIMARY KEY, v int) WITH compression = {'class': '" +
                                                   compressor + "'}"));
-            IInvokableInstance node = restartedInTheMode(cluster, true);
+            restartInDseMode(cluster, "DSE_5_1");
+            IInvokableInstance node = cluster.get(1);
             assertThat(node.callOnInstance(DseCompat::isDse51)).isTrue();
             // announced once, at the start in the mode, with the version the node writes
             assertThat(node.logs().grep("Running in storage_compatibility_mode DSE_5_1: the node writes big me " +
@@ -129,16 +128,5 @@ public class Dse51CompressorsStartupTest extends TestBaseImpl
                                         .set("uuid_sstable_identifiers_enabled", false)
                                         .set("sstable", Map.of("selected_format", "big")))
                       .start();
-    }
-
-    /** Stops the node, sets DSE_5_1 in its configuration and, when {@code start}, starts it again. */
-    private static IInvokableInstance restartedInTheMode(Cluster cluster, boolean start) throws Exception
-    {
-        IInvokableInstance node = cluster.get(1);
-        node.shutdown().get();
-        node.config().set("storage_compatibility_mode", "DSE_5_1");
-        if (start)
-            node.startup();
-        return node;
     }
 }

@@ -18,7 +18,6 @@ package org.apache.cassandra.distributed.test.dsecompat;
 
 import java.util.Map;
 
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -30,6 +29,7 @@ import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.locator.LocalStrategy;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartStoppedInDseMode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -37,7 +37,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * {@code <graph>_pvt} of {@code LocalStrategy}, refuses to start in {@code storage_compatibility_mode: DSE_5_1} with
  * the refusal of the DSE features this software does not support.
  */
-@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse51GraphRefusalTest extends TestBaseImpl
 {
@@ -62,9 +61,8 @@ public class Dse51GraphRefusalTest extends TestBaseImpl
                                  LocalStrategy.class.getName() + "'} WHERE keyspace_name = 'g_pvt'");
             node.flush("system_schema");
             node.shutdown().get();
-            node.config().set("storage_compatibility_mode", "DSE_5_1");
 
-            assertThatThrownBy(node::startup)
+            assertThatThrownBy(() -> restartStoppedInDseMode(node, "DSE_5_1"))
             .hasStackTraceContaining("storage_compatibility_mode DSE_5_1 refuses starting with DSE features: this " +
                                      "software does not support them; remove them on DSE as the preflight report " +
                                      "says; found: [graph keyspace g]");

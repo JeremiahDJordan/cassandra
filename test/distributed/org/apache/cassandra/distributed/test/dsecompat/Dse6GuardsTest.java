@@ -158,7 +158,7 @@ public class Dse6GuardsTest extends TestBaseImpl
                 cluster.startup();
                 init(cluster);
             }
-            restartInDse6Mode(cluster, "DSE_6_8");
+            restartInDseMode(cluster, "DSE_6_8");
             return cluster;
         }
         catch (Throwable t)
@@ -171,10 +171,10 @@ public class Dse6GuardsTest extends TestBaseImpl
     /** Starts the node in the mode as a former DSE node, which has no record of a start in another mode. */
     static void restartStoppedInDse6Mode(IInvokableInstance node) throws IOException
     {
-        restartStoppedInDse6Mode(node, "DSE_6_8");
+        restartStoppedInDseMode(node, "DSE_6_8");
     }
 
-    static void restartStoppedInDse6Mode(IInvokableInstance node, String mode) throws IOException
+    static void restartStoppedInDseMode(IInvokableInstance node, String mode) throws IOException
     {
         Files.deleteIfExists(Paths.get(node.config().getString("metadata_directory"), UpgradeSourceRecord.FILE));
         node.config().set("storage_compatibility_mode", mode);
@@ -182,22 +182,22 @@ public class Dse6GuardsTest extends TestBaseImpl
     }
 
     /** Stops every node, as DSE nodes of an upgraded cluster, and starts each in the mode. */
-    static void restartInDse6Mode(Cluster cluster, String mode) throws Exception
+    static void restartInDseMode(Cluster cluster, String mode) throws Exception
     {
         for (IInvokableInstance node : cluster)
             node.shutdown().get();
-        startStoppedInDse6Mode(cluster, mode);
+        startStoppedInDseMode(cluster, mode);
     }
 
     /** Starts every node in the mode, until each sees the others up. No node answers the first: one short attempt is enough. */
-    static void startStoppedInDse6Mode(Cluster cluster, String mode) throws IOException
+    static void startStoppedInDseMode(Cluster cluster, String mode) throws IOException
     {
         try (WithProperties alone = new WithProperties().set(TCM_SHADOW_ROUND_MAX_ATTEMPTS, 1).set(TCM_SHADOW_ROUND_TIMEOUT, 2000))
         {
-            restartStoppedInDse6Mode(cluster.get(1), mode);
+            restartStoppedInDseMode(cluster.get(1), mode);
         }
         for (int node = 2; node <= cluster.size(); node++)
-            restartStoppedInDse6Mode(cluster.get(node), mode);
+            restartStoppedInDseMode(cluster.get(node), mode);
         for (IInvokableInstance node : cluster)
             ClusterUtils.awaitRingHealthy(node);
     }

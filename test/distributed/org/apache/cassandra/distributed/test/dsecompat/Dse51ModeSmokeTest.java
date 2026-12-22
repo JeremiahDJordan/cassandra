@@ -35,7 +35,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
@@ -64,13 +63,19 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.service.DseUpgradeMarker;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartStoppedInDseMode;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -85,7 +90,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * and {@code system.peers} sstables DSE 5.1.51 wrote, and gossips its DSE state in DSE 5.1's form. For a rollback in
  * place, a node in the mode writes no row of {@code system_schema} and only big {@code me} sstables.
  */
-@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse51ModeSmokeTest extends TestBaseImpl
 {
@@ -147,6 +151,11 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
                                                   "\"workload\":\"Cassandra\",\"workloads\":\"Cassandra\"," +
                                                   "\"active\":\"true\"}");
             assertThat(gossiped.keySet()).allMatch(ordinal -> ordinal <= ApplicationState.INDEX_STATUS.ordinal());
+            // the pre-4.0 states with the values DSE 5.1 reads
+            String address = cluster.get(1).config().broadcastAddress().getAddress().getHostAddress();
+            assertThat(gossiped.get(ApplicationState.STATUS.ordinal())).startsWith("NORMAL,");
+            assertThat(gossiped).containsEntry(ApplicationState.INTERNAL_IP.ordinal(), address)
+                                .containsEntry(ApplicationState.RPC_ADDRESS.ordinal(), address);
         }
     }
 
@@ -228,6 +237,9 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
         try (Cluster cluster = upgradedNodes(1, beforeTheStop, afterTheStop,
                                              "CREATE TABLE %s.t (id int PRIMARY KEY, v text)"))
         {
+            // the status DSE 5.1 reads, also while this node knows no older one
+            assertThat(cluster.get(1).callOnInstance(() -> Gossiper.instance.getEndpointStateForEndpoint(FBUtilities.getBroadcastAddressAndPort())
+                                                                            .getApplicationState(ApplicationState.STATUS).value)).startsWith("NORMAL,");
             IInvokableInstance instance = cluster.get(1);
             for (int i = 0; i < ROWS; i++)
             {
@@ -348,14 +360,15 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
             init(cluster, nodes);
             for (String statement : schema)
                 cluster.schemaChange(withKeyspace(statement));
-            for (int node = 1; node <= nodes; node++)
+            for (IInvokableInstance instance : cluster)
             {
-                IInvokableInstance instance = cluster.get(node);
                 beforeTheStop.run(instance);
                 instance.shutdown().get();
+            }
+            for (IInvokableInstance instance : cluster)
+            {
                 afterTheStop.run(instance);
-                instance.config().set("storage_compatibility_mode", "DSE_5_1");
-                instance.startup();
+                restartStoppedInDseMode(instance, "DSE_5_1");
             }
             return cluster;
         }
@@ -376,17 +389,25 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
     /**
      * A node in the mode starts on the {@code system.local} and {@code system.peers} sstables a DSE 5.1.51 node wrote
      * (the compacted ones of node 1 of the DSE 5.1.51 fixtures), copied into its data directory while it is down: the
-     * start reads them with the five columns DSE 5.1 adds skipped and migrates both peers to {@code peers_v2}.
+     * start reads them with the five columns DSE 5.1 adds skipped and writes both peers to {@code peers_v2}. Before
+     * that it connects to both, which don't answer, as to DSE nodes, and has them as members of the ring. The next start
+     * takes the peers its commit log changed.
      */
     @Test
     public void aNodeInTheModeStartsOnTheSystemSSTablesDse51Wrote() throws Throwable
     {
         DseFixtures.assumeSupported(StorageCompatibilityMode.DSE_5_1);
-        try (Cluster cluster = upgradedNodes(1))
+        // no peer answers: one short attempt is enough
+        try (WithProperties alone = new WithProperties().set(TCM_SHADOW_ROUND_MAX_ATTEMPTS, 1).set(TCM_SHADOW_ROUND_TIMEOUT, 2000);
+             Cluster cluster = upgradedNodes(1))
         {
             IInvokableInstance instance = cluster.get(1);
             String dataDirectory = instance.callOnInstance(() -> DatabaseDescriptor.getAllDataFileLocations()[0]
                                                                                    .absolutePath());
+            // as DSE 5.1 leaves it, newer than the release this software wrote
+            instance.executeInternal("UPDATE system.local SET release_version = ? WHERE key = 'local'", Dse51Fixtures.RELEASE_VERSION);
+            instance.flush("system");
+            long mark = instance.logs().mark();
             instance.shutdown().get();
 
             Path captured = DseFixtures.dse51().systemSSTables(true);
@@ -408,6 +429,10 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
 
             instance.startup();
             assertMarker(instance);
+            assertThat(instance.logs().grep(mark, "connecting to the DSE peers \\[.*\\] with the pre-4.0 handshake").getResult())
+            .singleElement().asString().contains("/127.0.51.12:", "/127.0.51.13:");
+            assertThat(instance.callOnInstance(Dse51ModeSmokeTest::joinedPeers))
+            .isEqualTo(Map.of("127.0.51.12", "[-1824726619835567993]", "127.0.51.13", "[-2751153962405162262]"));
             for (String table : List.of("system.local", "system.peers"))
             {
                 List<String> columns = instance.callOnInstance(() -> {
@@ -434,6 +459,23 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
                 }
                 assertThat(found).as(table).isEqualTo(tokens);
             }
+
+            // the commit log of DSE 5.1 after a rollback, with a new peer and the removal of another
+            instance.executeInternal("UPDATE system.local SET release_version = ? WHERE key = 'local'", Dse51Fixtures.RELEASE_VERSION);
+            instance.executeInternal("INSERT INTO system.peers (peer, data_center, rack, host_id, release_version, rpc_address, tokens) " +
+                                     "VALUES (?, 'Cassandra', 'rack1', ?, ?, ?, ?)",
+                                     InetAddress.getByName("127.0.51.14"), UUID.randomUUID(), Dse51Fixtures.RELEASE_VERSION,
+                                     InetAddress.getByName("127.0.51.4"), Set.of("42"));
+            for (String table : List.of("system.peers", "system.peers_v2"))
+                instance.executeInternal("DELETE FROM " + table + " WHERE peer = ?", InetAddress.getByName("127.0.51.13"));
+            mark = instance.logs().mark();
+            instance.shutdown().get();
+            instance.startup();
+            List<String> connecting = instance.logs().grep(mark, "connecting to the DSE peers \\[.*\\] with the pre-4.0 handshake").getResult();
+            assertThat(connecting).hasSize(2);
+            assertThat(connecting.get(1)).contains("[/127.0.51.14:");
+            assertThat(instance.callOnInstance(Dse51ModeSmokeTest::joinedPeers))
+            .isEqualTo(Map.of("127.0.51.12", "[-1824726619835567993]", "127.0.51.14", "[42]"));
         }
     }
 
@@ -495,6 +537,17 @@ public class Dse51ModeSmokeTest extends TestBaseImpl
             }
             awaitHintsDelivered(coordinator, replica, 2 * ROWS);
         }
+    }
+
+    /** The tokens in the cluster metadata of each joined node but this one, by address. */
+    private static Map<String, String> joinedPeers()
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        Map<String, String> joined = new HashMap<>();
+        for (Map.Entry<NodeId, NodeState> node : metadata.directory.states.entrySet())
+            if (node.getValue() == NodeState.JOINED && !node.getKey().equals(metadata.myNodeId()))
+                joined.put(metadata.directory.endpoint(node.getKey()).getHostAddress(false), metadata.tokenMap.tokens(node.getKey()).toString());
+        return joined;
     }
 
     /** {@link #ROWS} rows from {@code first} on, written through node 1 at ONE. */

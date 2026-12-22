@@ -32,7 +32,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
-import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDse6Mode;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDseMode;
 
 /**
  * {@code DSE_6_9} -> {@code UPGRADING} -> {@code NONE}, one node at a time (see {@link DseModeToUpgradingTestBase}),
@@ -62,7 +62,7 @@ public class Dse6ModeToUpgradingTest extends DseModeToUpgradingTestBase
                 cluster.startup();
                 init(cluster, NODES);
                 createTables(cluster);
-                restartInDse6Mode(cluster, "DSE_6_9");
+                restartInDseMode(cluster, "DSE_6_9");
             }
 
             rollToUpgradingThenNone(cluster, () -> List.of(DseUpgradeMarker.path().toString()),

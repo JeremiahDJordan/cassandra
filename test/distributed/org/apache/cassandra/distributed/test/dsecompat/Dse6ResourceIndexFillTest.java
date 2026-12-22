@@ -62,7 +62,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
-import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.startStoppedInDse6Mode;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.startStoppedInDseMode;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
@@ -104,7 +104,7 @@ public class Dse6ResourceIndexFillTest extends TestBaseImpl
                 node.runOnInstance(Dse6ResourceIndexFillTest::writeSystemAuthOfDse);
                 node.shutdown().get();
             }
-            startStoppedInDse6Mode(cluster, "DSE_6_8");
+            startStoppedInDseMode(cluster, "DSE_6_8");
 
             // a grant made in the mode through the authorizer, as GRANT makes it, and one written as DSE writes it
             cluster.get(1).runOnInstance(() -> DatabaseDescriptor.getAuthorizer().grant(AuthenticatedUser.SYSTEM_USER, EnumSet.of(Permission.SELECT),

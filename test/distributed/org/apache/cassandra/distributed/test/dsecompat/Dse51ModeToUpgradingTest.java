@@ -19,12 +19,10 @@ package org.apache.cassandra.distributed.test.dsecompat;
 import java.util.List;
 import java.util.Map;
 
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
 import org.apache.cassandra.distributed.Cluster;
-import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableCallable;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.dsecompat.DseFixtures;
@@ -35,13 +33,13 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.test.dsecompat.Dse6GuardsTest.restartInDseMode;
 
 /**
  * {@code DSE_5_1} -> {@code UPGRADING} -> {@code NONE}, one node at a time (see {@link DseModeToUpgradingTestBase}):
  * the big me sstables of the mode are read after the switch, and the startup check of the DSE 5.1 mode refuses the
  * files of a node that ran outside it.
  */
-@Ignore("switches from HCD_1 to a DSE mode, which upgrade_source_mode refuses on this release")
 @Category(SlowDseUpgradeTests.class)
 public class Dse51ModeToUpgradingTest extends DseModeToUpgradingTestBase
 {
@@ -67,10 +65,9 @@ public class Dse51ModeToUpgradingTest extends DseModeToUpgradingTestBase
             cluster.startup();
             init(cluster, NODES);
             createTables(cluster);
-            for (IInvokableInstance instance : cluster)
-                restart(instance, "DSE_5_1");
+            restartInDseMode(cluster, "DSE_5_1");
 
-            // the system.local sstables written outside the mode are big oa, which the check of DSE_5_1 accepts
+            // the system.local sstables written outside the mode are big nb, which the check of DSE_5_1 accepts
             rollToUpgradingThenNone(cluster, UPGRADE_FILES, "DSE_5_1", null);
         }
     }
