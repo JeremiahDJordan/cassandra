@@ -1353,18 +1353,23 @@ public abstract class InMemoryReadTrie<T>
     /// Fast implementation using integer node addresses.
     public T get(ByteComparable path)
     {
-        int n = root;
+        return getNodeContent(findNode(root, path));
+    }
+
+    /// The node to which `path` leads from the given one if that node has content, otherwise possibly [#NONE].
+    int findNode(int n, ByteComparable path)
+    {
         ByteSource source = path.asComparableBytes(byteComparableVersion);
         while (!isNull(n))
         {
             int c = source.next();
             if (c == ByteSource.END_OF_STREAM)
-                return getNodeContent(n);
+                return n;
 
             n = advance(n, c, source);
         }
 
-        return null;
+        return NONE;
     }
 
     public boolean isEmpty()
