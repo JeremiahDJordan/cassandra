@@ -847,7 +847,7 @@ public class Keyspace
 
     public static Iterable<Keyspace> nonLocalStrategy()
     {
-        return Iterables.transform(Schema.instance.distributedKeyspaces().names(), Keyspace::open);
+        return Iterables.transform(Schema.instance.getNonLocalStrategyKeyspaces().names(), Keyspace::open);
     }
 
     /** Every distributed keyspace, see {@link Schema#distributedKeyspacesWithLocalStrategy()}. */

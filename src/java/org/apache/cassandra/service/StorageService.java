@@ -2068,7 +2068,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         // some people just want to get a visual representation of things. Allow null and set it to the first
         // non-system keyspace.
         if (keyspace == null)
-            keyspace = Schema.instance.distributedKeyspaces().iterator().next().name;
+            keyspace = Schema.instance.getNonLocalStrategyKeyspaces().iterator().next().name;
 
         Map<List<String>, List<String>> map = new HashMap<>();
         for (Entry<Range<Token>, VersionedEndpoints.ForRange> entry : ClusterMetadata.current().pendingRanges(Keyspace.open(keyspace).getMetadata()).entrySet())
@@ -2125,7 +2125,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         // some people just want to get a visual representation of things. Allow null and set it to the first
         // non-system keyspace.
         if (keyspace == null)
-            keyspace = Schema.instance.distributedKeyspaces().iterator().next().name;
+            keyspace = Schema.instance.getNonLocalStrategyKeyspaces().iterator().next().name;
 
         List<Range<Token>> ranges = getAllRanges(sortedTokens);
         return constructRangeToEndpointMap(keyspace, ranges);
@@ -3628,7 +3628,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         for (KeyspaceMetadata keyspace : metadata.schema.getKeyspaces())
         {
             String ksName = keyspace.name;
-            if (SchemaConstants.REPLICATED_SYSTEM_KEYSPACE_NAMES.contains(ksName))
+            if (SchemaConstants.REPLICATED_SYSTEM_KEYSPACE_NAMES.contains(ksName) || keyspace.params.replication.isLocal())
                 continue;
 
             if (DatabaseDescriptor.skipPaxosRepairOnTopologyChangeKeyspaces().contains(ksName))
@@ -4852,7 +4852,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         }
         else
         {
+            // without the keyspaces DSE left with LocalStrategy, whose settings never match those of the others
             Set<String> userKeyspaces = metadata.schema.getKeyspaces()
+                                                       .filter(ksm -> !ksm.params.replication.isLocal())
                                                        .without(SchemaConstants.REPLICATED_SYSTEM_KEYSPACE_NAMES)
                                                        .names();
 
@@ -4944,7 +4946,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public List<String> getNonLocalStrategyKeyspaces()
     {
-        return Lists.newArrayList(Schema.instance.distributedKeyspaces().names());
+        return Lists.newArrayList(Schema.instance.getNonLocalStrategyKeyspaces().names());
     }
 
     @Override

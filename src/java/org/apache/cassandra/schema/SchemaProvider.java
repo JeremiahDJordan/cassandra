@@ -65,8 +65,8 @@ public interface SchemaProvider
     Keyspaces distributedKeyspaces();
 
     /**
-     * Every distributed keyspace. The distributed schema of this release has no keyspace with {@link LocalStrategy},
-     * which the DSE 6 local keyspaces have in the DSE modes: the same as {@link #distributedKeyspaces()}.
+     * Every distributed keyspace, with those that DSE left with {@link LocalStrategy}: the same as
+     * {@link #distributedKeyspaces()}.
      */
     default Keyspaces distributedKeyspacesWithLocalStrategy()
     {
