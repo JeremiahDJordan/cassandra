@@ -18,16 +18,20 @@
 
 package org.apache.cassandra.distributed.test.sai;
 
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -37,9 +41,19 @@ import static org.junit.Assert.assertEquals;
 /**
  * ANN queries of the whole ring while nodes have data of ranges that they don't replicate anymore.
  */
+@RunWith(Parameterized.class)
 public class VectorRangeOwnershipTest extends TestBaseImpl
 {
     private static final int ROWS = 60;
+
+    @Parameterized.Parameter
+    public boolean trieReadPath;
+
+    @Parameterized.Parameters(name = "trieReadPath={0}")
+    public static Object[] parameters()
+    {
+        return new Object[] { false, true };
+    }
 
     @Test
     public void testDecreasedReplicationFactor() throws Throwable
@@ -68,13 +82,19 @@ public class VectorRangeOwnershipTest extends TestBaseImpl
         }
     }
 
-    private static Cluster cluster(int nodes) throws Throwable
+    private Cluster cluster(int nodes) throws Throwable
     {
         return Cluster.build(nodes)
                       .withDataDirCount(1)
                       .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(3))
                       .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(3, "dc0", "rack0"))
-                      .withConfig(config -> config.with(GOSSIP, NETWORK))
+                      .withConfig(config -> {
+                          config.with(GOSSIP, NETWORK);
+                          if (trieReadPath)
+                              config.set("memtable", Map.of("configurations", Map.of("default", Map.of("class_name", "TrieMemtable"))))
+                                    .set("storage_compatibility_mode", StorageCompatibilityMode.NONE.name())
+                                    .set("trie_read_path_enabled", true);
+                      })
                       .start();
     }
 

@@ -141,7 +141,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         return replicatedRanges == null || isInRanges(key, replicatedRanges);
     }
 
-    private static boolean isInRanges(DecoratedKey key, List<AbstractBounds<PartitionPosition>> ranges)
+    static boolean isInRanges(DecoratedKey key, List<AbstractBounds<PartitionPosition>> ranges)
     {
         for (AbstractBounds<PartitionPosition> range : ranges)
             if (range.contains(key))
@@ -187,7 +187,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             try
             {
                 FilterTree filterTree = analyzeFilter();
-                maybeTriggerReferencedIndexesGuardrail(filterTree);
+                maybeTriggerReferencedIndexesGuardrail(filterTree, controller, command);
 
                 plan = controller.buildPlan();
 
@@ -243,7 +243,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
     }
 
-    private void maybeTriggerReferencedIndexesGuardrail(FilterTree filterTree)
+    static void maybeTriggerReferencedIndexesGuardrail(FilterTree filterTree, QueryController controller, ReadCommand command)
     {
         if (!Guardrails.saiSSTableIndexesPerQuery.enabled())
             return;

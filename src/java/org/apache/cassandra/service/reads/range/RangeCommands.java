@@ -18,7 +18,14 @@
 
 package org.apache.cassandra.service.reads.range;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
@@ -31,13 +38,18 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
+import org.apache.cassandra.service.reads.trie.TrieReadResult;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
@@ -62,6 +74,17 @@ public class RangeCommands
                                                Dispatcher.RequestTime requestTime,
                                                QueryInfoTracker.ReadTracker readTracker)
     {
+        if (command.isTopK() && DatabaseDescriptor.isTrieReadPathEnabled())
+        {
+            // The trie path returns the top-k rows already in their final order, so they are not reordered again.
+            TrieReadResult trieResult = TrieCoordinatorExecutor.tryExecuteTopKRange(command, consistencyLevel, requestTime, readTracker);
+            if (trieResult != null)
+                return command.limits().filter(trieResult.toPartitionIterator(),
+                                               command.nowInSec(),
+                                               command.selectsFullPartition(),
+                                               command.metadata().enforceStrictLiveness());
+        }
+
         // Note that in general, a RangeCommandIterator will honor the command limit for each range, but will not enforce it globally.
         RangeCommandIterator rangeCommands = rangeCommandIterator(command, consistencyLevel, requestTime, readTracker);
         return command.limits().filter(command.postReconciliationProcessing(rangeCommands),
@@ -79,6 +102,53 @@ public class RangeCommands
                                                                    keyspace,
                                                                    consistencyLevel);
         return new ReplicaPlanMerger(replicaPlans, keyspace, consistencyLevel);
+    }
+
+    /// Returns the plan of a top-k read of the whole `command` range from the union of the replicas each of its
+    /// sub-ranges reads from at `consistencyLevel`, as [ScanAllRangesCommandIterator] does, or null if there are none.
+    @Nullable
+    public static ScanAllRangesPlan scanAllRangesPlan(PartitionRangeReadCommand command, ConsistencyLevel consistencyLevel)
+    {
+        Keyspace keyspace = Keyspace.open(command.metadata().keyspace);
+        ReplicaPlanIterator replicaPlans = new ReplicaPlanIterator(command.dataRange().keyRange(),
+                                                                   command.indexQueryPlan(),
+                                                                   keyspace,
+                                                                   consistencyLevel);
+        Set<InetAddressAndPort> replicasToQuery = new HashSet<>();
+        Map<InetAddressAndPort, ScanAllRangesCommandIterator.ReplicatedRanges> replicatedRanges = new HashMap<>();
+        int planCount = 0;
+        while (replicaPlans.hasNext())
+        {
+            ReplicaPlan.ForRangeRead replicaPlan = replicaPlans.next();
+            replicasToQuery.addAll(replicaPlan.contacts().endpoints());
+            for (InetAddressAndPort endpoint : replicaPlan.readCandidates().endpoints())
+                replicatedRanges.computeIfAbsent(endpoint, e -> new ScanAllRangesCommandIterator.ReplicatedRanges()).add(replicaPlan.range(), planCount);
+            planCount++;
+        }
+        if (replicasToQuery.isEmpty())
+            return null;
+
+        ReplicaPlan.ForRangeRead plan = ReplicaPlans.forFullRangeRead(keyspace, consistencyLevel, command.dataRange().keyRange(), replicasToQuery, replicaPlans.size());
+        List<ReadCommand> commands = new ArrayList<>(plan.contacts().size());
+        for (Replica replica : plan.contacts())
+        {
+            ScanAllRangesCommandIterator.ReplicatedRanges ranges = replicatedRanges.get(replica.endpoint());
+            commands.add(ranges.planCount == planCount ? command : command.withReplicatedRanges(ranges.ranges));
+        }
+        return new ScanAllRangesPlan(plan, commands);
+    }
+
+    /// The plan of a top-k read of a whole range, with a command for each contact in the same order.
+    public static final class ScanAllRangesPlan
+    {
+        public final ReplicaPlan.ForRangeRead replicaPlan;
+        public final List<ReadCommand> commands;
+
+        private ScanAllRangesPlan(ReplicaPlan.ForRangeRead replicaPlan, List<ReadCommand> commands)
+        {
+            this.replicaPlan = replicaPlan;
+            this.commands = commands;
+        }
     }
 
     @VisibleForTesting

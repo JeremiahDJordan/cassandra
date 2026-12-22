@@ -19,11 +19,13 @@
 package org.apache.cassandra.index.sai.utils;
 
 import java.nio.ByteBuffer;
+import javax.annotation.Nullable;
 
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -87,6 +89,32 @@ public abstract class PrimaryKeyWithSortKey implements PrimaryKey
         }
         return sourceTable.equals(((CellWithSource<?>) cell).sourceTable())
                && isIndexDataEqualToLiveData(cell.buffer());
+    }
+
+    /**
+     * Same as {@link #isIndexDataValid(Row, long)}, for callers that reconcile the indexed cell themselves.
+     *
+     * @param isStatic whether the cell belongs to the static row
+     * @param liveCell the reconciled cell of the indexed column, or null if the row has none
+     * @param liveCellSource the memtable or {@link SSTableId} the reconciled cell came from, or null if unknown
+     */
+    public boolean isIndexDataValid(boolean isStatic, @Nullable CellData<?, ?> liveCell, @Nullable Object liveCellSource, long nowInSecs)
+    {
+        ColumnMetadata column = context.getDefinition();
+        if (column.isPrimaryKeyColumn())
+            return true;
+        if (isStatic != column.isStatic())
+            return true;
+        if (liveCell == null || !liveCell.isLive(nowInSecs))
+            return false;
+        if (liveCellSource != null && !sourceTable.equals(liveCellSource))
+            return false;
+        return isIndexDataEqualToLiveData(liveCell.buffer());
+    }
+
+    public Object sourceTable()
+    {
+        return sourceTable;
     }
 
     /**

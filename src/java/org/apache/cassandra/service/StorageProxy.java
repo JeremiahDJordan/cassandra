@@ -2698,6 +2698,14 @@ public class StorageProxy implements StorageProxyMBean
         long start = nanoTime();
         try
         {
+            if (DatabaseDescriptor.isTrieReadPathEnabled() && group.queries.size() == 1 && group.queries.get(0).isTopK())
+            {
+                // The trie path returns the top-k rows already in their final order.
+                TrieReadResult trieResult = TrieCoordinatorExecutor.tryExecuteSinglePartition(group.queries.get(0), consistencyLevel, requestTime, readTracker);
+                if (trieResult != null)
+                    return trieResult.toPartitionIterator();
+            }
+
             PartitionIterator result = fetchRows(group.queries, consistencyLevel, requestTime, readTracker);
 
             // Let the indexes do any processing here, including reordering results, before applying the limits.
@@ -2818,7 +2826,8 @@ public class StorageProxy implements StorageProxyMBean
     {
         int cmdCount = commands.size();
 
-        if (DatabaseDescriptor.isTrieReadPathEnabled())
+        // Top-k reads are reordered by the caller after this returns, which the trie path must not be followed by.
+        if (DatabaseDescriptor.isTrieReadPathEnabled() && !commands.get(0).isTopK())
         {
             if (cmdCount == 1)
             {
