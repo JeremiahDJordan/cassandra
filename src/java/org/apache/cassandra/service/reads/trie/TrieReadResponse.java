@@ -25,16 +25,21 @@ import java.util.List;
 import java.util.UUID;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskRangeTrie;
+import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -405,56 +410,268 @@ public abstract class TrieReadResponse
                                            liveEncodingStats);
         }
 
-        /// Computes the canonical MD5 digest directly over raw live trie bytes plus, in `EXACT` mode, canonical
-        /// logical deletion markers and omitted live entries (using absolute timestamps and omitting tombstone
-        /// `localDeletionTime`, matching legacy `DeletionTime.digest`).
+        /// Computes the canonical MD5 digest: the logical live entries, in key order, with absolute timestamps and
+        /// TTLs (see [LiveDigestAccumulator]), then the response metadata and, in `EXACT` mode, the logical deletion
+        /// markers and omitted live entries. Nothing in it depends on the encoding of [#liveTrieBytes], so replicas
+        /// holding the same data in different sstables or memtables give the same digest.
         public ByteBuffer computeCanonicalDigest()
         {
-            MessageDigest md = MD5Digest.threadLocalMD5Digest();
-            updateLong(md, tableSchemaVersion.getMostSignificantBits());
-            updateLong(md, tableSchemaVersion.getLeastSignificantBits());
-            md.update(deletionSummary.mode.code);
-            md.update((byte) (hasMoreData() ? 1 : 0));
-            updateInt(md, rowCount);
-
-            updateLong(md, liveEncodingStats.minTimestamp);
-            updateLong(md, liveEncodingStats.minLocalDeletionTime);
-            updateInt(md, liveEncodingStats.minTTL);
-
-            updateInt(md, staticColumnNames.length);
-            for (int i = 0; i < staticColumnNames.length; i++)
-            {
-                ByteBuffer name = staticColumnNames[i];
-                updateInt(md, name.remaining());
-                md.update(name.duplicate());
-                updateInt(md, staticColumnIndexes[i]);
-            }
-            updateInt(md, regularColumnNames.length);
-            for (int i = 0; i < regularColumnNames.length; i++)
-            {
-                ByteBuffer name = regularColumnNames[i];
-                updateInt(md, name.remaining());
-                md.update(name.duplicate());
-                updateInt(md, regularColumnIndexes[i]);
-            }
-
-            // Raw live trie bytes (cursor-free).
-            updateInt(md, liveTrieBytes.length);
-            if (liveTrieBytes.length > 0)
-            {
-                updateLong(md, liveTrieRootPos);
-                md.update(liveTrieBytes);
-            }
-
-            if (deletionSummary.mode == TrieSummaryMode.EXACT)
-                updateExactDeletionDigest(md, deletionSummary);
-
-            return ByteBuffer.wrap(md.digest());
+            LiveDigestAccumulator acc = new LiveDigestAccumulator(MD5Digest.threadLocalMD5Digest());
+            if (liveTrieBytes.length > 0 && liveTrieRootPos > 0)
+                acc.addAll(liveTrieBytes, liveTrieRootPos, liveEncodingStats);
+            return acc.finish(tableSchemaVersion,
+                              hasMoreData(),
+                              rowCount,
+                              staticColumnNames,
+                              staticColumnIndexes,
+                              regularColumnNames,
+                              regularColumnIndexes,
+                              deletionSummary);
         }
 
         public TrieDigestResponse toDigestResponse()
         {
             return new TrieDigestResponse(deletionSummary.mode, hasMoreData(), digest());
+        }
+    }
+
+    /// Digests the live entries of a response in ascending key order. A replica answering a digest query feeds them
+    /// in as its read produces them; [TrieDataResponse#computeCanonicalDigest] decodes them from the serialized live
+    /// trie. Each entry contributes its key and kind and, for liveness and cells, the absolute timestamp, TTL,
+    /// expiration time (only when expiring) and value.
+    public static final class LiveDigestAccumulator
+    {
+        private static final byte KIND_PARTITION_MARKER = 0;
+        private static final byte KIND_COMPLEX_MARKER = 1;
+        private static final byte KIND_LIVENESS = 2;
+        private static final byte KIND_CELL = 3;
+
+        private final MessageDigest md;
+
+        public LiveDigestAccumulator(MessageDigest md)
+        {
+            this.md = md;
+        }
+
+        /// Adds the entry with key `prefix || body[0, bodyLength)` (`prefix` may be null) and the given content, which
+        /// is one of the objects of a live trie: a partition marker, a complex column marker, a [LivenessInfo] or a
+        /// [CellData].
+        public void add(@Nullable byte[] prefix, byte[] body, int bodyLength, Object content)
+        {
+            int prefixLength = prefix == null ? 0 : prefix.length;
+            updateInt(md, prefixLength + bodyLength);
+            if (prefixLength > 0)
+                md.update(prefix);
+            md.update(body, 0, bodyLength);
+
+            if (content instanceof CellData)
+            {
+                CellData<?, ?> cell = (CellData<?, ?>) content;
+                updateCellHeader(cell.isTombstone(), cell.timestamp(), cell.ttl(), cell.localDeletionTime());
+                ByteBuffer value = cell.buffer();
+                updateInt(md, value.remaining());
+                md.update(value.duplicate());
+            }
+            else if (content instanceof LivenessInfo)
+            {
+                LivenessInfo info = (LivenessInfo) content;
+                updateLiveness(info.isEmpty(), info.timestamp(), info.ttl(), info.localExpirationTime());
+            }
+            else if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
+            {
+                md.update(KIND_COMPLEX_MARKER);
+            }
+            else if (content == TrieBackedPartition.PARTITION_MARKER)
+            {
+                md.update(KIND_PARTITION_MARKER);
+            }
+            else
+            {
+                throw new IllegalArgumentException("Unexpected live trie content: " + content);
+            }
+        }
+
+        /// Adds the entries of the serialized live trie `trieBytes`, whose content is encoded against `stats`.
+        void addAll(byte[] trieBytes, long rootPos, EncodingStats stats)
+        {
+            Decoder decoder = new Decoder(stats);
+            OnDiskTrie<Decoder> trie = OnDiskTrie.open(ByteBuffer.wrap(trieBytes),
+                                                        decoder,
+                                                        TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                        false,
+                                                        rootPos);
+            try (Cursor<Decoder> cursor = trie.cursor(Direction.FORWARD))
+            {
+                TriePathReconstructor path = new TriePathReconstructor();
+                long pos = cursor.getPositionAndAssertFresh();
+                while (true)
+                {
+                    if (BasicCursor.content(cursor, pos) != null)
+                    {
+                        updateInt(md, path.keyPos);
+                        md.update(path.keyBytes, 0, path.keyPos);
+                        decoder.update(this);
+                    }
+                    long next = cursor.advanceMultiple(path);
+                    if (Cursor.isExhausted(next))
+                        break;
+                    TrieReadMergeResolver.advancePath(path, pos, next);
+                    pos = next;
+                }
+            }
+        }
+
+        private void updateLiveness(boolean isEmpty, long timestamp, int ttl, long localExpirationTime)
+        {
+            md.update(KIND_LIVENESS);
+            md.update((byte) (isEmpty ? 1 : 0));
+            if (isEmpty)
+                return;
+            updateLong(md, timestamp);
+            updateInt(md, ttl);
+            if (ttl != LivenessInfo.NO_TTL)
+                updateLong(md, localExpirationTime);
+        }
+
+        private void updateCellHeader(boolean isTombstone, long timestamp, int ttl, long localDeletionTime)
+        {
+            md.update(KIND_CELL);
+            md.update((byte) (isTombstone ? 1 : 0));
+            updateLong(md, timestamp);
+            updateInt(md, ttl);
+            // A tombstone's localDeletionTime is left out, as in DeletionTime.digest.
+            if (!isTombstone && ttl != CellData.NO_TTL)
+                updateLong(md, localDeletionTime);
+        }
+
+        /// Completes the digest with the response metadata and deletion summary. The accumulator cannot be used after.
+        public ByteBuffer finish(UUID tableSchemaVersion,
+                                 boolean hasMoreData,
+                                 int rowCount,
+                                 ByteBuffer[] staticColumnNames,
+                                 int[] staticColumnIndexes,
+                                 ByteBuffer[] regularColumnNames,
+                                 int[] regularColumnIndexes,
+                                 DeletionSummary deletionSummary)
+        {
+            md.update((byte) 0xFF);
+            updateLong(md, tableSchemaVersion.getMostSignificantBits());
+            updateLong(md, tableSchemaVersion.getLeastSignificantBits());
+            md.update(deletionSummary.mode.code);
+            md.update((byte) (hasMoreData ? 1 : 0));
+            updateInt(md, rowCount);
+            updateColumnsDigest(md, staticColumnNames, staticColumnIndexes);
+            updateColumnsDigest(md, regularColumnNames, regularColumnIndexes);
+            if (deletionSummary.mode == TrieSummaryMode.EXACT)
+                updateExactDeletionDigest(md, deletionSummary);
+            return ByteBuffer.wrap(md.digest());
+        }
+
+        /// Reads the content of a live trie the way [TrieTableSerDe.ContentSerDe] does, keeping the fields of the
+        /// entry last read instead of building an object for it.
+        private static final class Decoder implements OnDiskCursor.DataDeserializer<Decoder>
+        {
+            private final EncodingStats stats;
+            private int type;
+            private boolean isTombstone;
+            private boolean isEmptyLiveness;
+            private long timestamp;
+            private int ttl;
+            private long localDeletionTime;
+            private byte[] value = new byte[64];
+            private int valueLength;
+
+            Decoder(EncodingStats stats)
+            {
+                this.stats = stats;
+            }
+
+            @Override
+            public Decoder deserialize(DataInputPlus in, int length) throws IOException
+            {
+                long start = OnDiskCursor.position(in);
+                type = in.readByte();
+                switch (type)
+                {
+                    case TrieTableSerDe.TYPE_PARTITION_MARKER:
+                    case TrieTableSerDe.TYPE_COMPLEX_MARKER:
+                        break;
+                    case TrieTableSerDe.TYPE_EMPTY_LIVENESS:
+                        isEmptyLiveness = true;
+                        break;
+                    case TrieTableSerDe.TYPE_LIVENESS:
+                        isEmptyLiveness = false;
+                        boolean isExpiringLiveness = in.readBoolean();
+                        timestamp = in.readUnsignedVInt() + stats.minTimestamp;
+                        ttl = LivenessInfo.NO_TTL;
+                        if (isExpiringLiveness)
+                        {
+                            ttl = in.readUnsignedVInt32() + stats.minTTL;
+                            localDeletionTime = readLocalDeletionTime(in);
+                        }
+                        break;
+                    case TrieTableSerDe.TYPE_CELL:
+                        int flags = in.readUnsignedByte();
+                        isTombstone = (flags & TrieTableSerDe.CELL_IS_DELETED) != 0;
+                        boolean isExpiring = (flags & TrieTableSerDe.CELL_IS_EXPIRING) != 0;
+                        timestamp = in.readUnsignedVInt() + stats.minTimestamp;
+                        localDeletionTime = isTombstone || isExpiring ? readLocalDeletionTime(in) : CellData.NO_DELETION_TIME;
+                        ttl = isExpiring ? in.readUnsignedVInt32() + stats.minTTL : CellData.NO_TTL;
+                        long remaining = length - (OnDiskCursor.position(in) - start);
+                        if (remaining < 0)
+                            throw new IOException("Cell read " + -remaining + " bytes past the end of its payload");
+                        valueLength = (int) remaining;
+                        if (value.length < valueLength)
+                            value = new byte[Math.max(valueLength, value.length * 2)];
+                        in.readFully(value, 0, valueLength);
+                        break;
+                    default:
+                        throw new IOException("Unexpected live trie content type tag: " + type);
+                }
+                long read = OnDiskCursor.position(in) - start;
+                if (read != length)
+                    throw new IOException("Read " + read + " bytes of a payload of " + length);
+                return this;
+            }
+
+            private long readLocalDeletionTime(DataInputPlus in) throws IOException
+            {
+                long ldt = in.readUnsignedVInt32() + stats.minLocalDeletionTime;
+                return ldt < 0 ? CellData.deletionTimeUnsignedIntegerToLong((int) ldt) : ldt;
+            }
+
+            void update(LiveDigestAccumulator acc)
+            {
+                switch (type)
+                {
+                    case TrieTableSerDe.TYPE_PARTITION_MARKER:
+                        acc.md.update(KIND_PARTITION_MARKER);
+                        break;
+                    case TrieTableSerDe.TYPE_COMPLEX_MARKER:
+                        acc.md.update(KIND_COMPLEX_MARKER);
+                        break;
+                    case TrieTableSerDe.TYPE_EMPTY_LIVENESS:
+                    case TrieTableSerDe.TYPE_LIVENESS:
+                        acc.updateLiveness(isEmptyLiveness, timestamp, ttl, localDeletionTime);
+                        break;
+                    default:
+                        acc.updateCellHeader(isTombstone, timestamp, ttl, localDeletionTime);
+                        updateInt(acc.md, valueLength);
+                        acc.md.update(value, 0, valueLength);
+                }
+            }
+        }
+    }
+
+    private static void updateColumnsDigest(MessageDigest md, ByteBuffer[] names, int[] indexes)
+    {
+        updateInt(md, names.length);
+        for (int i = 0; i < names.length; i++)
+        {
+            ByteBuffer name = names[i];
+            updateInt(md, name.remaining());
+            md.update(name.duplicate());
+            updateInt(md, indexes[i]);
         }
     }
 
