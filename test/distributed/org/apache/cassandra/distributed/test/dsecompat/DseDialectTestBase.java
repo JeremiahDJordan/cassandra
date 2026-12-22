@@ -62,6 +62,7 @@ import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.impl.AbstractCluster;
 import org.apache.cassandra.distributed.impl.InstanceConfig;
 import org.apache.cassandra.distributed.shared.AssertUtils;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.distributed.shared.WithProperties;
@@ -300,9 +301,60 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
     protected static void prepareUpgrade(UpgradeableCluster cluster, int node, StorageCompatibilityMode mode) throws Exception
     {
         cluster.get(node).shutdown().get();
+        configureUpgrade(cluster, node, mode);
+    }
+
+    private static void configureUpgrade(UpgradeableCluster cluster, int node, StorageCompatibilityMode mode)
+    {
         cluster.get(node).setVersion(Versions.find().getLatest(CURRENT));
         harnessBeforeNodeRestart(cluster, node);
         cluster.get(node).config().set("storage_compatibility_mode", mode.name());
+    }
+
+    /**
+     * A running cluster of this software in {@code mode}, a DSE 6 mode, with gossip, on the data that {@code setup}
+     * writes on HCD 1.2 nodes: the nodes are upgraded all at once, as HCD 1.2 nodes don't form a cluster with gossip at
+     * version 11. To be used and closed within {@link #harnessProperties}.
+     */
+    protected static UpgradeableCluster formerDseNodes(int nodes, StorageCompatibilityMode mode, Consumer<IInstanceConfig> extraConfig,
+                                                       RunOnCluster setup) throws Throwable
+    {
+        UpgradeableCluster cluster = hcd12Cluster(nodes, extraConfig);
+        try
+        {
+            setup.run(cluster);
+            for (int node = 1; node <= nodes; node++)
+                cluster.get(node).shutdown().get();
+            for (int node = 1; node <= nodes; node++)
+            {
+                cluster.get(node).config().with(Feature.GOSSIP, Feature.NETWORK);
+                configureUpgrade(cluster, node, mode);
+                cluster.get(node).startup();
+            }
+            for (int node = 1; node <= nodes; node++)
+                ClusterUtils.awaitRingHealthy(cluster.get(node));
+            return cluster;
+        }
+        catch (Throwable t)
+        {
+            cluster.close();
+            throw t;
+        }
+    }
+
+    /** Stops the node and starts it as HCD 1.2 on the files it has, as a node rolled back in place to DSE. */
+    protected static void rollBackToHcd12(UpgradeableCluster cluster, int node) throws Exception
+    {
+        cluster.get(node).shutdown().get();
+        InstanceConfig config = (InstanceConfig) cluster.get(node).config();
+        Path metadata = Paths.get(config.getString("metadata_directory"));
+        for (String file : new String[]{ "nodes/.imported-by-hcd", "upgrade_source_mode", "dse-upgrade-in-progress" })
+            Files.deleteIfExists(metadata.resolve(file));
+        for (String key : new String[]{ "storage_compatibility_mode", "uuid_sstable_identifiers_enabled", "paxos_variant" })
+            config.remove(key);
+        harnessConfig(config);
+        cluster.get(node).setVersion(hcd12Version());
+        cluster.get(node).startup();
     }
 
     /**
