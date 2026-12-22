@@ -20,9 +20,12 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 
+import com.google.common.collect.Iterables;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -39,15 +42,18 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.CompactionTask;
+import org.apache.cassandra.db.compaction.CompactionTasks;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.compaction.writers.MaxSSTableSizeWriter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -62,6 +68,7 @@ import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.utils.FBUtilities;
@@ -576,6 +583,157 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
 
         assertRows(execute("SELECT pk, ck, v FROM %s WHERE pk = 3"), row(3, 1, 99));
         assertEmpty(execute("SELECT pk, ck, v, m FROM %s WHERE pk = 4"));
+    }
+
+    @Test
+    public void testCompactionDropsDeletionsCoveredByNewerOnes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, m map<int, int>, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        disableCompaction();
+        for (int pk = 1; pk <= 2; pk++)
+        {
+            execute("DELETE FROM %s USING TIMESTAMP 100 WHERE pk = ? AND ck = 1", pk);
+            execute("DELETE m FROM %s USING TIMESTAMP 100 WHERE pk = ? AND ck = 2", pk);
+            execute("DELETE v FROM %s USING TIMESTAMP 100 WHERE pk = ? AND ck = 3", pk);
+        }
+        flush();
+        execute("DELETE FROM %s USING TIMESTAMP 200 WHERE pk = 1 AND ck >= 0 AND ck < 10");
+        execute("DELETE FROM %s USING TIMESTAMP 200 WHERE pk = 2");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Util.compactAll(cfs, 0L).get();
+
+        SSTableReader compacted = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        try (UnfilteredRowIterator it = partitionOf(compacted, 1))
+        {
+            assertEquals(200L, ((RangeTombstoneMarker) it.next()).openDeletionTime(false).markedForDeleteAt());
+            assertEquals(200L, ((RangeTombstoneMarker) it.next()).closeDeletionTime(false).markedForDeleteAt());
+            assertFalse(it.hasNext());
+        }
+        try (UnfilteredRowIterator it = partitionOf(compacted, 2))
+        {
+            assertEquals(200L, it.partitionLevelDeletion().markedForDeleteAt());
+            assertFalse(it.hasNext());
+        }
+    }
+
+    @Test
+    public void testCompactionLeavesTheSameAsBti() throws Throwable
+    {
+        long seed = System.nanoTime();
+        List<String> bti = compactRandomDeletions(BtiFormat.getInstance(), seed);
+        List<String> trie = compactRandomDeletions(TrieTableFormat.getInstance(), seed);
+        List<String> differences = new ArrayList<>();
+        for (int pk = 0; pk < bti.size(); pk++)
+        {
+            if (!bti.get(pk).equals(trie.get(pk)))
+                differences.add("BTI: " + bti.get(pk) + "\nTrie: " + trie.get(pk));
+        }
+        assertTrue("Seed " + seed + ", " + differences.size() + " differences:\n" + String.join("\n", differences), differences.isEmpty());
+    }
+
+    /// Compacts three sstables of random writes and deletions with random timestamps and local deletion times, a part of
+    /// which can be purged, and returns what is left of each partition. Half of the partitions are also in an sstable that
+    /// is not compacted, with data that only the older deletions shadow.
+    private List<String> compactRandomDeletions(SSTableFormat<?, ?> format, long seed) throws Throwable
+    {
+        int partitions = 500;
+        Random random = new Random(seed);
+        DatabaseDescriptor.setSelectedSSTableFormat(format);
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, m map<int, int>, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        for (int sstable = 0; sstable < 3; sstable++)
+        {
+            for (int pk = 0; pk < partitions; pk++)
+            {
+                for (int i = random.nextInt(4); i >= 0; i--)
+                    applyRandomUpdate(cfs.metadata(), pk, random);
+            }
+            flush();
+        }
+        Set<SSTableReader> compacting = cfs.getLiveSSTables();
+        for (int pk = 0; pk < partitions; pk += 2)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 0, 0) USING TIMESTAMP 5", pk);
+        flush();
+
+        try (CompactionTasks tasks = cfs.getCompactionStrategy().getUserDefinedTasks(compacting, 105))
+        {
+            for (AbstractCompactionTask task : tasks)
+                task.execute();
+        }
+        Set<SSTableReader> compacted = new HashSet<>(cfs.getLiveSSTables());
+        compacted.removeIf(sstable -> sstable.getMinTimestamp() == 5 && sstable.getMaxTimestamp() == 5);
+        SSTableReader sstable = Iterables.getOnlyElement(compacted);
+        assertEquals(format.name(), sstable.descriptor.getFormat().name());
+
+        List<String> contents = new ArrayList<>();
+        for (int pk = 0; pk < partitions; pk++)
+        {
+            StringBuilder content = new StringBuilder("Partition " + pk);
+            try (UnfilteredRowIterator it = partitionOf(sstable, pk))
+            {
+                content.append(' ').append(it.partitionLevelDeletion()).append('\n').append(it.staticRow().toString(cfs.metadata(), true));
+                while (it.hasNext())
+                    content.append('\n').append(it.next().toString(cfs.metadata(), true));
+            }
+            // Only the deletions of a trie give their kind.
+            contents.add(content.toString().replaceAll("\\[(PARTITION|RANGE|ROW|COLUMN|CELL)]", ""));
+        }
+        return contents;
+    }
+
+    private static UnfilteredRowIterator partitionOf(SSTableReader sstable, int pk)
+    {
+        return sstable.rowIterator(sstable.decorateKey(Int32Type.instance.decompose(pk)), Slices.ALL, ColumnFilter.all(sstable.metadata()),
+                                   false, SSTableReadsListener.NOOP_LISTENER);
+    }
+
+    private static void applyRandomUpdate(TableMetadata metadata, int pk, Random random)
+    {
+        int kind = random.nextInt(10);
+        // BTI keeps a collection deletion equal to the deletion around it, and a trie does not, so the ones of
+        // collections have local deletion times of their own.
+        int nowInSec = 100 + 2 * random.nextInt(5) + (kind == 5 || kind == 8 ? 1 : 0);
+        PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, pk)
+                                                               .timestamp(1 + random.nextInt(10))
+                                                               .nowInSec(nowInSec);
+        int ck = random.nextInt(4);
+        switch (kind)
+        {
+            case 0:
+                builder.delete();
+                break;
+            case 1:
+            case 2:
+                builder.addRangeTombstone().start(ck).end(ck + random.nextInt(3));
+                break;
+            case 3:
+            case 4:
+                builder.row(ck).delete();
+                break;
+            case 5:
+                builder.row(ck).delete("m");
+                break;
+            case 6:
+                builder.row(ck).delete("v");
+                break;
+            case 7:
+                builder.row(ck).appendAll("m", Collections.singletonMap(random.nextInt(2), 1));
+                break;
+            case 8:
+                builder.row(ck).add("v", 1).add("m", Collections.singletonMap(random.nextInt(2), 2));
+                break;
+            default:
+                if (random.nextBoolean())
+                    builder.row().add("s", 1);
+                else
+                    builder.ttl(1 + random.nextInt(5)).row(ck).add("v", 2);
+        }
+        builder.buildAsMutation().apply();
     }
 
     @Test

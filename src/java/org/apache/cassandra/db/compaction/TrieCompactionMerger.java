@@ -470,23 +470,25 @@ public final class TrieCompactionMerger implements AutoCloseable
         boolean hasMaxDelTs = false;
         long maxDelTs = Long.MIN_VALUE;
 
-        // Step 1: Purge each source deletion branch independently and apply surviving spans through delMutator so
-        // purging a higher-timestamp inner deletion (ROW/COLUMN/RANGE) never punches a hole in an enclosing deletion.
+        if (validateDeletions)
+        {
+            for (int i = 0; i < inputs.size(); i++)
+                validateDeletionBranch(key, inputs.get(i), inputReaders.get(i));
+        }
+
+        // Step 1: Purge the merged deletions, which leave out the ones shadowed by a newer deletion that covers them. A
+        // range or partition deletion is added over its whole span, so that purging the newer deletion of a row or column
+        // in it does not punch a hole in it.
         List<byte[]> survivingColumnPaths = new ArrayList<>();
         List<SurvivingPoint> survivingCellPoints = new ArrayList<>();
 
-        for (int i = 0; i < inputs.size(); i++)
+        try (DeletionAwareCursor<Object, TrieTombstoneMarker> rootCursor = mergedView.cursor(Direction.FORWARD))
         {
-            TrieTableReader srcReader = inputReaders.get(i);
-            DeletionAwareTrie<Object, TrieTombstoneMarker> srcTrie = inputs.get(i);
-            try (DeletionAwareCursor<Object, TrieTombstoneMarker> rootCursor = srcTrie.cursor(Direction.FORWARD))
+            long rootPos = rootCursor.getPositionAndAssertFresh();
+            try (RangeCursor<TrieTombstoneMarker> delCursor = DeletionAwareCursor.deletionBranchCursor(rootCursor, rootPos))
             {
-                long rootPos = rootCursor.getPositionAndAssertFresh();
-                try (RangeCursor<TrieTombstoneMarker> delCursor = DeletionAwareCursor.deletionBranchCursor(rootCursor, rootPos))
+                if (delCursor != null)
                 {
-                    if (delCursor == null)
-                        continue;
-
                     TriePathReconstructor dpath = new TriePathReconstructor();
                     long dpos = delCursor.getPositionAndAssertFresh();
                     byte[] openRangeStart = null;
@@ -497,8 +499,6 @@ public final class TrieCompactionMerger implements AutoCloseable
                         TrieTombstoneMarker marker = BasicCursor.content(delCursor, dpos);
                         if (marker != null)
                         {
-                            if (validateDeletions)
-                                validateMarker(key, marker, srcReader);
                             boolean isReturn = Cursor.isOnReturnPath(dpos);
                             TrieTombstoneMarker.Covering rawPoint = marker.pointDeletion();
                             if (rawPoint != null)
@@ -610,10 +610,10 @@ public final class TrieCompactionMerger implements AutoCloseable
                     }
                 }
             }
-            catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
-            {
-                throw srcReader.corrupt(e);
-            }
+        }
+        catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+        {
+            throw identifyCorruptSource(inputReaders, inputs, e);
         }
 
         // Reconstruct structural ROW markers for surviving column-level deletions.
@@ -1021,6 +1021,26 @@ public final class TrieCompactionMerger implements AutoCloseable
         else
         {
             path.addPathByte(Cursor.incomingTransition(nextPos));
+        }
+    }
+
+    private void validateDeletionBranch(DecoratedKey key, DeletionAwareTrie<Object, TrieTombstoneMarker> partition, TrieTableReader srcReader)
+    {
+        try (DeletionAwareCursor<Object, TrieTombstoneMarker> rootCursor = partition.cursor(Direction.FORWARD);
+             RangeCursor<TrieTombstoneMarker> delCursor = DeletionAwareCursor.deletionBranchCursor(rootCursor, rootCursor.getPositionAndAssertFresh()))
+        {
+            if (delCursor == null)
+                return;
+            for (long pos = delCursor.getPositionAndAssertFresh(); !Cursor.isExhausted(pos); pos = delCursor.advance())
+            {
+                TrieTombstoneMarker marker = BasicCursor.content(delCursor, pos);
+                if (marker != null)
+                    validateMarker(key, marker, srcReader);
+            }
+        }
+        catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+        {
+            throw srcReader.corrupt(e);
         }
     }
 
