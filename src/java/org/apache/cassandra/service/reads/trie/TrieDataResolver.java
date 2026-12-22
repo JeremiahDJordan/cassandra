@@ -23,12 +23,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
-import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -36,46 +32,30 @@ import javax.annotation.Nullable;
 
 import org.agrona.collections.Int2IntHashMap;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
-import org.apache.cassandra.db.Slice;
-import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
-import org.apache.cassandra.db.partitions.TriePartitionUpdate;
 import org.apache.cassandra.db.rows.BufferCellData;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Cells;
-import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
-import org.apache.cassandra.db.tries.BasicCursor;
-import org.apache.cassandra.db.tries.Cursor;
-import org.apache.cassandra.db.tries.Direction;
-import org.apache.cassandra.db.tries.InMemoryTrie;
 import org.apache.cassandra.db.tries.OnDiskRangeTrie;
-import org.apache.cassandra.db.tries.OnDiskTrie;
-import org.apache.cassandra.db.tries.OnDiskTrieWriter;
-import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.RangeTrie;
-import org.apache.cassandra.db.tries.Trie;
-import org.apache.cassandra.db.tries.TriePathReconstructor;
-import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.ExcludingBounds;
@@ -84,10 +64,8 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
-import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
-import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.net.Message;
@@ -110,13 +88,19 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 /// Coordinator multi-replica trie resolver.
 ///
-/// Normalizes replica column numbering to the coordinator schema, reconciles live tries with exact deletion
-/// summaries and bounded follow-up deletion checks, extends short reads within the safe coverage window, and
-/// dispatches blocking trie read repairs before returning the merged response.
+/// Walks the live tries of all replica responses in lockstep, one row at a time in query order, normalizing replica
+/// column numbering to the coordinator schema. Each row is reconciled with the exact deletion summaries and bounded
+/// follow-up deletion checks, and the winning rows stream into the merged response in key order. Short reads are
+/// extended within the safe coverage window, and blocking trie read repairs are collected for the replicas that miss
+/// the winning state.
+///
+/// The initial responses belong to the caller; the follow-up responses fetched here are released before returning.
 public final class TrieDataResolver
 {
-    private static final byte[] EMPTY_BYTES = new byte[0];
-    private static final byte[] STATIC_CLUSTERING_BYTES = new byte[]{ (byte) TrieBackedPartition.STATIC_CLUSTERING_BYTE };
+    static final byte[] EMPTY_BYTES = new byte[0];
+    static final byte[] STATIC_CLUSTERING_BYTES = new byte[]{ (byte) TrieBackedPartition.STATIC_CLUSTERING_BYTE };
+
+    private static final Comparator<CellMerge> BY_CELL_PATH = (a, b) -> compareUnsigned(a.relCellPath, b.relCellPath);
 
     private TrieDataResolver()
     {
@@ -186,7 +170,7 @@ public final class TrieDataResolver
         return state.run().response;
     }
 
-    private static final class ByteArrayKey implements Comparable<ByteArrayKey>
+    static final class ByteArrayKey
     {
         final byte[] bytes;
         private final int hash;
@@ -195,12 +179,6 @@ public final class TrieDataResolver
         {
             this.bytes = bytes;
             this.hash = Arrays.hashCode(bytes);
-        }
-
-        @Override
-        public int compareTo(ByteArrayKey o)
-        {
-            return compareUnsigned(this.bytes, o.bytes);
         }
 
         @Override
@@ -216,7 +194,7 @@ public final class TrieDataResolver
         }
     }
 
-    private static int compareUnsigned(byte[] a, byte[] b)
+    static int compareUnsigned(byte[] a, byte[] b)
     {
         int min = Math.min(a.length, b.length);
         for (int i = 0; i < min; i++)
@@ -228,7 +206,75 @@ public final class TrieDataResolver
         return Integer.compare(a.length, b.length);
     }
 
-    private static final class Frontier implements Comparable<Frontier>
+    static byte[] concat(byte[] a, byte[] b, byte[] c)
+    {
+        byte[] out = new byte[a.length + b.length + c.length];
+        System.arraycopy(a, 0, out, 0, a.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        System.arraycopy(c, 0, out, a.length + b.length, c.length);
+        return out;
+    }
+
+    /// The column index of a response that maps to the coordinator column `dstColIdx`, or -1.
+    static int sourceColumnIndex(ReplicaChunk chunk, Int2IntHashMap map, boolean isStatic, int dstColIdx)
+    {
+        int[] srcIndexes = isStatic ? chunk.response.staticColumnIndexes : chunk.response.regularColumnIndexes;
+        for (int i = 0; i < srcIndexes.length; i++)
+        {
+            if (map.get(srcIndexes[i]) == dstColIdx)
+                return srcIndexes[i];
+        }
+        return -1;
+    }
+
+    static Clustering<?> decodeClustering(TableMetadata metadata, byte[] ckBytes)
+    {
+        return metadata.comparator.clusteringFromByteComparable(
+            ByteBufferAccessor.instance,
+            v -> ByteSource.preencoded(ckBytes, 0, ckBytes.length),
+            TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+    }
+
+    /// The coordinator's columns by index, with the byte-comparable encoding of each index.
+    static final class CoordinatorColumns
+    {
+        final ColumnMetadata[] staticByIdx;
+        final ColumnMetadata[] regularByIdx;
+        final byte[][] staticColumnBytes;
+        final byte[][] regularColumnBytes;
+
+        CoordinatorColumns(TableMetadata metadata)
+        {
+            staticByIdx = toArray(metadata.regularAndStaticColumns().statics);
+            regularByIdx = toArray(metadata.regularAndStaticColumns().regulars);
+            staticColumnBytes = encodeIndexes(staticByIdx.length);
+            regularColumnBytes = encodeIndexes(regularByIdx.length);
+        }
+
+        ColumnMetadata[] byIdx(boolean isStatic)
+        {
+            return isStatic ? staticByIdx : regularByIdx;
+        }
+
+        private static ColumnMetadata[] toArray(Columns cols)
+        {
+            ColumnMetadata[] arr = new ColumnMetadata[cols.size()];
+            int i = 0;
+            for (ColumnMetadata c : cols)
+                arr[i++] = c;
+            return arr;
+        }
+
+        private static byte[][] encodeIndexes(int count)
+        {
+            byte[][] out = new byte[count][];
+            for (int i = 0; i < count; i++)
+                out[i] = TrieReadMergeResolver.toOss50Bytes(TrieBackedRow.encodeUnsignedInt(i));
+            return out;
+        }
+    }
+
+    static final class Frontier implements Comparable<Frontier>
     {
         final DecoratedKey pk;
         final byte[] clustering;
@@ -261,7 +307,54 @@ public final class TrieDataResolver
         }
     }
 
-    private static final class DeletionRecord
+    /// The part of the merged data that every replica has covered: up to the global frontier, if any replica stopped
+    /// short of the end of the read, and within each partition up to its frontier, if a replica truncated it.
+    static final class SafeWindow
+    {
+        @Nullable
+        final Frontier global;
+        final Map<DecoratedKey, byte[]> perPartition;
+        final boolean reversed;
+
+        SafeWindow(@Nullable Frontier global, Map<DecoratedKey, byte[]> perPartition, boolean reversed)
+        {
+            this.global = global;
+            this.perPartition = perPartition;
+            this.reversed = reversed;
+        }
+
+        int compareClustering(byte[] a, byte[] b)
+        {
+            int cmp = compareUnsigned(a, b);
+            return reversed ? -cmp : cmp;
+        }
+
+        boolean isAfterGlobalPartition(DecoratedKey dk)
+        {
+            return global != null && dk.compareTo(global.pk) > 0;
+        }
+
+        boolean contains(DecoratedKey dk, byte[] clusteringPath)
+        {
+            boolean isStatic = TrieBackedPartition.isStaticClusteringPath(clusteringPath, 0, clusteringPath.length);
+            if (global != null)
+            {
+                if (isStatic)
+                {
+                    if (dk.compareTo(global.pk) > 0)
+                        return false;
+                }
+                else if (new Frontier(dk, clusteringPath, reversed).compareTo(global) > 0)
+                {
+                    return false;
+                }
+            }
+            byte[] partLimit = perPartition.get(dk);
+            return partLimit == null || isStatic || compareClustering(clusteringPath, partLimit) <= 0;
+        }
+    }
+
+    static final class DeletionRecord
     {
         final byte kind;
         final long timestamp;
@@ -311,14 +404,16 @@ public final class TrieDataResolver
         }
     }
 
-    private static final class CellMerge
+    /// One cell of a merged row: what each replica returned for it and the strongest deletion known to shadow it.
+    static final class CellMerge
     {
+        /// Coordinator column index and cell path, relative to the row.
         final byte[] relCellPath;
         final int dstColIdx;
         @Nullable
         final byte[] complexColPath;
         final boolean isStatic;
-        final boolean queried;
+        boolean queried;
         @Nullable
         CellData<?, ?> winningCell;
         final boolean[] replicaHasRealLive;
@@ -326,13 +421,12 @@ public final class TrieDataResolver
         @Nullable
         DeletionRecord maxDeletion;
 
-        CellMerge(byte[] relCellPath, int dstColIdx, @Nullable byte[] complexColPath, boolean isStatic, boolean queried, int replicaCount)
+        CellMerge(byte[] relCellPath, int dstColIdx, @Nullable byte[] complexColPath, boolean isStatic, int replicaCount)
         {
             this.relCellPath = relCellPath;
             this.dstColIdx = dstColIdx;
             this.complexColPath = complexColPath;
             this.isStatic = isStatic;
-            this.queried = queried;
             this.replicaHasRealLive = new boolean[replicaCount];
             this.replicaCell = new CellData<?, ?>[replicaCount];
         }
@@ -346,6 +440,15 @@ public final class TrieDataResolver
             winningCell = winningCell == null
                           ? cell
                           : Cells.<CellData>reconcile(winningCell, cell);
+        }
+
+        void absorb(CellMerge other)
+        {
+            for (int r = 0; r < replicaCell.length; r++)
+            {
+                if (other.replicaHasRealLive[r])
+                    mergeFromReplica(r, other.replicaCell[r]);
+            }
         }
 
         boolean isDeleted()
@@ -376,7 +479,8 @@ public final class TrieDataResolver
         }
     }
 
-    private static final class RowMerge
+    /// One row of the merged data, reconciled across the replicas that returned it.
+    static final class RowMerge
     {
         final byte[] clusteringPath;
         final boolean isStatic;
@@ -385,7 +489,8 @@ public final class TrieDataResolver
         final LivenessInfo[] replicaLiveness;
         @Nullable
         DeletionRecord maxLivenessDel;
-        final TreeMap<ByteArrayKey, CellMerge> cells = new TreeMap<>();
+        /// Sorted by [CellMerge#relCellPath].
+        final ArrayList<CellMerge> cells = new ArrayList<>();
 
         RowMerge(byte[] clusteringPath, boolean isStatic, int replicaCount)
         {
@@ -406,6 +511,42 @@ public final class TrieDataResolver
             winningLiveness = winningLiveness.isEmpty()
                               ? info
                               : LivenessInfo.merge(winningLiveness, info);
+        }
+
+        /// Adds the row the cursor is on, as returned by replica `replicaIdx`.
+        void add(int replicaIdx, TrieReplicaCursor source, CoordinatorColumns columns, boolean reversed)
+        {
+            if (source.liveness != null)
+                mergeLivenessFromReplica(replicaIdx, source.liveness);
+            ColumnMetadata[] byIdx = columns.byIdx(isStatic);
+            byte[][] columnBytes = isStatic ? columns.staticColumnBytes : columns.regularColumnBytes;
+            int replicaCount = replicaLiveness.length;
+            // Adding in ascending order keeps the cells of each replica a sorted run.
+            for (int n = 0; n < source.cellCount; n++)
+            {
+                int i = reversed ? source.cellCount - 1 - n : n;
+                int col = source.cellColumns[i];
+                CellMerge cm = new CellMerge(source.cellPaths[i], col, byIdx[col].isComplex() ? columnBytes[col] : null, isStatic, replicaCount);
+                cm.mergeFromReplica(replicaIdx, source.cells[i]);
+                cells.add(cm);
+            }
+        }
+
+        /// Sorts the cells added from all replicas and merges those with the same path.
+        void sortCells()
+        {
+            cells.sort(BY_CELL_PATH);
+            int out = 0;
+            for (int i = 0; i < cells.size(); i++)
+            {
+                CellMerge cm = cells.get(i);
+                if (out > 0 && Arrays.equals(cells.get(out - 1).relCellPath, cm.relCellPath))
+                    cells.get(out - 1).absorb(cm);
+                else
+                    cells.set(out++, cm);
+            }
+            for (int i = cells.size() - 1; i >= out; i--)
+                cells.remove(i);
         }
 
         boolean isLivenessDeleted()
@@ -438,9 +579,9 @@ public final class TrieDataResolver
         {
             if (hasSurvivingLiveness())
                 return true;
-            for (CellMerge cm : cells.values())
+            for (int i = 0; i < cells.size(); i++)
             {
-                if (cm.isAlive())
+                if (cells.get(i).isAlive())
                     return true;
             }
             return false;
@@ -451,8 +592,9 @@ public final class TrieDataResolver
             long bytes = clusteringPath.length;
             if (hasSurvivingLiveness())
                 bytes += winningLiveness.dataSize();
-            for (CellMerge cm : cells.values())
+            for (int i = 0; i < cells.size(); i++)
             {
+                CellMerge cm = cells.get(i);
                 if (cm.isAlive())
                     bytes += cm.winningCell.dataSizeWithoutPath()
                              + (cm.complexColPath != null ? (cm.relCellPath.length - cm.complexColPath.length) : 0);
@@ -461,49 +603,218 @@ public final class TrieDataResolver
         }
     }
 
-    private static final class PartitionMerge
+    /// One response of a replica, with what the merge needs to read its live trie and deletion summary.
+    static final class ReplicaChunk
     {
-        final DecoratedKey key;
-        final byte[] pkOss50;
-        @Nullable
-        RowMerge staticRow;
-        final TreeMap<ByteArrayKey, RowMerge> regularRows;
-
-        PartitionMerge(DecoratedKey key, byte[] pkOss50, boolean reversed)
-        {
-            this.key = key;
-            this.pkOss50 = pkOss50;
-            this.regularRows = new TreeMap<>(reversed ? Comparator.<ByteArrayKey>reverseOrder() : Comparator.<ByteArrayKey>naturalOrder());
-        }
-    }
-
-    private static final class ReplicaChunk
-    {
+        final ReplicaState owner;
         final TrieReadResponse.TrieDataResponse response;
+        /// Fetched by the resolver, which releases it.
+        final boolean followUp;
         @Nullable
         final Int2IntHashMap staticMap;
         @Nullable
         final Int2IntHashMap regularMap;
         @Nullable
+        final DecoratedKey singleKey;
+        @Nullable
+        final byte[] singlePkOss50;
+        @Nullable
         final RangeTrie<TrieTombstoneMarker> exactDelTrie;
         final List<TrieReadResponse.OmittedLiveEntry> exactOmitted;
-        final Set<ByteArrayKey> checkedStep2Keys = new HashSet<>();
+        /// Exact omitted entries by partition key and coordinator clustering, column and cell path.
+        final Map<ByteArrayKey, List<DeletionRecord>> omittedLiveness = new HashMap<>();
+        final Map<ByteArrayKey, List<DeletionRecord>> omittedCells = new HashMap<>();
+        /// Deletion check results by probe key; a key checked without a deletion maps to null.
+        final Map<ByteArrayKey, DeletionRecord> checkedKeys = new HashMap<>();
+        /// Newest timestamp of the exact omitted entries by their key in the response.
+        @Nullable
+        private Map<ByteArrayKey, Long> omittedTimestamps;
 
-        ReplicaChunk(TrieReadResponse.TrieDataResponse response,
-                     @Nullable Int2IntHashMap staticMap,
-                     @Nullable Int2IntHashMap regularMap,
-                     @Nullable RangeTrie<TrieTombstoneMarker> exactDelTrie,
-                     List<TrieReadResponse.OmittedLiveEntry> exactOmitted)
+        ReplicaChunk(ReplicaState owner,
+                     TrieReadResponse.TrieDataResponse response,
+                     boolean followUp,
+                     TableMetadata metadata,
+                     CoordinatorColumns columns)
         {
+            this.owner = owner;
             this.response = response;
-            this.staticMap = staticMap;
-            this.regularMap = regularMap;
-            this.exactDelTrie = exactDelTrie;
-            this.exactOmitted = exactOmitted;
+            this.followUp = followUp;
+            this.staticMap = TrieReadMergeResolver.buildColumnIndexRemap(
+                response.staticColumnNames, response.staticColumnIndexes, metadata.regularAndStaticColumns().statics);
+            this.regularMap = TrieReadMergeResolver.buildColumnIndexRemap(
+                response.regularColumnNames, response.regularColumnIndexes, metadata.regularAndStaticColumns().regulars);
+            if (response.isSinglePartition())
+            {
+                singleKey = metadata.partitioner.decorateKey(response.singlePartitionKey);
+                singlePkOss50 = TrieReadMergeResolver.toOss50Bytes(singleKey);
+            }
+            else
+            {
+                singleKey = null;
+                singlePkOss50 = null;
+            }
+
+            RangeTrie<TrieTombstoneMarker> delTrie = null;
+            List<TrieReadResponse.OmittedLiveEntry> omitted = Collections.emptyList();
+            if (isExact())
+            {
+                TrieReadResponse.DeletionSummary sum = response.deletionSummary;
+                if (sum.exactDeletionTrieBytes.length > 0 && sum.exactDeletionRootPos > 0)
+                {
+                    SerializationHeader delHeader = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), sum.deletionEncodingStats);
+                    delTrie = OnDiskRangeTrie.open(ByteBuffer.wrap(sum.exactDeletionTrieBytes),
+                                                   new TrieTableSerDe.MarkerSerDe(delHeader),
+                                                   TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                   sum.exactDeletionRootPos);
+                }
+                if (sum.exactOmittedLiveEntriesBytes.length > 0)
+                {
+                    try
+                    {
+                        omitted = TrieReadResponse.OmittedLiveEntry.decodeAll(sum.exactOmittedLiveEntriesBytes, sum.deletionEncodingStats);
+                    }
+                    catch (IOException e)
+                    {
+                        throw new IllegalStateException("Failed decoding exact omitted entries", e);
+                    }
+                }
+            }
+            this.exactDelTrie = delTrie;
+            this.exactOmitted = omitted;
+            for (int i = 0; i < omitted.size(); i++)
+                indexOmitted(omitted.get(i), metadata, columns);
+        }
+
+        boolean isExact()
+        {
+            return response.summaryMode() == TrieSummaryMode.EXACT;
+        }
+
+        boolean isSinglePartition()
+        {
+            return singleKey != null;
+        }
+
+        boolean hasLiveTrie()
+        {
+            return response.liveTrieLength() > 0 && response.liveTrieRootPos > 0;
+        }
+
+        boolean covers(DecoratedKey dk)
+        {
+            return singleKey == null || singleKey.equals(dk);
+        }
+
+        /// The prefix of the keys of this response for the partition with the given key.
+        byte[] pkPrefix(byte[] pkOss50)
+        {
+            return singleKey != null ? EMPTY_BYTES : pkOss50;
+        }
+
+        private void indexOmitted(TrieReadResponse.OmittedLiveEntry e, TableMetadata metadata, CoordinatorColumns columns)
+        {
+            byte[] pkOss50;
+            byte[] relPath;
+            if (singleKey != null)
+            {
+                pkOss50 = singlePkOss50;
+                relPath = e.keyPath;
+            }
+            else
+            {
+                TrieReadMergeResolver.SplitKey split = TrieReadMergeResolver.splitPartitionKey(metadata, e.keyPath);
+                pkOss50 = split.pkOss50;
+                relPath = split.suffix;
+            }
+
+            if (e.kind == TrieReadResponse.OMITTED_EXPIRED_LIVENESS)
+            {
+                boolean isStatic = TrieBackedPartition.isStaticClusteringPath(relPath, 0, relPath.length);
+                byte[] ckPath = isStatic ? STATIC_CLUSTERING_BYTES : relPath;
+                DeletionRecord del = new DeletionRecord(TrieDeletionCheckResponse.KIND_EXPIRED_LIVENESS, e.timestamp, e.localDeletionTime, e.ttl, null, null, null);
+                omittedLiveness.computeIfAbsent(new ByteArrayKey(TrieReadMergeResolver.concat(pkOss50, ckPath)), k -> new ArrayList<>(1)).add(del);
+                return;
+            }
+
+            byte[] normRel = TrieReadMergeResolver.remapCellPath(relPath, metadata, staticMap, regularMap);
+            if (normRel == null)
+                return;
+            boolean isStatic = TrieBackedPartition.isStaticClusteringPath(normRel, 0, normRel.length);
+            int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(normRel, normRel.length, metadata);
+            if (rowEnd <= 0 || rowEnd >= normRel.length)
+                return;
+            int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(normRel, rowEnd, normRel.length, new int[1]);
+            ColumnMetadata[] cols = columns.byIdx(isStatic);
+            if (colIdx >= 0 && colIdx < cols.length)
+            {
+                DroppedColumn dropped = metadata.droppedColumns.get(cols[colIdx].name.bytes);
+                if (dropped != null && e.timestamp <= dropped.droppedTime)
+                    return;
+            }
+            byte[] ckPath = isStatic ? STATIC_CLUSTERING_BYTES : Arrays.copyOf(normRel, rowEnd);
+            byte[] cellRel = Arrays.copyOfRange(normRel, rowEnd, normRel.length);
+            byte kind = e.kind == TrieReadResponse.OMITTED_EXPIRED_CELL
+                        ? TrieDeletionCheckResponse.KIND_EXPIRED_CELL
+                        : TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE;
+            DeletionRecord del = new DeletionRecord(kind, e.timestamp, e.localDeletionTime, e.ttl, e.valueBytes, null, null);
+            omittedCells.computeIfAbsent(new ByteArrayKey(concat(pkOss50, ckPath, cellRel)), k -> new ArrayList<>(1)).add(del);
+        }
+
+        void applyOmitted(byte[] pkOss50, RowMerge row)
+        {
+            if (!omittedLiveness.isEmpty())
+            {
+                List<DeletionRecord> dels = omittedLiveness.get(new ByteArrayKey(TrieReadMergeResolver.concat(pkOss50, row.clusteringPath)));
+                for (int i = 0; dels != null && i < dels.size(); i++)
+                    row.applyLivenessDeletion(dels.get(i));
+            }
+            if (!omittedCells.isEmpty())
+            {
+                for (int c = 0; c < row.cells.size(); c++)
+                {
+                    CellMerge cm = row.cells.get(c);
+                    List<DeletionRecord> dels = omittedCells.get(new ByteArrayKey(concat(pkOss50, row.clusteringPath, cm.relCellPath)));
+                    for (int i = 0; dels != null && i < dels.size(); i++)
+                        cm.applyDeletion(dels.get(i));
+                }
+            }
+        }
+
+        void applyCheckResults(byte[] pkOss50, RowMerge row)
+        {
+            byte[] prefix = pkPrefix(pkOss50);
+            DeletionRecord del = checkedKeys.get(new ByteArrayKey(TrieReadMergeResolver.concat(prefix, row.clusteringPath)));
+            if (del != null)
+                row.applyLivenessDeletion(del);
+            for (int c = 0; c < row.cells.size(); c++)
+            {
+                CellMerge cm = row.cells.get(c);
+                del = checkedKeys.get(new ByteArrayKey(concat(prefix, row.clusteringPath, cm.relCellPath)));
+                if (del != null)
+                    cm.applyDeletion(del);
+            }
+        }
+
+        /// Whether an exact omitted entry at `probeKey` of this response is at least as new as `timestamp`.
+        boolean hasOmittedEntryAtLeast(byte[] probeKey, long timestamp)
+        {
+            if (exactOmitted.isEmpty())
+                return false;
+            if (omittedTimestamps == null)
+            {
+                omittedTimestamps = new HashMap<>();
+                for (int i = 0; i < exactOmitted.size(); i++)
+                {
+                    TrieReadResponse.OmittedLiveEntry e = exactOmitted.get(i);
+                    omittedTimestamps.merge(new ByteArrayKey(e.keyPath), e.timestamp, Math::max);
+                }
+            }
+            Long newest = omittedTimestamps.get(new ByteArrayKey(probeKey));
+            return newest != null && newest >= timestamp;
         }
     }
 
-    private static final class ReplicaState
+    static final class ReplicaState
     {
         final int index;
         final Replica replica;
@@ -518,6 +829,28 @@ public final class TrieDataResolver
             this.index = index;
             this.replica = replica;
         }
+
+        boolean hasOnlyExactSummaries()
+        {
+            if (chunks.isEmpty())
+                return false;
+            for (int c = 0; c < chunks.size(); c++)
+            {
+                if (!chunks.get(c).isExact())
+                    return false;
+            }
+            return true;
+        }
+    }
+
+    /// Receives the merged rows of a walk; returning false from any method stops the walk.
+    private interface RowVisitor
+    {
+        boolean beginPartition(DecoratedKey dk, byte[] pkOss50);
+
+        boolean row(RowMerge row);
+
+        void endPartition();
     }
 
     private static final class Step2Target
@@ -525,17 +858,25 @@ public final class TrieDataResolver
         final byte[] fullKey;
         final byte entryKind;
         final long minTs;
-        final RowMerge row;
-        @Nullable
-        final CellMerge cell;
 
-        Step2Target(byte[] fullKey, byte entryKind, long minTs, RowMerge row, @Nullable CellMerge cell)
+        Step2Target(byte[] fullKey, byte entryKind, long minTs)
         {
             this.fullKey = fullKey;
             this.entryKind = entryKind;
             this.minTs = minTs;
-            this.row = row;
-            this.cell = cell;
+        }
+    }
+
+    private static final class Step2BatchDispatch
+    {
+        final ReplicaChunk chunk;
+        final List<Step2Target> targets;
+        volatile TrieDeletionCheckResponse response;
+
+        Step2BatchDispatch(ReplicaChunk chunk, List<Step2Target> targets)
+        {
+            this.chunk = chunk;
+            this.targets = targets;
         }
     }
 
@@ -552,16 +893,14 @@ public final class TrieDataResolver
         final int rowLimit;
         final int bytesLimit;
         final boolean readRepairEnabled;
+        final CoordinatorColumns columns;
 
-        final ColumnMetadata[] staticByIdx;
-        final ColumnMetadata[] regularByIdx;
         final ByteBuffer[] coordStaticNames;
         final int[] coordStaticIndexes;
         final ByteBuffer[] coordRegularNames;
         final int[] coordRegularIndexes;
 
         final List<ReplicaState> replicaStates;
-        final TreeMap<DecoratedKey, PartitionMerge> partitions = new TreeMap<>();
 
         ResolverState(ReadCommand command,
                       TableMetadata metadata,
@@ -582,21 +921,20 @@ public final class TrieDataResolver
             this.rowLimit = command.limits().count();
             this.bytesLimit = command.limits().bytes();
             this.readRepairEnabled = allowReadRepair && metadata.params.readRepair != ReadRepairStrategy.NONE;
+            this.columns = new CoordinatorColumns(metadata);
 
-            this.staticByIdx = toArray(metadata.regularAndStaticColumns().statics);
-            this.regularByIdx = toArray(metadata.regularAndStaticColumns().regulars);
-            this.coordStaticNames = new ByteBuffer[staticByIdx.length];
-            this.coordStaticIndexes = new int[staticByIdx.length];
-            for (int i = 0; i < staticByIdx.length; i++)
+            this.coordStaticNames = new ByteBuffer[columns.staticByIdx.length];
+            this.coordStaticIndexes = new int[columns.staticByIdx.length];
+            for (int i = 0; i < columns.staticByIdx.length; i++)
             {
-                coordStaticNames[i] = staticByIdx[i].name.bytes;
+                coordStaticNames[i] = columns.staticByIdx[i].name.bytes;
                 coordStaticIndexes[i] = i;
             }
-            this.coordRegularNames = new ByteBuffer[regularByIdx.length];
-            this.coordRegularIndexes = new int[regularByIdx.length];
-            for (int i = 0; i < regularByIdx.length; i++)
+            this.coordRegularNames = new ByteBuffer[columns.regularByIdx.length];
+            this.coordRegularIndexes = new int[columns.regularByIdx.length];
+            for (int i = 0; i < columns.regularByIdx.length; i++)
             {
-                coordRegularNames[i] = regularByIdx[i].name.bytes;
+                coordRegularNames[i] = columns.regularByIdx[i].name.bytes;
                 coordRegularIndexes[i] = i;
             }
 
@@ -604,316 +942,239 @@ public final class TrieDataResolver
             for (int i = 0; i < initialResponses.size(); i++)
                 replicaStates.add(new ReplicaState(i, initialResponses.get(i).replica));
             for (int i = 0; i < initialResponses.size(); i++)
-                ingestResponse(replicaStates.get(i), initialResponses.get(i).response, true, null);
-        }
-
-        private static ColumnMetadata[] toArray(Columns cols)
-        {
-            ColumnMetadata[] arr = new ColumnMetadata[cols.size()];
-            int i = 0;
-            for (ColumnMetadata c : cols)
-                arr[i++] = c;
-            return arr;
+                ingestResponse(replicaStates.get(i), initialResponses.get(i).response, false, true, null);
         }
 
         ResolvedRead run()
         {
-            while (true)
-            {
-                if (Clock.Global.nanoTime() >= deadlineNanos)
-                    throw new ReadTimeoutException(consistencyLevel, replicaStates.size(), replicaStates.size(), true);
-
-                // 1. Apply all EXACT deletions & EXACT omitted entries across all ingested chunks to all merged live entries.
-                applyAllExactDeletions();
-
-                // 2. Compute global and per-partition safe coverage frontiers.
-                Frontier globalSafeFrontier = computeGlobalSafeFrontier();
-                Map<DecoratedKey, byte[]> perPartSafeFrontiers = computePerPartitionSafeFrontiers();
-
-                // 3. Run Narrow Self-Consistency Pruning + Step 2 deletion checks for surviving live entries inside the safe window.
-                runStep2Checks(globalSafeFrontier, perPartSafeFrontiers);
-
-                // 4. Count finalized rows strictly within the safe coverage window.
-                FinalizedWindow window = computeFinalizedWindow(globalSafeFrontier, perPartSafeFrontiers);
-                if (window.limitSatisfied)
-                {
-                    TrieBlockingReadRepair repair = buildBlockingReadRepair(globalSafeFrontier, perPartSafeFrontiers);
-                    return new ResolvedRead(buildMergedResponse(window, hasAnyRemainingData(window, globalSafeFrontier, perPartSafeFrontiers)), repair);
-                }
-
-                // 5. Coverage-Window SRP: check independent per-partition truncation first, then global truncation.
-                if (tryExtendTruncatedPartition(window, globalSafeFrontier, perPartSafeFrontiers))
-                    continue;
-                if (tryExtendGlobalFrontier(globalSafeFrontier))
-                    continue;
-
-                // No replica has more data: finalize everything we have.
-                TrieBlockingReadRepair repair = buildBlockingReadRepair(globalSafeFrontier, perPartSafeFrontiers);
-                return new ResolvedRead(buildMergedResponse(window, false), repair);
-            }
-        }
-
-        private void ingestResponse(ReplicaState rs,
-                                    TrieReadResponse.TrieDataResponse rsp,
-                                    boolean updatesGlobalFrontier,
-                                    @Nullable DecoratedKey perPartitionFollowUpKey)
-        {
             try
             {
-                Int2IntHashMap staticMap = TrieReadMergeResolver.buildColumnIndexRemap(
-                    rsp.staticColumnNames, rsp.staticColumnIndexes, metadata.regularAndStaticColumns().statics);
-                Int2IntHashMap regularMap = TrieReadMergeResolver.buildColumnIndexRemap(
-                    rsp.regularColumnNames, rsp.regularColumnIndexes, metadata.regularAndStaticColumns().regulars);
-
-                RangeTrie<TrieTombstoneMarker> exactDelTrie = null;
-                List<TrieReadResponse.OmittedLiveEntry> exactOmitted = new ArrayList<>();
-                if (rsp.summaryMode() == TrieSummaryMode.EXACT)
+                while (true)
                 {
-                    TrieReadResponse.DeletionSummary sum = rsp.deletionSummary;
-                    if (sum.exactDeletionTrieBytes.length > 0 && sum.exactDeletionRootPos > 0)
+                    if (Clock.Global.nanoTime() >= deadlineNanos)
+                        throw new ReadTimeoutException(consistencyLevel, replicaStates.size(), replicaStates.size(), true);
+
+                    SafeWindow window = new SafeWindow(computeGlobalSafeFrontier(), computePerPartitionSafeFrontiers(), reversed);
+                    runStep2Checks(window);
+
+                    MergePass pass = new MergePass(window);
+                    try
                     {
-                        SerializationHeader delHeader = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), sum.deletionEncodingStats);
-                        exactDelTrie = OnDiskRangeTrie.open(ByteBuffer.wrap(sum.exactDeletionTrieBytes),
-                                                            new TrieTableSerDe.MarkerSerDe(delHeader),
-                                                            TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                            sum.exactDeletionRootPos);
-                    }
-                    if (sum.exactOmittedLiveEntriesBytes.length > 0)
-                    {
-                        try
+                        walk(pass);
+                        if (pass.limitSatisfied)
+                            return pass.finish(pass.hasMoreAfterWindow || window.global != null || !window.perPartition.isEmpty());
+                        if (tryExtendTruncatedPartition(pass, window) || tryExtendGlobalFrontier(window.global))
                         {
-                            exactOmitted = TrieReadResponse.OmittedLiveEntry.decodeAll(sum.exactOmittedLiveEntriesBytes, sum.deletionEncodingStats);
+                            pass.discard();
+                            continue;
                         }
-                        catch (IOException e)
-                        {
-                            throw new IllegalStateException("Failed decoding exact omitted entries", e);
-                        }
+                        return pass.finish(false);
                     }
-                }
-
-                ReplicaChunk chunk = new ReplicaChunk(rsp, staticMap, regularMap, exactDelTrie, exactOmitted);
-                rs.chunks.add(chunk);
-
-                // Update frontier tracking.
-                if (updatesGlobalFrontier)
-                {
-                    if (rsp.hasMoreData() && rsp.rowCount > 0 && rsp.lastClusteringPath != null)
+                    catch (Throwable t)
                     {
-                        DecoratedKey lastPk = rsp.isSinglePartition()
-                                              ? metadata.partitioner.decorateKey(rsp.singlePartitionKey)
-                                              : metadata.partitioner.decorateKey(rsp.lastPartitionKey);
-                        rs.globalHasMoreData = true;
-                        rs.globalEffectiveEnd = new Frontier(lastPk, rsp.lastClusteringPath, reversed);
-                    }
-                    else
-                    {
-                        rs.globalHasMoreData = false;
-                        rs.globalEffectiveEnd = null;
-                    }
-                    for (int i = 0; i < rsp.truncatedPartitions.size(); i++)
-                    {
-                        TrieReadResponse.TruncatedPartition tp = rsp.truncatedPartitions.get(i);
-                        DecoratedKey tdk = metadata.partitioner.decorateKey(tp.partitionKey);
-                        rs.truncatedPartitions.put(tdk, tp.lastClusteringPath);
-                    }
-                }
-                else if (perPartitionFollowUpKey != null)
-                {
-                    if (rsp.hasMoreData() && rsp.rowCount > 0 && rsp.lastClusteringPath != null)
-                        rs.truncatedPartitions.put(perPartitionFollowUpKey, rsp.lastClusteringPath);
-                    else
-                        rs.truncatedPartitions.remove(perPartitionFollowUpKey);
-                }
-
-                // Decode and merge live trie entries into coordinator partitions map, then release any pooled live buffer.
-                if (rsp.liveTrieLength() == 0 || rsp.liveTrieRootPos <= 0)
-                    return;
-
-                SerializationHeader liveHeader = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), rsp.liveEncodingStats);
-                DeserializationHelper desHelper = new DeserializationHelper(metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
-                Trie<Object> liveTrie = OnDiskTrie.open(rsp.liveTrieBuffer(),
-                                                        new TrieTableSerDe.ContentSerDe(liveHeader, desHelper, false),
-                                                        TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                        false,
-                                                        rsp.liveTrieRootPos);
-
-                if (rsp.isSinglePartition())
-                {
-                    DecoratedKey dk = metadata.partitioner.decorateKey(rsp.singlePartitionKey);
-                    ingestSinglePartitionLiveTrie(rs.index, dk, liveTrie, staticMap, regularMap);
-                }
-                else
-                {
-                    List<byte[]> pkPrefixes = new ArrayList<>();
-                    try (Cursor<Object> cursor = liveTrie.cursor(Direction.FORWARD))
-                    {
-                        TriePathReconstructor path = new TriePathReconstructor();
-                        long pos = cursor.getPositionAndAssertFresh();
-                        while (true)
-                        {
-                            Object content = BasicCursor.content(cursor, pos);
-                            if (TrieBackedPartition.isPartitionBoundary(content))
-                            {
-                                pkPrefixes.add(Arrays.copyOf(path.keyBytes, path.keyPos));
-                                long next = cursor.skipTo(Cursor.positionForSkippingBranch(pos));
-                                if (Cursor.isExhausted(next))
-                                    break;
-                                TrieReadMergeResolver.advancePath(path, pos, next);
-                                pos = next;
-                                continue;
-                            }
-                            long next = cursor.advanceMultiple(path);
-                            if (Cursor.isExhausted(next))
-                                break;
-                            TrieReadMergeResolver.advancePath(path, pos, next);
-                            pos = next;
-                        }
-                    }
-                    for (int i = 0; i < pkPrefixes.size(); i++)
-                    {
-                        byte[] pkPrefix = pkPrefixes.get(i);
-                        ByteComparable pkBc = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkPrefix);
-                        DecoratedKey dk = BufferDecoratedKey.fromByteComparable(pkBc, TrieBackedPartition.BYTE_COMPARABLE_VERSION, metadata.partitioner);
-                        Trie<Object> tail = liveTrie.tailTrie(pkBc);
-                        if (tail != null)
-                            ingestSinglePartitionLiveTrie(rs.index, dk, tail, staticMap, regularMap);
+                        pass.discard();
+                        throw t;
                     }
                 }
             }
             finally
             {
-                rsp.release();
+                releaseFollowUps();
             }
         }
 
-        private void ingestSinglePartitionLiveTrie(int replicaIdx,
-                                                   DecoratedKey dk,
-                                                   Trie<Object> partTrie,
-                                                   @Nullable Int2IntHashMap staticMap,
-                                                   @Nullable Int2IntHashMap regularMap)
+        private void releaseFollowUps()
         {
-            PartitionMerge pm = partitions.computeIfAbsent(dk, k -> new PartitionMerge(k, TrieReadMergeResolver.toOss50Bytes(k), reversed));
-
-            try (Cursor<Object> cursor = partTrie.cursor(Direction.FORWARD))
+            for (int r = 0; r < replicaStates.size(); r++)
             {
-                TriePathReconstructor path = new TriePathReconstructor();
-                long pos = cursor.getPositionAndAssertFresh();
-                while (true)
+                List<ReplicaChunk> chunks = replicaStates.get(r).chunks;
+                for (int c = 0; c < chunks.size(); c++)
                 {
-                    Object content = BasicCursor.content(cursor, pos);
-                    if (path.keyPos > 0)
-                    {
-                        if (content instanceof LivenessInfo)
-                        {
-                            byte[] ckBytes = Arrays.copyOf(path.keyBytes, path.keyPos);
-                            boolean isStatic = TrieBackedPartition.isStaticClusteringPath(ckBytes, 0, ckBytes.length);
-                            RowMerge rm = getOrCreateRow(pm, ckBytes, isStatic);
-                            rm.mergeLivenessFromReplica(replicaIdx, (LivenessInfo) content);
-                        }
-                        else if (content instanceof CellData)
-                        {
-                            byte[] relPath = Arrays.copyOf(path.keyBytes, path.keyPos);
-                            boolean isStatic = TrieBackedPartition.isStaticClusteringPath(relPath, 0, relPath.length);
-                            int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(relPath, relPath.length, metadata);
-                            if (rowEnd > 0 && rowEnd < relPath.length)
-                            {
-                                byte[] ckBytes = Arrays.copyOf(relPath, rowEnd);
-                                int[] colEnd = new int[1];
-                                int srcColIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(relPath, rowEnd, relPath.length, colEnd);
-                                Int2IntHashMap colMap = isStatic ? staticMap : regularMap;
-                                int dstColIdx = colMap == null ? srcColIdx : colMap.get(srcColIdx);
-                                ColumnMetadata[] cols = isStatic ? staticByIdx : regularByIdx;
-                                if (dstColIdx >= 0 && dstColIdx < cols.length)
-                                {
-                                    ColumnMetadata col = cols[dstColIdx];
-                                    CellData<?, ?> cell = (CellData<?, ?>) content;
-                                    DroppedColumn dropped = metadata.droppedColumns.get(col.name.bytes);
-                                    if (dropped != null && cell.timestamp() <= dropped.droppedTime)
-                                    {
-                                        // Suppress pre-drop data from a lagging replica under coordinator's schema.
-                                    }
-                                    else
-                                    {
-                                        byte[] dstColBytes = TrieReadMergeResolver.toOss50Bytes(TrieBackedRow.encodeUnsignedInt(dstColIdx));
-                                        int tailLen = relPath.length - colEnd[0];
-                                        byte[] normRelCellPath = new byte[dstColBytes.length + tailLen];
-                                        System.arraycopy(dstColBytes, 0, normRelCellPath, 0, dstColBytes.length);
-                                        if (tailLen > 0)
-                                            System.arraycopy(relPath, colEnd[0], normRelCellPath, dstColBytes.length, tailLen);
-
-                                        boolean queried = command.columnFilter().fetchedColumnIsQueried(col);
-                                        if (queried && col.isComplex() && tailLen > 0)
-                                        {
-                                            CellPath cellPath = TrieBackedRow.cellPath(
-                                                col,
-                                                ByteSource.peekable(ByteSource.preencoded(relPath, colEnd[0], tailLen)));
-                                            queried = command.columnFilter().fetchedCellIsQueried(col, cellPath);
-                                        }
-
-                                        final boolean cellQueried = queried;
-                                        RowMerge rm = getOrCreateRow(pm, ckBytes, isStatic);
-                                        byte[] complexColPath = col.isComplex() ? dstColBytes : null;
-                                        CellMerge cm = rm.cells.computeIfAbsent(
-                                            new ByteArrayKey(normRelCellPath),
-                                            k -> new CellMerge(normRelCellPath, dstColIdx, complexColPath, isStatic, cellQueried, replicaStates.size()));
-                                        cm.mergeFromReplica(replicaIdx, cell);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    long next = cursor.advanceMultiple(path);
-                    if (Cursor.isExhausted(next))
-                        break;
-                    TrieReadMergeResolver.advancePath(path, pos, next);
-                    pos = next;
+                    if (chunks.get(c).followUp)
+                        chunks.get(c).response.release();
                 }
             }
         }
 
-        private RowMerge getOrCreateRow(PartitionMerge pm, byte[] ckBytes, boolean isStatic)
+        private void ingestResponse(ReplicaState rs,
+                                    TrieReadResponse.TrieDataResponse rsp,
+                                    boolean followUp,
+                                    boolean updatesGlobalFrontier,
+                                    @Nullable DecoratedKey perPartitionFollowUpKey)
         {
-            if (isStatic)
+            ReplicaChunk chunk;
+            try
             {
-                if (pm.staticRow == null)
-                    pm.staticRow = new RowMerge(STATIC_CLUSTERING_BYTES, true, replicaStates.size());
-                return pm.staticRow;
+                chunk = new ReplicaChunk(rs, rsp, followUp, metadata, columns);
             }
-            return pm.regularRows.computeIfAbsent(new ByteArrayKey(ckBytes), k -> new RowMerge(ckBytes, false, replicaStates.size()));
+            catch (Throwable t)
+            {
+                if (followUp)
+                    rsp.release();
+                throw t;
+            }
+            rs.chunks.add(chunk);
+
+            if (updatesGlobalFrontier)
+            {
+                if (rsp.hasMoreData() && rsp.rowCount > 0 && rsp.lastClusteringPath != null)
+                {
+                    DecoratedKey lastPk = rsp.isSinglePartition()
+                                          ? metadata.partitioner.decorateKey(rsp.singlePartitionKey)
+                                          : metadata.partitioner.decorateKey(rsp.lastPartitionKey);
+                    rs.globalHasMoreData = true;
+                    rs.globalEffectiveEnd = new Frontier(lastPk, rsp.lastClusteringPath, reversed);
+                }
+                else
+                {
+                    rs.globalHasMoreData = false;
+                    rs.globalEffectiveEnd = null;
+                }
+                for (int i = 0; i < rsp.truncatedPartitions.size(); i++)
+                {
+                    TrieReadResponse.TruncatedPartition tp = rsp.truncatedPartitions.get(i);
+                    DecoratedKey tdk = metadata.partitioner.decorateKey(tp.partitionKey);
+                    rs.truncatedPartitions.put(tdk, tp.lastClusteringPath);
+                }
+            }
+            else if (perPartitionFollowUpKey != null)
+            {
+                if (rsp.hasMoreData() && rsp.rowCount > 0 && rsp.lastClusteringPath != null)
+                    rs.truncatedPartitions.put(perPartitionFollowUpKey, rsp.lastClusteringPath);
+                else
+                    rs.truncatedPartitions.remove(perPartitionFollowUpKey);
+            }
         }
 
-        private void applyAllExactDeletions()
+        /// Walks the live tries of all responses in lockstep, handing each merged row, reconciled with every deletion
+        /// known so far, to `visitor`.
+        private void walk(RowVisitor visitor)
+        {
+            List<TrieReplicaCursor> cursors = new ArrayList<>();
+            try
+            {
+                for (int r = 0; r < replicaStates.size(); r++)
+                {
+                    List<ReplicaChunk> chunks = replicaStates.get(r).chunks;
+                    for (int c = 0; c < chunks.size(); c++)
+                    {
+                        TrieReplicaCursor cursor = new TrieReplicaCursor(chunks.get(c), metadata, columns, reversed);
+                        cursors.add(cursor);
+                    }
+                }
+
+                TrieReplicaCursor[] matches = new TrieReplicaCursor[cursors.size()];
+                DecoratedKey partitionKey = null;
+                byte[] pkOss50 = null;
+                while (true)
+                {
+                    TrieReplicaCursor min = null;
+                    for (int i = 0; i < cursors.size(); i++)
+                    {
+                        TrieReplicaCursor c = cursors.get(i);
+                        if (!c.isExhausted() && (min == null || compareItems(c, min) < 0))
+                            min = c;
+                    }
+                    if (min == null)
+                        break;
+
+                    if (pkOss50 == null || !Arrays.equals(pkOss50, min.pkOss50))
+                    {
+                        if (pkOss50 != null)
+                            visitor.endPartition();
+                        partitionKey = min.partitionKey;
+                        pkOss50 = min.pkOss50;
+                        if (!visitor.beginPartition(partitionKey, pkOss50))
+                            return;
+                    }
+
+                    int matched = 0;
+                    for (int i = 0; i < cursors.size(); i++)
+                    {
+                        TrieReplicaCursor c = cursors.get(i);
+                        if (!c.isExhausted() && compareItems(c, min) == 0)
+                            matches[matched++] = c;
+                    }
+
+                    RowMerge row = null;
+                    if (min.rowKey != null)
+                    {
+                        row = new RowMerge(min.rowKey, min.isStatic, replicaStates.size());
+                        for (int i = 0; i < matched; i++)
+                            row.add(matches[i].chunk.owner.index, matches[i], columns, reversed);
+                        row.sortCells();
+                        for (int i = 0; i < row.cells.size(); i++)
+                            row.cells.get(i).queried = isQueried(row.cells.get(i));
+                        applyDeletions(partitionKey, pkOss50, row);
+                    }
+                    for (int i = 0; i < matched; i++)
+                        matches[i].advance();
+
+                    if (row != null && !visitor.row(row))
+                    {
+                        visitor.endPartition();
+                        return;
+                    }
+                }
+                if (pkOss50 != null)
+                    visitor.endPartition();
+            }
+            finally
+            {
+                for (int i = 0; i < cursors.size(); i++)
+                    cursors.get(i).close();
+            }
+        }
+
+        /// Orders cursor positions by partition, then the start of the partition, then rows in query order.
+        private int compareItems(TrieReplicaCursor a, TrieReplicaCursor b)
+        {
+            int cmp = compareUnsigned(a.pkOss50, b.pkOss50);
+            if (cmp != 0)
+                return cmp;
+            if (a.rowKey == null || b.rowKey == null)
+                return a.rowKey == null ? (b.rowKey == null ? 0 : -1) : 1;
+            cmp = compareUnsigned(a.rowKey, b.rowKey);
+            return reversed ? -cmp : cmp;
+        }
+
+        private boolean isQueried(CellMerge cm)
+        {
+            ColumnMetadata col = columns.byIdx(cm.isStatic)[cm.dstColIdx];
+            if (!command.columnFilter().fetchedColumnIsQueried(col))
+                return false;
+            if (cm.complexColPath == null || cm.relCellPath.length == cm.complexColPath.length)
+                return true;
+            int tailOffset = cm.complexColPath.length;
+            CellPath cellPath = TrieBackedRow.cellPath(
+                col,
+                ByteSource.peekable(ByteSource.preencoded(cm.relCellPath, tailOffset, cm.relCellPath.length - tailOffset)));
+            return command.columnFilter().fetchedCellIsQueried(col, cellPath);
+        }
+
+        private void applyDeletions(DecoratedKey dk, byte[] pkOss50, RowMerge row)
         {
             for (int r = 0; r < replicaStates.size(); r++)
             {
-                ReplicaState rs = replicaStates.get(r);
-                for (int c = 0; c < rs.chunks.size(); c++)
+                List<ReplicaChunk> chunks = replicaStates.get(r).chunks;
+                for (int c = 0; c < chunks.size(); c++)
                 {
-                    ReplicaChunk chunk = rs.chunks.get(c);
-                    if (chunk.response.summaryMode() != TrieSummaryMode.EXACT)
+                    ReplicaChunk chunk = chunks.get(c);
+                    if (!chunk.isExact() || !chunk.covers(dk))
                         continue;
-
-                    // 1. Apply exact deletion trie to every live entry in partitions.
                     if (chunk.exactDelTrie != null)
-                    {
-                        for (PartitionMerge pm : partitions.values())
-                        {
-                            if (chunk.response.isSinglePartition() && !pm.key.getKey().equals(chunk.response.singlePartitionKey))
-                                continue;
-                            byte[] pkPrefix = chunk.response.isSinglePartition() ? EMPTY_BYTES : pm.pkOss50;
-                            if (pm.staticRow != null)
-                                applyExactDelTrieToRow(chunk, pkPrefix, pm.staticRow);
-                            for (RowMerge rm : pm.regularRows.values())
-                                applyExactDelTrieToRow(chunk, pkPrefix, rm);
-                        }
-                    }
-
-                    // 2. Apply exact omitted live entries (cell tombstones, expired cells, expired liveness).
-                    for (int i = 0; i < chunk.exactOmitted.size(); i++)
-                    {
-                        TrieReadResponse.OmittedLiveEntry e = chunk.exactOmitted.get(i);
-                        applyExactOmittedEntry(chunk, e);
-                    }
+                        applyExactDelTrieToRow(chunk, chunk.pkPrefix(pkOss50), row);
+                    chunk.applyOmitted(pkOss50, row);
+                }
+            }
+            for (int r = 0; r < replicaStates.size(); r++)
+            {
+                List<ReplicaChunk> chunks = replicaStates.get(r).chunks;
+                for (int c = 0; c < chunks.size(); c++)
+                {
+                    ReplicaChunk chunk = chunks.get(c);
+                    if (!chunk.checkedKeys.isEmpty() && chunk.covers(dk))
+                        chunk.applyCheckResults(pkOss50, row);
                 }
             }
         }
@@ -923,9 +1184,7 @@ public final class TrieDataResolver
             byte[] rowKey = pkPrefix.length == 0 ? rm.clusteringPath : TrieReadMergeResolver.concat(pkPrefix, rm.clusteringPath);
             if (!rm.winningLiveness.isEmpty())
             {
-                TrieTombstoneMarker state = chunk.exactDelTrie.applicableRange(
-                    ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, rowKey));
-                TrieTombstoneMarker.Covering cov = state != null ? state.applicableToPointForward() : null;
+                TrieTombstoneMarker.Covering cov = exactCovering(chunk.exactDelTrie, rowKey);
                 if (cov != null)
                 {
                     byte[][] bounds = resolveExactRangeBounds(chunk.exactDelTrie, pkPrefix, rowKey, cov);
@@ -934,18 +1193,17 @@ public final class TrieDataResolver
                         CellData.NO_TTL, null, bounds[0], bounds[1]));
                 }
             }
-            for (CellMerge cm : rm.cells.values())
+            for (int i = 0; i < rm.cells.size(); i++)
             {
+                CellMerge cm = rm.cells.get(i);
                 if (cm.winningCell == null)
                     continue;
-                // Map coordinator column index back to replica's column numbering if needed before probing replica's exactDelTrie.
+                // The deletion trie of the response uses the replica's column numbering.
                 byte[] probeRel = remapCoordCellToReplica(chunk, rm.clusteringPath, cm);
                 if (probeRel == null)
                     continue;
                 byte[] probeKey = pkPrefix.length == 0 ? probeRel : TrieReadMergeResolver.concat(pkPrefix, probeRel);
-                TrieTombstoneMarker state = chunk.exactDelTrie.applicableRange(
-                    ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, probeKey));
-                TrieTombstoneMarker.Covering cov = state != null ? state.applicableToPointForward() : null;
+                TrieTombstoneMarker.Covering cov = exactCovering(chunk.exactDelTrie, probeKey);
                 if (cov != null)
                 {
                     byte[][] bounds = resolveExactRangeBounds(chunk.exactDelTrie, pkPrefix, probeKey, cov);
@@ -954,6 +1212,13 @@ public final class TrieDataResolver
                         CellData.NO_TTL, null, bounds[0], bounds[1]));
                 }
             }
+        }
+
+        @Nullable
+        private static TrieTombstoneMarker.Covering exactCovering(RangeTrie<TrieTombstoneMarker> exactDelTrie, byte[] key)
+        {
+            TrieTombstoneMarker state = exactDelTrie.applicableRange(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, key));
+            return state != null ? state.applicableToPointForward() : null;
         }
 
         private byte[][] resolveExactRangeBounds(RangeTrie<TrieTombstoneMarker> exactDelTrie,
@@ -992,22 +1257,12 @@ public final class TrieDataResolver
         }
 
         @Nullable
-        private byte[] remapCoordCellToReplica(ReplicaChunk chunk, byte[] ckPath, CellMerge cm)
+        private static byte[] remapCoordCellToReplica(ReplicaChunk chunk, byte[] ckPath, CellMerge cm)
         {
             Int2IntHashMap map = cm.isStatic ? chunk.staticMap : chunk.regularMap;
             if (map == null)
                 return TrieReadMergeResolver.concat(ckPath, cm.relCellPath);
-            // Reverse lookup: find source index that maps to cm.dstColIdx.
-            int srcIdx = -1;
-            int[] srcIndexes = cm.isStatic ? chunk.response.staticColumnIndexes : chunk.response.regularColumnIndexes;
-            for (int i = 0; i < srcIndexes.length; i++)
-            {
-                if (map.get(srcIndexes[i]) == cm.dstColIdx)
-                {
-                    srcIdx = srcIndexes[i];
-                    break;
-                }
-            }
+            int srcIdx = sourceColumnIndex(chunk, map, cm.isStatic, cm.dstColIdx);
             if (srcIdx < 0)
                 return null;
             int[] colEnd = new int[1];
@@ -1017,68 +1272,26 @@ public final class TrieDataResolver
             byte[] out = new byte[ckPath.length + srcColBytes.length + tailLen];
             System.arraycopy(ckPath, 0, out, 0, ckPath.length);
             System.arraycopy(srcColBytes, 0, out, ckPath.length, srcColBytes.length);
-            if (tailLen > 0)
-                System.arraycopy(cm.relCellPath, colEnd[0], out, ckPath.length + srcColBytes.length, tailLen);
+            System.arraycopy(cm.relCellPath, colEnd[0], out, ckPath.length + srcColBytes.length, tailLen);
             return out;
         }
 
-        private void applyExactOmittedEntry(ReplicaChunk chunk, TrieReadResponse.OmittedLiveEntry e)
+        private static byte mapCoveringKind(TrieTombstoneMarker.Kind kind)
         {
-            DecoratedKey dk;
-            byte[] relPath;
-            if (chunk.response.isSinglePartition())
+            switch (kind)
             {
-                dk = metadata.partitioner.decorateKey(chunk.response.singlePartitionKey);
-                relPath = e.keyPath;
-            }
-            else
-            {
-                TrieReadMergeResolver.SplitKey split = TrieReadMergeResolver.splitPartitionKey(metadata, e.keyPath);
-                dk = split.key;
-                relPath = split.suffix;
-            }
-            PartitionMerge pm = partitions.get(dk);
-            if (pm == null)
-                return;
-
-            if (e.kind == TrieReadResponse.OMITTED_EXPIRED_LIVENESS)
-            {
-                boolean isStatic = TrieBackedPartition.isStaticClusteringPath(relPath, 0, relPath.length);
-                RowMerge rm = isStatic ? pm.staticRow : pm.regularRows.get(new ByteArrayKey(relPath));
-                if (rm != null)
-                {
-                    rm.applyLivenessDeletion(new DeletionRecord(
-                        TrieDeletionCheckResponse.KIND_EXPIRED_LIVENESS, e.timestamp, e.localDeletionTime, e.ttl, null, null, null));
-                }
-                return;
-            }
-
-            byte[] normRel = TrieReadMergeResolver.remapCellPath(relPath, metadata, chunk.staticMap, chunk.regularMap);
-            if (normRel == null)
-                return;
-            boolean isStatic = TrieBackedPartition.isStaticClusteringPath(normRel, 0, normRel.length);
-            int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(normRel, normRel.length, metadata);
-            if (rowEnd <= 0 || rowEnd >= normRel.length)
-                return;
-            byte[] ckPath = Arrays.copyOf(normRel, rowEnd);
-            byte[] cellRel = Arrays.copyOfRange(normRel, rowEnd, normRel.length);
-            RowMerge rm = isStatic ? pm.staticRow : pm.regularRows.get(new ByteArrayKey(ckPath));
-            if (rm == null)
-                return;
-            CellMerge cm = rm.cells.get(new ByteArrayKey(cellRel));
-            if (cm != null)
-            {
-                ColumnMetadata[] cols = isStatic ? staticByIdx : regularByIdx;
-                if (cm.dstColIdx >= 0 && cm.dstColIdx < cols.length)
-                {
-                    DroppedColumn dropped = metadata.droppedColumns.get(cols[cm.dstColIdx].name.bytes);
-                    if (dropped != null && e.timestamp <= dropped.droppedTime)
-                        return;
-                }
-                byte kind = e.kind == TrieReadResponse.OMITTED_EXPIRED_CELL
-                            ? TrieDeletionCheckResponse.KIND_EXPIRED_CELL
-                            : TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE;
-                cm.applyDeletion(new DeletionRecord(kind, e.timestamp, e.localDeletionTime, e.ttl, e.valueBytes, null, null));
+                case PARTITION:
+                    return TrieDeletionCheckResponse.KIND_PARTITION_DELETION;
+                case RANGE:
+                    return TrieDeletionCheckResponse.KIND_RANGE_DELETION;
+                case ROW:
+                    return TrieDeletionCheckResponse.KIND_ROW_DELETION;
+                case COLUMN:
+                    return TrieDeletionCheckResponse.KIND_COMPLEX_COLUMN_DELETION;
+                case CELL:
+                    return TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE;
+                default:
+                    throw new AssertionError("Unsupported covering kind: " + kind);
             }
         }
 
@@ -1122,54 +1335,55 @@ public final class TrieDataResolver
             return reversed ? -cmp : cmp;
         }
 
-        private boolean isWithinSafeWindow(DecoratedKey dk,
-                                           byte[] clusteringPath,
-                                           @Nullable Frontier globalSafeFrontier,
-                                           Map<DecoratedKey, byte[]> perPartSafeFrontiers)
+        private boolean mayNeedDeletionChecks()
         {
-            boolean isStatic = TrieBackedPartition.isStaticClusteringPath(clusteringPath, 0, clusteringPath.length);
-            if (globalSafeFrontier != null)
+            for (int r = 0; r < replicaStates.size(); r++)
             {
-                if (isStatic)
+                List<ReplicaChunk> chunks = replicaStates.get(r).chunks;
+                for (int c = 0; c < chunks.size(); c++)
                 {
-                    if (dk.compareTo(globalSafeFrontier.pk) > 0)
-                        return false;
-                }
-                else
-                {
-                    Frontier rowFrontier = new Frontier(dk, clusteringPath, reversed);
-                    if (rowFrontier.compareTo(globalSafeFrontier) > 0)
-                        return false;
+                    ReplicaChunk chunk = chunks.get(c);
+                    if (!chunk.isExact() && !chunk.response.deletionSummary.spans.isEmpty())
+                        return true;
                 }
             }
-            byte[] partLimit = perPartSafeFrontiers.get(dk);
-            if (partLimit != null && !isStatic)
-            {
-                if (compareClusteringInQueryOrder(clusteringPath, partLimit) > 0)
-                    return false;
-            }
-            return true;
+            return false;
         }
 
-        private void runStep2Checks(@Nullable Frontier globalSafeFrontier,
-                                    Map<DecoratedKey, byte[]> perPartSafeFrontiers)
+        /// Sends deletion checks for the live entries within `window` that a replica with a summarized deletion
+        /// summary didn't return and may have deleted, and records their results in the checked responses.
+        private void runStep2Checks(SafeWindow window)
         {
-            // Collect per-(replica, chunk) candidate lists using Narrow Self-Consistency Pruning.
+            if (!mayNeedDeletionChecks())
+                return;
+
             Map<ReplicaChunk, List<Step2Target>> pendingByChunk = new HashMap<>();
-            Map<ReplicaChunk, ReplicaState> ownerByChunk = new HashMap<>();
-
-            for (PartitionMerge pm : partitions.values())
+            walk(new RowVisitor()
             {
-                if (pm.staticRow != null && isWithinSafeWindow(pm.key, STATIC_CLUSTERING_BYTES, globalSafeFrontier, perPartSafeFrontiers))
-                    collectStep2ForRow(pm, pm.staticRow, pendingByChunk, ownerByChunk);
+                DecoratedKey partitionKey;
+                byte[] pkOss50;
 
-                for (RowMerge rm : pm.regularRows.values())
+                @Override
+                public boolean beginPartition(DecoratedKey dk, byte[] pk)
                 {
-                    if (!isWithinSafeWindow(pm.key, rm.clusteringPath, globalSafeFrontier, perPartSafeFrontiers))
-                        continue;
-                    collectStep2ForRow(pm, rm, pendingByChunk, ownerByChunk);
+                    partitionKey = dk;
+                    pkOss50 = pk;
+                    return !window.isAfterGlobalPartition(dk);
                 }
-            }
+
+                @Override
+                public boolean row(RowMerge row)
+                {
+                    if (window.contains(partitionKey, row.clusteringPath))
+                        collectStep2ForRow(partitionKey, pkOss50, row, pendingByChunk);
+                    return true;
+                }
+
+                @Override
+                public void endPartition()
+                {
+                }
+            });
 
             if (pendingByChunk.isEmpty())
                 return;
@@ -1178,18 +1392,15 @@ public final class TrieDataResolver
             int maxBatchBytes = Math.max(1024, DatabaseDescriptor.getTrieReadExactDeletionByteBudget());
 
             // Refresh peer eligibility before sending Step 2 requests so mid-read downgrades fall back cleanly.
-            for (ReplicaState rs : ownerByChunk.values())
+            for (ReplicaChunk chunk : pendingByChunk.keySet())
             {
-                if (!TrieReadEligibility.isReplicaEligible(rs.replica))
+                if (!TrieReadEligibility.isReplicaEligible(chunk.owner.replica))
                     throw new TrieReadRetryException(TrieDeletionCheckResponse.Status.VIEW_OR_CONCURRENT_WRITE_RETRY);
             }
 
-            // Dispatch all Step 2 batches in parallel.
             List<Step2BatchDispatch> dispatches = new ArrayList<>();
             for (Map.Entry<ReplicaChunk, List<Step2Target>> entry : pendingByChunk.entrySet())
             {
-                ReplicaChunk chunk = entry.getKey();
-                ReplicaState rs = ownerByChunk.get(chunk);
                 List<Step2Target> targets = entry.getValue();
                 // Sort ascending by fullKey so replica can walk forward monotonically.
                 targets.sort((a, b) -> compareUnsigned(a.fullKey, b.fullKey));
@@ -1207,7 +1418,7 @@ public final class TrieDataResolver
                         estBytes += entryBytes;
                         end++;
                     }
-                    dispatches.add(new Step2BatchDispatch(rs, chunk, targets.subList(start, end)));
+                    dispatches.add(new Step2BatchDispatch(entry.getKey(), targets.subList(start, end)));
                     start = end;
                 }
             }
@@ -1220,6 +1431,7 @@ public final class TrieDataResolver
             for (int i = 0; i < dispatches.size(); i++)
             {
                 Step2BatchDispatch dispatch = dispatches.get(i);
+                TrieReadResponse.TrieDataResponse rsp = dispatch.chunk.response;
                 long remMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - Clock.Global.nanoTime()));
                 List<TrieDeletionCheckRequest.Candidate> cands = new ArrayList<>(dispatch.targets.size());
                 for (int j = 0; j < dispatch.targets.size(); j++)
@@ -1229,27 +1441,28 @@ public final class TrieDataResolver
                 }
 
                 int reqFlags = 0;
-                if (dispatch.chunk.response.isSinglePartition())
+                if (rsp.isSinglePartition())
                     reqFlags |= TrieDeletionCheckRequest.FLAG_SINGLE_PARTITION;
                 if (readRepairEnabled)
                     reqFlags |= TrieDeletionCheckRequest.FLAG_INCLUDE_REPAIR_DATA;
 
                 TrieDeletionCheckRequest req = new TrieDeletionCheckRequest(
                     metadata.id,
-                    dispatch.chunk.response.tableSchemaVersion,
-                    dispatch.chunk.response.viewGeneration,
-                    dispatch.chunk.response.truncateGeneration,
+                    rsp.tableSchemaVersion,
+                    rsp.viewGeneration,
+                    rsp.truncateGeneration,
                     command.nowInSec(),
                     (int) Math.min(Integer.MAX_VALUE, remMs),
                     reqFlags,
-                    dispatch.chunk.response.singlePartitionKey,
+                    rsp.singlePartitionKey,
                     coordStaticNames,
                     coordStaticIndexes,
                     coordRegularNames,
                     coordRegularIndexes,
                     cands);
 
-                if (dispatch.replicaState.replica.isSelf())
+                Replica replica = dispatch.chunk.owner.replica;
+                if (replica.isSelf())
                 {
                     try
                     {
@@ -1271,7 +1484,7 @@ public final class TrieDataResolver
                 else
                 {
                     Message<TrieDeletionCheckRequest> msg = Message.outWithFlag(Verb.TRIE_DELETION_CHECK_REQ, req, MessageFlag.CALL_BACK_ON_FAILURE);
-                    MessagingService.instance().sendWithCallback(msg, dispatch.replicaState.replica.endpoint(), new RequestCallback<TrieDeletionCheckResponse>()
+                    MessagingService.instance().sendWithCallback(msg, replica.endpoint(), new RequestCallback<TrieDeletionCheckResponse>()
                     {
                         @Override
                         public void onResponse(Message<TrieDeletionCheckResponse> response)
@@ -1325,12 +1538,12 @@ public final class TrieDataResolver
                 throw new RuntimeException(t);
             }
 
-            // Apply every sparse Step 2 deletion result to the targeted rows/cells.
             for (int i = 0; i < dispatches.size(); i++)
             {
                 Step2BatchDispatch dispatch = dispatches.get(i);
+                Map<ByteArrayKey, DeletionRecord> checked = dispatch.chunk.checkedKeys;
                 for (int j = 0; j < dispatch.targets.size(); j++)
-                    dispatch.chunk.checkedStep2Keys.add(new ByteArrayKey(dispatch.targets.get(j).fullKey));
+                    checked.putIfAbsent(new ByteArrayKey(dispatch.targets.get(j).fullKey), null);
 
                 TrieDeletionCheckResponse rsp = dispatch.response;
                 if (rsp == null)
@@ -1338,22 +1551,16 @@ public final class TrieDataResolver
                 for (int j = 0; j < rsp.results.size(); j++)
                 {
                     TrieDeletionCheckResponse.Result res = rsp.results.get(j);
-                    Step2Target target = dispatch.targets.get(res.candidateIndex);
-                    DeletionRecord del = new DeletionRecord(
-                        res.resultKind, res.timestamp, res.localDeletionTime, res.ttl,
-                        res.valueBytes, res.rangeStartBound, res.rangeEndBound);
-                    if (target.cell != null)
-                        target.cell.applyDeletion(del);
-                    else
-                        target.row.applyLivenessDeletion(del);
+                    ByteArrayKey key = new ByteArrayKey(dispatch.targets.get(res.candidateIndex).fullKey);
+                    DeletionRecord del = new DeletionRecord(res.resultKind, res.timestamp, res.localDeletionTime, res.ttl,
+                                                            res.valueBytes, res.rangeStartBound, res.rangeEndBound);
+                    if (del.supersedes(checked.get(key)))
+                        checked.put(key, del);
                 }
             }
         }
 
-        private void collectStep2ForRow(PartitionMerge pm,
-                                        RowMerge rm,
-                                        Map<ReplicaChunk, List<Step2Target>> pendingByChunk,
-                                        Map<ReplicaChunk, ReplicaState> ownerByChunk)
+        private void collectStep2ForRow(DecoratedKey dk, byte[] pkOss50, RowMerge rm, Map<ReplicaChunk, List<Step2Target>> pendingByChunk)
         {
             if (rm.hasSurvivingLiveness())
             {
@@ -1362,14 +1569,14 @@ public final class TrieDataResolver
                     // Narrow Self-Consistency Pruning: skip replica ONLY if it returned a real non-empty live LivenessInfo at this exact row!
                     if (rm.replicaHasRealLiveness[r])
                         continue;
-                    ReplicaState rs = replicaStates.get(r);
-                    maybeQueueStep2(rs, pm, rm.clusteringPath, TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS,
-                                    rm.winningLiveness.timestamp(), rm, null, pendingByChunk, ownerByChunk);
+                    maybeQueueStep2(replicaStates.get(r), dk, pkOss50, rm.clusteringPath, TrieDeletionCheckRequest.ENTRY_KIND_LIVENESS,
+                                    rm.winningLiveness.timestamp(), rm.isStatic, pendingByChunk);
                 }
             }
 
-            for (CellMerge cm : rm.cells.values())
+            for (int i = 0; i < rm.cells.size(); i++)
             {
+                CellMerge cm = rm.cells.get(i);
                 if (!cm.isAlive())
                     continue;
                 byte[] relCellPath = TrieReadMergeResolver.concat(rm.clusteringPath, cm.relCellPath);
@@ -1378,43 +1585,33 @@ public final class TrieDataResolver
                     // Narrow Self-Consistency Pruning: skip replica ONLY if it returned a real live CellData at this exact normalized cell path!
                     if (cm.replicaHasRealLive[r])
                         continue;
-                    ReplicaState rs = replicaStates.get(r);
-                    maybeQueueStep2(rs, pm, relCellPath, TrieDeletionCheckRequest.ENTRY_KIND_CELL,
-                                    cm.winningCell.timestamp(), rm, cm, pendingByChunk, ownerByChunk);
+                    maybeQueueStep2(replicaStates.get(r), dk, pkOss50, relCellPath, TrieDeletionCheckRequest.ENTRY_KIND_CELL,
+                                    cm.winningCell.timestamp(), rm.isStatic, pendingByChunk);
                 }
             }
         }
 
         private void maybeQueueStep2(ReplicaState rs,
-                                     PartitionMerge pm,
+                                     DecoratedKey dk,
+                                     byte[] pkOss50,
                                      byte[] relKey,
                                      byte entryKind,
                                      long minTs,
-                                     RowMerge rm,
-                                     @Nullable CellMerge cm,
-                                     Map<ReplicaChunk, List<Step2Target>> pendingByChunk,
-                                     Map<ReplicaChunk, ReplicaState> ownerByChunk)
+                                     boolean isStatic,
+                                     Map<ReplicaChunk, List<Step2Target>> pendingByChunk)
         {
             for (int c = 0; c < rs.chunks.size(); c++)
             {
                 ReplicaChunk chunk = rs.chunks.get(c);
-                if (chunk.response.summaryMode() != TrieSummaryMode.SUMMARIZED)
-                    continue;
-                if (chunk.response.isSinglePartition() && !pm.key.getKey().equals(chunk.response.singlePartitionKey))
+                if (chunk.isExact() || !chunk.covers(dk))
                     continue;
 
-                byte[] probeKey = chunk.response.isSinglePartition()
-                                  ? relKey
-                                  : TrieReadMergeResolver.concat(pm.pkOss50, relKey);
-                if (chunk.checkedStep2Keys.contains(new ByteArrayKey(probeKey)))
+                byte[] probeKey = chunk.isSinglePartition() ? relKey : TrieReadMergeResolver.concat(pkOss50, relKey);
+                if (chunk.checkedKeys.containsKey(new ByteArrayKey(probeKey)))
                     continue;
 
-                if (spansMayDelete(chunk.response.deletionSummary.spans, probeKey, rm.isStatic, minTs))
-                {
-                    pendingByChunk.computeIfAbsent(chunk, k -> new ArrayList<>())
-                                  .add(new Step2Target(probeKey, entryKind, minTs, rm, cm));
-                    ownerByChunk.put(chunk, rs);
-                }
+                if (spansMayDelete(chunk.response.deletionSummary.spans, probeKey, isStatic, minTs))
+                    pendingByChunk.computeIfAbsent(chunk, k -> new ArrayList<>()).add(new Step2Target(probeKey, entryKind, minTs));
             }
         }
 
@@ -1437,143 +1634,24 @@ public final class TrieDataResolver
             return false;
         }
 
-        private FinalizedWindow computeFinalizedWindow(@Nullable Frontier globalSafeFrontier,
-                                                       Map<DecoratedKey, byte[]> perPartSafeFrontiers)
+        private boolean tryExtendTruncatedPartition(MergePass pass, SafeWindow window)
         {
-            FinalizedWindow window = new FinalizedWindow();
-            boolean selectsFullPartition = command.selectsFullPartition();
-
-            for (PartitionMerge pm : partitions.values())
-            {
-                if (globalSafeFrontier != null && pm.key.compareTo(globalSafeFrontier.pk) > 0)
-                    break;
-
-                int perPartLimit = command.limits().perPartitionRemainingFor(pm.key);
-                boolean isContinuation = command.limits().isContinuationPartition(pm.key);
-                boolean hasLiveStatic = pm.staticRow != null
-                                        && isWithinSafeWindow(pm.key, STATIC_CLUSTERING_BYTES, globalSafeFrontier, perPartSafeFrontiers)
-                                        && pm.staticRow.isRowLive();
-
-                List<RowMerge> keptRows = new ArrayList<>();
-                if (perPartLimit > 0)
-                {
-                    for (RowMerge rm : pm.regularRows.values())
-                    {
-                        if (!isWithinSafeWindow(pm.key, rm.clusteringPath, globalSafeFrontier, perPartSafeFrontiers))
-                            continue;
-                        if (!rm.isRowLive())
-                            continue;
-
-                        if (window.totalRows >= rowLimit || (bytesLimit != DataLimits.NO_LIMIT && window.totalBytes >= bytesLimit))
-                        {
-                            window.limitSatisfied = true;
-                            window.hasMoreAfterWindow = true;
-                            break;
-                        }
-                        if (keptRows.size() >= perPartLimit)
-                        {
-                            window.truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(pm.key.getKey(), keptRows.get(keptRows.size() - 1).clusteringPath));
-                            break;
-                        }
-
-                        long rowBytes = rm.liveLogicalBytes();
-                        keptRows.add(rm);
-                        window.totalRows++;
-                        window.totalBytes += rowBytes;
-                        window.lastPk = pm.key;
-                        window.lastClustering = rm.clusteringPath;
-                    }
-                }
-
-                // Check whether global row/byte limit is already satisfied before waiting on a truncated partition.
-                if (window.totalRows >= rowLimit || (bytesLimit != DataLimits.NO_LIMIT && window.totalBytes >= bytesLimit))
-                {
-                    if (!keptRows.isEmpty())
-                        window.partitions.add(new FinalizedPartition(pm, hasLiveStatic ? pm.staticRow : null, keptRows));
-                    window.perPartitionCounts.put(pm.key, keptRows.size());
-                    window.limitSatisfied = true;
-                    break;
-                }
-
-                // If an earlier partition was truncated by PER PARTITION LIMIT and is still short of its per-partition
-                // allowance, stop advancing the window so we extend that partition before counting later partitions.
-                if (perPartSafeFrontiers.containsKey(pm.key) && keptRows.size() < perPartLimit)
-                {
-                    if (!keptRows.isEmpty())
-                        window.partitions.add(new FinalizedPartition(pm, hasLiveStatic ? pm.staticRow : null, keptRows));
-                    window.perPartitionCounts.put(pm.key, keptRows.size());
-                    break;
-                }
-
-                if (!keptRows.isEmpty())
-                {
-                    window.partitions.add(new FinalizedPartition(pm, hasLiveStatic ? pm.staticRow : null, keptRows));
-                    window.perPartitionCounts.put(pm.key, keptRows.size());
-                }
-                else if (hasLiveStatic && selectsFullPartition && !isContinuation && perPartLimit > 0)
-                {
-                    // Do not finalize a static-only partition while any replica still has unchecked regular rows in it.
-                    boolean partitionExhausted =
-                        !perPartSafeFrontiers.containsKey(pm.key)
-                        && (globalSafeFrontier == null
-                            || pm.key.compareTo(globalSafeFrontier.pk) < 0
-                            || (pm.key.equals(globalSafeFrontier.pk)
-                                && TrieBackedPartition.isStaticClusteringPath(globalSafeFrontier.clustering, 0, globalSafeFrontier.clustering.length)));
-                    if (!partitionExhausted)
-                    {
-                        window.perPartitionCounts.put(pm.key, 0);
-                        break;
-                    }
-
-                    if (window.totalRows >= rowLimit || (bytesLimit != DataLimits.NO_LIMIT && window.totalBytes >= bytesLimit))
-                    {
-                        window.limitSatisfied = true;
-                        window.hasMoreAfterWindow = true;
-                    }
-                    else
-                    {
-                        window.partitions.add(new FinalizedPartition(pm, pm.staticRow, keptRows));
-                        window.totalRows++;
-                        window.totalBytes += pm.staticRow.liveLogicalBytes();
-                        window.lastPk = pm.key;
-                        window.lastClustering = STATIC_CLUSTERING_BYTES;
-                        window.perPartitionCounts.put(pm.key, 1);
-                    }
-                }
-                else
-                {
-                    window.perPartitionCounts.put(pm.key, 0);
-                }
-
-                if (window.totalRows >= rowLimit || (bytesLimit != DataLimits.NO_LIMIT && window.totalBytes >= bytesLimit))
-                {
-                    window.limitSatisfied = true;
-                    break;
-                }
-            }
-            return window;
-        }
-
-        private boolean tryExtendTruncatedPartition(FinalizedWindow window,
-                                                    @Nullable Frontier globalSafeFrontier,
-                                                    Map<DecoratedKey, byte[]> perPartSafeFrontiers)
-        {
-            List<DecoratedKey> orderedKeys = new ArrayList<>(perPartSafeFrontiers.keySet());
+            List<DecoratedKey> orderedKeys = new ArrayList<>(window.perPartition.keySet());
             Collections.sort(orderedKeys);
 
             for (int k = 0; k < orderedKeys.size(); k++)
             {
                 DecoratedKey dk = orderedKeys.get(k);
-                byte[] safePartCk = perPartSafeFrontiers.get(dk);
-                if (globalSafeFrontier != null && new Frontier(dk, safePartCk, reversed).compareTo(globalSafeFrontier) > 0)
+                byte[] safePartCk = window.perPartition.get(dk);
+                if (window.global != null && new Frontier(dk, safePartCk, reversed).compareTo(window.global) > 0)
                     continue;
-                int have = window.perPartitionCounts.getOrDefault(dk, 0);
+                int have = pass.perPartitionCounts.getOrDefault(dk, 0);
                 int allowed = command.limits().perPartitionRemainingFor(dk);
                 if (have >= allowed)
                     continue;
 
-                int toFetch = Math.max(1, Math.min(Math.max(1, rowLimit - window.totalRows), allowed - have));
-                Clustering<?> lastCk = decodeClustering(safePartCk);
+                int toFetch = Math.max(1, Math.min(Math.max(1, rowLimit - pass.totalRows), allowed - have));
+                Clustering<?> lastCk = decodeClustering(metadata, safePartCk);
                 ClusteringIndexFilter baseFilter = command instanceof SinglePartitionReadCommand
                                                    ? ((SinglePartitionReadCommand) command).clusteringIndexFilter()
                                                    : ((PartitionRangeReadCommand) command).dataRange().clusteringIndexFilter(dk);
@@ -1602,7 +1680,7 @@ public final class TrieDataResolver
                         if (remNanos <= 0)
                             throw new ReadTimeoutException(consistencyLevel, replicaStates.size(), replicaStates.size(), true);
                         TrieReadResponse.TrieDataResponse rsp = followUpFetcher.fetch(rs.replica, followUp, remNanos);
-                        ingestResponse(rs, rsp, false, dk);
+                        ingestResponse(rs, rsp, true, false, dk);
                         byte[] newCk = rs.truncatedPartitions.get(dk);
                         if (newCk != null && compareClusteringInQueryOrder(newCk, safePartCk) <= 0)
                             rs.truncatedPartitions.remove(dk);
@@ -1623,7 +1701,7 @@ public final class TrieDataResolver
             boolean extendedAny = false;
             Clustering<?> lastCk = TrieBackedPartition.isStaticClusteringPath(globalSafeFrontier.clustering, 0, globalSafeFrontier.clustering.length)
                                    ? null
-                                   : decodeClustering(globalSafeFrontier.clustering);
+                                   : decodeClustering(metadata, globalSafeFrontier.clustering);
 
             for (int i = 0; i < replicaStates.size(); i++)
             {
@@ -1688,7 +1766,7 @@ public final class TrieDataResolver
 
                 Frontier prevEnd = rs.globalEffectiveEnd;
                 TrieReadResponse.TrieDataResponse rsp = followUpFetcher.fetch(rs.replica, followUp, remNanos);
-                ingestResponse(rs, rsp, true, null);
+                ingestResponse(rs, rsp, true, true, null);
                 if (rs.globalHasMoreData && rs.globalEffectiveEnd != null && rs.globalEffectiveEnd.compareTo(prevEnd) <= 0)
                 {
                     rs.globalHasMoreData = false;
@@ -1725,888 +1803,360 @@ public final class TrieDataResolver
             return new ExcludingBounds<>(lastPk, right);
         }
 
-        private Clustering<?> decodeClustering(byte[] ckBytes)
+        /// The lowest timestamp, local deletion time and TTL of the live data of all non-empty responses, which bound
+        /// those of surviving entries unless an older shadowed entry skews the span (in which case the streaming sink
+        /// spills to a tight-stats batch rebuild).
+        private EncodingStats inputStats()
         {
-            return metadata.comparator.clusteringFromByteComparable(
-                ByteBufferAccessor.instance,
-                v -> ByteSource.preencoded(ckBytes, 0, ckBytes.length),
-                TrieBackedPartition.BYTE_COMPARABLE_VERSION);
-        }
-
-        private boolean hasAnyRemainingData(FinalizedWindow window,
-                                            @Nullable Frontier globalSafeFrontier,
-                                            Map<DecoratedKey, byte[]> perPartSafeFrontiers)
-        {
-            if (window.hasMoreAfterWindow || globalSafeFrontier != null || !perPartSafeFrontiers.isEmpty())
-                return true;
-            return false;
-        }
-
-        @Nullable
-        private TrieBlockingReadRepair buildBlockingReadRepair(@Nullable Frontier globalSafeFrontier,
-                                                               Map<DecoratedKey, byte[]> perPartSafeFrontiers)
-        {
-            if (!readRepairEnabled)
-                return null;
-
-            Set<InetAddressAndPort> sources = new HashSet<>();
-            for (ReplicaState state : replicaStates)
-                sources.add(state.replica.endpoint());
-            TrieBlockingReadRepair repair = new TrieBlockingReadRepair(command, requestTime, sources);
-            for (PartitionMerge pm : partitions.values())
+            EncodingStats.Collector collector = new EncodingStats.Collector();
+            for (int r = 0; r < replicaStates.size(); r++)
             {
-                if (pm.staticRow != null
-                    && isWithinSafeWindow(pm.key, STATIC_CLUSTERING_BYTES, globalSafeFrontier, perPartSafeFrontiers))
+                List<ReplicaChunk> chunks = replicaStates.get(r).chunks;
+                for (int c = 0; c < chunks.size(); c++)
                 {
-                    collectRowRepairs(pm.key, pm.staticRow, repair, globalSafeFrontier, perPartSafeFrontiers);
-                }
-                for (RowMerge rm : pm.regularRows.values())
-                {
-                    if (isWithinSafeWindow(pm.key, rm.clusteringPath, globalSafeFrontier, perPartSafeFrontiers))
-                        collectRowRepairs(pm.key, rm, repair, globalSafeFrontier, perPartSafeFrontiers);
-                }
-            }
-            collectExactDeletionRepairs(repair, globalSafeFrontier, perPartSafeFrontiers);
-            return repair;
-        }
-
-        private void collectRowRepairs(DecoratedKey dk,
-                                       RowMerge rm,
-                                       TrieBlockingReadRepair repair,
-                                       @Nullable Frontier globalSafeFrontier,
-                                       Map<DecoratedKey, byte[]> perPartSafeFrontiers)
-        {
-            // 1. Liveness info repairs (live or deletion).
-            if (rm.isLivenessDeleted())
-            {
-                for (int r = 0; r < replicaStates.size(); r++)
-                {
-                    if (rm.replicaHasRealLiveness[r])
-                    {
-                        applyDeletionToBuilderClipped(repair.builderFor(replicaStates.get(r).replica, dk),
-                                                      dk, rm.clusteringPath, null, null, rm.maxLivenessDel,
-                                                      globalSafeFrontier, perPartSafeFrontiers);
-                    }
-                }
-            }
-            else if (!rm.winningLiveness.isEmpty())
-            {
-                for (int r = 0; r < replicaStates.size(); r++)
-                {
-                    LivenessInfo rInfo = rm.replicaLiveness[r];
-                    if (rInfo == null || !rInfo.equals(rm.winningLiveness))
-                        repair.builderFor(replicaStates.get(r).replica, dk).addLivenessInfo(rm.clusteringPath, rm.winningLiveness);
-                }
-            }
-
-            // 2. Cell repairs (always repair covering/tombstone deletions; only repair live values for queried cells).
-            for (CellMerge cm : rm.cells.values())
-            {
-                byte[] fullCellPath = TrieReadMergeResolver.concat(rm.clusteringPath, cm.relCellPath);
-                byte[] fullComplexColPath = cm.complexColPath != null ? TrieReadMergeResolver.concat(rm.clusteringPath, cm.complexColPath) : null;
-
-                if (cm.isDeleted())
-                {
-                    if (!cm.queried
-                        && (cm.maxDeletion.kind == TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE
-                            || cm.maxDeletion.kind == TrieDeletionCheckResponse.KIND_EXPIRED_CELL
-                            || cm.maxDeletion.kind == TrieDeletionCheckResponse.KIND_COMPLEX_COLUMN_DELETION))
-                    {
+                    ReplicaChunk chunk = chunks.get(c);
+                    if (!chunk.hasLiveTrie())
                         continue;
-                    }
-                    for (int r = 0; r < replicaStates.size(); r++)
-                    {
-                        if (cm.replicaHasRealLive[r])
-                        {
-                            applyDeletionToBuilderClipped(repair.builderFor(replicaStates.get(r).replica, dk),
-                                                          dk, rm.clusteringPath, fullCellPath, fullComplexColPath, cm.maxDeletion,
-                                                          globalSafeFrontier, perPartSafeFrontiers);
-                        }
-                    }
-                }
-                else if (cm.queried && cm.winningCell != null)
-                {
-                    for (int r = 0; r < replicaStates.size(); r++)
-                    {
-                        CellData<?, ?> rCell = cm.replicaCell[r];
-                        if (rCell == null
-                            || rCell.timestamp() != cm.winningCell.timestamp()
-                            || rCell.ttl() != cm.winningCell.ttl()
-                            || rCell.localDeletionTime() != cm.winningCell.localDeletionTime()
-                            || !rCell.buffer().equals(cm.winningCell.buffer()))
-                        {
-                            repair.builderFor(replicaStates.get(r).replica, dk)
-                                  .addCellData(rm.clusteringPath, fullCellPath, fullComplexColPath, cm.winningCell);
-                        }
-                    }
+                    EncodingStats stats = chunk.response.liveEncodingStats;
+                    if (stats.minTimestamp != EncodingStats.NO_STATS.minTimestamp)
+                        collector.updateTimestamp(stats.minTimestamp);
+                    if (stats.minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
+                        collector.updateLocalDeletionTime(stats.minLocalDeletionTime);
+                    if (stats.minTTL != EncodingStats.NO_STATS.minTTL)
+                        collector.updateTTL(stats.minTTL);
                 }
             }
+            return collector.get();
         }
 
-        private void collectExactDeletionRepairs(TrieBlockingReadRepair repair,
-                                                 @Nullable Frontier globalSafeFrontier,
-                                                 Map<DecoratedKey, byte[]> perPartSafeFrontiers)
+        /// Counts the rows of the merged data within the safe window against the limits of the read, writes those
+        /// it keeps to the merged live trie, and collects the read repairs of every row within the window.
+        private final class MergePass implements RowVisitor
         {
-            for (int srcIdx = 0; srcIdx < replicaStates.size(); srcIdx++)
+            final SafeWindow window;
+            @Nullable
+            final TrieReadRepairDiffBuilder repair;
+            final boolean selectsFullPartition = command.selectsFullPartition();
+
+            int totalRows;
+            long totalBytes;
+            boolean limitSatisfied;
+            boolean hasMoreAfterWindow;
+            @Nullable
+            DecoratedKey lastPk;
+            @Nullable
+            byte[] lastClustering;
+            final List<TrieReadResponse.TruncatedPartition> truncatedPartitions = new ArrayList<>();
+            final Map<DecoratedKey, Integer> perPartitionCounts = new HashMap<>();
+            /// No further rows are counted once the limits are reached or a partition has to be extended first.
+            boolean windowClosed;
+
+            DecoratedKey partitionKey;
+            byte[] outputPrefix;
+            int perPartitionLimit;
+            boolean isContinuation;
+            boolean partitionDone;
+            @Nullable
+            RowMerge staticRow;
+            int kept;
+            @Nullable
+            byte[] lastKept;
+            boolean headerWritten;
+            /// The rows kept in a reversed read, written in key order when the partition ends.
+            final List<RowMerge> keptReversed = new ArrayList<>();
+
+            @Nullable
+            private TrieLiveSink.StreamingSink sink;
+            private byte[] keyBuffer = new byte[64];
+
+            MergePass(SafeWindow window)
             {
-                ReplicaState srcState = replicaStates.get(srcIdx);
-                for (int c = 0; c < srcState.chunks.size(); c++)
-                {
-                    ReplicaChunk chunk = srcState.chunks.get(c);
-                    if (chunk.response.summaryMode() != TrieSummaryMode.EXACT)
-                        continue;
-
-                    if (chunk.exactDelTrie != null)
-                        repairExactDeletionTrieMarkers(srcIdx, chunk, repair, globalSafeFrontier, perPartSafeFrontiers);
-
-                    for (int i = 0; i < chunk.exactOmitted.size(); i++)
-                        repairExactOmittedEntry(srcIdx, chunk, chunk.exactOmitted.get(i), repair, globalSafeFrontier, perPartSafeFrontiers);
-                }
-            }
-        }
-
-        private void repairExactDeletionTrieMarkers(int srcIdx,
-                                                    ReplicaChunk chunk,
-                                                    TrieBlockingReadRepair repair,
-                                                    @Nullable Frontier globalSafeFrontier,
-                                                    Map<DecoratedKey, byte[]> perPartSafeFrontiers)
-        {
-            boolean isSingle = chunk.response.isSinglePartition();
-            DecoratedKey singleDk = isSingle ? metadata.partitioner.decorateKey(chunk.response.singlePartitionKey) : null;
-
-            TrieTombstoneMarker.Covering activeRange = null;
-            DecoratedKey activeRangeDk = null;
-            byte[] activeRangeStartRel = null;
-
-            try (RangeCursor<TrieTombstoneMarker> cursor = chunk.exactDelTrie.cursor(Direction.FORWARD))
-            {
-                TriePathReconstructor path = new TriePathReconstructor();
-                long pos = cursor.getPositionAndAssertFresh();
-                while (true)
-                {
-                    TrieTombstoneMarker marker = BasicCursor.content(cursor, pos);
-                    if (marker != null)
-                    {
-                        boolean isReturn = Cursor.isOnReturnPath(pos);
-                        byte[] rawKey = Arrays.copyOf(path.keyBytes, path.keyPos);
-                        DecoratedKey dk;
-                        byte[] relPath;
-                        if (isSingle)
-                        {
-                            dk = singleDk;
-                            relPath = rawKey;
-                        }
-                        else if (rawKey.length == 0)
-                        {
-                            dk = null;
-                            relPath = EMPTY_BYTES;
-                        }
-                        else
-                        {
-                            TrieReadMergeResolver.SplitKey split = TrieReadMergeResolver.splitPartitionKey(metadata, rawKey);
-                            dk = split.key;
-                            relPath = split.suffix;
-                        }
-
-                        if (dk != null)
-                        {
-                            TrieTombstoneMarker.Covering pt = marker.pointDeletion();
-                            if (pt != null && !isReturn && pt.deletionKind() == TrieTombstoneMarker.Kind.CELL)
-                            {
-                                byte[] normRel = TrieReadMergeResolver.remapCellPath(relPath, metadata, chunk.staticMap, chunk.regularMap);
-                                if (normRel != null)
-                                {
-                                    int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(normRel, normRel.length, metadata);
-                                    if (rowEnd > 0 && rowEnd < normRel.length && isCellPathQueried(normRel, rowEnd))
-                                    {
-                                        byte[] ckPath = Arrays.copyOf(normRel, rowEnd);
-                                        if (isWithinSafeWindow(dk, ckPath, globalSafeFrontier, perPartSafeFrontiers))
-                                        {
-                                            byte[] complexColPath = complexPrefixForCell(normRel, rowEnd);
-                                            DeletionRecord del = new DeletionRecord(TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE,
-                                                                                    pt.markedForDeleteAt(), pt.localDeletionTime(),
-                                                                                    CellData.NO_TTL, null, null, null);
-                                            propagateExactDeletionToMissingReplicas(srcIdx, dk, ckPath, normRel, complexColPath, del, repair);
-                                        }
-                                    }
-                                }
-                            }
-
-                            TrieTombstoneMarker.Covering right = marker.rightDeletion();
-                            TrieTombstoneMarker.Covering left = marker.leftDeletion();
-
-                            if (!isReturn && right != null && pt == null)
-                            {
-                                TrieTombstoneMarker.Kind rk = right.deletionKind();
-                                if (rk == TrieTombstoneMarker.Kind.PARTITION && relPath.length == 0)
-                                {
-                                    if (globalSafeFrontier == null || dk.compareTo(globalSafeFrontier.pk) <= 0)
-                                    {
-                                        DeletionRecord del = new DeletionRecord(TrieDeletionCheckResponse.KIND_PARTITION_DELETION,
-                                                                                right.markedForDeleteAt(), right.localDeletionTime(),
-                                                                                CellData.NO_TTL, null, null, null);
-                                        propagateExactDeletionToMissingReplicas(srcIdx, dk, EMPTY_BYTES, null, null, del, repair);
-                                    }
-                                }
-                                else if (rk == TrieTombstoneMarker.Kind.ROW
-                                         && !Objects.equals(left, right)
-                                         && !marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN))
-                                {
-                                    if (isWithinSafeWindow(dk, relPath, globalSafeFrontier, perPartSafeFrontiers))
-                                    {
-                                        DeletionRecord del = new DeletionRecord(TrieDeletionCheckResponse.KIND_ROW_DELETION,
-                                                                                right.markedForDeleteAt(), right.localDeletionTime(),
-                                                                                CellData.NO_TTL, null, null, null);
-                                        propagateExactDeletionToMissingReplicas(srcIdx, dk, relPath, null, null, del, repair);
-                                    }
-                                }
-                                else if (rk == TrieTombstoneMarker.Kind.COLUMN && !Objects.equals(left, right))
-                                {
-                                    byte[] normRel = TrieReadMergeResolver.remapCellPath(relPath, metadata, chunk.staticMap, chunk.regularMap);
-                                    if (normRel != null)
-                                    {
-                                        int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(normRel, normRel.length, metadata);
-                                        if (rowEnd > 0 && rowEnd < normRel.length && isColumnPathQueried(normRel, rowEnd))
-                                        {
-                                            byte[] ckPath = Arrays.copyOf(normRel, rowEnd);
-                                            if (isWithinSafeWindow(dk, ckPath, globalSafeFrontier, perPartSafeFrontiers))
-                                            {
-                                                DeletionRecord del = new DeletionRecord(TrieDeletionCheckResponse.KIND_COMPLEX_COLUMN_DELETION,
-                                                                                        right.markedForDeleteAt(), right.localDeletionTime(),
-                                                                                        CellData.NO_TTL, null, null, null);
-                                                propagateExactDeletionToMissingReplicas(srcIdx, dk, ckPath, null, normRel, del, repair);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (TrieReadMergeResolver.isTrueRangeBoundary(marker, relPath.length))
-                            {
-                                TrieTombstoneMarker.Covering rangeAfter = (right != null && right.deletionKind() == TrieTombstoneMarker.Kind.RANGE) ? right : null;
-                                if (activeRange != null && (!dk.equals(activeRangeDk) || !Objects.equals(activeRange, rangeAfter)))
-                                {
-                                    if (activeRangeDk != null && activeRangeStartRel != null && dk.equals(activeRangeDk))
-                                    {
-                                        List<byte[][]> clipped = clipRangeToSafeWindow(activeRangeDk,
-                                                                                       activeRangeStartRel,
-                                                                                       relPath,
-                                                                                       globalSafeFrontier,
-                                                                                       perPartSafeFrontiers);
-                                        for (int ci = 0; ci < clipped.size(); ci++)
-                                        {
-                                            byte[][] bounds = clipped.get(ci);
-                                            DeletionRecord del = new DeletionRecord(TrieDeletionCheckResponse.KIND_RANGE_DELETION,
-                                                                                    activeRange.markedForDeleteAt(), activeRange.localDeletionTime(),
-                                                                                    CellData.NO_TTL, null, bounds[0], bounds[1]);
-                                            propagateExactDeletionToMissingReplicas(srcIdx, activeRangeDk, bounds[0], null, null, del, repair);
-                                        }
-                                    }
-                                    activeRange = null;
-                                    activeRangeDk = null;
-                                    activeRangeStartRel = null;
-                                }
-                                if (rangeAfter != null && activeRange == null)
-                                {
-                                    activeRange = rangeAfter;
-                                    activeRangeDk = dk;
-                                    activeRangeStartRel = relPath;
-                                }
-                            }
-                        }
-                    }
-
-                    long next = cursor.advanceMultiple(path);
-                    if (Cursor.isExhausted(next))
-                        break;
-                    TrieReadMergeResolver.advancePath(path, pos, next);
-                    pos = next;
-                }
-            }
-        }
-
-        private void repairExactOmittedEntry(int srcIdx,
-                                             ReplicaChunk chunk,
-                                             TrieReadResponse.OmittedLiveEntry e,
-                                             TrieBlockingReadRepair repair,
-                                             @Nullable Frontier globalSafeFrontier,
-                                             Map<DecoratedKey, byte[]> perPartSafeFrontiers)
-        {
-            DecoratedKey dk;
-            byte[] relPath;
-            if (chunk.response.isSinglePartition())
-            {
-                dk = metadata.partitioner.decorateKey(chunk.response.singlePartitionKey);
-                relPath = e.keyPath;
-            }
-            else
-            {
-                TrieReadMergeResolver.SplitKey split = TrieReadMergeResolver.splitPartitionKey(metadata, e.keyPath);
-                dk = split.key;
-                relPath = split.suffix;
+                this.window = window;
+                this.repair = readRepairEnabled
+                              ? new TrieReadRepairDiffBuilder(command, metadata, requestTime, columns, replicaStates, window, singlePartition)
+                              : null;
             }
 
-            if (e.kind == TrieReadResponse.OMITTED_EXPIRED_LIVENESS)
+            private boolean atLimit()
             {
-                if (!isWithinSafeWindow(dk, relPath, globalSafeFrontier, perPartSafeFrontiers))
-                    return;
-                DeletionRecord del = new DeletionRecord(TrieDeletionCheckResponse.KIND_EXPIRED_LIVENESS,
-                                                        e.timestamp, e.localDeletionTime, e.ttl, null, null, null);
-                propagateExactDeletionToMissingReplicas(srcIdx, dk, relPath, null, null, del, repair);
-                return;
+                return totalRows >= rowLimit || (bytesLimit != DataLimits.NO_LIMIT && totalBytes >= bytesLimit);
             }
 
-            byte[] normRel = TrieReadMergeResolver.remapCellPath(relPath, metadata, chunk.staticMap, chunk.regularMap);
-            if (normRel == null)
-                return;
-            int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(normRel, normRel.length, metadata);
-            if (rowEnd <= 0 || rowEnd >= normRel.length || !isCellPathQueried(normRel, rowEnd))
-                return;
-            byte[] ckPath = Arrays.copyOf(normRel, rowEnd);
-            if (!isWithinSafeWindow(dk, ckPath, globalSafeFrontier, perPartSafeFrontiers))
-                return;
-            byte[] complexColPath = complexPrefixForCell(normRel, rowEnd);
-            byte kind = e.kind == TrieReadResponse.OMITTED_EXPIRED_CELL
-                        ? TrieDeletionCheckResponse.KIND_EXPIRED_CELL
-                        : TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE;
-            DeletionRecord del = new DeletionRecord(kind, e.timestamp, e.localDeletionTime, e.ttl, e.valueBytes, null, null);
-            propagateExactDeletionToMissingReplicas(srcIdx, dk, ckPath, normRel, complexColPath, del, repair);
-        }
-
-        private boolean isColumnPathQueried(byte[] normRel, int rowEnd)
-        {
-            boolean isStatic = TrieBackedPartition.isStaticClusteringPath(normRel, 0, normRel.length);
-            int[] colEnd = new int[1];
-            int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(normRel, rowEnd, normRel.length, colEnd);
-            ColumnMetadata[] cols = isStatic ? staticByIdx : regularByIdx;
-            if (colIdx < 0 || colIdx >= cols.length)
-                return false;
-            return command.columnFilter().fetchedColumnIsQueried(cols[colIdx]);
-        }
-
-        private boolean isCellPathQueried(byte[] normRel, int rowEnd)
-        {
-            boolean isStatic = TrieBackedPartition.isStaticClusteringPath(normRel, 0, normRel.length);
-            int[] colEnd = new int[1];
-            int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(normRel, rowEnd, normRel.length, colEnd);
-            ColumnMetadata[] cols = isStatic ? staticByIdx : regularByIdx;
-            if (colIdx < 0 || colIdx >= cols.length)
-                return false;
-            ColumnMetadata col = cols[colIdx];
-            if (!command.columnFilter().fetchedColumnIsQueried(col))
-                return false;
-            if (col.isComplex() && colEnd[0] < normRel.length)
+            @Override
+            public boolean beginPartition(DecoratedKey dk, byte[] pkOss50)
             {
-                CellPath cellPath = TrieBackedRow.cellPath(
-                    col,
-                    ByteSource.peekable(ByteSource.preencoded(normRel, colEnd[0], normRel.length - colEnd[0])));
-                return command.columnFilter().fetchedCellIsQueried(col, cellPath);
-            }
-            return true;
-        }
-
-        @Nullable
-        private byte[] complexPrefixForCell(byte[] normRel, int rowEnd)
-        {
-            boolean isStatic = TrieBackedPartition.isStaticClusteringPath(normRel, 0, normRel.length);
-            int[] colEnd = new int[1];
-            int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(normRel, rowEnd, normRel.length, colEnd);
-            ColumnMetadata[] cols = isStatic ? staticByIdx : regularByIdx;
-            if (colIdx >= 0 && colIdx < cols.length && cols[colIdx].isComplex())
-                return Arrays.copyOf(normRel, colEnd[0]);
-            return null;
-        }
-
-        private void propagateExactDeletionToMissingReplicas(int srcIdx,
-                                                             DecoratedKey dk,
-                                                             byte[] clusteringPath,
-                                                             @Nullable byte[] fullCellPath,
-                                                             @Nullable byte[] fullComplexColPath,
-                                                             DeletionRecord del,
-                                                             TrieBlockingReadRepair repair)
-        {
-            byte[] pkOss50 = singlePartition ? EMPTY_BYTES : TrieReadMergeResolver.toOss50Bytes(dk);
-            byte[] probeRel = fullCellPath != null
-                              ? fullCellPath
-                              : (fullComplexColPath != null ? fullComplexColPath : clusteringPath);
-
-            for (int dstIdx = 0; dstIdx < replicaStates.size(); dstIdx++)
-            {
-                if (dstIdx == srcIdx)
-                    continue;
-                ReplicaState dst = replicaStates.get(dstIdx);
-                if (!replicaHasOnlyExactSummaries(dst))
-                    continue;
-                if (replicaExactAlreadyCovers(dst, dk, pkOss50, probeRel, del))
-                    continue;
-                applyDeletionToBuilder(repair.builderFor(dst.replica, dk), clusteringPath, fullCellPath, fullComplexColPath, del);
-            }
-        }
-
-        private static boolean replicaHasOnlyExactSummaries(ReplicaState rs)
-        {
-            if (rs.chunks.isEmpty())
-                return false;
-            for (int c = 0; c < rs.chunks.size(); c++)
-            {
-                if (rs.chunks.get(c).response.summaryMode() != TrieSummaryMode.EXACT)
+                if (window.isAfterGlobalPartition(dk))
                     return false;
-            }
-            return true;
-        }
-
-        private boolean replicaExactAlreadyCovers(ReplicaState dst,
-                                                  DecoratedKey dk,
-                                                  byte[] pkOss50,
-                                                  byte[] probeRel,
-                                                  DeletionRecord del)
-        {
-            for (int c = 0; c < dst.chunks.size(); c++)
-            {
-                ReplicaChunk chunk = dst.chunks.get(c);
-                if (chunk.response.isSinglePartition() && !dk.getKey().equals(chunk.response.singlePartitionKey))
-                    continue;
-
-                if (del.kind == TrieDeletionCheckResponse.KIND_RANGE_DELETION
-                    && del.rangeStartBound != null && del.rangeEndBound != null)
+                partitionKey = dk;
+                outputPrefix = singlePartition ? EMPTY_BYTES : pkOss50;
+                staticRow = null;
+                kept = 0;
+                lastKept = null;
+                headerWritten = false;
+                partitionDone = false;
+                keptReversed.clear();
+                if (!windowClosed)
                 {
-                    if (chunk.exactDelTrie != null
-                        && exactRangeFullyCovers(chunk.exactDelTrie,
-                                                 chunk.response.isSinglePartition() ? EMPTY_BYTES : pkOss50,
-                                                 del.rangeStartBound,
-                                                 del.rangeEndBound,
-                                                 del.timestamp))
+                    perPartitionLimit = command.limits().perPartitionRemainingFor(dk);
+                    isContinuation = command.limits().isContinuationPartition(dk);
+                }
+                return !windowClosed || repair != null;
+            }
+
+            @Override
+            public boolean row(RowMerge row)
+            {
+                if (!window.contains(partitionKey, row.clusteringPath))
+                    return true;
+                if (repair != null)
+                    repair.collectRowRepairs(partitionKey, row);
+                if (windowClosed)
+                    return true;
+                if (row.isStatic)
+                {
+                    if (row.isRowLive())
+                        staticRow = row;
+                    return true;
+                }
+                if (partitionDone || perPartitionLimit <= 0 || !row.isRowLive())
+                    return true;
+
+                // A reversed read has yet to see the static row, which comes last.
+                if (atLimit())
+                {
+                    limitSatisfied = true;
+                    hasMoreAfterWindow = true;
+                    partitionDone = true;
+                    return repair != null || reversed;
+                }
+                if (kept >= perPartitionLimit)
+                {
+                    truncatedPartitions.add(new TrieReadResponse.TruncatedPartition(partitionKey.getKey(), lastKept));
+                    partitionDone = true;
+                    if (singlePartition)
                     {
-                        return true;
+                        limitSatisfied = true;
+                        hasMoreAfterWindow = true;
                     }
-                    continue;
+                    // Continue walking multi-partition range reads; single-partition forward reads without
+                    // repair can stop immediately.
+                    return !singlePartition || repair != null || reversed;
                 }
 
-                byte[] remappedRel = probeRel;
-                if (del.kind == TrieDeletionCheckResponse.KIND_COMPLEX_COLUMN_DELETION
-                    || del.kind == TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE
-                    || del.kind == TrieDeletionCheckResponse.KIND_EXPIRED_CELL)
+                ++kept;
+                ++totalRows;
+                totalBytes += row.liveLogicalBytes();
+                lastPk = partitionKey;
+                lastClustering = row.clusteringPath;
+                lastKept = row.clusteringPath;
+                if (reversed)
                 {
-                    remappedRel = remapCoordPathToReplica(chunk, probeRel);
-                    if (remappedRel == null)
+                    keptReversed.add(row);
+                }
+                else
+                {
+                    writeHeader();
+                    writeRow(row);
+                }
+                return true;
+            }
+
+            @Override
+            public void endPartition()
+            {
+                if (windowClosed)
+                    return;
+                if (atLimit() || (singlePartition && kept >= perPartitionLimit))
+                {
+                    writeKeptReversed();
+                    perPartitionCounts.put(partitionKey, kept);
+                    limitSatisfied = true;
+                    windowClosed = true;
+                    return;
+                }
+                // A partition truncated by PER PARTITION LIMIT that is still short of its allowance is extended before
+                // any later partition is counted.
+                if (window.perPartition.containsKey(partitionKey) && kept < perPartitionLimit)
+                {
+                    writeKeptReversed();
+                    perPartitionCounts.put(partitionKey, kept);
+                    windowClosed = true;
+                    return;
+                }
+
+                if (kept > 0)
+                {
+                    writeKeptReversed();
+                    perPartitionCounts.put(partitionKey, kept);
+                }
+                else if (staticRow != null && selectsFullPartition && !isContinuation && perPartitionLimit > 0)
+                {
+                    // Do not finalize a static-only partition while any replica still has unchecked regular rows in it.
+                    Frontier global = window.global;
+                    boolean partitionExhausted =
+                        !window.perPartition.containsKey(partitionKey)
+                        && (global == null
+                            || partitionKey.compareTo(global.pk) < 0
+                            || (partitionKey.equals(global.pk)
+                                && TrieBackedPartition.isStaticClusteringPath(global.clustering, 0, global.clustering.length)));
+                    if (!partitionExhausted)
+                    {
+                        perPartitionCounts.put(partitionKey, 0);
+                        windowClosed = true;
+                        return;
+                    }
+                    writeHeader();
+                    ++totalRows;
+                    totalBytes += staticRow.liveLogicalBytes();
+                    lastPk = partitionKey;
+                    lastClustering = STATIC_CLUSTERING_BYTES;
+                    perPartitionCounts.put(partitionKey, 1);
+                }
+                else
+                {
+                    perPartitionCounts.put(partitionKey, 0);
+                }
+
+                if (atLimit() || (singlePartition && kept >= perPartitionLimit))
+                {
+                    limitSatisfied = true;
+                    windowClosed = true;
+                }
+            }
+
+            private void writeKeptReversed()
+            {
+                if (keptReversed.isEmpty())
+                    return;
+                writeHeader();
+                for (int i = keptReversed.size() - 1; i >= 0; i--)
+                    writeRow(keptReversed.get(i));
+            }
+
+            private void writeHeader()
+            {
+                if (headerWritten)
+                    return;
+                headerWritten = true;
+                add(setKey(outputPrefix, EMPTY_BYTES), TrieBackedPartition.PARTITION_MARKER);
+                if (staticRow != null)
+                    writeRow(staticRow);
+            }
+
+            private void writeRow(RowMerge row)
+            {
+                int rowLength = setKey(outputPrefix, row.clusteringPath);
+                add(rowLength, row.hasSurvivingLiveness() ? row.winningLiveness : LivenessInfo.EMPTY);
+                byte[] lastComplex = null;
+                for (int i = 0; i < row.cells.size(); i++)
+                {
+                    CellMerge cm = row.cells.get(i);
+                    if (!cm.isAlive())
                         continue;
-                }
-
-                byte[] probeKey = chunk.response.isSinglePartition()
-                                  ? remappedRel
-                                  : (remappedRel.length == 0 ? pkOss50 : TrieReadMergeResolver.concat(pkOss50, remappedRel));
-
-                if (chunk.exactDelTrie != null)
-                {
-                    TrieTombstoneMarker state = chunk.exactDelTrie.applicableRange(
-                        ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, probeKey));
-                    TrieTombstoneMarker.Covering cov = state != null ? state.applicableToPointForward() : null;
-                    if (cov != null && cov.markedForDeleteAt() >= del.timestamp)
-                        return true;
-                }
-
-                if (del.kind == TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE
-                    || del.kind == TrieDeletionCheckResponse.KIND_EXPIRED_CELL
-                    || del.kind == TrieDeletionCheckResponse.KIND_EXPIRED_LIVENESS)
-                {
-                    for (int i = 0; i < chunk.exactOmitted.size(); i++)
+                    if (cm.complexColPath != null && cm.complexColPath != lastComplex)
                     {
-                        TrieReadResponse.OmittedLiveEntry e = chunk.exactOmitted.get(i);
-                        if (e.timestamp >= del.timestamp && Arrays.equals(e.keyPath, probeKey))
-                            return true;
+                        add(appendKey(rowLength, cm.complexColPath), TrieBackedRow.COMPLEX_COLUMN_MARKER);
+                        lastComplex = cm.complexColPath;
                     }
-                }
-            }
-            return false;
-        }
-
-        private static boolean exactRangeFullyCovers(RangeTrie<TrieTombstoneMarker> exactDelTrie,
-                                                     byte[] pkPrefix,
-                                                     byte[] startRel,
-                                                     byte[] endRel,
-                                                     long minTimestamp)
-        {
-            byte[] startFull = pkPrefix.length == 0 ? startRel : TrieReadMergeResolver.concat(pkPrefix, startRel);
-            byte[] endFull = pkPrefix.length == 0 ? endRel : TrieReadMergeResolver.concat(pkPrefix, endRel);
-            ByteComparable startBc = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, startFull);
-            ByteComparable endBc = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, endFull);
-
-            TrieTombstoneMarker startState = exactDelTrie.applicableRange(startBc);
-            TrieTombstoneMarker.Covering startCov = startState != null ? startState.applicableToPointForward() : null;
-            if (startCov == null || startCov.markedForDeleteAt() < minTimestamp)
-                return false;
-
-            RangeTrie<TrieTombstoneMarker> sub = exactDelTrie.subtrie(startBc, endBc);
-            try (RangeCursor<TrieTombstoneMarker> cursor = sub.cursor(Direction.FORWARD))
-            {
-                TriePathReconstructor path = new TriePathReconstructor();
-                long pos = cursor.getPositionAndAssertFresh();
-                while (true)
-                {
-                    TrieTombstoneMarker m = BasicCursor.content(cursor, pos);
-                    if (m != null)
-                    {
-                        byte[] cur = Arrays.copyOf(path.keyBytes, path.keyPos);
-                        if (compareUnsigned(cur, endFull) < 0)
-                        {
-                            TrieTombstoneMarker.Covering right = m.rightDeletion();
-                            if (right == null || right.markedForDeleteAt() < minTimestamp)
-                                return false;
-                        }
-                    }
-                    long next = cursor.advanceMultiple(path);
-                    if (Cursor.isExhausted(next))
-                        break;
-                    TrieReadMergeResolver.advancePath(path, pos, next);
-                    pos = next;
-                }
-            }
-            return true;
-        }
-
-        @Nullable
-        private byte[] remapCoordPathToReplica(ReplicaChunk chunk, byte[] coordRelPath)
-        {
-            boolean isStatic = TrieBackedPartition.isStaticClusteringPath(coordRelPath, 0, coordRelPath.length);
-            Int2IntHashMap map = isStatic ? chunk.staticMap : chunk.regularMap;
-            if (map == null)
-                return coordRelPath;
-            int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(coordRelPath, coordRelPath.length, metadata);
-            if (rowEnd <= 0 || rowEnd >= coordRelPath.length)
-                return coordRelPath;
-            int[] colEnd = new int[1];
-            int coordColIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(coordRelPath, rowEnd, coordRelPath.length, colEnd);
-            int[] srcIndexes = isStatic ? chunk.response.staticColumnIndexes : chunk.response.regularColumnIndexes;
-            int srcIdx = -1;
-            for (int i = 0; i < srcIndexes.length; i++)
-            {
-                if (map.get(srcIndexes[i]) == coordColIdx)
-                {
-                    srcIdx = srcIndexes[i];
-                    break;
-                }
-            }
-            if (srcIdx < 0)
-                return null;
-            byte[] srcColBytes = TrieReadMergeResolver.toOss50Bytes(TrieBackedRow.encodeUnsignedInt(srcIdx));
-            int tailLen = coordRelPath.length - colEnd[0];
-            byte[] out = new byte[rowEnd + srcColBytes.length + tailLen];
-            System.arraycopy(coordRelPath, 0, out, 0, rowEnd);
-            System.arraycopy(srcColBytes, 0, out, rowEnd, srcColBytes.length);
-            if (tailLen > 0)
-                System.arraycopy(coordRelPath, colEnd[0], out, rowEnd + srcColBytes.length, tailLen);
-            return out;
-        }
-
-        private List<byte[][]> clipRangeToSafeWindow(DecoratedKey dk,
-                                                     byte[] startBound,
-                                                     byte[] endBound,
-                                                     @Nullable Frontier globalSafeFrontier,
-                                                     Map<DecoratedKey, byte[]> perPartSafeFrontiers)
-        {
-            if (compareUnsigned(startBound, endBound) >= 0)
-                return Collections.emptyList();
-            if (globalSafeFrontier != null && dk.compareTo(globalSafeFrontier.pk) > 0)
-                return Collections.emptyList();
-
-            byte[] frontierCk = perPartSafeFrontiers.get(dk);
-            if (frontierCk != null && TrieBackedPartition.isStaticClusteringPath(frontierCk, 0, frontierCk.length))
-                frontierCk = null;
-            if (globalSafeFrontier != null && dk.equals(globalSafeFrontier.pk))
-            {
-                byte[] globalCk = globalSafeFrontier.clustering;
-                if (!TrieBackedPartition.isStaticClusteringPath(globalCk, 0, globalCk.length)
-                    && (frontierCk == null || compareClusteringInQueryOrder(globalCk, frontierCk) < 0))
-                {
-                    frontierCk = globalCk;
+                    add(appendKey(rowLength, cm.relCellPath), cm.winningCell);
                 }
             }
 
-            ClusteringIndexFilter filter = command instanceof SinglePartitionReadCommand
-                                           ? ((SinglePartitionReadCommand) command).clusteringIndexFilter()
-                                           : ((PartitionRangeReadCommand) command).dataRange().clusteringIndexFilter(dk);
-            Slices allowedSlices = filter.getSlices(metadata);
-            if (frontierCk != null && metadata.comparator.size() > 0)
+            private int setKey(byte[] prefix, byte[] suffix)
             {
-                Clustering<?> frontierClustering = decodeClustering(frontierCk);
-                allowedSlices = allowedSlices.forPaging(metadata.comparator, frontierClustering, true, !reversed);
+                ensureKeyCapacity(prefix.length + suffix.length);
+                System.arraycopy(prefix, 0, keyBuffer, 0, prefix.length);
+                System.arraycopy(suffix, 0, keyBuffer, prefix.length, suffix.length);
+                return prefix.length + suffix.length;
             }
 
-            if (allowedSlices.isEmpty())
-                return Collections.emptyList();
-
-            List<byte[][]> clipped = new ArrayList<>(allowedSlices.size());
-            for (int i = 0; i < allowedSlices.size(); i++)
+            private int appendKey(int length, byte[] suffix)
             {
-                Slice s = allowedSlices.get(i);
-                byte[] sliceStart = TrieReadMergeResolver.toOss50Bytes(metadata.comparator.asByteComparable(s.start()));
-                byte[] sliceEnd = TrieReadMergeResolver.toOss50Bytes(metadata.comparator.asByteComparable(s.end()));
-                byte[] effStart = compareUnsigned(startBound, sliceStart) >= 0 ? startBound : sliceStart;
-                byte[] effEnd = compareUnsigned(endBound, sliceEnd) <= 0 ? endBound : sliceEnd;
-                if (compareUnsigned(effStart, effEnd) < 0)
-                    clipped.add(new byte[][]{ effStart, effEnd });
+                ensureKeyCapacity(length + suffix.length);
+                System.arraycopy(suffix, 0, keyBuffer, length, suffix.length);
+                return length + suffix.length;
             }
-            return clipped;
-        }
 
-        private void applyDeletionToBuilderClipped(TriePartitionUpdate.Builder builder,
-                                                   DecoratedKey dk,
-                                                   byte[] clusteringPath,
-                                                   @Nullable byte[] fullCellPath,
-                                                   @Nullable byte[] fullComplexColPath,
-                                                   DeletionRecord del,
-                                                   @Nullable Frontier globalSafeFrontier,
-                                                   Map<DecoratedKey, byte[]> perPartSafeFrontiers)
-        {
-            if (del.kind == TrieDeletionCheckResponse.KIND_RANGE_DELETION
-                && del.rangeStartBound != null && del.rangeEndBound != null)
+            private void ensureKeyCapacity(int length)
             {
-                List<byte[][]> clipped = clipRangeToSafeWindow(dk, del.rangeStartBound, del.rangeEndBound, globalSafeFrontier, perPartSafeFrontiers);
-                for (int i = 0; i < clipped.size(); i++)
-                {
-                    byte[][] bounds = clipped.get(i);
-                    builder.addRangeDeletion(bounds[0], bounds[1], DeletionTime.build(del.timestamp, del.localDeletionTime));
-                }
-                return;
+                if (keyBuffer.length < length)
+                    keyBuffer = Arrays.copyOf(keyBuffer, Math.max(length, keyBuffer.length * 2));
             }
-            applyDeletionToBuilder(builder, clusteringPath, fullCellPath, fullComplexColPath, del);
-        }
 
-        private static void applyDeletionToBuilder(TriePartitionUpdate.Builder builder,
-                                                   byte[] clusteringPath,
-                                                   @Nullable byte[] fullCellPath,
-                                                   @Nullable byte[] fullComplexColPath,
-                                                   DeletionRecord del)
-        {
-            switch (del.kind)
+            private void add(int keyLength, Object content)
             {
-                case TrieDeletionCheckResponse.KIND_PARTITION_DELETION:
-                    builder.addPartitionDeletion(DeletionTime.build(del.timestamp, del.localDeletionTime));
-                    break;
-                case TrieDeletionCheckResponse.KIND_RANGE_DELETION:
-                    if (del.rangeStartBound != null && del.rangeEndBound != null)
-                        builder.addRangeDeletion(del.rangeStartBound, del.rangeEndBound, DeletionTime.build(del.timestamp, del.localDeletionTime));
-                    else
-                        builder.addRowDeletion(clusteringPath, DeletionTime.build(del.timestamp, del.localDeletionTime));
-                    break;
-                case TrieDeletionCheckResponse.KIND_ROW_DELETION:
-                    builder.addRowDeletion(clusteringPath, DeletionTime.build(del.timestamp, del.localDeletionTime));
-                    break;
-                case TrieDeletionCheckResponse.KIND_COMPLEX_COLUMN_DELETION:
-                    if (fullComplexColPath != null)
-                        builder.addComplexDeletion(clusteringPath, fullComplexColPath, DeletionTime.build(del.timestamp, del.localDeletionTime));
-                    break;
-                case TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE:
-                    if (fullCellPath != null)
-                    {
-                        builder.addCellData(clusteringPath, fullCellPath, fullComplexColPath,
-                                            new BufferCellData(ByteBufferUtil.EMPTY_BYTE_BUFFER, del.timestamp, del.localDeletionTime, CellData.NO_TTL, false));
-                    }
-                    break;
-                case TrieDeletionCheckResponse.KIND_EXPIRED_CELL:
-                    if (fullCellPath != null)
-                    {
-                        ByteBuffer val = del.valueBytes != null ? del.valueBytes : ByteBufferUtil.EMPTY_BYTE_BUFFER;
-                        builder.addCellData(clusteringPath, fullCellPath, fullComplexColPath,
-                                            new BufferCellData(val, del.timestamp, del.localDeletionTime, del.ttl, false));
-                    }
-                    break;
-                case TrieDeletionCheckResponse.KIND_EXPIRED_LIVENESS:
-                    builder.addLivenessInfo(clusteringPath, LivenessInfo.withExpirationTime(del.timestamp, del.ttl, del.localDeletionTime));
-                    break;
-                default:
-                    break;
+                if (sink == null)
+                    sink = TrieLiveSink.streaming(command, metadata, inputStats());
+                sink.put(null, keyBuffer, keyLength, content, content instanceof CellData);
             }
-        }
 
-        private TrieReadResponse.TrieDataResponse buildMergedResponse(FinalizedWindow window, boolean hasMore)
-        {
-            InMemoryTrie<Object> outTrie = InMemoryTrie.shortLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION, BufferType.ON_HEAP);
-            EncodingStats.Collector statsCollector = new EncodingStats.Collector();
-            boolean hasAny = false;
-            RefCountedTrieBuffer liveTrieBuf = RefCountedTrieBuffer.EMPTY;
-            long liveRoot = 0L;
-            EncodingStats liveStats;
-
-            try
+            ResolvedRead finish(boolean hasMore)
             {
+                TrieBlockingReadRepair pendingRepair = null;
+                RefCountedTrieBuffer liveTrieBuf = RefCountedTrieBuffer.EMPTY;
                 try
                 {
-                    for (int i = 0; i < window.partitions.size(); i++)
+                    if (repair != null)
+                        pendingRepair = repair.build();
+
+                    long liveRoot = 0L;
+                    EncodingStats liveStats = EncodingStats.NO_STATS;
+                    if (sink != null)
                     {
-                        FinalizedPartition fp = window.partitions.get(i);
-                        byte[] pkPrefix = singlePartition ? EMPTY_BYTES : fp.pm.pkOss50;
-                        outTrie.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, pkPrefix),
-                                             TrieBackedPartition.PARTITION_MARKER,
-                                             (a, b) -> b);
-                        hasAny = true;
-
-                        if (fp.staticRow != null)
-                            emitRowToTrie(outTrie, statsCollector, pkPrefix, fp.staticRow);
-                        for (int r = 0; r < fp.rows.size(); r++)
-                            emitRowToTrie(outTrie, statsCollector, pkPrefix, fp.rows.get(r));
+                        TrieLiveSink.FinishedTrie finished = sink.finishData();
+                        sink.close();
+                        sink = null;
+                        liveTrieBuf = finished.buffer;
+                        liveRoot = finished.rootPos;
+                        liveStats = finished.encodingStats;
                     }
+
+                    int flags = 0;
+                    if (singlePartition)
+                        flags |= TrieReadResponse.FLAG_SINGLE_PARTITION;
+                    if (reversed)
+                        flags |= TrieReadResponse.FLAG_REVERSED;
+                    if (hasMore)
+                        flags |= TrieReadResponse.FLAG_HAS_MORE_DATA;
+
+                    ByteBuffer singlePk = singlePartition ? ((SinglePartitionReadCommand) command).partitionKey().getKey() : null;
+                    TrieReadResponse.TrieDataResponse response =
+                        TrieReadResponse.TrieDataResponse.builder()
+                                                         .flags(flags)
+                                                         .tableSchemaVersion(TrieReadMergeResolver.tableSchemaVersion(metadata))
+                                                         .generations(0L, 0L)
+                                                         .rowCount(totalRows)
+                                                         .logicalLiveDataSize(totalBytes)
+                                                         .singlePartitionKey(singlePk)
+                                                         .lastRow(!singlePartition && lastPk != null ? lastPk.getKey() : null, lastClustering)
+                                                         .truncatedPartitions(truncatedPartitions)
+                                                         .liveEncodingStats(liveStats)
+                                                         .staticColumns(coordStaticNames, coordStaticIndexes)
+                                                         .regularColumns(coordRegularNames, coordRegularIndexes)
+                                                         .liveTrie(liveTrieBuf, liveRoot)
+                                                         .deletionSummary(TrieReadResponse.DeletionSummary.summarized(Collections.emptyList()))
+                                                         .build();
+                    return new ResolvedRead(response, pendingRepair);
                 }
-                catch (TrieSpaceExhaustedException e)
+                catch (Throwable t)
                 {
-                    throw new IllegalStateException("Merged coordinator live trie exceeded capacity", e);
+                    liveTrieBuf.release();
+                    throw t;
                 }
-
-                liveStats = hasAny ? statsCollector.get() : EncodingStats.NO_STATS;
-                RefCountedTrieBuffer liveBuf = RefCountedTrieBuffer.EMPTY;
-                if (hasAny)
+                finally
                 {
-                    SerializationHeader header = new SerializationHeader(false, metadata, metadata.regularAndStaticColumns(), liveStats);
-                    DeserializationHelper des = new DeserializationHelper(metadata, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
-                    try (PooledDirectDataOutputBuffer out = new PooledDirectDataOutputBuffer(4096))
-                    {
-                        liveRoot = OnDiskTrieWriter.write(outTrie, false, new TrieTableSerDe.ContentSerDe(header, des, false), out);
-                        if (out.getLength() > 0)
-                            liveBuf = RefCountedTrieBuffer.wrapPooled(out.detach());
-                    }
-                    catch (IOException e)
-                    {
-                        throw new IllegalStateException("Failed to serialize merged live trie", e);
-                    }
+                    discard();
                 }
-                liveTrieBuf = liveBuf;
-            }
-            finally
-            {
-                outTrie.discardBuffers();
             }
 
-            try
+            void discard()
             {
-                int flags = 0;
-                if (singlePartition)
-                    flags |= TrieReadResponse.FLAG_SINGLE_PARTITION;
-                if (reversed)
-                    flags |= TrieReadResponse.FLAG_REVERSED;
-                if (hasMore)
-                    flags |= TrieReadResponse.FLAG_HAS_MORE_DATA;
-
-                ByteBuffer singlePk = singlePartition ? ((SinglePartitionReadCommand) command).partitionKey().getKey() : null;
-                return TrieReadResponse.TrieDataResponse.builder()
-                                                        .flags(flags)
-                                                        .tableSchemaVersion(TrieReadMergeResolver.tableSchemaVersion(metadata))
-                                                        .generations(0L, 0L)
-                                                        .rowCount(window.totalRows)
-                                                        .logicalLiveDataSize(window.totalBytes)
-                                                        .singlePartitionKey(singlePk)
-                                                        .lastRow(!singlePartition && window.lastPk != null ? window.lastPk.getKey() : null,
-                                                                 window.lastClustering)
-                                                        .truncatedPartitions(window.truncatedPartitions)
-                                                        .liveEncodingStats(liveStats)
-                                                        .staticColumns(coordStaticNames, coordStaticIndexes)
-                                                        .regularColumns(coordRegularNames, coordRegularIndexes)
-                                                        .liveTrie(liveTrieBuf, liveRoot)
-                                                        .deletionSummary(TrieReadResponse.DeletionSummary.summarized(Collections.emptyList()))
-                                                        .build();
-            }
-            catch (Throwable t)
-            {
-                liveTrieBuf.release();
-                throw t;
-            }
-        }
-
-        private static void emitRowToTrie(InMemoryTrie<Object> outTrie,
-                                          EncodingStats.Collector statsCollector,
-                                          byte[] pkPrefix,
-                                          RowMerge rm) throws TrieSpaceExhaustedException
-        {
-            byte[] rowPrefix = pkPrefix.length == 0 ? rm.clusteringPath : TrieReadMergeResolver.concat(pkPrefix, rm.clusteringPath);
-            LivenessInfo liveness = rm.hasSurvivingLiveness() ? rm.winningLiveness : LivenessInfo.EMPTY;
-            outTrie.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, rowPrefix),
-                                 liveness,
-                                 (a, b) -> b);
-            if (!liveness.isEmpty())
-                statsCollector.update(liveness);
-
-            byte[] lastComplex = null;
-            for (CellMerge cm : rm.cells.values())
-            {
-                if (!cm.isAlive())
-                    continue;
-                if (cm.complexColPath != null && !Arrays.equals(lastComplex, cm.complexColPath))
+                if (sink != null)
                 {
-                    byte[] colFull = TrieReadMergeResolver.concat(rowPrefix, cm.complexColPath);
-                    outTrie.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, colFull),
-                                         TrieBackedRow.COMPLEX_COLUMN_MARKER,
-                                         (a, b) -> b);
-                    lastComplex = cm.complexColPath;
+                    sink.close();
+                    sink = null;
                 }
-                byte[] cellFull = TrieReadMergeResolver.concat(rowPrefix, cm.relCellPath);
-                outTrie.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, cellFull),
-                                     cm.winningCell,
-                                     (a, b) -> b);
-                statsCollector.update(cm.winningCell);
             }
         }
-
-        private static byte mapCoveringKind(TrieTombstoneMarker.Kind kind)
-        {
-            switch (kind)
-            {
-                case PARTITION:
-                    return TrieDeletionCheckResponse.KIND_PARTITION_DELETION;
-                case RANGE:
-                    return TrieDeletionCheckResponse.KIND_RANGE_DELETION;
-                case ROW:
-                    return TrieDeletionCheckResponse.KIND_ROW_DELETION;
-                case COLUMN:
-                    return TrieDeletionCheckResponse.KIND_COMPLEX_COLUMN_DELETION;
-                case CELL:
-                    return TrieDeletionCheckResponse.KIND_CELL_TOMBSTONE;
-                default:
-                    throw new AssertionError("Unsupported covering kind: " + kind);
-            }
-        }
-    }
-
-    private static final class Step2BatchDispatch
-    {
-        final ReplicaState replicaState;
-        final ReplicaChunk chunk;
-        final List<Step2Target> targets;
-        volatile TrieDeletionCheckResponse response;
-
-        Step2BatchDispatch(ReplicaState replicaState, ReplicaChunk chunk, List<Step2Target> targets)
-        {
-            this.replicaState = replicaState;
-            this.chunk = chunk;
-            this.targets = targets;
-        }
-    }
-
-    private static final class FinalizedPartition
-    {
-        final PartitionMerge pm;
-        @Nullable
-        final RowMerge staticRow;
-        final List<RowMerge> rows;
-
-        FinalizedPartition(PartitionMerge pm, @Nullable RowMerge staticRow, List<RowMerge> rows)
-        {
-            this.pm = pm;
-            this.staticRow = staticRow;
-            this.rows = rows;
-        }
-    }
-
-    private static final class FinalizedWindow
-    {
-        final List<FinalizedPartition> partitions = new ArrayList<>();
-        final Map<DecoratedKey, Integer> perPartitionCounts = new HashMap<>();
-        final List<TrieReadResponse.TruncatedPartition> truncatedPartitions = new ArrayList<>();
-        int totalRows;
-        long totalBytes;
-        boolean limitSatisfied;
-        boolean hasMoreAfterWindow;
-        @Nullable
-        DecoratedKey lastPk;
-        @Nullable
-        byte[] lastClustering;
     }
 }
