@@ -122,6 +122,9 @@ Upgrading
     - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
       the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
       bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - TRUNCATE is refused while a node that owns data is down ("Cannot achieve consistency level ALL"), also on a node
+      that started after the other one went down. Before, it could succeed there without the node that is down. The
+      error counts the nodes that own data. It is also refused if no node has joined the ring.
 
 Deprecation
 -----------
