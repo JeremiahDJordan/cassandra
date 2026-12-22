@@ -43,6 +43,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.NewGossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.tcm.discovery.Discovery;
@@ -147,7 +148,7 @@ public final class Admission
     /**
      * The rows of {@code system.peers_v2}, read as they are stored, or, while that table is empty, those of the legacy
      * {@code system.peers}, which {@code SystemKeyspaceMigrator41} copies to it after the start's admission: the only
-     * stored peers of a node upgraded from DSE 5.1.
+     * stored peers of a node upgraded from DSE 5.1. In {@code DSE_5_1} {@code Nodes} loads them from the right table.
      */
     public static List<StartupAdmission.StoredPeer> storedPeers()
     {
@@ -157,7 +158,7 @@ public final class Admission
                                                                                                                      peer.getHostId(),
                                                                                                                      peer.getReleaseVersion() == null ? null : peer.getReleaseVersion().toString()))
                                                                         .collect(Collectors.toList()));
-        if (!Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.PEERS_V2).isEmpty())
+        if (DseCompat.isDse51() || !Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.PEERS_V2).isEmpty())
             return stored;
         String legacy = String.format("SELECT peer, host_id, release_version FROM %s.%s",
                                       SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.LEGACY_PEERS);

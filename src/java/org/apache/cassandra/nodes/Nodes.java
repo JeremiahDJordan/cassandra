@@ -19,8 +19,10 @@
 package org.apache.cassandra.nodes;
 
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -46,6 +48,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
@@ -522,7 +525,17 @@ public class Nodes
         private Peers load()
         {
             logger.trace("Loading peers...");
-            nodesPersistence.loadPeers().forEach(info -> internalMap.compute(info.getPeerAddressAndPort(), (key, existingPeerInfo) -> info));
+            // the peers of updates that aren't written yet would be dropped below
+            if (DseCompat.isDse51())
+                awaitInflightUpdateCompletion();
+            Set<InetAddressAndPort> loaded = new HashSet<>();
+            nodesPersistence.loadPeers().forEach(info -> {
+                loaded.add(info.getPeerAddressAndPort());
+                internalMap.compute(info.getPeerAddressAndPort(), (key, existingPeerInfo) -> info);
+            });
+            // the commit log of a DSE 5.1 node can hold the deletion of a peer loaded before the replay
+            if (DseCompat.isDse51())
+                internalMap.keySet().retainAll(loaded);
             PeerCheckCache.peersChanged();
             if (logger.isTraceEnabled())
                 logger.trace("Loaded peers: {}", internalMap.values().stream().collect(Collectors.toList()));

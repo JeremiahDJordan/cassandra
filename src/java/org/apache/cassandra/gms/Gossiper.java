@@ -227,6 +227,13 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     public void clearUnsafe()
     {
+        clearStatesUnsafe();
+        Nodes.peers().get().forEach(peer -> Nodes.peers().remove(peer.getPeerAddressAndPort(), true, true));
+    }
+
+    /** Clears gossip without deleting the stored peers. */
+    public void clearStatesUnsafe()
+    {
         unreachableEndpoints.clear();
         liveEndpoints.clear();
         inflightEcho.clear();
@@ -234,7 +241,6 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         expireTimeEndpointMap.clear();
         endpointStateMap.values().forEach(EndpointState::maybeRemoveUpdater);
         endpointStateMap.clear();
-        Nodes.peers().get().forEach(peer -> Nodes.peers().remove(peer.getPeerAddressAndPort(), true, true));
     }
 
     private static final boolean disableThreadValidation = GOSSIP_DISABLE_THREAD_VALIDATION.getBoolean();

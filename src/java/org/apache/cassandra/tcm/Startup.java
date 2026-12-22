@@ -45,6 +45,8 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
@@ -57,6 +59,8 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.NewGossiper;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.net.DseDialectVersions;
 import org.apache.cassandra.net.DsePeers;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
@@ -656,6 +660,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 {
                     // the replay may have changed the node information, whose peers the shadow round contacts
                     Nodes.getInstance().reload();
+                    DseDialectVersions.seedFromSavedPeers(MessagingService.instance().versions);
                     StartupAdmission.LocalState replayed = Admission.localState(StartupAdmission.LocalLog.NONE);
                     Admission.Admitted admitted;
                     if (SystemKeyspace.loadHostIds().keySet().equals(storedPeers))
@@ -763,7 +768,10 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
     {
         Map<InetAddressAndPort, IPeerInfo> stored = new HashMap<>();
         Nodes.peers().get().forEach(peer -> stored.put(peer.getPeerAddressAndPort(), peer));
-        Gossiper.instance.clearUnsafe();
+        if (DseCompat.isDse51())
+            Gossiper.instance.clearStatesUnsafe();
+        else
+            Gossiper.instance.clearUnsafe();
         List<InetAddressAndPort> installed = new ArrayList<>();
         Gossiper.runInGossipStageBlocking(() -> {
             if (switchIp != null)
@@ -794,7 +802,47 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 installed.add(endpoint);
             }
         });
+        if (DseCompat.isDse51())
+            saveStoredPeers(initial, epStates, stored.values(), switchIp);
         Gossiper.convictPeers(installed);
+    }
+
+    /**
+     * In {@code DSE_5_1} the stored peers aren't deleted before the members are written: DSE 5.1 reads
+     * {@code system.peers} after a rollback, and a start that is interrupted has to find them. Once every peer is
+     * written to both tables, deletes those gossip shows as gone or at another address, this node's own addresses, and
+     * the rows of {@code peers_v2} from an upgrade before a rollback.
+     */
+    private static void saveStoredPeers(ClusterMetadata initial, Map<InetAddressAndPort, EndpointState> epStates, Collection<IPeerInfo> stored, @Nullable InetAddressAndPort switchIp)
+    {
+        Nodes.peers().forcePersist();
+        for (IPeerInfo peer : stored)
+        {
+            InetAddressAndPort endpoint = peer.getPeerAddressAndPort();
+            if (endpoint.equals(getBroadcastAddressAndPort()) || endpoint.equals(switchIp) || isGone(initial, epStates.get(endpoint), peer))
+                Nodes.peers().remove(endpoint, true, true);
+        }
+        for (UntypedResultSet.Row row : QueryProcessor.executeInternal("SELECT peer, peer_port FROM system." + SystemKeyspace.PEERS_V2))
+        {
+            InetAddressAndPort endpoint = InetAddressAndPort.getByAddressOverrideDefaults(row.getInetAddress("peer"), row.getInt("peer_port"));
+            if (Nodes.peers().get(endpoint) == null)
+                Nodes.peers().remove(endpoint, true, true, true);
+        }
+    }
+
+    /** Whether the stored peer left the ring, was replaced or has another address; one gossip doesn't know may be down. */
+    private static boolean isGone(ClusterMetadata initial, @Nullable EndpointState shown, IPeerInfo peer)
+    {
+        NodeId id = initial.directory.peerId(peer.getPeerAddressAndPort());
+        if (id != null && initial.directory.peerState(id) != LEFT)
+            return false;
+        if (peer.getHostId() != null && initial.directory.nodeIdFromHostId(peer.getHostId()) != null)
+            return true;
+        if (shown == null)
+            return false;
+        VersionedValue hostId = shown.getApplicationState(ApplicationState.HOST_ID);
+        return GossipHelper.hasNodeStates(shown)
+               || DsePeers.hasLeftTheRing(shown) && (peer.getHostId() == null || hostId != null && hostId.value.equals(peer.getHostId().toString()));
     }
 
     private static void keepStoredLocation(InetAddressAndPort endpoint, EndpointState state, @Nullable IPeerInfo row)

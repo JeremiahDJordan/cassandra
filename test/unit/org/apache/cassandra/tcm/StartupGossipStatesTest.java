@@ -15,9 +15,11 @@
  */
 package org.apache.cassandra.tcm;
 
+import java.net.InetAddress;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import org.junit.After;
@@ -26,6 +28,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
@@ -36,16 +41,20 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIPER_SKIP_WAITING_TO_SETTLE;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -228,6 +237,96 @@ public class StartupGossipStatesTest
         ClusterMetadata initial = GossipHelper.fromEndpointStates(GossipHelper.storedEpstate(1), DatabaseDescriptor.getPartitioner(), new DistributedSchema(Keyspaces.NONE));
         assertEquals(preferred, initial.directory.getNodeAddresses(initial.directory.peerId(restarted)).localAddress);
         assertEquals(leaving, initial.directory.getNodeAddresses(initial.directory.peerId(leaving)).localAddress);
+    }
+
+    /** A DSE 5.1 node stored its peers in system.peers only, and reads them there after a rollback. */
+    @Test
+    public void testPeersStoredByDse51StayThroughTheStart() throws Exception
+    {
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        InetAddressAndPort moved = InetAddressAndPort.getByName("127.0.0.13");
+        InetAddressAndPort left = InetAddressAndPort.getByName("127.0.0.14");
+        InetAddressAndPort withoutRack = InetAddressAndPort.getByName("127.0.0.15");
+        InetAddressAndPort leftWithoutRack = InetAddressAndPort.getByName("127.0.0.16");
+        InetAddressAndPort oldAddress = InetAddressAndPort.getByName("127.0.0.17");
+        InetAddressAndPort beforeRollback = InetAddressAndPort.getByName("127.0.0.18");
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        String release = QueryProcessor.executeInternal("SELECT release_version FROM system.local").one().getString("release_version");
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+        try
+        {
+            // an earlier upgrade stored a peer that left the cluster after the rollback
+            Nodes.peers().update(beforeRollback, peer -> peer.setHostId(UUID.randomUUID()).setDataCenter("dc1").setRack("rack1"), true);
+            QueryProcessor.executeInternal("DELETE FROM system.peers WHERE peer = ?", beforeRollback.getAddress());
+            setLocalRelease("3.11.3.5151");
+            for (InetAddressAndPort peer : new InetAddressAndPort[]{ self, leaving, stopped, moved, left, leftWithoutRack, oldAddress })
+                storeAsDse51(peer, "rack1");
+            storeAsDse51(withoutRack, null);
+            Nodes.getInstance().reload();
+            assertNull(Nodes.peers().get(beforeRollback));
+            IPeerInfo movedPeer = Nodes.peers().get(moved);
+
+            Map<InetAddressAndPort, EndpointState> states = GossipHelper.storedEpstate(1);
+            states.put(self, state(UUID.randomUUID(), t(100), vvf.normal(Collections.singleton(t(100)))));
+            // upgraded, forgotten by the live nodes, at another address, and decommissioned
+            states.get(leaving).addApplicationState(ApplicationState.RELEASE_VERSION, vvf.releaseVersion("6.0.0"));
+            states.remove(stopped);
+            states.remove(oldAddress);
+            states.put(restarted, states.remove(moved));
+            VersionedValue leftStatus = StorageService.instance.valueFactory.left(Nodes.peers().get(left).getTokens(), Gossiper.computeExpireTime());
+            states.get(left).addApplicationState(ApplicationState.STATUS_WITH_PORT, leftStatus);
+            EndpointState leftState = new EndpointState(new HeartBeatState(1, 1));
+            leftState.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(Nodes.peers().get(leftWithoutRack).getHostId()));
+            leftState.addApplicationState(ApplicationState.STATUS_WITH_PORT, leftStatus);
+            states.put(leftWithoutRack, leftState);
+            ClusterMetadata initial = GossipHelper.fromEndpointStates(states, DatabaseDescriptor.getPartitioner(), new DistributedSchema(Keyspaces.NONE));
+            Startup.populateGossip(initial, states, oldAddress);
+
+            Nodes.getInstance().awaitInflightUpdateCompletion();
+            for (String table : new String[]{ "peers", "peers_v2" })
+            {
+                Map<InetAddress, UntypedResultSet.Row> stored = new HashMap<>();
+                for (UntypedResultSet.Row row : QueryProcessor.executeInternal("SELECT * FROM system." + table))
+                    stored.put(row.getInetAddress("peer"), row);
+                assertEquals(table, Set.of(leaving.getAddress(), stopped.getAddress(), restarted.getAddress(), withoutRack.getAddress()), stored.keySet());
+                assertEquals("6.0.0", stored.get(leaving.getAddress()).getString("release_version"));
+                assertEquals(movedPeer.getHostId(), stored.get(restarted.getAddress()).getUUID("host_id"));
+                assertEquals(movedPeer.getTokens().size(), stored.get(restarted.getAddress()).getSet("tokens", UTF8Type.instance).size());
+            }
+
+            // the commit log replayed by the next start holds the removal of a peer
+            setLocalRelease("6.0.0.0");
+            for (String table : new String[]{ "peers", "peers_v2" })
+                QueryProcessor.executeInternal("DELETE FROM system." + table + " WHERE peer = ?", stopped.getAddress());
+            Nodes.getInstance().reload();
+            assertNull(Nodes.peers().get(stopped));
+            assertNotNull(Nodes.peers().get(withoutRack));
+
+            // peers that aren't written yet
+            for (int i = 100; i < 200; i++)
+                Nodes.peers().update(InetAddressAndPort.getByName("127.0.1." + i), peer -> peer.setHostId(UUID.randomUUID()));
+            Nodes.getInstance().reload();
+            for (int i = 100; i < 200; i++)
+                assertNotNull(Nodes.peers().get(InetAddressAndPort.getByName("127.0.1." + i)));
+        }
+        finally
+        {
+            Gossiper.instance.clearUnsafe();
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            setLocalRelease(release);
+        }
+    }
+
+    private static void setLocalRelease(String release)
+    {
+        QueryProcessor.executeInternal("UPDATE system.local SET release_version = ? WHERE key = 'local'", release);
+    }
+
+    private static void storeAsDse51(InetAddressAndPort peer, String rack)
+    {
+        QueryProcessor.executeInternal("INSERT INTO system.peers (peer, data_center, rack, host_id, release_version, rpc_address, tokens) VALUES (?, 'dc1', ?, ?, '3.11.3.5151', ?, ?)",
+                                       peer.getAddress(), rack, UUID.randomUUID(), peer.getAddress(),
+                                       Collections.singleton(DatabaseDescriptor.getPartitioner().getTokenFactory().toString(DatabaseDescriptor.getPartitioner().getRandomToken())));
     }
 
     private static EndpointState state(UUID hostId, Token token, VersionedValue status)

@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.nodes;
 
+import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -30,6 +31,7 @@ import com.google.common.collect.Lists;
 
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
@@ -39,6 +41,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -103,6 +106,55 @@ public class NodesPersistenceTest extends CQLTester
         List<PeerInfo> loaded2 = np.loadPeers().collect(Collectors.toList());
         assertThat(loaded2).isEmpty();
         assertThat(executeInternal("SELECT * FROM system.peers WHERE peer = ?", info.getPeerAddressAndPort().getAddress())).isEmpty();
+    }
+
+    @Test
+    public void testPeersStoredByDse51() throws Exception
+    {
+        StorageCompatibilityMode modeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
+        InetAddress peer = InetAddress.getByName("127.4.5.6");
+        UUID hostId = UUID.randomUUID();
+        Token.TokenFactory tf = StorageService.instance.getTokenFactory();
+        executeInternal("INSERT INTO system.peers (peer, data_center, rack, host_id, preferred_ip, release_version, rpc_address, tokens) " +
+                        "VALUES (?, 'dc1', 'rack1', ?, ?, '3.11.3.5151', ?, ?)",
+                        peer, hostId, InetAddress.getByName("127.5.6.7"), InetAddress.getByName("127.1.2.3"), set("1", "2"));
+        String releaseBefore = executeInternal("SELECT release_version FROM system.local").one().getString("release_version");
+        executeInternal("UPDATE system.local SET release_version = '3.11.3.5151' WHERE key = 'local'");
+        try
+        {
+            assertThat(np.loadPeers().collect(Collectors.toList())).isEmpty();
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+            PeerInfo expected = new PeerInfo();
+            expected.setPeerAddressAndPort(InetAddressAndPort.getByNameOverrideDefaults("127.4.5.6", DatabaseDescriptor.getStoragePort()));
+            expected.setPreferredAddressAndPort(InetAddressAndPort.getByNameOverrideDefaults("127.5.6.7", DatabaseDescriptor.getStoragePort()));
+            expected.setNativeTransportAddressAndPort(InetAddressAndPort.getByNameOverrideDefaults("127.1.2.3", DatabaseDescriptor.getNativeTransportPort()));
+            expected.setDataCenter("dc1");
+            expected.setRack("rack1");
+            expected.setHostId(hostId);
+            expected.setReleaseVersion(new CassandraVersion("3.11.3.5151"));
+            expected.setTokens(Arrays.asList(tf.fromString("1"), tf.fromString("2")));
+            assertThat(np.loadPeers().collect(Collectors.toList())).containsExactly(expected);
+
+            // peers_v2 has a peer of an interrupted start, or of an upgrade before a rollback
+            PeerInfo info = new PeerInfo();
+            fillPeerInfoSampleData(info);
+            info.setPeerAddressAndPort(InetAddressAndPort.getByNameOverrideDefaults("127.4.5.7", 444));
+            np.savePeer(info.duplicate());
+            executeInternal("DELETE FROM system.peers WHERE peer = ?", info.getPeerAddressAndPort().getAddress());
+            assertThat(np.loadPeers().collect(Collectors.toList())).containsExactly(expected);
+
+            // this release has completed a start
+            executeInternal("UPDATE system.local SET release_version = '6.0.0.0' WHERE key = 'local'");
+            assertThat(np.loadPeers().collect(Collectors.toList())).containsExactly(info);
+            np.deletePeer(info.getPeerAddressAndPort());
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
+            executeInternal("DELETE FROM system.peers WHERE peer = ?", peer);
+            executeInternal("UPDATE system.local SET release_version = ? WHERE key = 'local'", releaseBefore);
+        }
     }
 
     @Test

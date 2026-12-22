@@ -242,16 +242,30 @@ public class NodesPersistence implements INodesPersistence
     @Override
     public Stream<PeerInfo> loadPeers()
     {
-        UntypedResultSet results = QueryProcessor.executeInternal("SELECT * FROM system." + PEERS_V2);
+        UntypedResultSet results = QueryProcessor.executeInternal("SELECT * FROM system." + (isLocalStoredByDse51() ? LEGACY_PEERS : PEERS_V2));
         if (results == null || results.isEmpty())
             return Stream.empty();
         return StreamSupport.stream(results.spliterator(), false).map(this::readPeer);
+    }
+
+    /**
+     * Whether DSE 5.1 was the last to complete a start, in {@code DSE_5_1}: the peers are those of {@code system.peers},
+     * and {@code peers_v2} at most has some of an interrupted start, or those of an upgrade before a rollback.
+     */
+    private boolean isLocalStoredByDse51()
+    {
+        if (!DseCompat.isDse51())
+            return false;
+        UntypedResultSet local = QueryProcessor.executeInternal("SELECT release_version FROM system." + LOCAL + " WHERE key = ?", LOCAL);
+        return local != null && !local.isEmpty() && DseCompat.isDse51ReleaseVersion(readCassandraVersion(local.one(), "release_version"));
     }
 
     private PeerInfo readPeer(Row row)
     {
         PeerInfo info = readCommonInfo(new PeerInfo(), row);
         InetAddressAndPort nativeAddress = readInetAddressAndPort(row, "native_address", "native_port", DatabaseDescriptor.getNativeTransportPort());
+        if (nativeAddress == null) // its name in system.peers
+            nativeAddress = readInetAddressAndPort(row, "rpc_address", "rpc_port", DatabaseDescriptor.getNativeTransportPort());
         info.setPeerAddressAndPort(readInetAddressAndPort(row, "peer", "peer_port", DatabaseDescriptor.getStoragePort()))
             .setPreferredAddressAndPort(readInetAddressAndPort(row, "preferred_ip", "preferred_port", DatabaseDescriptor.getStoragePort()))
             .setNativeTransportAddressAndPort(nativeAddress == null || PeerInfo.isBarePort(nativeAddress) ? null : nativeAddress);
