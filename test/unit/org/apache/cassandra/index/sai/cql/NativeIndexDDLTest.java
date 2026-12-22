@@ -1274,7 +1274,7 @@ public class NativeIndexDDLTest extends SAITester
         verifySSTableIndexes(stringIndexContext.getIndexName(), 1);
         verifyIndexComponentFiles(numericIndexContext, stringIndexContext);
         assertTrue(verifyChecksum(numericIndexContext));
-        assertTrue(verifyChecksum(numericIndexContext));
+        assertTrue(verifyChecksum(stringIndexContext));
 
         ResultSet rows = executeNet("SELECT id1 FROM %s WHERE v1>=0");
         assertEquals(rowCount, rows.all().size());
@@ -1332,7 +1332,7 @@ public class NativeIndexDDLTest extends SAITester
 
         // verify indexes are recovered
         verifySSTableIndexes(numericIndexContext.getIndexName(), 1);
-        verifySSTableIndexes(numericIndexContext.getIndexName(), 1);
+        verifySSTableIndexes(stringIndexContext.getIndexName(), 1);
         verifyIndexComponentFiles(numericIndexContext, stringIndexContext);
 
         rows = executeNet("SELECT id1 FROM %s WHERE v1>=0");
