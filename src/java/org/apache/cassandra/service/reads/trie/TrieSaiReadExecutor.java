@@ -41,6 +41,7 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.DataLimits;
@@ -71,7 +72,7 @@ import org.apache.cassandra.utils.btree.BTreeSet;
 /// Replica-local trie read execution of commands planned by [StorageAttachedIndexQueryPlan].
 ///
 /// The index query runs as in [org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher]; the candidate rows
-/// are then reconciled from the memtable and sstable tries by [TrieLocalReadExecutor.IndexedReadSession], checked
+/// are then reconciled from the memtable and sstable tries by [TrieSaiLocalReadExecutor.IndexedReadSession], checked
 /// against the filter tree and the index entry that produced them, and emitted with their deletions into a trie
 /// response. `ORDER BY` reads return at most `LIMIT` rows in primary key order; ANN and BM25 reads also carry the
 /// exact score of each row (see [TrieReadResponse#FLAG_HAS_ROW_SCORES]).
@@ -166,31 +167,31 @@ public final class TrieSaiReadExecutor
 
         abstract TrieReadResponse.TrieDataResponse execute();
 
-        Row staticRow(TrieLocalReadExecutor.CandidatePartition partition)
+        Row staticRow(TrieSaiLocalReadExecutor.CandidatePartition partition)
         {
             if (!metadata.hasStaticColumns() || orderOnlySortColumn != null || filterTree.isAlwaysSatisfied())
                 return Rows.EMPTY_STATIC_ROW;
-            TrieLocalReadExecutor.CandidateRow row = partition.row(Clustering.STATIC_CLUSTERING);
+            TrieSaiLocalReadExecutor.CandidateRow row = partition.row(Clustering.STATIC_CLUSTERING);
             return row.isLive() ? row.toRow(nowInSec) : Rows.EMPTY_STATIC_ROW;
         }
 
         /// Returns the row of `partition` at `clustering` if it is live and satisfies the filter tree.
         @Nullable
-        TrieLocalReadExecutor.CandidateRow matchingRow(TrieLocalReadExecutor.CandidatePartition partition,
-                                                       Clustering<?> clustering,
-                                                       Row staticRow)
+        TrieSaiLocalReadExecutor.CandidateRow matchingRow(TrieSaiLocalReadExecutor.CandidatePartition partition,
+                                                          Clustering<?> clustering,
+                                                          Row staticRow)
         {
             return matchingRow(partition, clustering, staticRow, false, -1);
         }
 
         @Nullable
-        TrieLocalReadExecutor.CandidateRow matchingRow(TrieLocalReadExecutor.CandidatePartition partition,
-                                                       Clustering<?> clustering,
-                                                       Row staticRow,
-                                                       boolean collectForEmit,
-                                                       int skipValueCopyColIdx)
+        TrieSaiLocalReadExecutor.CandidateRow matchingRow(TrieSaiLocalReadExecutor.CandidatePartition partition,
+                                                          Clustering<?> clustering,
+                                                          Row staticRow,
+                                                          boolean collectForEmit,
+                                                          int skipValueCopyColIdx)
         {
-            TrieLocalReadExecutor.CandidateRow row = partition.row(clustering, collectForEmit, skipValueCopyColIdx);
+            TrieSaiLocalReadExecutor.CandidateRow row = partition.row(clustering, collectForEmit, skipValueCopyColIdx);
             if (!row.isLive())
                 return null;
             queryContext.addRowsFetched(1);
@@ -231,8 +232,8 @@ public final class TrieSaiReadExecutor
             try
             {
                 try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(select);
-                     TrieLocalReadExecutor.IndexedReadSession session =
-                         new TrieLocalReadExecutor.IndexedReadSession(command, cfs, executionController, view, inspectedColumns(command)))
+                     TrieSaiLocalReadExecutor.IndexedReadSession session =
+                         new TrieSaiLocalReadExecutor.IndexedReadSession(command, cfs, executionController, view, inspectedColumns(command)))
                 {
                     if (command.isTopK())
                     {
@@ -322,12 +323,12 @@ public final class TrieSaiReadExecutor
                    && (!lastKey.hasClustering() || !key.hasClustering() || Objects.equals(lastKey.clustering(), key.clustering()));
         }
 
-        private void readPartition(TrieLocalReadExecutor.IndexedReadSession session, List<PrimaryKey> partitionKeys)
+        private void readPartition(TrieSaiLocalReadExecutor.IndexedReadSession session, List<PrimaryKey> partitionKeys)
         {
             ClusteringIndexFilter filter = query.clusteringIndexFilter(partitionKeys);
             DecoratedKey key = partitionKeys.get(0).partitionKey();
             queryContext.addKeysFetched(partitionKeys.size());
-            try (TrieLocalReadExecutor.CandidatePartition partition = session.open(key, filter.getSlices(metadata)))
+            try (TrieSaiLocalReadExecutor.CandidatePartition partition = session.open(key, filter.getSlices(metadata)))
             {
                 if (partition.isEmpty())
                     return;
@@ -368,7 +369,7 @@ public final class TrieSaiReadExecutor
 
         /// Top-k read whose plan returns keys in primary key order: every matching row is scored and the best are
         /// emitted while deletions for dead/rejected candidates are preserved.
-        private TrieReadResponse.TrieDataResponse executeUnorderedTopK(TrieLocalReadExecutor.IndexedReadSession session)
+        private TrieReadResponse.TrieDataResponse executeUnorderedTopK(TrieSaiLocalReadExecutor.IndexedReadSession session)
         {
             Orderer orderer = query.orderer();
             assert orderer != null;
@@ -383,7 +384,7 @@ public final class TrieSaiReadExecutor
                 bestFirst = (a, b) -> orderer.context.getValidator().compare(a.value, b.value);
             else
                 bestFirst = (a, b) -> orderer.context.getValidator().compare(b.value, a.value);
-            bestFirst = bestFirst.thenComparing((a, b) -> a.partition.key.compareTo(b.partition.key))
+            bestFirst = bestFirst.thenComparing((a, b) -> a.key.compareTo(b.key))
                                  .thenComparing((a, b) -> metadata.comparator.compare(a.clustering, b.clustering));
             // Max-heap by worst-first so memory stays bounded to at most `limit` candidates.
             PriorityQueue<Scored> topK = new PriorityQueue<>(Math.max(1, Math.min(limit, 1024)), bestFirst.reversed());
@@ -394,7 +395,7 @@ public final class TrieSaiReadExecutor
             {
                 ClusteringIndexFilter filter = query.clusteringIndexFilter(partitionKeys);
                 DecoratedKey key = partitionKeys.get(0).partitionKey();
-                TrieLocalReadExecutor.CandidatePartition partition = session.open(key, filter.getSlices(metadata));
+                TrieSaiLocalReadExecutor.CandidatePartition partition = session.open(key, filter.getSlices(metadata));
                 try
                 {
                     if (partition.isEmpty())
@@ -409,7 +410,7 @@ public final class TrieSaiReadExecutor
                     {
                         queryContext.checkpoint();
                         anyChecked = true;
-                        TrieLocalReadExecutor.CandidateRow row = matchingRow(partition, clustering, staticRow);
+                        TrieSaiLocalReadExecutor.CandidateRow row = matchingRow(partition, clustering, staticRow);
                         CellData<?, ?> cell = row == null ? null : row.cell(sortColumn);
                         if (cell == null || !cell.isLive(nowInSec))
                         {
@@ -418,7 +419,7 @@ public final class TrieSaiReadExecutor
                         }
                         ByteBuffer value = cell.buffer();
                         float score = orderer.isANN() ? orderer.score(value) : 0f;
-                        Scored candidate = new Scored(partition, clustering, value, score, cell.timestamp());
+                        Scored candidate = new Scored(key, clustering, value, score, cell.timestamp());
                         if (limit <= 0)
                             continue;
                         if (topK.size() < limit)
@@ -448,11 +449,15 @@ public final class TrieSaiReadExecutor
             for (int i = 0; i < selected.size() && scores.size() < limit; i++)
             {
                 Scored s = selected.get(i);
-                if (s.partition.emit(namesFilter(metadata, s.clustering, false)) > 0)
+                ClusteringIndexFilter rowFilter = namesFilter(metadata, s.clustering, false);
+                try (TrieSaiLocalReadExecutor.CandidatePartition partition = session.open(s.key, rowFilter.getSlices(metadata)))
                 {
-                    scores.add(session, s.score, s.timestamp);
-                    if (returnedPartitions.add(s.partition.key))
-                        queryContext.addPartitionsReturned(1);
+                    if (partition.emit(rowFilter) > 0)
+                    {
+                        scores.add(session, s.score, s.timestamp);
+                        if (returnedPartitions.add(s.key))
+                            queryContext.addPartitionsReturned(1);
+                    }
                 }
             }
             return scores.buildResponse(session);
@@ -461,15 +466,15 @@ public final class TrieSaiReadExecutor
 
     private static final class Scored
     {
-        final TrieLocalReadExecutor.CandidatePartition partition;
+        final DecoratedKey key;
         final Clustering<?> clustering;
         final ByteBuffer value;
         final float score;
         final long timestamp;
 
-        Scored(TrieLocalReadExecutor.CandidatePartition partition, Clustering<?> clustering, ByteBuffer value, float score, long timestamp)
+        Scored(DecoratedKey key, Clustering<?> clustering, ByteBuffer value, float score, long timestamp)
         {
-            this.partition = partition;
+            this.key = key;
             this.clustering = clustering;
             this.value = value;
             this.score = score;
@@ -510,11 +515,12 @@ public final class TrieSaiReadExecutor
             TrieReadResponse.TrieDataResponse response = null;
             try
             {
-                try (TrieLocalReadExecutor.IndexedReadSession session =
-                         new TrieLocalReadExecutor.IndexedReadSession(command, cfs, executionController, query.orderingView(), inspected))
+                try (TrieSaiLocalReadExecutor.IndexedReadSession session =
+                         new TrieSaiLocalReadExecutor.IndexedReadSession(command, cfs, executionController, query.orderingView(), inspected))
                 {
                     ScoreCollector scores = new ScoreCollector(orderer.isANN() || orderer.isBM25());
                     int matched = 0;
+                    List<PrimaryKey> partitionBatch = new ArrayList<>(4);
                     while (matched < limit)
                     {
                         Map<PrimaryKey, List<PrimaryKeyWithSortKey>> groupedKeys = new HashMap<>();
@@ -524,13 +530,30 @@ public final class TrieSaiReadExecutor
                             break;
                         while (!keyQueue.isEmpty() && matched < limit)
                         {
-                            PrimaryKey key = keyQueue.poll();
-                            List<PrimaryKeyWithSortKey> sourceKeys = groupedKeys.remove(key);
-                            int emitted = readAndValidate(session, key, sourceKeys, scores, limit - matched);
-                            if (emitted > 0)
-                                matched += emitted;
+                            partitionBatch.clear();
+                            PrimaryKey first = keyQueue.poll();
+                            DecoratedKey partitionKey = first.partitionKey();
+                            if (!processedKeys.contains(first))
+                                partitionBatch.add(first);
                             else
+                            {
+                                groupedKeys.remove(first);
                                 fillKeys(groupedKeys, 1, keyQueue);
+                            }
+                            while (!keyQueue.isEmpty() && keyQueue.peek().partitionKey().equals(partitionKey))
+                            {
+                                PrimaryKey next = keyQueue.poll();
+                                if (!processedKeys.contains(next))
+                                    partitionBatch.add(next);
+                                else
+                                {
+                                    groupedKeys.remove(next);
+                                    fillKeys(groupedKeys, 1, keyQueue);
+                                }
+                            }
+                            if (partitionBatch.isEmpty())
+                                continue;
+                            matched += readAndValidatePartition(session, partitionKey, partitionBatch, groupedKeys, keyQueue, scores, limit - matched);
                         }
                     }
                     response = scores.buildResponse(session);
@@ -590,107 +613,181 @@ public final class TrieSaiReadExecutor
             return false;
         }
 
-        /// Reads the row(s) of `key`, emitting each row that still matches the query and one of `sourceKeys`, and
-        /// only its deletions otherwise so that replicas holding older versions cannot resurrect it.
-        private int readAndValidate(TrieLocalReadExecutor.IndexedReadSession session,
-                                    PrimaryKey key,
-                                    List<PrimaryKeyWithSortKey> sourceKeys,
-                                    ScoreCollector scores,
-                                    int remaining)
+        /// Opens `partitionKey` once for all consecutive candidate keys in `partitionBatch`, validating and emitting
+        /// each matching row and emitting deletions for stale/dead candidates so older replicas cannot resurrect them.
+        private int readAndValidatePartition(TrieSaiLocalReadExecutor.IndexedReadSession session,
+                                             DecoratedKey partitionKey,
+                                             List<PrimaryKey> partitionBatch,
+                                             Map<PrimaryKey, List<PrimaryKeyWithSortKey>> groupedKeys,
+                                             PriorityQueue<PrimaryKey> keyQueue,
+                                             ScoreCollector scores,
+                                             int remaining)
         {
-            if (processedKeys.contains(key) || remaining <= 0)
+            if (remaining <= 0)
                 return 0;
 
+            boolean allExact = true;
+            for (int i = 0; i < partitionBatch.size(); i++)
+            {
+                PrimaryKey key = partitionBatch.get(i);
+                Clustering<?> clustering = exactClusteringOf(key);
+                if (clustering == null)
+                {
+                    allExact = false;
+                    break;
+                }
+            }
+
+            Slices openSlices;
+            if (allExact)
+            {
+                if (partitionBatch.size() == 1)
+                {
+                    openSlices = namesFilter(metadata, exactClusteringOf(partitionBatch.get(0)), false).getSlices(metadata);
+                }
+                else
+                {
+                    BTreeSet.Builder<Clustering<?>> clusterings = BTreeSet.builder(metadata.comparator);
+                    for (int i = 0; i < partitionBatch.size(); i++)
+                        clusterings.add(exactClusteringOf(partitionBatch.get(i)));
+                    openSlices = new ClusteringIndexNamesFilter(clusterings.build(), false).getSlices(metadata);
+                }
+            }
+            else
+            {
+                openSlices = command.clusteringIndexFilter(partitionKey).getSlices(metadata);
+            }
+
+            try (TrieSaiLocalReadExecutor.CandidatePartition partition = session.open(partitionKey, openSlices))
+            {
+                if (partition.isEmpty())
+                {
+                    for (int i = 0; i < partitionBatch.size(); i++)
+                    {
+                        List<PrimaryKeyWithSortKey> sourceKeys = groupedKeys.remove(partitionBatch.get(i));
+                        if (sourceKeys != null)
+                        {
+                            queryContext.addKeysFetched(sourceKeys.size());
+                            fillKeys(groupedKeys, 1, keyQueue);
+                        }
+                    }
+                    return 0;
+                }
+                queryContext.addPartitionsFetched(1);
+                Row staticRow = staticRow(partition);
+
+                int totalEmitted = 0;
+                for (int i = 0; i < partitionBatch.size() && totalEmitted < remaining; i++)
+                {
+                    PrimaryKey key = partitionBatch.get(i);
+                    List<PrimaryKeyWithSortKey> sourceKeys = groupedKeys.remove(key);
+                    if (sourceKeys == null || processedKeys.contains(key))
+                        continue;
+                    int emitted = validateKeyInPartition(session, partition, staticRow, key, sourceKeys, scores, remaining - totalEmitted);
+                    if (emitted > 0)
+                        totalEmitted += emitted;
+                    else
+                        fillKeys(groupedKeys, 1, keyQueue);
+                }
+                return totalEmitted;
+            }
+        }
+
+        @Nullable
+        private Clustering<?> exactClusteringOf(PrimaryKey key)
+        {
+            Clustering<?> clustering = key.hasClustering() ? key.clustering() : (metadata.comparator.size() == 0 ? Clustering.EMPTY : null);
+            return (clustering != null && clustering != Clustering.STATIC_CLUSTERING) ? clustering : null;
+        }
+
+        private int validateKeyInPartition(TrieSaiLocalReadExecutor.IndexedReadSession session,
+                                           TrieSaiLocalReadExecutor.CandidatePartition partition,
+                                           Row staticRow,
+                                           PrimaryKey key,
+                                           List<PrimaryKeyWithSortKey> sourceKeys,
+                                           ScoreCollector scores,
+                                           int remaining)
+        {
             queryContext.checkpoint();
             queryContext.addKeysFetched(sourceKeys.size());
             DecoratedKey partitionKey = key.partitionKey();
-            Clustering<?> clustering = key.hasClustering() ? key.clustering() : (metadata.comparator.size() == 0 ? Clustering.EMPTY : null);
-            boolean hasExactClustering = clustering != null && clustering != Clustering.STATIC_CLUSTERING;
-            ClusteringIndexFilter readFilter = hasExactClustering
-                                               ? namesFilter(metadata, clustering, false)
-                                               : command.clusteringIndexFilter(partitionKey);
-            try (TrieLocalReadExecutor.CandidatePartition partition = session.open(partitionKey, readFilter.getSlices(metadata)))
+            Clustering<?> clustering = exactClusteringOf(key);
+            if (clustering != null)
             {
-                if (partition.isEmpty())
-                    return 0;
-                queryContext.addPartitionsFetched(1);
-
-                Row staticRow = staticRow(partition);
-                if (hasExactClustering)
+                ClusteringIndexFilter readFilter = namesFilter(metadata, clustering, false);
+                int skipValueCopyColIdx = -1;
+                if (partition.isSingleSource() && orderOnlySortColumn != null && allExactScoreKeys(sourceKeys))
                 {
-                    int skipValueCopyColIdx = -1;
-                    if (partition.isSingleSource() && orderOnlySortColumn != null && allExactScoreKeys(sourceKeys))
-                    {
-                        int sortColIdx = session.columnIndex(sortColumn);
-                        if (sortColIdx >= 0 && !session.isRegularColumnQueried(sortColIdx))
-                            skipValueCopyColIdx = sortColIdx;
-                    }
-                    TrieLocalReadExecutor.CandidateRow row = matchingRow(partition, clustering, staticRow, true, skipValueCopyColIdx);
-                    if (row == null)
-                    {
-                        partition.emitDeletions(readFilter);
-                        return 0;
-                    }
-                    CellData<?, ?> cell = row.cell(sortColumn);
-                    PrimaryKeyWithSortKey validKey = cell == null ? null : validSourceKey(partition, row, cell, sourceKeys);
-                    if (validKey == null)
-                    {
-                        partition.emitDeletions(namesFilter(metadata, row.clustering, false));
-                        return 0;
-                    }
-                    processedKeys.add(key);
-                    if (partition.emitCollectedOrFallback(row, namesFilter(metadata, row.clustering, false)) > 0)
-                    {
-                        scores.add(session, exactScore(validKey, cell), cell.timestamp());
-                        if (returnedPartitions.add(partitionKey))
-                            queryContext.addPartitionsReturned(1);
-                        return 1;
-                    }
-                    return 0;
+                    int sortColIdx = session.columnIndex(sortColumn);
+                    if (sortColIdx >= 0 && !session.isRegularColumnQueried(sortColIdx))
+                        skipValueCopyColIdx = sortColIdx;
                 }
-
-                // Partition-only index key (e.g. non-row-aware index): scan all matching clusterings in readFilter,
-                // deduplicating validated rows per (partitionKey, clustering) without suppressing unvalidated rows.
-                Iterable<Clustering<?>> clusterings = readFilter instanceof ClusteringIndexNamesFilter
-                                                      ? ((ClusteringIndexNamesFilter) readFilter).requestedRows()
-                                                      : partition.rowClusterings(readFilter);
-                int emittedCount = 0;
-                boolean anyChecked = false;
-                for (Clustering<?> c : clusterings)
+                TrieSaiLocalReadExecutor.CandidateRow row = matchingRow(partition, clustering, staticRow, true, skipValueCopyColIdx);
+                if (row == null)
                 {
-                    queryContext.checkpoint();
-                    anyChecked = true;
-                    PrimaryKey rowKey = query.primaryKeyFactory().create(partitionKey, c);
-                    if (processedKeys.contains(rowKey))
-                        continue;
-                    TrieLocalReadExecutor.CandidateRow row = matchingRow(partition, c, staticRow);
-                    if (row == null)
-                    {
-                        partition.emitDeletions(namesFilter(metadata, c, false));
-                        continue;
-                    }
-                    CellData<?, ?> cell = row.cell(sortColumn);
-                    PrimaryKeyWithSortKey validKey = cell == null ? null : validSourceKey(partition, row, cell, sourceKeys);
-                    if (validKey == null)
-                    {
-                        partition.emitDeletions(namesFilter(metadata, row.clustering, false));
-                        continue;
-                    }
-                    processedKeys.add(rowKey);
-                    if (partition.emit(namesFilter(metadata, row.clustering, false)) > 0)
-                    {
-                        scores.add(session, exactScore(validKey, cell), cell.timestamp());
-                        if (returnedPartitions.add(partitionKey))
-                            queryContext.addPartitionsReturned(1);
-                        emittedCount++;
-                        if (emittedCount >= remaining)
-                            break;
-                    }
-                }
-                if (!anyChecked)
                     partition.emitDeletions(readFilter);
-                return emittedCount;
+                    return 0;
+                }
+                CellData<?, ?> cell = row.cell(sortColumn);
+                PrimaryKeyWithSortKey validKey = cell == null ? null : validSourceKey(partition, row, cell, sourceKeys);
+                if (validKey == null)
+                {
+                    partition.emitDeletions(namesFilter(metadata, row.clustering, false));
+                    return 0;
+                }
+                processedKeys.add(key);
+                if (partition.emitCollectedOrFallback(row, namesFilter(metadata, row.clustering, false)) > 0)
+                {
+                    scores.add(session, exactScore(validKey, cell), cell.timestamp());
+                    if (returnedPartitions.add(partitionKey))
+                        queryContext.addPartitionsReturned(1);
+                    return 1;
+                }
+                return 0;
             }
+
+            // Partition-only index key (e.g. non-row-aware index): scan all matching clusterings in readFilter,
+            // deduplicating validated rows per (partitionKey, clustering) without suppressing unvalidated rows.
+            ClusteringIndexFilter readFilter = command.clusteringIndexFilter(partitionKey);
+            Iterable<Clustering<?>> clusterings = readFilter instanceof ClusteringIndexNamesFilter
+                                                  ? ((ClusteringIndexNamesFilter) readFilter).requestedRows()
+                                                  : partition.rowClusterings(readFilter);
+            int emittedCount = 0;
+            boolean anyChecked = false;
+            for (Clustering<?> c : clusterings)
+            {
+                queryContext.checkpoint();
+                anyChecked = true;
+                PrimaryKey rowKey = query.primaryKeyFactory().create(partitionKey, c);
+                if (processedKeys.contains(rowKey))
+                    continue;
+                TrieSaiLocalReadExecutor.CandidateRow row = matchingRow(partition, c, staticRow);
+                if (row == null)
+                {
+                    partition.emitDeletions(namesFilter(metadata, c, false));
+                    continue;
+                }
+                CellData<?, ?> cell = row.cell(sortColumn);
+                PrimaryKeyWithSortKey validKey = cell == null ? null : validSourceKey(partition, row, cell, sourceKeys);
+                if (validKey == null)
+                {
+                    partition.emitDeletions(namesFilter(metadata, row.clustering, false));
+                    continue;
+                }
+                processedKeys.add(rowKey);
+                if (partition.emit(namesFilter(metadata, row.clustering, false)) > 0)
+                {
+                    scores.add(session, exactScore(validKey, cell), cell.timestamp());
+                    if (returnedPartitions.add(partitionKey))
+                        queryContext.addPartitionsReturned(1);
+                    emittedCount++;
+                    if (emittedCount >= remaining)
+                        break;
+                }
+            }
+            if (!anyChecked)
+                partition.emitDeletions(readFilter);
+            return emittedCount;
         }
 
         private static boolean allExactScoreKeys(List<PrimaryKeyWithSortKey> sourceKeys)
@@ -707,8 +804,8 @@ public final class TrieSaiReadExecutor
         }
 
         @Nullable
-        private PrimaryKeyWithSortKey validSourceKey(TrieLocalReadExecutor.CandidatePartition partition,
-                                                     TrieLocalReadExecutor.CandidateRow row,
+        private PrimaryKeyWithSortKey validSourceKey(TrieSaiLocalReadExecutor.CandidatePartition partition,
+                                                     TrieSaiLocalReadExecutor.CandidateRow row,
                                                      CellData<?, ?> cell,
                                                      List<PrimaryKeyWithSortKey> sourceKeys)
         {
@@ -763,7 +860,7 @@ public final class TrieSaiReadExecutor
             return size;
         }
 
-        void add(TrieLocalReadExecutor.IndexedReadSession session, float score, long timestamp)
+        void add(TrieSaiLocalReadExecutor.IndexedReadSession session, float score, long timestamp)
         {
             size++;
             byte[] path = session.lastEmittedPath();
@@ -777,7 +874,7 @@ public final class TrieSaiReadExecutor
             }
         }
 
-        TrieReadResponse.TrieDataResponse buildResponse(TrieLocalReadExecutor.IndexedReadSession session)
+        TrieReadResponse.TrieDataResponse buildResponse(TrieSaiLocalReadExecutor.IndexedReadSession session)
         {
             float[] scores = null;
             long[] timestamps = null;

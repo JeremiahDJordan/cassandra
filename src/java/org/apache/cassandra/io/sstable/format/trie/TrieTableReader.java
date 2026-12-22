@@ -44,6 +44,7 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.TrieBackedRow;
@@ -53,6 +54,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.transform.Transformation;
+import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
@@ -252,14 +254,18 @@ public class TrieTableReader extends SSTableReaderWithFilter
         @Nullable
         public final Object rootContent;
         @Nullable
+        public final EncodingStats encodingStats;
+        @Nullable
         private OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positionedTail;
 
         OpenedPartition(DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
                         @Nullable Object rootContent,
+                        @Nullable EncodingStats encodingStats,
                         @Nullable OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positionedTail)
         {
             this.trie = trie;
             this.rootContent = rootContent;
+            this.encodingStats = encodingStats;
             this.positionedTail = positionedTail;
         }
 
@@ -271,6 +277,16 @@ public class TrieTableReader extends SSTableReaderWithFilter
                 return null;
             this.positionedTail = null;
             return tail.claimForwardCursor();
+        }
+
+        @Nullable
+        public Cursor<ByteBuffer> claimRawForwardCursor()
+        {
+            OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> tail = this.positionedTail;
+            if (tail == null)
+                return null;
+            this.positionedTail = null;
+            return tail.claimRawForwardCursor();
         }
 
         @Override
@@ -304,12 +320,12 @@ public class TrieTableReader extends SSTableReaderWithFilter
         if (positioned == null)
             return null;
         if (!needsNorm)
-            return new OpenedPartition(positioned.tailTrie, positioned.rootContent, positioned);
+            return new OpenedPartition(positioned.tailTrie, positioned.rootContent, header.stats(), positioned);
 
         try
         {
             DeletionAwareTrie<Object, TrieTombstoneMarker> norm = normalizePartitionTrie(positioned.tailTrie, targetMetadata);
-            return new OpenedPartition(norm, norm.get(ByteComparable.EMPTY), null);
+            return new OpenedPartition(norm, norm.get(ByteComparable.EMPTY), null, null);
         }
         finally
         {

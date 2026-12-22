@@ -37,9 +37,10 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
     private static final class PathNode
     {
         int depth;
-        /// Start of the node's content in [#content], or -1 if it has none.
+        /// Start of the node's content in [#contentBuffer], or -1 if it has none or was written directly as a leaf.
         int contentStart = -1;
         int contentLength;
+        boolean leafWritten;
         long[] childPositions = new long[4];
         byte[] childTransitions = new byte[4];
         int childCount;
@@ -49,6 +50,7 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             this.depth = depth;
             contentStart = -1;
             contentLength = 0;
+            leafWritten = false;
             childCount = 0;
         }
 
@@ -67,6 +69,7 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
 
     private final DataOutputPlus out;
     private final OnDiskTrieWriter.DataSerializer<T> serializer;
+    private final boolean reverseOrder;
 
     /// The key of the last entry; its first [#keyLength] bytes, or none while the latter is -1.
     private byte[] key = new byte[64];
@@ -75,37 +78,57 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
     private PathNode[] nodes = new PathNode[16];
     private int nodeCount = 0;
 
-    /// The serialized content of the nodes on the path, stored off-heap and completed in LIFO order.
+    /// The serialized content of non-leaf nodes on the path, stored off-heap and completed in LIFO order.
     private final PooledDirectDataOutputBuffer contentBuffer = new PooledDirectDataOutputBuffer(512);
     private final OnDiskTrieWriter.DataSerializer<PathNode> contentWriter =
         (o, node) -> o.write(contentBuffer.slice(node.contentStart, node.contentLength));
+    private final OnDiskTrieWriter.DataSerializer<ByteBuffer> rawSliceWriter =
+        (o, buf) -> {
+            if (buf.hasRemaining())
+                o.write(buf);
+        };
 
     private long[] scratchPositions = new long[16];
     private byte[] scratchTransitions = new byte[16];
 
     public ForwardOnDiskTrieWriter(DataOutputPlus out, OnDiskTrieWriter.DataSerializer<T> serializer)
     {
+        this(out, serializer, Direction.FORWARD);
+    }
+
+    public ForwardOnDiskTrieWriter(DataOutputPlus out, OnDiskTrieWriter.DataSerializer<T> serializer, Direction direction)
+    {
         this.out = out;
         this.serializer = serializer;
+        this.reverseOrder = direction == Direction.REVERSE;
     }
 
     /// Add the entry `key[0, keyLength)` with the given content, serialized directly into the off-heap staging buffer.
     public void add(byte[] key, int keyLength, T value) throws IOException
     {
-        startEntry(key, keyLength);
-        PathNode node = nodes[nodeCount - 1];
+        PathNode node = startEntry(key, keyLength);
         int start = contentBuffer.getLength();
         serializer.serialize(contentBuffer, value);
         node.contentStart = start;
         node.contentLength = contentBuffer.getLength() - start;
     }
 
+    /// Add a guaranteed leaf entry `key[0, keyLength)`, writing its payload directly to `out` without copying
+    /// through the staging buffer.
+    public void addLeaf(byte[] key, int keyLength, T value) throws IOException
+    {
+        PathNode node = startEntry(key, keyLength);
+        if (node.childCount > 0)
+            throw new IllegalStateException("Cannot write leaf payload on a node that already has children");
+        OnDiskWriteNodeType.writePayload(out, serializer, value, null, 0, false);
+        node.leafWritten = true;
+    }
+
     /// Add the entry `key[0, keyLength)` with the content `raw[offset, offset + length)`, already in the form the
     /// serializer would give it.
     public void addRaw(byte[] key, int keyLength, ByteBuffer raw, int offset, int length) throws IOException
     {
-        startEntry(key, keyLength);
-        PathNode node = nodes[nodeCount - 1];
+        PathNode node = startEntry(key, keyLength);
         int start = contentBuffer.getLength();
         if (length > 0)
         {
@@ -117,8 +140,21 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         node.contentLength = length;
     }
 
-    /// Check the order of the new key, complete the nodes the walk leaves for it, and place a node for it on the path.
-    private void startEntry(byte[] newKey, int newLength) throws IOException
+    /// Add a guaranteed leaf entry `key[0, keyLength)` with already-encoded payload `raw[offset, offset + length)`,
+    /// writing it directly to `out` in a single copy without staging.
+    public void addRawLeaf(byte[] key, int keyLength, ByteBuffer raw, int offset, int length) throws IOException
+    {
+        PathNode node = startEntry(key, keyLength);
+        if (node.childCount > 0)
+            throw new IllegalStateException("Cannot write leaf payload on a node that already has children");
+        ByteBuffer dup = raw.duplicate();
+        dup.position(offset).limit(offset + length);
+        OnDiskWriteNodeType.writePayload(out, rawSliceWriter, dup, null, 0, false);
+        node.leafWritten = true;
+    }
+
+    /// Check the order of the new key, complete the nodes the walk leaves for it, and return the node for it on the path.
+    private PathNode startEntry(byte[] newKey, int newLength) throws IOException
     {
         int common = 0;
         if (keyLength >= 0)
@@ -126,8 +162,18 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             int limit = Math.min(keyLength, newLength);
             while (common < limit && key[common] == newKey[common])
                 ++common;
-            if (common == newLength || (common < keyLength && (key[common] & 0xFF) > (newKey[common] & 0xFF)))
-                throw new IllegalArgumentException("Keys must be added in strictly ascending order");
+            if (reverseOrder)
+            {
+                if (common == keyLength || (common < newLength && (key[common] & 0xFF) < (newKey[common] & 0xFF)))
+                    throw new IllegalArgumentException("Keys must be added in strictly descending order");
+            }
+            else
+            {
+                if (common == newLength || (common < keyLength && (key[common] & 0xFF) > (newKey[common] & 0xFF)))
+                    throw new IllegalArgumentException("Keys must be added in strictly ascending order");
+                if (common == keyLength && nodeCount > 0 && nodes[nodeCount - 1].leafWritten)
+                    throw new IllegalStateException("Cannot add child entry under a leaf entry");
+            }
             completeTo(common);
         }
 
@@ -135,7 +181,14 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             key = Arrays.copyOf(key, Math.max(newLength, key.length * 2));
         System.arraycopy(newKey, 0, key, 0, newLength);
         keyLength = newLength;
-        pushNode(newLength);
+        if (reverseOrder && nodeCount > 0 && nodes[nodeCount - 1].depth == newLength)
+        {
+            PathNode existing = nodes[nodeCount - 1];
+            if (existing.contentStart >= 0 || existing.leafWritten)
+                throw new IllegalArgumentException("Duplicate key in descending trie write");
+            return existing;
+        }
+        return pushNode(newLength);
     }
 
     private PathNode pushNode(int depth)
@@ -179,6 +232,11 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
 
     private void writeNode(PathNode node) throws IOException
     {
+        if (node.leafWritten)
+        {
+            assert node.childCount == 0 && node.contentStart < 0;
+            return;
+        }
         boolean hasChildren = node.childCount > 0;
         boolean hasContent = node.contentStart >= 0;
         assert hasChildren || hasContent;
@@ -197,6 +255,17 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
     private void writeChildren(PathNode node) throws IOException
     {
         int count = node.childCount;
+        long base = out.position();
+        if (reverseOrder)
+        {
+            // Children were already written in descending transition order; the last child written is the smallest
+            // transition and closest to base, and the first child written is the furthest.
+            long furthest = node.childPositions[0];
+            long first = node.childPositions[count - 1];
+            OnDiskWriteNodeType type = OnDiskWriteNodeType.selectChildrenType(base - furthest, base - first, count, false);
+            type.writeChildren(out, node.childPositions, node.childTransitions, count, base);
+            return;
+        }
         if (scratchPositions.length < count)
         {
             scratchPositions = new long[Math.max(count, scratchPositions.length * 2)];
@@ -208,7 +277,6 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             scratchPositions[i] = node.childPositions[count - 1 - i];
             scratchTransitions[i] = node.childTransitions[count - 1 - i];
         }
-        long base = out.position();
         // The first child is written first, so of the others the furthest is the second.
         long furthest = count > 1 ? scratchPositions[count - 2] : base;
         long first = scratchPositions[count - 1];

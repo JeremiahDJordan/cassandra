@@ -164,7 +164,7 @@ public class OnDiskCursor<T> implements Cursor<T>
             if ((!buffer.isDirect() && !(rebuffererFactory instanceof ByteBufferRebufferer)) || buffer.remaining() < length)
                 return null;
             int pos = buffer.position();
-            ByteBuffer slice = buffer.duplicate().asReadOnlyBuffer();
+            ByteBuffer slice = buffer.isDirect() ? buffer.duplicate().asReadOnlyBuffer() : buffer.duplicate();
             slice.limit(pos + length);
             buffer.position(pos + length);
             return slice;
@@ -176,12 +176,15 @@ public class OnDiskCursor<T> implements Cursor<T>
             buffer = Rebufferer.EMPTY.buffer();
         }
 
+        @SuppressWarnings("unchecked")
         public T deserialize(long startPos, int len)
         {
             payloadBytes += len;
             seekTo(startPos);
             try
             {
+                if (rawPayloadMode)
+                    return (T) readSliceOrCopy(this, len);
                 return deserializer.deserialize(this, len);
             }
             catch (IOException e)
@@ -231,6 +234,7 @@ public class OnDiskCursor<T> implements Cursor<T>
     }
 
     final SharedStream rdr;
+    private boolean rawPayloadMode;
 
     /// The total length of the payloads this cursor has read.
     long payloadBytesRead()
@@ -352,6 +356,14 @@ public class OnDiskCursor<T> implements Cursor<T>
         assert direction() == Direction.FORWARD;
         stackLength = 0;
         return descendInto(Cursor.rootPosition(Direction.FORWARD), currentFullNodePostCodePos, currentFullNodeCode);
+    }
+
+    /// Like [#resetAsTailInPlace()], but switches payload reading to return raw zero-copy payload slices without
+    /// invoking the typed deserializer.
+    public long resetAsRawTailInPlace()
+    {
+        this.rawPayloadMode = true;
+        return resetAsTailInPlace();
     }
 
     @Override

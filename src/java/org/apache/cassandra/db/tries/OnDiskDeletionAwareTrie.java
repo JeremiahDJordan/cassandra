@@ -291,6 +291,28 @@ implements DeletionAwareTrie<T, D>
             }
         }
 
+        /// Transfers ownership of the open cursor repositioned at depth 0 for a raw-payload forward walk, or `null`
+        /// if unavailable. Each visited node's content is returned as a [ByteBuffer] slice of its raw payload.
+        @Nullable
+        @SuppressWarnings("unchecked")
+        public Cursor<ByteBuffer> claimRawForwardCursor()
+        {
+            OnDiskDeletionAwareCursor<T, D> c = this.cursor;
+            if (c == null)
+                return null;
+            this.cursor = null;
+            try
+            {
+                c.resetAsRawTailInPlace();
+                return (Cursor<java.nio.ByteBuffer>) (Cursor<?>) c;
+            }
+            catch (Throwable t)
+            {
+                c.close();
+                throw t;
+            }
+        }
+
         @Override
         public void close()
         {

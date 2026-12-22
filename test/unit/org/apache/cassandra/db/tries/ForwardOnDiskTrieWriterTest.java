@@ -229,6 +229,161 @@ public class ForwardOnDiskTrieWriterTest
         assertEquals(expectedEntries, actualEntries);
     }
 
+    @Test
+    public void testReverseDirectionAndLeafMethods() throws Exception
+    {
+        TreeMap<byte[], byte[]> entries = entries(new byte[0], value(1, 2),
+                                                  bytes(0x01), value(2, 70),
+                                                  bytes(0x01, 0x02), value(3, 1),
+                                                  bytes(0x01, 0x02, 0x03, 0x04), value(4, 64),
+                                                  bytes(0x01, 0x03), value(5, 63),
+                                                  bytes(0xFF), value(6, 5));
+        checkReverseRoundTrip(entries, false);
+        checkReverseRoundTrip(entries, true);
+        checkForwardLeafRoundTrip(entries, false);
+        checkForwardLeafRoundTrip(entries, true);
+
+        // Randomized reverse tries with dense and long keys.
+        for (int seed = 0; seed < 15; ++seed)
+        {
+            Random rand = new Random(100 + seed);
+            TreeMap<byte[], byte[]> randEntries = new TreeMap<>(Arrays::compareUnsigned);
+            int alphabet = 1 + rand.nextInt(seed % 3 == 0 ? 256 : 6);
+            int count = 1 + rand.nextInt(300);
+            for (int i = 0; i < count; ++i)
+            {
+                byte[] key = new byte[rand.nextInt(16)];
+                for (int j = 0; j < key.length; ++j)
+                    key[j] = (byte) rand.nextInt(alphabet);
+                randEntries.put(key, value(rand.nextInt(), 1 + rand.nextInt(120)));
+            }
+            checkReverseRoundTrip(randEntries, seed % 2 == 1);
+            checkForwardLeafRoundTrip(randEntries, seed % 2 == 1);
+        }
+    }
+
+    @Test
+    public void testLeafRejectsChildKeyAndReverseRejectsAscendingKey() throws Exception
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer();
+             ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
+        {
+            byte[] leafKey = bytes(0x10, 0x20);
+            writer.addLeaf(leafKey, leafKey.length, value(1, 4));
+            byte[] childKey = bytes(0x10, 0x20, 0x30);
+            assertThrows(IllegalStateException.class, () -> writer.add(childKey, childKey.length, value(2, 4)));
+        }
+
+        try (DataOutputBuffer out = new DataOutputBuffer();
+             ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER, Direction.REVERSE))
+        {
+            byte[] high = bytes(0x10, 0x20);
+            byte[] low = bytes(0x10, 0x10);
+            writer.add(low, low.length, value(1, 4));
+            assertThrows(IllegalArgumentException.class, () -> writer.add(high, high.length, value(2, 4)));
+            assertThrows(IllegalArgumentException.class, () -> writer.add(low, low.length, value(3, 4)));
+        }
+    }
+
+    private static void checkForwardLeafRoundTrip(TreeMap<byte[], byte[]> entries, boolean useRaw) throws Exception
+    {
+        List<Map.Entry<byte[], byte[]>> list = new ArrayList<>(entries.entrySet());
+        byte[] trieBytes;
+        long root;
+        try (DataOutputBuffer out = new DataOutputBuffer();
+             ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
+        {
+            for (int i = 0; i < list.size(); i++)
+            {
+                byte[] key = list.get(i).getKey();
+                byte[] val = list.get(i).getValue();
+                boolean isLeaf = i + 1 == list.size() || !isPrefix(key, list.get(i + 1).getKey());
+                if (isLeaf)
+                {
+                    if (useRaw && i % 2 == 0)
+                    {
+                        ByteBuffer raw = ByteBuffer.allocateDirect(val.length + 3);
+                        raw.position(3);
+                        raw.put(val);
+                        writer.addRawLeaf(key, key.length, raw, 3, val.length);
+                    }
+                    else
+                    {
+                        writer.addLeaf(key, key.length, val);
+                    }
+                }
+                else
+                {
+                    writer.add(key, key.length, val);
+                }
+            }
+            root = writer.finish();
+            trieBytes = out.toByteArray();
+        }
+        assertEquals(trieBytes.length, root);
+        OnDiskTrieValidator.validateDeletionAwareStructure(ByteBuffer.wrap(trieBytes), VERSION, 1024);
+        OnDiskTrie<byte[]> trie = OnDiskTrie.open(ByteBuffer.wrap(trieBytes), DESERIALIZER, VERSION, false, root);
+        InMemoryTrie<byte[]> expected = InMemoryTrie.shortLived(VERSION);
+        for (Map.Entry<byte[], byte[]> e : entries.entrySet())
+            expected.putSingleton(ByteComparable.preencoded(VERSION, e.getKey()), e.getValue(), (x, y) -> y);
+        assertEntries(expected.entrySet(Direction.FORWARD), trie.entrySet(Direction.FORWARD), entries.size());
+        assertEntries(expected.entrySet(Direction.REVERSE), trie.entrySet(Direction.REVERSE), entries.size());
+    }
+
+    private static void checkReverseRoundTrip(TreeMap<byte[], byte[]> entries, boolean useRaw) throws Exception
+    {
+        List<Map.Entry<byte[], byte[]>> desc = new ArrayList<>(entries.descendingMap().entrySet());
+        byte[] trieBytes;
+        long root;
+        try (DataOutputBuffer out = new DataOutputBuffer();
+             ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER, Direction.REVERSE))
+        {
+            for (int i = 0; i < desc.size(); i++)
+            {
+                byte[] key = desc.get(i).getKey();
+                byte[] val = desc.get(i).getValue();
+                boolean isLeaf = i == 0 || !isPrefix(key, desc.get(i - 1).getKey());
+                if (isLeaf && useRaw && i % 2 == 0)
+                {
+                    ByteBuffer raw = ByteBuffer.allocateDirect(val.length + 2);
+                    raw.position(2);
+                    raw.put(val);
+                    writer.addRawLeaf(key, key.length, raw, 2, val.length);
+                }
+                else if (isLeaf)
+                {
+                    writer.addLeaf(key, key.length, val);
+                }
+                else
+                {
+                    writer.add(key, key.length, val);
+                }
+            }
+            root = writer.finish();
+            trieBytes = out.toByteArray();
+        }
+        assertEquals(trieBytes.length, root);
+        OnDiskTrieValidator.validateDeletionAwareStructure(ByteBuffer.wrap(trieBytes), VERSION, 1024);
+        OnDiskTrie<byte[]> trie = OnDiskTrie.open(ByteBuffer.wrap(trieBytes), DESERIALIZER, VERSION, false, root);
+        InMemoryTrie<byte[]> expected = InMemoryTrie.shortLived(VERSION);
+        for (Map.Entry<byte[], byte[]> e : entries.entrySet())
+            expected.putSingleton(ByteComparable.preencoded(VERSION, e.getKey()), e.getValue(), (x, y) -> y);
+        assertEntries(expected.entrySet(Direction.FORWARD), trie.entrySet(Direction.FORWARD), entries.size());
+        assertEntries(expected.entrySet(Direction.REVERSE), trie.entrySet(Direction.REVERSE), entries.size());
+    }
+
+    private static boolean isPrefix(byte[] prefix, byte[] candidate)
+    {
+        if (prefix.length >= candidate.length)
+            return false;
+        for (int i = 0; i < prefix.length; i++)
+        {
+            if (prefix[i] != candidate[i])
+                return false;
+        }
+        return true;
+    }
+
     private static TreeMap<byte[], byte[]> entries(Object... keysAndValues)
     {
         TreeMap<byte[], byte[]> entries = new TreeMap<>(Arrays::compareUnsigned);

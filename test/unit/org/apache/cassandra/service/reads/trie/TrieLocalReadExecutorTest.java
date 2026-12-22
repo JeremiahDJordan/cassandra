@@ -1205,6 +1205,123 @@ public class TrieLocalReadExecutorTest extends CQLTester
     }
 
     @Test
+    public void testSingleSstableRawPassThroughAndReverseStreamingParity() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s1 text static, sm map<text, int> static, v text, m map<text, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        execute("INSERT INTO %s (pk, ck, s1, sm, v, m) VALUES (1, 1, 'st', {'sa': 1, 'sb': 2}, 'v1', {'a': 10, 'b': 20})");
+        execute("UPDATE %s SET v = 'v2_upd', m = {'x': 99} WHERE pk = 1 AND ck = 2");
+        execute("INSERT INTO %s (pk, ck, v, m) VALUES (1, 3, 'v3', {'c': 30})");
+        execute("INSERT INTO %s (pk, s1, sm) VALUES (2, 'only_s', {'z': 7})");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        ColumnMetadata colS1 = meta.getColumn(ByteBufferUtil.bytes("s1"));
+        ColumnMetadata colSm = meta.getColumn(ByteBufferUtil.bytes("sm"));
+        ColumnMetadata colV = meta.getColumn(ByteBufferUtil.bytes("v"));
+        ColumnMetadata colM = meta.getColumn(ByteBufferUtil.bytes("m"));
+
+        for (boolean reversed : new boolean[]{ false, true })
+        {
+            for (int pk : new int[]{ 1, 2 })
+            {
+                DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(pk));
+                ReadCommand cmd = SinglePartitionReadCommand.create(meta,
+                                                                    FBUtilities.nowInSeconds(),
+                                                                    ColumnFilter.all(meta),
+                                                                    RowFilter.none(),
+                                                                    DataLimits.NONE,
+                                                                    dk,
+                                                                    new ClusteringIndexSliceFilter(Slices.ALL, reversed));
+                long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+                TrieReadResponse.TrieDataResponse rsp;
+                try (ReadExecutionController controller = cmd.executionController(false))
+                {
+                    rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.execute(cmd, cfs, controller);
+                }
+                assertEquals(pk == 1 ? 3 : 1, rsp.rowCount);
+                TrieReadResult result = TrieReadResult.single(cmd, meta, rsp);
+                try (PartitionIterator pi = result.toPartitionIterator())
+                {
+                    assertTrue(pi.hasNext());
+                    try (RowIterator ri = pi.next())
+                    {
+                        Row sr = ri.staticRow();
+                        if (pk == 1)
+                        {
+                            assertEquals(ByteBufferUtil.bytes("st"), sr.getCell(colS1).buffer());
+                            assertNotNull(sr.getCell(colSm, CellPath.create(ByteBufferUtil.bytes("sa"))));
+                            assertNotNull(sr.getCell(colSm, CellPath.create(ByteBufferUtil.bytes("sb"))));
+                            int[] expectedCks = reversed ? new int[]{ 3, 2, 1 } : new int[]{ 1, 2, 3 };
+                            String[] expectedVs = reversed ? new String[]{ "v3", "v2_upd", "v1" } : new String[]{ "v1", "v2_upd", "v3" };
+                            for (int i = 0; i < expectedCks.length; i++)
+                            {
+                                assertTrue(ri.hasNext());
+                                Row r = ri.next();
+                                assertEquals(Int32Type.instance.decompose(expectedCks[i]), r.clustering().bufferAt(0));
+                                assertEquals(ByteBufferUtil.bytes(expectedVs[i]), r.getCell(colV).buffer());
+                                assertNotNull(r.getComplexColumnData(colM));
+                            }
+                            assertFalse(ri.hasNext());
+                        }
+                        else
+                        {
+                            assertEquals(ByteBufferUtil.bytes("only_s"), sr.getCell(colS1).buffer());
+                            assertNotNull(sr.getCell(colSm, CellPath.create(ByteBufferUtil.bytes("z"))));
+                            assertFalse(ri.hasNext());
+                        }
+                    }
+                }
+                assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+            }
+        }
+    }
+
+    @Test
+    public void testStreamingSinkSpillsWhenMemtableTTLIsBelowSSTableMinTTL() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 'sstable_row') USING TTL 3600");
+        flush();
+        // Memtable does not expose minTTL to streamingStats, so StreamingSink must detect ttl < minTTL and spill.
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 'memtable_row') USING TTL 60");
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        DecoratedKey dk = meta.partitioner.decorateKey(Int32Type.instance.decompose(1));
+        ReadCommand cmd = SinglePartitionReadCommand.create(meta,
+                                                            FBUtilities.nowInSeconds(),
+                                                            ColumnFilter.all(meta),
+                                                            RowFilter.none(),
+                                                            DataLimits.NONE,
+                                                            dk,
+                                                            new ClusteringIndexSliceFilter(Slices.ALL, false));
+        long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+        TrieReadResponse.TrieDataResponse rsp;
+        try (ReadExecutionController controller = cmd.executionController(false))
+        {
+            rsp = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.execute(cmd, cfs, controller);
+        }
+        assertEquals(2, rsp.rowCount);
+        ColumnMetadata colV = meta.getColumn(ByteBufferUtil.bytes("v"));
+        try (PartitionIterator pi = TrieReadResult.single(cmd, meta, rsp).toPartitionIterator())
+        {
+            assertTrue(pi.hasNext());
+            try (RowIterator ri = pi.next())
+            {
+                Row r1 = ri.next();
+                assertEquals(ByteBufferUtil.bytes("sstable_row"), r1.getCell(colV).buffer());
+                assertEquals(3600, r1.getCell(colV).ttl());
+                Row r2 = ri.next();
+                assertEquals(ByteBufferUtil.bytes("memtable_row"), r2.getCell(colV).buffer());
+                assertEquals(60, r2.getCell(colV).ttl());
+                assertFalse(ri.hasNext());
+            }
+        }
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+    }
+
+    @Test
     public void testReadsInBothDirectionsLeaveOutDeletedRowsAndPreserveExclusiveBoundaries() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, s text static, a int, m map<int, text>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
