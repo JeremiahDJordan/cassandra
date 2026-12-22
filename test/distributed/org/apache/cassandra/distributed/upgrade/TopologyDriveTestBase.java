@@ -124,6 +124,14 @@ public abstract class TopologyDriveTestBase extends DataStaxUpgradeTestBase
         });
     }
 
+    static String location(IUpgradeableInstance node, String address)
+    {
+        return ((IInvokableInstance) node).callOnInstance(() -> {
+            ClusterMetadata metadata = ClusterMetadata.current();
+            return metadata.directory.location(metadata.directory.peerId(InetAddressAndPort.getByNameUnchecked(address))).toString();
+        });
+    }
+
     static String hostId(IUpgradeableInstance node)
     {
         return (String) node.executeInternal("SELECT host_id FROM system.local")[0][0].toString();

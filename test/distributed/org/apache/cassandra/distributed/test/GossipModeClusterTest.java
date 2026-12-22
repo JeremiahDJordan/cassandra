@@ -157,6 +157,33 @@ public class GossipModeClusterTest extends TestBaseImpl
     }
 
     /**
+     * A node that lost its data after a failed bootstrap, and that its peers still show as bootstrapping, bootstraps
+     * again with the configured data center and rack.
+     */
+    @Test
+    public void testLocationOfNodeBootstrappingAgainWithoutItsData() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(2)
+                                      .withInstanceInitializer(GossipModeClusterTest::failBootstrapOfNode2)
+                                      .withConfig(c -> c.with(GOSSIP, NETWORK)
+                                                        .set("storage_compatibility_mode", "HCD_2")
+                                                        .set("auto_bootstrap", true))
+                                      .createWithoutStarting())
+        {
+            IInvokableInstance node = cluster.get(2);
+            cluster.get(1).startup();
+            node.startup();
+            ClusterUtils.cleanup(node);
+            for (IInvokableInstance instance : cluster)
+                await().atMost(1, MINUTES).untilAsserted(() -> assertEquals("datacenter0/rack0", instance.callOnInstance(() -> {
+                    ClusterMetadata metadata = ClusterMetadata.current();
+                    return metadata.directory.location(metadata.directory.peerId(InetAddressAndPort.getByNameUnchecked("127.0.0.2"))).toString();
+                })));
+            assertRows(node.executeInternal("SELECT data_center, rack FROM system.local"), row("datacenter0", "rack0"));
+        }
+    }
+
+    /**
      * A node of a cluster without gossip that is started not to join the ring doesn't hold up the cluster's startup.
      */
     @Test

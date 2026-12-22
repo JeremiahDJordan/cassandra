@@ -627,7 +627,9 @@ public final class GossipTopologyDriver
 
         VersionedValue.VersionedValueFactory valueFactory = StorageService.instance.valueFactory;
         NodeAddresses addresses = NodeAddresses.current();
-        Location location = DatabaseDescriptor.getLocator().local();
+        // not the locator's: it takes the location from the directory if that had a node at this address at startup, whose
+        // states gossip doesn't keep
+        Location location = DatabaseDescriptor.getInitialLocationProvider().initialLocation();
         List<Pair<ApplicationState, VersionedValue>> states = new ArrayList<>();
         states.add(Pair.create(ApplicationState.HOST_ID, valueFactory.hostId(hostId)));
         states.add(Pair.create(ApplicationState.DC, valueFactory.datacenter(location.datacenter)));

@@ -80,6 +80,8 @@ public class GossipTopologyDriveReplaceTest extends GossipTopologyDriveTestBase
             assertThat(Faults.streams("127.0.0.2")).isEqualTo(1);
             // the replacement keeps the replaced node's host id, as in DataStax 5.0
             assertThat(hostId(lost)).isEqualTo(hostId);
+            assertThat(location(cluster.get(1), "127.0.0.2")).isEqualTo("datacenter0/rack0");
+            assertThat(location(lost, "127.0.0.2")).isEqualTo("datacenter0/rack0");
             assertOnReplicas(cluster, keys);
         }
     }
