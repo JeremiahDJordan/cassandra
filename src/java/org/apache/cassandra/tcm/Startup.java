@@ -51,6 +51,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.dht.BootStrapper;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
@@ -741,6 +742,18 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             }
         }
 
+        EndpointState own = epStates.get(getBroadcastAddressAndPort());
+        if (own != null && stoppedWhileHibernating(own))
+        {
+            Collection<Token> tokens = SystemKeyspace.getSavedTokens();
+            own = new EndpointState(own);
+            own.addApplicationState(ApplicationState.TOKENS, StorageService.instance.valueFactory.tokens(tokens));
+            // with join_ring=false it keeps hibernating
+            if (StorageService.instance.shouldJoinRing())
+                own.addApplicationState(ApplicationState.STATUS_WITH_PORT, StorageService.instance.valueFactory.normal(tokens));
+            epStates.put(getBroadcastAddressAndPort(), own);
+        }
+
         logger.debug("Got epStates {}", epStates);
         ClusterMetadata initial = fromEndpointStates(emptyFromSystemTables.schema, epStates);
         logger.info("Created initial ClusterMetadata {}", initial.conciseToString());
@@ -753,6 +766,20 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         NodeId self = initial.directory.peerId(getBroadcastAddressAndPort());
         if (self != null)
             Gossiper.instance.mergeNodeToGossip(self, initial, Gossiper.isHibernate(epStates.get(getBroadcastAddressAndPort())));
+    }
+
+    /**
+     * Whether the peers have this node, a member of the ring, hibernating from an earlier start, maybe without its tokens,
+     * as a DSE node restarts: nothing would end the hibernation later. Not a replacement at the same address that hasn't
+     * streamed all its data, which has to be replaced again.
+     */
+    private static boolean stoppedWhileHibernating(EndpointState own)
+    {
+        VersionedValue hostId = own.getApplicationState(ApplicationState.HOST_ID);
+        return Gossiper.isHibernate(own)
+               && SystemKeyspace.bootstrapComplete()
+               && !SystemKeyspace.getSavedTokens().isEmpty()
+               && hostId != null && UUID.fromString(hostId.value).equals(SystemKeyspace.getLocalHostId());
     }
 
     /**
