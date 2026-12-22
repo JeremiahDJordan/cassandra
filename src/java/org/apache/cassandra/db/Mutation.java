@@ -243,8 +243,8 @@ public class Mutation implements IMutation, Supplier<Mutation>
 
     public void validateSize(int version, int overhead)
     {
-        long totalSize = serializedSize(version) + overhead;
-        if(totalSize > MAX_MUTATION_SIZE)
+        long totalSize = serializer.serializedSize(this, version) + overhead;
+        if (totalSize > MAX_MUTATION_SIZE)
         {
             CommitLog.instance.metrics.oversizedMutations.mark();
             throw new MutationExceededMaxSizeException(this, version, totalSize);

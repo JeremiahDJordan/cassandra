@@ -30,11 +30,13 @@ import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.commitlog.CommitLogSegment;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.DeserializationHelper;
@@ -43,9 +45,11 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
+import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -54,6 +58,7 @@ import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
+import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.db.partitions.TrieBackedPartition.BYTE_COMPARABLE_VERSION;
 import static org.apache.cassandra.db.partitions.TrieBackedPartition.PARTITION_MARKER;
@@ -62,11 +67,13 @@ import static org.apache.cassandra.db.partitions.TrieBackedPartition.PARTITION_M
 ///
 /// A [RowRecorder] takes the place of the row builder the statement's operations write into and keeps the liveness,
 /// cells and deletions they give each row. An [UpdateBuilder] collects the rows of a partition and, when they hold no
-/// deletion and no two of them share a clustering, writes them in key order with a [ForwardOnDiskTrieWriter] straight
-/// into the serialized form of a mutation of that single update, at [MessagingService#VERSION_DS_21] and
-/// [MessagingService#VERSION_DS_23]. The update reads its trie in place from those bytes, and a mutation of only that
-/// update takes them as its serialization, so the commit log and the replicas get them as they are. Any other
-/// partition is built by a [TriePartitionUpdate.Builder], as without this class.
+/// deletion and no two of them share a clustering, writes them in descending key order with a
+/// [ForwardOnDiskTrieWriter] straight into the serialized form of a mutation of that single update, at
+/// [MessagingService#VERSION_DS_21] and [MessagingService#VERSION_DS_23], with the layout [TriePartitionUpdateSerializer]
+/// gives the same update. The update reads its trie in place from those bytes, and a mutation of only that update takes
+/// them as its serialization, so the commit log and the replicas get them as they are. Any other partition, and one
+/// that is certain to be larger than a mutation can be, is built by a [TriePartitionUpdate.Builder], as without this
+/// class.
 public final class TrieWriteEncoder
 {
     private TrieWriteEncoder()
@@ -253,7 +260,6 @@ public final class TrieWriteEncoder
 
     /// The most bytes [ByteSource#variableLengthUnsignedInteger] takes for a column index.
     private static final int MAX_COLUMN_ID_LENGTH = 9;
-    private static final int MAX_INITIAL_TRIE_CAPACITY = 1 << 20;
 
     private static final Comparator<RowEntry> ROW_ORDER = (a, b) -> compareUnsigned(a.clusteringKey, b.clusteringKey);
 
@@ -347,10 +353,24 @@ public final class TrieWriteEncoder
             if (builder == null && !rows.isEmpty())
             {
                 RowEntry[] entries = sortedRows();
-                if (entries != null)
+                // An update too large for a mutation is refused with its mutation, and is not written out first.
+                if (entries != null && !exceedsMaxMutationSize(entries))
                     return write(entries);
             }
             return builder().build();
+        }
+
+        /// Whether a mutation of the rows is certain to be larger than [IMutation#MAX_MUTATION_SIZE] in the commit log:
+        /// it holds the partition key and the value of every cell as they are, and a payload tag and flags per cell.
+        private boolean exceedsMaxMutationSize(RowEntry[] rows)
+        {
+            long size = CommitLogSegment.ENTRY_OVERHEAD_SIZE + key.getKey().remaining();
+            for (RowEntry row : rows)
+            {
+                for (CellEntry cell : row.cells)
+                    size += 2L + cell.cell.valueSize();
+            }
+            return size > IMutation.MAX_MUTATION_SIZE;
         }
 
         /// The rows in key order with their cells in key order, or null if a row has a deletion or shares its
@@ -430,32 +450,57 @@ public final class TrieWriteEncoder
             long dataSize = 0;
             boolean hasStaticRow = false;
             int maxKeyLength = 0;
+            int columnCount = 0;
+            int rowsColumnCount = 0;
             for (RowEntry row : rows)
             {
                 LivenessInfo liveness = row.row.liveness;
                 statsCollector.update(liveness);
                 dataSize += liveness.dataSize();
-                hasStaticRow |= row.row.clustering == Clustering.STATIC_CLUSTERING;
+                boolean isStatic = row.row.clustering == Clustering.STATIC_CLUSTERING;
+                hasStaticRow |= isStatic;
                 int maxPathLength = 0;
+                int rowColumnCount = 0;
+                int lastColumnId = -1;
                 for (CellEntry cell : row.cells)
                 {
                     statsCollector.update(cell.cell);
                     dataSize += cell.cell.dataSizeWithoutPath();
                     if (cell.pathKey != null)
                         maxPathLength = Math.max(maxPathLength, cell.pathKey.length);
+                    if (cell.columnId != lastColumnId)
+                        ++rowColumnCount;
+                    lastColumnId = cell.columnId;
                 }
                 maxKeyLength = Math.max(maxKeyLength, row.clusteringKey.length + MAX_COLUMN_ID_LENGTH + maxPathLength);
+                columnCount += rowColumnCount;
+                if (!isStatic)
+                    rowsColumnCount += rowColumnCount;
             }
             EncodingStats stats = statsCollector.get();
             SerializationHeader header = new SerializationHeader(false, metadata, columns, stats);
 
             byte[] serialized;
             int trieLength;
-            try (DataOutputBuffer trie = new DataOutputBuffer((int) Math.min(MAX_INITIAL_TRIE_CAPACITY, 256 + dataSize + (long) maxKeyLength * rows.length)))
+            try (DataOutputBuffer out = DataOutputBuffer.scratchBuffer.get())
             {
-                writeTrie(rows, header, maxKeyLength, trie);
-                trieLength = trie.getLength();
-                serialized = serialize(rows.length, Ints.saturatedCast(dataSize), header, trie.getData(), trieLength);
+                serializeHeader(rows.length, Ints.saturatedCast(dataSize), header, out);
+                int headerLength = out.getLength();
+                writeTrie(rows, header, maxKeyLength, out);
+                trieLength = out.getLength() - headerLength;
+
+                // The trie is preceded by its length, which is only known once it is written.
+                ByteBuffer written = out.buffer();
+                serialized = new byte[headerLength + TypeSizes.sizeofUnsignedVInt(trieLength) + trieLength];
+                written.get(serialized, 0, headerLength);
+                ByteBuffer trieStart = ByteBuffer.wrap(serialized, headerLength, serialized.length - headerLength);
+                VIntCoding.writeUnsignedVInt32(trieLength, trieStart);
+                written.get(serialized, trieStart.position(), trieLength);
+            }
+            catch (IOException e)
+            {
+                // The output is in memory.
+                throw new AssertionError(e);
             }
 
             ByteBuffer trieBytes = ByteBuffer.wrap(serialized, serialized.length - trieLength, trieLength).slice();
@@ -469,7 +514,7 @@ public final class TrieWriteEncoder
                                              BYTE_COMPARABLE_VERSION,
                                              -1);
             return new TriePartitionUpdate(metadata, key, columns, stats, rows.length, 0, Ints.saturatedCast(dataSize),
-                                           DeletionTime.LIVE, hasStaticRow, onDiskTrie, serialized);
+                                           DeletionTime.LIVE, hasStaticRow, onDiskTrie, serialized, columnCount, rowsColumnCount);
         }
 
         private void checkSerialized(ByteBuffer trieBytes, SerializationHeader header)
@@ -486,43 +531,44 @@ public final class TrieWriteEncoder
 
         /// Writes the partition marker at the root, the liveness of each row at its clustering, the cells of the row
         /// below that, and a complex column marker above the cells of each complex column, as
-        /// [TriePartitionUpdate.Builder] places them.
-        private static void writeTrie(RowEntry[] rows, SerializationHeader header, int maxKeyLength, DataOutputBuffer out)
+        /// [TriePartitionUpdate.Builder] places them. The entries are written in descending order, which lays the
+        /// trie out as [TriePartitionUpdateSerializer] does.
+        private static void writeTrie(RowEntry[] rows, SerializationHeader header, int maxKeyLength, DataOutputPlus out) throws IOException
         {
             byte[] key = new byte[maxKeyLength];
-            try (ForwardOnDiskTrieWriter<Object> writer = new ForwardOnDiskTrieWriter<>(out, new TriePartitionUpdateSerializer.ContentSerDe(header)))
+            try (ForwardOnDiskTrieWriter<Object> writer = new ForwardOnDiskTrieWriter<>(out, new TriePartitionUpdateSerializer.ContentSerDe(header), Direction.REVERSE))
             {
-                writer.add(key, 0, PARTITION_MARKER);
-                for (RowEntry row : rows)
+                for (int r = rows.length - 1; r >= 0; --r)
                 {
+                    RowEntry row = rows[r];
                     int rowLength = row.clusteringKey.length;
                     System.arraycopy(row.clusteringKey, 0, key, 0, rowLength);
-                    // A row with cells and no primary key liveness has the empty one, which marks it as present.
-                    writer.add(key, rowLength, row.row.liveness);
                     int complexColumnId = -1;
-                    for (CellEntry cell : row.cells)
+                    for (int c = row.cells.length - 1; c >= 0; --c)
                     {
+                        CellEntry cell = row.cells[c];
+                        if (complexColumnId >= 0 && cell.columnId != complexColumnId)
+                        {
+                            writer.add(key, writeColumnId(complexColumnId, key, rowLength), TrieBackedRow.COMPLEX_COLUMN_MARKER);
+                            complexColumnId = -1;
+                        }
                         int columnLength = writeColumnId(cell.columnId, key, rowLength);
                         if (cell.pathKey == null)
                         {
-                            writer.add(key, columnLength, cell.cell);
+                            writer.addLeaf(key, columnLength, cell.cell);
                             continue;
                         }
-                        if (cell.columnId != complexColumnId)
-                        {
-                            writer.add(key, columnLength, TrieBackedRow.COMPLEX_COLUMN_MARKER);
-                            complexColumnId = cell.columnId;
-                        }
+                        complexColumnId = cell.columnId;
                         System.arraycopy(cell.pathKey, 0, key, columnLength, cell.pathKey.length);
-                        writer.add(key, columnLength + cell.pathKey.length, cell.cell);
+                        writer.addLeaf(key, columnLength + cell.pathKey.length, cell.cell);
                     }
+                    if (complexColumnId >= 0)
+                        writer.add(key, writeColumnId(complexColumnId, key, rowLength), TrieBackedRow.COMPLEX_COLUMN_MARKER);
+                    // A row with cells and no primary key liveness has the empty one, which marks it as present.
+                    writer.add(key, rowLength, row.row.liveness);
                 }
+                writer.add(key, 0, PARTITION_MARKER);
                 writer.finish();
-            }
-            catch (IOException e)
-            {
-                // The output is in memory.
-                throw new AssertionError(e);
             }
         }
 
@@ -534,34 +580,21 @@ public final class TrieWriteEncoder
             return position;
         }
 
-        /// The serialization of a mutation of only this update, as `Mutation.MutationSerializer` gives it, with the
-        /// update as [PartitionUpdate.PartitionUpdateSerializer] and [TriePartitionUpdateSerializer] write it.
-        private byte[] serialize(int rowCount, int dataSize, SerializationHeader header, byte[] trie, int trieLength)
+        /// Writes the serialization of a mutation of only this update, as `Mutation.MutationSerializer` gives it, with
+        /// the update as [PartitionUpdate.PartitionUpdateSerializer] and [TriePartitionUpdateSerializer] write it, up to
+        /// the length of its trie.
+        private void serializeHeader(int rowCount, int dataSize, SerializationHeader header, DataOutputPlus out) throws IOException
         {
-            try (DataOutputBuffer out = new DataOutputBuffer(64 + key.getKey().remaining()))
-            {
-                out.writeUnsignedVInt32(1);
-                metadata.id.serialize(out);
-                out.writeByte(1);
-                ByteBufferUtil.writeWithVIntLength(key.getKey(), out);
-                out.writeByte(0);
-                out.writeUnsignedVInt32(rowCount);
-                out.writeUnsignedVInt32(0);
-                out.writeUnsignedVInt32(dataSize);
-                SerializationHeader.serializer.serializeForMessaging(header, null, out, true);
-                TriePartitionUpdateSerializer.serializeColumnIndexes(metadata, header.columns(), out);
-                out.writeUnsignedVInt32(trieLength);
-
-                int headerLength = out.getLength();
-                byte[] serialized = Arrays.copyOf(out.getData(), headerLength + trieLength);
-                System.arraycopy(trie, 0, serialized, headerLength, trieLength);
-                return serialized;
-            }
-            catch (IOException e)
-            {
-                // The output is in memory.
-                throw new AssertionError(e);
-            }
+            out.writeUnsignedVInt32(1);
+            metadata.id.serialize(out);
+            out.writeByte(1);
+            ByteBufferUtil.writeWithVIntLength(key.getKey(), out);
+            out.writeByte(0);
+            out.writeUnsignedVInt32(rowCount);
+            out.writeUnsignedVInt32(0);
+            out.writeUnsignedVInt32(dataSize);
+            SerializationHeader.serializer.serializeForMessaging(header, null, out, true);
+            TriePartitionUpdateSerializer.serializeColumnIndexes(metadata, header.columns(), out);
         }
     }
 }

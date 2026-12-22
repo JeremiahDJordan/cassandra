@@ -1097,16 +1097,23 @@ public class TrieMemtable extends AbstractShardedMemtable
                 }
                 finally
                 {
-                    // A failed merge leaves the trie without any of the update's rows and deletions, so the indexes
-                    // must not see it either.
-                    if (mergeFailure == null)
-                        indexer.commit();
-                    else
-                        abortIndexTransaction(indexer, mergeFailure);
-                    // Mark shard write quiescent (even epoch) only after trie mutation and partition epoch complete.
-                    writeEpoch = writeEpoch + 1L;
+                    try
+                    {
+                        // A failed merge leaves the trie without any of the update's rows and deletions, so the indexes
+                        // must not see it either.
+                        if (mergeFailure == null)
+                            indexer.commit();
+                        else
+                            abortIndexTransaction(indexer, mergeFailure);
+                    }
+                    finally
+                    {
+                        // Mark shard write quiescent (even epoch) only after trie mutation and partition epoch complete,
+                        // whether or not they completed normally.
+                        writeEpoch = writeEpoch + 1L;
+                        this.cellDataBufferManager.opOrderGroup = null;
+                    }
                 }
-                this.cellDataBufferManager.opOrderGroup = null;
             }
             finally
             {

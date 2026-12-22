@@ -837,7 +837,9 @@ public class TriePartitionUpdateSerializer
                 in.skipBytesFully((int) valueLength);
                 return CHECKED_CELL;
             }
-            ByteBuffer value = ByteBufferUtil.read(in, (int) valueLength);
+            // The trie of an update is read from a heap buffer the update holds and nothing writes to, so a value is a
+            // slice of it, except the one of a counter, which the counter leader rewrites in place.
+            ByteBuffer value = isCounter ? ByteBufferUtil.read(in, (int) valueLength) : OnDiskCursor.readSliceOrCopy(in, (int) valueLength);
             // An empty value has no shards to clear, and Cell.Serializer does not clear one either.
             if (isCounter && valueLength > 0)
             {

@@ -59,7 +59,6 @@ import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
-import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
@@ -549,8 +548,7 @@ public class BatchStatement implements CQLStatement
             for (PartitionUpdate update : mutation.getPartitionUpdates())
             {
                 nrUpdatedRows += update.rowCount();
-                for (Row row : update.rows())
-                    nrUpdatedColumns += row.columnCount();
+                nrUpdatedColumns += update.rowsColumnCount();
             }
         }
         metrics.update(type, nrUpdatedPartitions, nrUpdatedRows, nrUpdatedColumns);

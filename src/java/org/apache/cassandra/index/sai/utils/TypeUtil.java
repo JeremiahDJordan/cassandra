@@ -794,10 +794,9 @@ public class TypeUtil
     {
         if (value.remaining() == 4)
         {
-            int position = value.position();
             ByteBuffer mapped = ByteBuffer.allocate(INET_ADDRESS_SIZE);
             System.arraycopy(IPV4_PREFIX, 0, mapped.array(), 0, IPV4_PREFIX.length);
-            ByteBufferUtil.copyBytes(value, position, mapped, IPV4_PREFIX.length, value.remaining());
+            ByteBufferUtil.copyBytes(value, value.position(), mapped, IPV4_PREFIX.length, value.remaining());
             return mapped;
         }
         return value;

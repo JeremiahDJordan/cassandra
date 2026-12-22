@@ -35,6 +35,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.apache.cassandra.db.tries.TrieUtil.VERSION;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
@@ -241,6 +242,17 @@ public class ForwardOnDiskTrieWriterTest
         checkForwardLeafRoundTrip(entries, false);
         checkForwardLeafRoundTrip(entries, true);
 
+        // Values that take pointers past one, two and three bytes.
+        // Place the 20 MB payload on the smallest key (written last in reverse) so the
+        // root's child pointer to 0x03 crosses the three-byte (16 MiB) distance limit.
+        checkReverseRoundTrip(entries(bytes(0x01), value(7, 20_000_000),
+                                      bytes(0x01, 0x02), value(8, 70_000),
+                                      bytes(0x01, 0x03), value(9, 10),
+                                      bytes(0x02), value(10, 70_000),
+                                      bytes(0x02, 0x01), value(11, 200),
+                                      bytes(0x03), value(12, 300)),
+                              false);
+
         // Randomized reverse tries with dense and long keys.
         for (int seed = 0; seed < 15; ++seed)
         {
@@ -366,6 +378,13 @@ public class ForwardOnDiskTrieWriterTest
             expected.putSingleton(ByteComparable.preencoded(VERSION, e.getKey()), e.getValue(), (x, y) -> y);
         assertEntries(expected.entrySet(Direction.FORWARD), trie.entrySet(Direction.FORWARD), entries.size());
         assertEntries(expected.entrySet(Direction.REVERSE), trie.entrySet(Direction.REVERSE), entries.size());
+
+        // Written in descending order, the trie is laid out as OnDiskTrieWriter lays it out.
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            OnDiskTrieWriter.write(expected, false, SERIALIZER, out);
+            assertArrayEquals(out.toByteArray(), trieBytes);
+        }
     }
 
     private static boolean isPrefix(byte[] prefix, byte[] candidate)

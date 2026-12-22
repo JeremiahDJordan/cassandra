@@ -17,6 +17,9 @@
 package org.apache.cassandra.cql3.statements;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -44,6 +47,7 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.TriePartitionUpdate;
 import org.apache.cassandra.db.rows.CellData;
@@ -59,6 +63,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.apache.cassandra.db.partitions.TrieBackedPartition.BYTE_COMPARABLE_VERSION;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -159,6 +164,40 @@ public class TrieWriteEncoderTest extends CQLTester
         createTable("CREATE TABLE %s (pk text PRIMARY KEY, v int, w int) WITH memtable = 'trie'");
         assertSameUpdates(true, "INSERT INTO %s (pk, v, w) VALUES ('k', 1, 2)");
         assertSameUpdates(true, "UPDATE %s SET w = 2 WHERE pk = 'z'");
+    }
+
+    @Test
+    public void testLargeValues() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, a blob, t text, z blob, s set<blob>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        ByteBuffer small = ByteBuffer.wrap(new byte[]{ 1 });
+        for (int length : new int[]{ 200, 300, 70_000 })
+        {
+            ByteBuffer large = ByteBuffer.allocate(length);
+            assertSameUpdates(true, "INSERT INTO %s (pk, ck, a, t, z) VALUES (1, 2, ?, 'x', ?)", large, small);
+            assertSameUpdates(true, "INSERT INTO %s (pk, ck, a, t, z) VALUES (1, 2, ?, 'x', ?)", small, large);
+            assertSameUpdates(true, "UPDATE %s SET a = ?, z = ? WHERE pk = 1 AND ck IN (3, 1, 2)", large, large);
+            assertSameUpdates(true, "UPDATE %s SET s = s + ?, z = ? WHERE pk = 1 AND ck = 2", set(small, large), large);
+        }
+    }
+
+    /// A write too large for a mutation is refused with the same error and count of oversized mutations whether
+    /// `trie_native_protocol_enabled` is set or not.
+    @Test
+    public void testOversizedWrite() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        ByteBuffer value = ByteBuffer.allocate((int) (IMutation.MAX_MUTATION_SIZE / 4));
+        for (boolean enabled : new boolean[]{ true, false })
+        {
+            DatabaseDescriptor.setTrieNativeProtocolEnabled(enabled);
+            PreparedStatement update = sessionNet().prepare(formatQuery("UPDATE %s SET v = ? WHERE pk = ? AND ck IN ?"));
+            long oversized = CommitLog.instance.metrics.oversizedMutations.getCount();
+            assertInvalid("Rejected an oversized mutation", update.bind(value, enabled ? 1 : 2, list(1, 2, 3, 4)));
+            assertEquals(oversized + 1, CommitLog.instance.metrics.oversizedMutations.getCount());
+            sessionNet().execute(update.bind(value, enabled ? 1 : 2, list(1, 2, 3)));
+        }
+        assertRowCount(execute("SELECT pk, ck FROM %s"), 6);
     }
 
     @Test
@@ -300,6 +339,46 @@ public class TrieWriteEncoderTest extends CQLTester
         assertEmpty(execute("SELECT * FROM %s"));
     }
 
+    @Test
+    public void testIndexedInetVarintAndDecimalWithDirectEncoder() throws Throwable
+    {
+        String table = createTable("CREATE TABLE %s (pk int, ck int, ip inet, bi varint, dec decimal, payload blob, "
+                                   + "PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        createIndex("CREATE INDEX ON %s(ip) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(bi) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(dec) USING 'sai'");
+
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        String name = keyspace() + '.' + table;
+        PreparedStatement insert = sessionNet().prepare(
+            "INSERT INTO " + name + " (pk, ck, ip, bi, dec, payload) VALUES (?, ?, ?, ?, ?, ?)");
+
+        InetAddress ipv4 = InetAddress.getByName("10.20.30.40");
+        InetAddress ipv6 = InetAddress.getByName("2001:db8::42");
+        BigInteger bi1 = new BigInteger("123456789012345678901234567890");
+        BigInteger bi2 = new BigInteger("-98765432109876543210");
+        BigDecimal dec1 = new BigDecimal("12345.6789");
+        BigDecimal dec2 = new BigDecimal("-0.00042");
+        ByteBuffer bigBlob = ByteBuffer.allocate(8192);
+        for (int i = 0; i < 8192; i++)
+            bigBlob.put(i, (byte) (i & 0xFF));
+
+        sessionNet().execute(insert.bind(1, 1, ipv4, bi1, dec1, bigBlob.duplicate()));
+        sessionNet().execute(insert.bind(2, 1, ipv6, bi2, dec2, bigBlob.duplicate()));
+
+        for (int pass = 0; pass < 2; pass++)
+        {
+            if (pass == 1)
+                flush();
+            assertRows(execute("SELECT pk FROM %s WHERE ip = ?", ipv4), row(1));
+            assertRows(execute("SELECT pk FROM %s WHERE ip = ?", ipv6), row(2));
+            assertRows(execute("SELECT pk FROM %s WHERE bi = ?", bi1), row(1));
+            assertRows(execute("SELECT pk FROM %s WHERE bi = ?", bi2), row(2));
+            assertRows(execute("SELECT pk FROM %s WHERE dec = ?", dec1), row(1));
+            assertRows(execute("SELECT pk FROM %s WHERE dec = ?", dec2), row(2));
+        }
+    }
+
     private void assertInvalid(String message, com.datastax.driver.core.Statement statement)
     {
         try
@@ -361,6 +440,9 @@ public class TrieWriteEncoderTest extends CQLTester
                 TriePartitionUpdate actualUpdate = (TriePartitionUpdate) actualMutation.getPartitionUpdate(expectedUpdate.metadata());
                 assertSameUpdate(expectedUpdate, actualUpdate);
                 assertEquals(written, actualUpdate.serializedAsMutation() != null);
+                // The written trie has the layout of the trie the serializer writes for the update built in memory.
+                for (int version : VERSIONS)
+                    assertArrayEquals(serialize(expectedUpdate, version), serialize(actualUpdate, version));
             }
 
             for (int version : VERSIONS)
@@ -383,6 +465,15 @@ public class TrieWriteEncoderTest extends CQLTester
         }
     }
 
+    private static byte[] serialize(PartitionUpdate update, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            PartitionUpdate.serializer.serialize(update, out, version);
+            return out.toByteArray();
+        }
+    }
+
     private static void assertSameUpdate(PartitionUpdate expected, TriePartitionUpdate actual)
     {
         assertSameContent(expected, actual);
@@ -391,6 +482,7 @@ public class TrieWriteEncoderTest extends CQLTester
         assertEquals(expected.rowCount(), actual.rowCount());
         assertEquals(expected.affectedRowCount(), actual.affectedRowCount());
         assertEquals(expected.affectedColumnCount(), actual.affectedColumnCount());
+        assertEquals(expected.rowsColumnCount(), actual.rowsColumnCount());
         assertEquals(expected.dataSize(), actual.dataSize());
         assertEquals(expected.isEmpty(), actual.isEmpty());
         assertEquals(entries(expected), entries(actual));

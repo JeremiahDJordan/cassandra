@@ -332,6 +332,18 @@ public interface PartitionUpdate extends Partition
     }
 
     /**
+     * @return the number of columns of the rows of this update, not counting its static row, as {@link Row#columnCount}
+     * counts them
+     */
+    default int rowsColumnCount()
+    {
+        int count = 0;
+        for (Row row : rows())
+            count += row.columnCount();
+        return count;
+    }
+
+    /**
      * Interface for building partition updates geared towards human.
      * <p>
      * This should generally not be used when performance matters too much, but provides a more convenient interface to
