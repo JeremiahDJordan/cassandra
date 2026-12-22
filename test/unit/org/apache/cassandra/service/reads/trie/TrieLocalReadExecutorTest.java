@@ -19,6 +19,9 @@ package org.apache.cassandra.service.reads.trie;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -31,22 +34,29 @@ import org.junit.Test;
 
 import com.dynatrace.hash4j.hashing.HashStream128;
 import com.dynatrace.hash4j.hashing.Hashing;
+import com.google.common.collect.Iterables;
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.filter.ClusteringIndexFilter;
+import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
@@ -63,8 +73,13 @@ import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.ExcludingBounds;
+import org.apache.cassandra.dht.IncludingExcludingBounds;
 import org.apache.cassandra.io.compress.DeflateCompressor;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
@@ -868,6 +883,221 @@ public class TrieLocalReadExecutorTest extends CQLTester
         }
         assertEquals(2, rowIndex);
         checkedDigest(cmd, cfs);
+    }
+
+    @Test
+    public void testReadsOfOneSstableMatchMemtable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, s text static, sm map<text, int> static, a text, b int, m map<text, int>, l list<int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        long timestamp = 1000;
+        for (int ck = 0; ck < 300; ck++)
+            execute("INSERT INTO %s (pk, ck, s, a, m) VALUES (1, ?, 'static', ?, {'x': 1, 'y': 2}) USING TIMESTAMP ?", "row" + ck, "value" + ck, ++timestamp);
+        execute("UPDATE %s USING TIMESTAMP 5000 SET sm['k'] = 7 WHERE pk = 2");
+        execute("INSERT INTO %s (pk, ck, l) VALUES (3, 'only', [1, 2, 3]) USING TIMESTAMP 5001");
+        for (int ck = 0; ck < 50; ck++)
+            execute("INSERT INTO %s (pk, ck, s, a, b) VALUES (4, ?, 'expiring', ?, ?) USING TIMESTAMP 5002 AND TTL ?", "row" + ck, "a" + ck, ck, 10000 + ck % 5 * 1000);
+        execute("INSERT INTO %s (pk, ck, a) VALUES (5, 'deleted', 'a') USING TIMESTAMP 5003");
+        execute("DELETE FROM %s USING TIMESTAMP 5004 WHERE pk = 5 AND ck = 'deleted'");
+        execute("INSERT INTO %s (pk, ck, a) VALUES (5, 'live', 'a') USING TIMESTAMP 5005");
+        execute("UPDATE %s USING TIMESTAMP 5006 SET a = 'updated' WHERE pk = 6 AND ck = 'without liveness'");
+
+        TableMetadata meta = cfs.metadata();
+        ColumnFilter all = ColumnFilter.all(meta);
+        ColumnFilter withoutStatics = ColumnFilter.selection(new RegularAndStaticColumns(Columns.NONE, meta.regularColumns()));
+        ColumnFilter oneColumn = ColumnFilter.selection(meta, RegularAndStaticColumns.of(meta.getColumn(ByteBufferUtil.bytes("a"))), true);
+        ClusteringIndexFilter wholePartition = new ClusteringIndexSliceFilter(Slices.ALL, false);
+        ClusteringIndexFilter slices = new ClusteringIndexSliceFilter(slices(meta, "row10", "row15", "row2", "row21", "row290", "z"), false);
+        ClusteringIndexFilter names = new ClusteringIndexNamesFilter(FBUtilities.singleton(clustering("row20"), meta.comparator), false);
+        long now = FBUtilities.nowInSeconds();
+        List<ReadCommand> commands = new ArrayList<>();
+        for (long nowInSec : new long[]{ now, now + 12500, now + 100000 })
+        {
+            for (DataLimits limits : new DataLimits[]{ DataLimits.NONE,
+                                                       DataLimits.cqlLimits(1),
+                                                       DataLimits.cqlLimits(5),
+                                                       DataLimits.cqlLimits(300),
+                                                       DataLimits.cqlLimits(301),
+                                                       DataLimits.cqlLimits(DataLimits.NO_LIMIT, 5),
+                                                       DataLimits.cqlLimits(DataLimits.NO_LIMIT, 300) })
+            {
+                addCommands(commands, meta, nowInSec, all, limits, wholePartition);
+                addCommands(commands, meta, nowInSec, all, limits, slices);
+            }
+            for (ColumnFilter columns : new ColumnFilter[]{ all, withoutStatics, oneColumn })
+                for (ClusteringIndexFilter filter : new ClusteringIndexFilter[]{ wholePartition, slices, names })
+                    addCommands(commands, meta, nowInSec, columns, DataLimits.cqlLimits(40), filter);
+        }
+
+        List<List<String>> expected = readAll(commands, cfs);
+        flush();
+        assertEquals(expected, readAll(commands, cfs));
+        // Rewritten row by row, then together with a partition from another sstable.
+        assertEquals(CompactionManager.AllSSTableOpStatus.SUCCESSFUL, cfs.scrub(true, IScrubber.options().build(), 1));
+        assertEquals(expected, readAll(commands, cfs));
+        // Other sstables with other timestamps, first with a partition that the reads see and that is not in the first
+        // sstable, then with the same data again.
+        execute("INSERT INTO %s (pk, ck, s, a) VALUES (7, 'other', 'static', 'a') USING TIMESTAMP 1");
+        expected = readAll(commands, cfs);
+        flush();
+        assertEquals(expected, readAll(commands, cfs));
+        execute("UPDATE %s USING TIMESTAMP 5006 SET a = 'updated' WHERE pk = 6 AND ck = 'without liveness'");
+        execute("INSERT INTO %s (pk, ck, a) VALUES (5, 'live', 'a') USING TIMESTAMP 5005");
+        flush();
+        assertEquals(3, cfs.getLiveSSTables().size());
+        assertEquals(expected, readAll(commands, cfs));
+        compact();
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertEquals(expected, readAll(commands, cfs));
+    }
+
+    @Test
+    public void testReadsInBothDirectionsLeaveOutDeletedRow() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, a int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        for (int ck = 0; ck < 4; ck++)
+            execute("INSERT INTO %s (pk, ck, a) VALUES (1, ?, ?) USING TIMESTAMP 10", ck, ck);
+        flush();
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 1 AND ck = 2");
+        assertClusterings(false, 0, 1, 3);
+        assertClusterings(true, 3, 1, 0);
+        // The deletion is newer than some of the other sstable.
+        execute("INSERT INTO %s (pk, ck, a) VALUES (1, 3, 33) USING TIMESTAMP 30");
+        flush();
+        assertClusterings(false, 0, 1, 3);
+        assertClusterings(true, 3, 1, 0);
+        execute("DELETE FROM %s USING TIMESTAMP 21 WHERE pk = 1 AND ck = 0");
+        assertClusterings(false, 1, 3);
+        assertClusterings(true, 3, 1);
+    }
+
+    private void assertClusterings(boolean reversed, Integer... expected)
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ReadCommand cmd = SinglePartitionReadCommand.create(cfs.metadata(), FBUtilities.nowInSeconds(), ColumnFilter.all(cfs.metadata()), RowFilter.none(), DataLimits.NONE,
+                                                            cfs.decorateKey(Int32Type.instance.decompose(1)), new ClusteringIndexSliceFilter(Slices.ALL, reversed));
+        List<Integer> clusterings = new ArrayList<>();
+        try (ReadExecutionController controller = cmd.executionController(false);
+             PartitionIterator partitions = TrieReadResult.single(cmd, cfs.metadata(), TrieLocalReadExecutor.executeData(cmd, cfs, controller)).toPartitionIterator())
+        {
+            while (partitions.hasNext())
+            {
+                try (RowIterator rows = partitions.next())
+                {
+                    while (rows.hasNext())
+                        clusterings.add(Int32Type.instance.compose(rows.next().clustering().bufferAt(0)));
+                }
+            }
+        }
+        assertEquals(Arrays.asList(expected), clusterings);
+    }
+
+    private static void addCommands(List<ReadCommand> commands, TableMetadata meta, long nowInSec, ColumnFilter columns, DataLimits limits, ClusteringIndexFilter filter)
+    {
+        for (int pk = 1; pk <= 6; pk++)
+            commands.add(SinglePartitionReadCommand.create(meta, nowInSec, columns, RowFilter.none(), limits,
+                                                           meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)), filter));
+        List<PartitionPosition> keys = new ArrayList<>();
+        for (int pk = 1; pk <= 6; pk++)
+            keys.add(meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)));
+        Collections.sort(keys);
+        List<AbstractBounds<PartitionPosition>> ranges = Arrays.asList(DataRange.allData(meta.partitioner).keyRange(),
+                                                                       new Bounds<>(keys.get(0), keys.get(3)),
+                                                                       new IncludingExcludingBounds<>(keys.get(2), keys.get(5)));
+        for (AbstractBounds<PartitionPosition> range : ranges)
+            commands.add(PartitionRangeReadCommand.create(meta, nowInSec, columns, RowFilter.none(), limits, new DataRange(range, filter)));
+    }
+
+    private static Clustering<?> clustering(String ck)
+    {
+        return Clustering.make(UTF8Type.instance.decompose(ck));
+    }
+
+    /// Slices from each even one of `bounds` to the one after it, both included.
+    private static Slices slices(TableMetadata meta, String... bounds)
+    {
+        Slices.Builder builder = new Slices.Builder(meta.comparator);
+        for (int i = 0; i < bounds.length; i += 2)
+            builder.add(ClusteringBound.inclusiveStartOf(clustering(bounds[i])), ClusteringBound.inclusiveEndOf(clustering(bounds[i + 1])));
+        return builder.build();
+    }
+
+    private static List<List<String>> readAll(List<ReadCommand> commands, ColumnFamilyStore cfs)
+    {
+        List<List<String>> results = new ArrayList<>();
+        for (ReadCommand cmd : commands)
+        {
+            TrieReadResponse.TrieDataResponse rsp;
+            try (ReadExecutionController controller = cmd.executionController(false))
+            {
+                rsp = TrieLocalReadExecutor.executeData(cmd, cfs, controller);
+            }
+            List<String> rows = new ArrayList<>();
+            byte[] lastClustering = rsp.lastClusteringPath != null
+                                    ? rsp.lastClusteringPath
+                                    : rsp.readLastClusteringPath(cfs.getPartitioner());
+            rows.add("rows=" + rsp.rowCount + " more=" + rsp.hasMoreData() + " digest=" + ByteBufferUtil.bytesToHex(rsp.digest())
+                     + " last=" + Arrays.toString(lastClustering));
+            try (PartitionIterator pi = TrieReadResult.single(cmd, cfs.metadata(), rsp).toPartitionIterator())
+            {
+                while (pi.hasNext())
+                {
+                    try (RowIterator ri = pi.next())
+                    {
+                        rows.add("partition " + Int32Type.instance.compose(ri.partitionKey().getKey()) + " static " + cells(ri.staticRow()));
+                        while (ri.hasNext())
+                        {
+                            Row row = ri.next();
+                            rows.add(row.clustering().toString(cfs.metadata()) + ' ' + row.primaryKeyLivenessInfo() + ' ' + cells(row));
+                        }
+                    }
+                }
+            }
+            results.add(rows);
+        }
+        return results;
+    }
+
+    @Test
+    public void testReadOfDamagedPartitionFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        for (int pk = 0; pk < 2; pk++)
+            for (int ck = 0; ck < 10; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, 'some value')", pk, ck);
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieTableReader sstable = (TrieTableReader) Iterables.getOnlyElement(cfs.getLiveSSTables());
+        TableMetadata meta = cfs.metadata();
+        DecoratedKey damaged = sstable.getLast();
+        DecoratedKey intact = sstable.getFirst();
+        // One byte of a value in the last partition.
+        try (FileChannel channel = FileChannel.open(sstable.descriptor.fileFor(SSTableFormat.Components.DATA).toPath(),
+                                                    StandardOpenOption.READ, StandardOpenOption.WRITE))
+        {
+            ByteBuffer data = ByteBuffer.allocate((int) channel.size());
+            channel.read(data, 0);
+            int position = new String(data.array(), StandardCharsets.ISO_8859_1).lastIndexOf("some value");
+            channel.write(ByteBufferUtil.bytes("S"), position);
+        }
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFileNow(sstable.descriptor.fileFor(SSTableFormat.Components.DATA));
+
+        for (DecoratedKey key : new DecoratedKey[]{ intact, damaged })
+        {
+            ReadCommand cmd = SinglePartitionReadCommand.create(meta, FBUtilities.nowInSeconds(), ColumnFilter.all(meta), RowFilter.none(),
+                                                                DataLimits.NONE, key, new ClusteringIndexSliceFilter(Slices.ALL, false));
+            try (ReadExecutionController controller = cmd.executionController(false))
+            {
+                if (key == intact)
+                    assertEquals(10, TrieLocalReadExecutor.executeData(cmd, cfs, controller).rowCount);
+                else
+                    assertThrows(CorruptSSTableException.class, () -> TrieLocalReadExecutor.executeData(cmd, cfs, controller));
+            }
+        }
     }
 
     private static void assertDigests(ReadCommand[] commands, ColumnFamilyStore cfs, ByteBuffer[] expected)

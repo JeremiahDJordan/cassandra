@@ -856,6 +856,33 @@ enum OnDiskReadNodeType
         }
     };
 
+    /// The position where the bytes of the branch rooted at the given node start, if the branch was written without
+    /// anything else in between. That is where its furthest leaf starts: the furthest child of a node is its first or its
+    /// last one, depending on the direction the trie was written in. The first one can be the target of a relay.
+    static long branchStart(OnDiskCursor<?> state, int nodeCode, long postCodePos)
+    {
+        while (true)
+        {
+            OnDiskReadNodeType type = selectNodeImpl(nodeCode);
+            long child = type.getFirstChild(state, Direction.FORWARD, nodeCode, postCodePos);
+            if (child == OnDiskCursor.NO_CHILD)
+            {
+                if (type == LEAF)
+                    return maybeSkipOverContent(state, postCodePos + 1, true);
+                long pos = maybeSkipOverContent(state, postCodePos, (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) != 0);
+                return maybeSkipOverContent(state, pos, (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0);
+            }
+            OnDiskCursor.checkChild(child, postCodePos);
+            int childCode = state.readByteBefore(child);
+            if (selectNodeImpl(childCode) == RELAY)
+                child = RELAY.getFirstChild(state, Direction.FORWARD, childCode, child - 1);
+            child = Math.min(child, type.getFirstChild(state, Direction.REVERSE, nodeCode, postCodePos));
+            OnDiskCursor.checkChild(child, postCodePos);
+            postCodePos = child - 1;
+            nodeCode = state.readByteBefore(child);
+        }
+    }
+
     // prefix with no content and no child is used for backtrack entry to return ascent-side content
     private static final int ASCENT_LEAF_CODE = OnDiskWriteNodeType.PREFIX_BITS;
 

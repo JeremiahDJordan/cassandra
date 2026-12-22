@@ -88,6 +88,109 @@ public class ForwardOnDiskTrieWriterTest
 
     /// Every third prefix gets its entries as a branch written separately, between prefixes whose entries are added.
     @Test
+    public void testBranchesBetweenEntries() throws Exception
+    {
+        for (boolean rootContent : new boolean[]{ false, true })
+        {
+            TreeMap<byte[], byte[]> expected = new TreeMap<>(Arrays::compareUnsigned);
+            byte[] trieBytes;
+            long root;
+            try (DataOutputBuffer out = new DataOutputBuffer();
+                 ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
+            {
+                for (int i = 0; i < 100; ++i)
+                {
+                    byte[] prefix = bytes(i / 20, 0x77, i);
+                    TreeMap<byte[], byte[]> entries = entries(bytes(0x01, i), value(i, 1 + i % 90), bytes(0x03), value(-i, 5));
+                    byte[] prefixValue = value(1000 + i, 3);
+                    if (i % 3 == 0)
+                    {
+                        ForwardOnDiskTrieWriter.BranchWriter children = o -> {
+                            try (ForwardOnDiskTrieWriter<byte[]> nested = new ForwardOnDiskTrieWriter<>(o, SERIALIZER))
+                            {
+                                for (Map.Entry<byte[], byte[]> e : entries.entrySet())
+                                    nested.addLeaf(e.getKey(), e.getKey().length, e.getValue());
+                                nested.finish();
+                            }
+                        };
+                        if (rootContent)
+                            writer.addBranch(prefix, prefix.length, ByteBuffer.wrap(prefixValue), children);
+                        else
+                            writer.addBranch(prefix, prefix.length, children);
+                    }
+                    addPrefixed(expected, prefix, entries);
+                    if (rootContent)
+                        expected.put(prefix, prefixValue);
+                    if (i % 3 == 0)
+                        continue;
+                    if (rootContent)
+                        writer.add(prefix, prefix.length, prefixValue);
+                    TreeMap<byte[], byte[]> prefixed = new TreeMap<>(Arrays::compareUnsigned);
+                    addPrefixed(prefixed, prefix, entries);
+                    for (Map.Entry<byte[], byte[]> e : prefixed.entrySet())
+                        writer.addLeaf(e.getKey(), e.getKey().length, e.getValue());
+                }
+                root = writer.finish();
+                trieBytes = out.toByteArray();
+            }
+            checkEntries(trieBytes, root, expected);
+        }
+    }
+
+    @Test
+    public void testBranchesCopiedFromTries() throws Exception
+    {
+        for (int seed = 0; seed < 30; ++seed)
+        {
+            Random rand = new Random(seed);
+            TreeMap<byte[], byte[]> entries = new TreeMap<>(Arrays::compareUnsigned);
+            int alphabet = 1 + rand.nextInt(seed % 3 == 0 ? 256 : 6);
+            for (int i = 1 + rand.nextInt(200); i > 0; --i)
+            {
+                byte[] key = new byte[rand.nextInt(6)];
+                for (int j = 0; j < key.length; ++j)
+                    key[j] = (byte) rand.nextInt(alphabet);
+                entries.put(key, value(rand.nextInt(), 1 + rand.nextInt(80)));
+            }
+            for (Direction direction : Direction.values())
+            {
+                try (DataOutputBuffer out = new DataOutputBuffer();
+                     ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER, direction))
+                {
+                    for (Map.Entry<byte[], byte[]> e : (direction.isForward() ? entries : entries.descendingMap()).entrySet())
+                        writer.add(e.getKey(), e.getKey().length, e.getValue());
+                    long root = writer.finish();
+                    checkCopiedBranches(out.toByteArray(), root, entries);
+                }
+            }
+        }
+    }
+
+    /// Checks that the bytes of the branch below each entry are a trie of their own.
+    private static void checkCopiedBranches(byte[] trieBytes, long root, TreeMap<byte[], byte[]> entries)
+    {
+        TriePathReconstructor path = new TriePathReconstructor();
+        try (OnDiskCursor<byte[]> cursor = (OnDiskCursor<byte[]>) OnDiskTrie.open(ByteBuffer.wrap(trieBytes), DESERIALIZER, VERSION, false, root).cursor(Direction.FORWARD))
+        {
+            byte[] content = cursor.content() != null ? cursor.content() : cursor.advanceToContent(path);
+            for (; content != null; content = cursor.advanceToContent(path))
+            {
+                byte[] prefix = Arrays.copyOf(path.keyBytes, path.keyPos);
+                TreeMap<byte[], byte[]> branch = new TreeMap<>(Arrays::compareUnsigned);
+                for (Map.Entry<byte[], byte[]> e : entries.tailMap(prefix, true).entrySet())
+                {
+                    byte[] key = e.getKey();
+                    if (key.length < prefix.length || !Arrays.equals(prefix, 0, prefix.length, key, 0, prefix.length))
+                        break;
+                    branch.put(Arrays.copyOfRange(key, prefix.length, key.length), e.getValue());
+                }
+                byte[] copy = Arrays.copyOfRange(trieBytes, (int) cursor.currentBranchStart(), (int) cursor.currentNodePosition());
+                checkEntries(copy, copy.length, branch);
+            }
+        }
+    }
+
+    @Test
     public void testDenseNode() throws Exception
     {
         TreeMap<byte[], byte[]> entries = new TreeMap<>(Arrays::compareUnsigned);

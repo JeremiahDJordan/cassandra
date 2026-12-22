@@ -37,6 +37,8 @@ import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
 /// In [Direction#REVERSE] the entries are given in strictly descending order, the children of a node come before it,
 /// and every node is complete, and written, as soon as its own entry is added. The layout is then the one
 /// [OnDiskTrieWriter] gives the same trie.
+///
+/// An entry can also stand for a branch that is written as a whole when the entry is added, with [#addBranch].
 public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
 {
     private static final class PathNode
@@ -146,6 +148,36 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             throw new IllegalStateException("Cannot write leaf payload on a node that already has children");
         OnDiskWriteNodeType.writePayload(out, serializer, value, null, 0, false);
         node.written = true;
+    }
+
+    /// Writes a branch to the output, its root last.
+    public interface BranchWriter
+    {
+        void writeTo(DataOutputPlus out) throws IOException;
+    }
+
+    /// Add the entry `key[0, keyLength)` as the root of the branch that `branch` writes. The root cannot be a relay.
+    /// Nothing else can be added below the entry.
+    public void addBranch(byte[] key, int keyLength, BranchWriter branch) throws IOException
+    {
+        if (reverseOrder)
+            throw new IllegalStateException("Branches can only be added in forward order");
+        // The nodes of the previous entry must be complete before anything else is written.
+        PathNode node = startEntry(key, keyLength);
+        if (node.childCount > 0)
+            throw new IllegalStateException("Cannot add a branch on a node that already has children");
+        branch.writeTo(out);
+        node.written = true;
+    }
+
+    /// Add the entry `key[0, keyLength)` with the given content, already in the form the serializer would give it, above
+    /// the branch that `children` writes. Nothing else can be added below the entry.
+    public void addBranch(byte[] key, int keyLength, ByteBuffer rawContent, BranchWriter children) throws IOException
+    {
+        addBranch(key, keyLength, o -> {
+            children.writeTo(o);
+            OnDiskWriteNodeType.writePayload(o, rawSliceWriter, rawContent, null, 0, true);
+        });
     }
 
     /// Add the entry `key[0, keyLength)` with the content `raw[offset, offset + length)`, already in the form the
@@ -373,7 +405,7 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
     /// Write the nodes still on the path to `tailOut`, whose position must continue from where the output is, as
     /// [#finish] would, without changing this writer, which can carry on adding entries. The nodes written so far and
     /// the ones written to `tailOut` together form the trie of the entries added so far. Only for writers that hold
-    /// no staged content, i.e. whose entries are all leaves. `lastEntries` can add entries that only the
+    /// no staged content, i.e. whose entries are all leaves or branches. `lastEntries` can add entries that only the
     /// partial trie gets. Returns the position of the root, or 0 if no entry was added.
     public long finishPartial(DataOutputPlus tailOut, @Nullable EntryAdder<T> lastEntries) throws IOException
     {

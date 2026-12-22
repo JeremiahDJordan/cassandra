@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
@@ -44,7 +45,9 @@ import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskRangeTrie;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.RangeCursor;
+import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.io.util.DataInputBuffer;
@@ -501,6 +504,30 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         public boolean hasRowScores()
         {
             return (flags & FLAG_HAS_ROW_SCORES) != 0;
+        }
+
+        /// The path of the clustering of the last row in key order, read from the live trie, or null if there are no rows.
+        /// For a response without [#lastClusteringPath].
+        @Nullable
+        byte[] readLastClusteringPath(IPartitioner partitioner)
+        {
+            if (rowCount == 0)
+                return null;
+            OnDiskTrie<TrieCellCodec.ReusableDecoder> trie = OnDiskTrie.open(liveTrieBuffer(),
+                                                                             new TrieCellCodec.ReusableDecoder(liveEncodingStats),
+                                                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                                             false,
+                                                                             liveTrieRootPos);
+            Trie<TrieCellCodec.ReusableDecoder> partition = isSinglePartition()
+                                                            ? trie
+                                                            : trie.tailTrie(partitioner.decorateKey(lastPartitionKey));
+            try (Cursor<TrieCellCodec.ReusableDecoder> cursor = partition.cursor(Direction.REVERSE))
+            {
+                // The content of a row comes before its cells in either direction.
+                TriePathReconstructor path = new TriePathReconstructor();
+                cursor.advanceToContent(path);
+                return Arrays.copyOf(path.keyBytes, path.keyPos);
+            }
         }
 
         public ByteBuffer liveTrieBuffer()

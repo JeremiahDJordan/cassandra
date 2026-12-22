@@ -37,6 +37,7 @@ import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
@@ -48,6 +49,7 @@ import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.LiveSummary;
 import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionData;
 import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitions;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
@@ -272,6 +274,8 @@ final class TrieSourceCollector
         EncodingStats stats = tpd != null && OnDiskDeletionAwareTrie.rootOfTail(normalizedTail) >= 0 ? tpd.encodingStats : null;
         PartitionSource ps = new PartitionSource(normalizedTail, null, false, ttr.getMaxTimestamp(), hasDel, maxDelTs, estMarkers, flags, stats);
         ps.openedPartition = opened;
+        ps.sstable = ttr;
+        ps.liveSummary = tpd != null ? tpd.liveSummary : null;
         return ps;
     }
 
@@ -334,6 +338,11 @@ final class TrieSourceCollector
         Object sourceId;
         @Nullable
         TrieTableReader.OpenedPartition openedPartition;
+        @Nullable
+        TrieTableReader sstable;
+        /// Set if this source is a partition of [#sstable] that has a summary.
+        @Nullable
+        LiveSummary liveSummary;
 
         PartitionSource(DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
                         @Nullable TrieMemtable.PartitionData memtablePartitionData,
@@ -392,7 +401,7 @@ final class TrieSourceCollector
         {
             TrieTableReader.OpenedPartition op = this.openedPartition;
             if (op == null)
-                return null;
+                return OnDiskDeletionAwareTrie.rawCursorOfTail(trie, TrieCellCodec.maxPayloadLength());
             this.openedPartition = null;
             return op.claimRawForwardCursor();
         }

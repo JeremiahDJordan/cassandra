@@ -50,6 +50,8 @@ import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
@@ -509,6 +511,40 @@ public class TrieNativeProtocolReadTest extends CQLTester
         assertTrue("Single-row response must still succeed above threshold", singleRowOk instanceof ResultMessage.TrieRows);
         releaseTrackedResponses();
         assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+    }
+
+    @Test
+    public void testPagesOfSingleRowPartitions() throws Throwable
+    {
+        SSTableFormat<?, ?> prevFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(DatabaseDescriptor.getSSTableFormats().get(TrieTableFormat.NAME));
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        try
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH memtable = 'trie'");
+            for (int k = 0; k < 5; k++)
+                execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, k);
+            flush();
+
+            for (String query : new String[]{ "SELECT k, v FROM %s WHERE k IN (0, 1, 2, 3, 4)", "SELECT k, v FROM %s" })
+            {
+                List<Integer> pages = new ArrayList<>();
+                PagingState pagingState = null;
+                do
+                {
+                    ResultMessage.TrieRows page = (ResultMessage.TrieRows) executeCql(trieQueryState(), formatQuery(query), PageSize.inRows(2), pagingState);
+                    pages.add(page.totalRowCount());
+                    pagingState = page.metadata.getPagingState();
+                }
+                while (pagingState != null);
+                assertEquals(query, Arrays.asList(2, 2, 1), pages);
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(prevFormat);
+        }
     }
 
     @Test

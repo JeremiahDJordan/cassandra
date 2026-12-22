@@ -259,6 +259,13 @@ implements DeletionAwareTrie<T, D>
             this.cursor = cursor;
         }
 
+        /// The open cursor, still positioned at the root of the tail and owned by this object, or `null` if unavailable.
+        @Nullable
+        public OnDiskCursor<T> cursor()
+        {
+            return cursor;
+        }
+
         /// Transfers ownership of the open cursor repositioned at depth 0 for a forward walk, or `null` if unavailable.
         @Nullable
         public DeletionAwareCursor<T, D> claimForwardCursor()
@@ -311,6 +318,27 @@ implements DeletionAwareTrie<T, D>
                 this.cursor = null;
                 c.close();
             }
+        }
+    }
+
+    /// A forward cursor over the raw payloads of `tail`, none of which can be longer than `maxPayloadLength`, or null if
+    /// `tail` is not a branch of an on-disk trie as it was written.
+    @Nullable
+    @SuppressWarnings("unchecked")
+    public static OnDiskCursor<ByteBuffer> rawCursorOfTail(DeletionAwareTrie<?, ?> tail, int maxPayloadLength)
+    {
+        if (!(tail instanceof OnDiskDeletionAwareCursor.OnDiskTailTrie))
+            return null;
+        OnDiskCursor<?> cursor = (OnDiskCursor<?>) tail.cursor(Direction.FORWARD);
+        try
+        {
+            cursor.resetAsRawTailInPlace(maxPayloadLength);
+            return (OnDiskCursor<ByteBuffer>) cursor;
+        }
+        catch (Throwable t)
+        {
+            cursor.close();
+            throw t;
         }
     }
 

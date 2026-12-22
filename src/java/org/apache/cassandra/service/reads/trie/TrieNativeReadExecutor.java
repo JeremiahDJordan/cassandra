@@ -889,12 +889,15 @@ public final class TrieNativeReadExecutor
             return null;
 
         PagingState.RowMark rowMark = null;
-        if (lastSeg.lastClusteringPath != null
-            && !TrieBackedPartition.isStaticClusteringPath(lastSeg.lastClusteringPath, 0, lastSeg.lastClusteringPath.length))
+        byte[] lastClusteringPath = lastSeg.lastClusteringPath != null
+                                    ? lastSeg.lastClusteringPath
+                                    : lastSeg.readLastClusteringPath(table.partitioner);
+        if (lastClusteringPath != null
+            && !TrieBackedPartition.isStaticClusteringPath(lastClusteringPath, 0, lastClusteringPath.length))
         {
             Clustering<?> ck = table.comparator.clusteringFromByteComparable(
                 ByteBufferAccessor.instance,
-                v -> ByteSource.preencoded(lastSeg.lastClusteringPath, 0, lastSeg.lastClusteringPath.length),
+                v -> ByteSource.preencoded(lastClusteringPath, 0, lastClusteringPath.length),
                 TrieBackedPartition.BYTE_COMPARABLE_VERSION);
             rowMark = PagingState.RowMark.create(table, ck, protocolVersion);
         }

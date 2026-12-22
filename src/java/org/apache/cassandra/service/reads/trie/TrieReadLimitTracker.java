@@ -40,6 +40,7 @@ import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.io.sstable.format.trie.LiveSummary;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
@@ -76,6 +77,7 @@ final class TrieReadLimitTracker
     DecoratedKey lastPartitionKey;
     byte[] lastCkBuf = new byte[128];
     int lastCkLen;
+    private boolean lastClusteringKnown = true;
     final List<TrieReadResponse.TruncatedPartition> truncatedPartitions = new ArrayList<>();
     int visitedTombstones;
     @Nullable
@@ -159,9 +161,33 @@ final class TrieReadLimitTracker
         return false;
     }
 
+    /// Whether a whole partition with `rows` rows can be returned without reaching a limit, not even with its last row.
+    boolean admitsWholePartition(int rows, int perPartitionAllowed)
+    {
+        return bytesLimit == DataLimits.NO_LIMIT && rows < rowLimit - rowCount && rows < perPartitionAllowed;
+    }
+
+    /// Counts a partition returned whole. The clustering of its last row is not known.
+    void addWholePartition(DecoratedKey dk, LiveSummary summary)
+    {
+        rowCount += summary.rowCount;
+        logicalLiveDataSize += summary.dataSize;
+        addLocalReadSize(summary.dataSize + summary.staticDataSize);
+        lastPartitionKey = dk;
+        lastClusteringKnown = false;
+    }
+
+    /// The path of the clustering of the last row, or null if no row was returned or it is not known.
+    @Nullable
+    byte[] lastClusteringPath()
+    {
+        return rowCount > 0 && lastClusteringKnown ? Arrays.copyOf(lastCkBuf, lastCkLen) : null;
+    }
+
     void setLastClustering(DecoratedKey dk, byte[] clustering, int length)
     {
         lastPartitionKey = dk;
+        lastClusteringKnown = true;
         if (lastCkBuf.length < length)
             lastCkBuf = new byte[Math.max(length, lastCkBuf.length * 2)];
         System.arraycopy(clustering, 0, lastCkBuf, 0, length);

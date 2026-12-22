@@ -35,7 +35,9 @@ import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
+import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrie;
+import org.apache.cassandra.io.sstable.format.trie.LivePartitionCopy;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
 import org.apache.cassandra.schema.TableMetadata;
@@ -107,7 +109,8 @@ abstract class TrieLiveSink implements AutoCloseable
     /// when backed by a memtable or borrowed direct SSTable slice.
     abstract boolean retainsLiveObjects();
 
-    /// True if this sink accepts raw encoded payloads from an SSTable matching [#streamingStats()].
+    /// True if this sink accepts partitions, rows and payloads as they are encoded in an sstable. The root of each such
+    /// partition must have the stats they are encoded against (see [TrieTableSerDe#rawPartitionRoot]).
     boolean supportsRawPassThrough()
     {
         return false;
@@ -119,17 +122,23 @@ abstract class TrieLiveSink implements AutoCloseable
         return false;
     }
 
-    @Nullable
-    EncodingStats streamingStats()
-    {
-        return null;
-    }
-
     abstract void put(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value, boolean isLeaf);
 
     void putRaw(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, ByteBuffer raw, boolean isLeaf)
     {
         throw new UnsupportedOperationException("Raw pass-through not supported by " + getClass().getSimpleName());
+    }
+
+    /// Adds the row at the current node of `cursor`, which walks a partition of an sstable, with all that is below it.
+    void copyRow(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, OnDiskCursor<?> cursor)
+    {
+        throw new UnsupportedOperationException("Row copy not supported by " + getClass().getSimpleName());
+    }
+
+    /// Adds a partition as it is in its sstable, with `root` as the payload of its root.
+    void copyPartition(byte[] pkPrefix, ByteBuffer root, LivePartitionCopy copy) throws IOException
+    {
+        throw new UnsupportedOperationException("Partition copy not supported by " + getClass().getSimpleName());
     }
 
     abstract FinishedTrie finishData();
@@ -212,17 +221,41 @@ abstract class TrieLiveSink implements AutoCloseable
             this.direction = direction;
             SerializationHeader header = new SerializationHeader(false, meta, meta.regularAndStaticColumns(), streamingStats);
             this.serDe = new TrieTableSerDe.ContentSerDe(header);
-            this.out = new PooledDirectDataOutputBuffer(initialBufferCapacity(command));
+        }
+
+        /// The output is taken from the buffer pool when there is something to write.
+        private ForwardOnDiskTrieWriter<Object> writer()
+        {
+            if (writer == null)
+                openWriter(initialBufferCapacity(command));
+            return writer;
+        }
+
+        private void openWriter(int capacity)
+        {
+            PooledDirectDataOutputBuffer buffer = new PooledDirectDataOutputBuffer(capacity);
             try
             {
-                this.writer = new ForwardOnDiskTrieWriter<>(this.out, this.serDe, direction);
+                writer = new ForwardOnDiskTrieWriter<>(buffer, serDe, direction);
             }
             catch (Throwable t)
             {
-                this.out.close();
-                this.out = null;
+                buffer.close();
                 throw t;
             }
+            out = buffer;
+        }
+
+        @Override
+        void copyPartition(byte[] pkPrefix, ByteBuffer root, LivePartitionCopy copy) throws IOException
+        {
+            assert !suppressed;
+            hasAnyOutput = true;
+            // The payload of the root is followed by its length and the type of the node.
+            long length = copy.length() + root.remaining() + 2;
+            if (writer == null)
+                openWriter(Math.toIntExact(pkPrefix.length == 0 ? length : Math.max(initialBufferCapacity(command), 2 * length)));
+            writer.addBranch(pkPrefix, pkPrefix.length, root, copy);
         }
 
         @Override
@@ -241,12 +274,6 @@ abstract class TrieLiveSink implements AutoCloseable
         boolean isReverseStreaming()
         {
             return direction == Direction.REVERSE;
-        }
-
-        @Override
-        EncodingStats streamingStats()
-        {
-            return streamingStats;
         }
 
         @Override
@@ -275,9 +302,9 @@ abstract class TrieLiveSink implements AutoCloseable
             try
             {
                 if (isLeaf)
-                    writer.addLeaf(key, fullLen, value);
+                    writer().addLeaf(key, fullLen, value);
                 else
-                    writer.add(key, fullLen, value);
+                    writer().add(key, fullLen, value);
             }
             catch (IOException e)
             {
@@ -291,19 +318,45 @@ abstract class TrieLiveSink implements AutoCloseable
             if (suppressed)
                 return;
             hasAnyOutput = true;
-            assert fallback == null && writer != null;
+            assert fallback == null;
             byte[] key = combineKey(prefix, keyBytes, keyLen);
             int fullLen = prefix != null ? prefix.length + keyLen : keyLen;
             try
             {
                 if (isLeaf)
-                    writer.addRawLeaf(key, fullLen, raw, raw.position(), raw.remaining());
+                    writer().addRawLeaf(key, fullLen, raw, raw.position(), raw.remaining());
                 else
-                    writer.addRaw(key, fullLen, raw, raw.position(), raw.remaining());
+                    writer().addRaw(key, fullLen, raw, raw.position(), raw.remaining());
             }
             catch (IOException e)
             {
                 throw new IllegalStateException("Failed to serialize raw live trie response", e);
+            }
+        }
+
+        @Override
+        void copyRow(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, OnDiskCursor<?> cursor)
+        {
+            assert fallback == null && !suppressed;
+            hasAnyOutput = true;
+            byte[] key = combineKey(prefix, keyBytes, keyLen);
+            int fullLen = prefix != null ? prefix.length + keyLen : keyLen;
+            try
+            {
+                writer().addBranch(key, fullLen, o -> {
+                    long position = cursor.currentBranchStart();
+                    long end = cursor.currentNodePosition();
+                    while (position < end)
+                    {
+                        ByteBuffer data = cursor.dataAt(position, end);
+                        position += data.remaining();
+                        o.write(data);
+                    }
+                });
+            }
+            catch (IOException e)
+            {
+                throw new IllegalStateException("Failed to copy a row to the live trie response", e);
             }
         }
 
@@ -354,7 +407,7 @@ abstract class TrieLiveSink implements AutoCloseable
 
         private void spillToSortedBatch()
         {
-            ForwardOnDiskTrieWriter<Object> w = writer;
+            ForwardOnDiskTrieWriter<Object> w = writer();
             PooledDirectDataOutputBuffer o = out;
             writer = null;
             out = null;
@@ -369,6 +422,9 @@ abstract class TrieLiveSink implements AutoCloseable
                     {
                         byte[] key = entry.getKey().asByteComparableArray(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
                         Object v = entry.getValue();
+                        // The content below is encoded against the stats of the batch.
+                        if (TrieBackedPartition.isPartitionBoundary(v))
+                            v = TrieBackedPartition.PARTITION_MARKER;
                         batch.put(null, key, key.length, v, v instanceof CellData);
                     }
                 }

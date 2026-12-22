@@ -165,7 +165,7 @@ public class OnDiskCursor<T> implements Cursor<T>
             if ((!buffer.isDirect() && !(rebuffererFactory instanceof ByteBufferRebufferer)) || buffer.remaining() < length)
                 return null;
             int pos = buffer.position();
-            ByteBuffer slice = buffer.isDirect() ? buffer.duplicate().asReadOnlyBuffer() : buffer.duplicate();
+            ByteBuffer slice = buffer.isDirect() ? buffer.asReadOnlyBuffer() : buffer.duplicate();
             slice.limit(pos + length);
             buffer.position(pos + length);
             return slice;
@@ -516,6 +516,38 @@ public class OnDiskCursor<T> implements Cursor<T>
     public long currentNodePosition()
     {
         return currentFullNodePostCodePos + 1;
+    }
+
+    /// The position the bytes of the branch rooted at the current node start at, where [#currentNodePosition] is their
+    /// end. Only for tries whose branches are written in one piece, as [ForwardOnDiskTrieWriter] and
+    /// [OnDiskNodeWriterImmediate] do, and nodes with content.
+    public long currentBranchStart()
+    {
+        return OnDiskReadNodeType.branchStart(this, currentFullNodeCode, currentFullNodePostCodePos);
+    }
+
+    /// The position the children of the current node end at, which is also where its content starts, or [#NO_CHILD] if
+    /// it has no children. Only for a node that has content and no alternate branch.
+    public long currentNodeChildrenEnd()
+    {
+        int code = currentFullNodeCode;
+        if (OnDiskReadNodeType.selectNodeImpl(code) != OnDiskReadNodeType.PREFIX
+            || (code & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0
+            || (code & OnDiskWriteNodeType.PREFIX_HAS_CHILD) == 0)
+            return NO_CHILD;
+        return OnDiskReadNodeType.PREFIX.getFirstChild(this, Direction.FORWARD, code, currentFullNodePostCodePos);
+    }
+
+    /// The part of the data from `position` on that is in one buffer, up to `end`. Valid until the next call that
+    /// reads from this cursor.
+    public ByteBuffer dataAt(long position, long end)
+    {
+        seekTo(position + 1);
+        ByteBuffer data = currentBuffer.duplicate();
+        int offset = (int) (position - currentBufferOffset);
+        data.limit((int) Math.min(data.limit(), offset + (end - position)));
+        data.position(offset);
+        return data;
     }
 
     /// The position of the alternate branch the current node carries in its ascent-side content slot, or [#NO_CHILD]

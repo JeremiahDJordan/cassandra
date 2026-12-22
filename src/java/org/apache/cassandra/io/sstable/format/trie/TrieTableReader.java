@@ -36,6 +36,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.UnfilteredValidation;
@@ -547,6 +548,13 @@ public class TrieTableReader extends SSTableReaderWithFilter
             return tail.claimRawForwardCursor(TrieCellCodec.maxPayloadLength());
         }
 
+        /// The open cursor at the root of the partition, which remains owned by this object, or `null` if unavailable.
+        @Nullable
+        OnDiskCursor<Object> rootCursor()
+        {
+            return positionedTail != null ? positionedTail.cursor() : null;
+        }
+
         @Override
         public void close()
         {
@@ -556,6 +564,32 @@ public class TrieTableReader extends SSTableReaderWithFilter
                 this.positionedTail = null;
                 tail.close();
             }
+        }
+    }
+
+    /// Whether `columns` include all the columns of this sstable, and its content is as it was written, i.e. it needs
+    /// no normalization to the given metadata.
+    public boolean hasOnlyColumnsOf(RegularAndStaticColumns columns, TableMetadata targetMetadata)
+    {
+        return columns.includes(header.columns()) && !needsSchemaNormalization(targetMetadata);
+    }
+
+    /// Opens a partition of this sstable for a copy, which the consumer is given while the partition is open. The partition
+    /// must have a [LiveSummary] and no schema normalization. `opened` is null if the partition was not found with
+    /// [#openPartitionForRead].
+    public void copyLivePartition(DeletionAwareTrie<Object, TrieTombstoneMarker> partition,
+                                  @Nullable OpenedPartition opened,
+                                  LivePartitionCopy.Consumer consumer) throws IOException
+    {
+        OnDiskCursor<Object> rootCursor = opened != null ? opened.rootCursor() : null;
+        if (rootCursor != null)
+        {
+            consumer.accept(new LivePartitionCopy(this, rootCursor));
+            return;
+        }
+        try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = partition.cursor(Direction.FORWARD))
+        {
+            consumer.accept(new LivePartitionCopy(this, (OnDiskCursor<?>) cursor));
         }
     }
 
