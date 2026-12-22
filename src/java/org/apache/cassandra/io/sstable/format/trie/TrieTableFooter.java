@@ -28,11 +28,12 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 /// Footer at the end of the `Partitions.db` file of a [TrieTableFormat] sstable (see [TrieTablePartitionIndex]).
 ///
-/// Layout:
+/// Layout, with content positions (see [TrieTablePartitionIndex.PageLayout]):
 /// ```
 /// [ metadata section at metadataOffset (length metadataLength):
 ///     vint(staticIndexes.length)  + vint(staticIndexes[i])...
@@ -45,7 +46,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 ///     boolean(hasLastKey)  [+ vint(lastKey.length)  + lastKeyBytes]
 ///     uvint(samplesOffset) uvint(samplesLength) uvint(sampleCount) uvint(sampleInterval) int(samplesCrc32c)
 /// ]
-/// [ fixed 40-byte trailer at fileLength - 40:
+/// [ fixed 40-byte trailer at the end of the content, which in an encrypted file is the end of a page:
 ///     long rootPosition          (0 if empty)
 ///     long metadataOffset
 ///     int  metadataLength
@@ -212,9 +213,8 @@ public final class TrieTableFooter
         }
 
         /// Writes the footer at the position of `out`, which must be the end of the file.
-        public TrieTableFooter write(DataOutputPlus out) throws IOException
+        public TrieTableFooter write(SequentialWriter out) throws IOException
         {
-            long metadataOffset = out.position();
             byte[] metadataBytes;
             try (DataOutputBuffer metaBuf = new DataOutputBuffer())
             {
@@ -238,6 +238,11 @@ public final class TrieTableFooter
                 metaBuf.writeInt(samplesChecksum);
                 metadataBytes = metaBuf.toByteArray();
             }
+
+            // The length of an encrypted file does not tell where its last page ends unless it is full.
+            TrieTablePartitionIndex.PageLayout layout = TrieTablePartitionIndex.PageLayout.of(out);
+            out.write(new byte[layout.paddingAt(layout.contentPosition(out.position()) + metadataBytes.length + TRAILER_SIZE)]);
+            long metadataOffset = layout.contentPosition(out.position());
 
             byte[] trailerPrefix;
             try (DataOutputBuffer trailerBuf = new DataOutputBuffer(CHECKSUMMED_TRAILER_BYTES))
@@ -276,11 +281,12 @@ public final class TrieTableFooter
 
     public static TrieTableFooter read(FileHandle partitionsFile) throws IOException
     {
-        long fileLength = partitionsFile.dataLength();
+        TrieTablePartitionIndex.PageLayout layout = TrieTablePartitionIndex.PageLayout.of(partitionsFile);
+        long fileLength = layout.contentPosition(partitionsFile.dataLength());
         if (fileLength < TRAILER_SIZE)
             throw corrupt("TrieTable Partitions.db too small for footer: " + fileLength, partitionsFile);
 
-        try (FileDataInput in = partitionsFile.createReader(fileLength - TRAILER_SIZE))
+        try (FileDataInput in = partitionsFile.createReader(layout.filePosition(fileLength - TRAILER_SIZE)))
         {
             byte[] trailer = new byte[TRAILER_SIZE];
             in.readFully(trailer);
@@ -316,7 +322,7 @@ public final class TrieTableFooter
                               partitionsFile);
 
             byte[] metadataBytes = new byte[metadataLength];
-            in.seek(metadataOffset);
+            in.seek(layout.filePosition(metadataOffset));
             in.readFully(metadataBytes);
 
             CRC32C crc = new CRC32C();
@@ -391,7 +397,8 @@ public final class TrieTableFooter
         if (3L * sampleCount > samplesLength)
             throw corrupt(String.format("TrieTable samples of %d bytes cannot hold %d samples", samplesLength, sampleCount), partitionsFile);
         byte[] bytes = new byte[samplesLength];
-        try (FileDataInput in = partitionsFile.createReader(samplesOffset))
+        long samplesPosition = TrieTablePartitionIndex.PageLayout.of(partitionsFile).filePosition(samplesOffset);
+        try (FileDataInput in = partitionsFile.createReader(samplesPosition))
         {
             in.readFully(bytes);
         }

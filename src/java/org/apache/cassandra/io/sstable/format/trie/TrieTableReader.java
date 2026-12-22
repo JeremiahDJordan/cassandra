@@ -154,7 +154,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
 
     private static RebuffererFactory partitionsFactory(FileHandle partitionsFile, @Nullable ByteBuffer tail, long cutoff)
     {
-        RebuffererFactory file = partitionsFile.rebuffererFactory();
+        RebuffererFactory file = TrieTablePartitionIndex.contentOf(partitionsFile);
         return tail == null ? file : new TrieTablePartitionIndex.TailRebuffererFactory(file, tail, cutoff);
     }
 
@@ -1031,7 +1031,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
     /// A key reader that reads the index alone, and the data file only for [KeyReader#dataPosition].
     static KeyReader openStandaloneKeyReader(FileHandle ownedDataFile, FileHandle ownedPartitionsFile, TrieTableFooter footer, TableMetadata metadata)
     {
-        OnDiskTrie<Long> index = TrieTablePartitionIndex.indexTrie(ownedPartitionsFile.rebuffererFactory(), footer.rootPosition);
+        OnDiskTrie<Long> index = TrieTablePartitionIndex.indexTrie(TrieTablePartitionIndex.contentOf(ownedPartitionsFile), footer.rootPosition);
         return new TrieKeyReader(index, ownedDataFile, metadata, null, new FileHandle[]{ ownedDataFile, ownedPartitionsFile });
     }
 
@@ -1503,7 +1503,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             return this;
         }
 
-        /// For an sstable opened early, the index nodes not yet written to `Partitions.db`, which are placed at
+        /// For an sstable opened early, the part of the index not yet written to `Partitions.db`, which is placed at
         /// `cutoff`.
         public Builder setPartitionsTail(@Nullable ByteBuffer tail, long cutoff)
         {

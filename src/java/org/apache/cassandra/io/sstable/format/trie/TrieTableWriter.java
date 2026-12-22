@@ -80,6 +80,8 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.CompressedSequentialWriter;
 import org.apache.cassandra.io.compress.CompressionMetadata;
+import org.apache.cassandra.io.compress.EncryptedSequentialWriter;
+import org.apache.cassandra.io.compress.ICompressor;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
@@ -93,6 +95,7 @@ import org.apache.cassandra.io.sstable.format.IndexComponent;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader.OpenReason;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.format.bti.BtiTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
 import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
@@ -101,6 +104,7 @@ import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataPosition;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
@@ -150,6 +154,9 @@ public class TrieTableWriter extends SSTableWriter
     private final TrieTableOutput dataOut;
     private final FileHandle.Builder dataFileBuilder = StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.DATA);
     private final SequentialWriter partitionsWriter;
+    /// The metadata [#partitionsFileBuilder] opens `Partitions.db` with if it is encrypted.
+    @Nullable
+    private final CompressionMetadata partitionsEncryption;
     private final FileHandle.Builder partitionsFileBuilder;
     private final TrieTablePartitionIndex.Writer partitionIndex;
     private final OnDiskDeletionAwareTrieWriter<Object, TrieTombstoneMarker> trieWriter;
@@ -197,9 +204,8 @@ public class TrieTableWriter extends SSTableWriter
     private long markedMaxDelTs = Long.MIN_VALUE;
     private int markedFormatFlags;
 
-    // Early open: the flushed lengths of the files, and the open waiting for them.
+    // Early open: the flushed length of the data file, and the open waiting for it.
     private long dataFlushedTo;
-    private long partitionsFlushedTo;
     private EarlyOpen pendingEarlyOpen;
     private long lastEarlyOpenCount;
     private long lastEarlyOpenDataLength;
@@ -232,6 +238,7 @@ public class TrieTableWriter extends SSTableWriter
                                ? builder.operationType
                                : (lifecycleNewTracker != null ? lifecycleNewTracker.opType() : OperationType.WRITE);
         SequentialWriter dw = null;
+        CompressionMetadata pe = null;
         SequentialWriter pw = null;
         IFilter bf = null;
         TrieTablePartitionIndex.Writer pi = null;
@@ -246,23 +253,32 @@ public class TrieTableWriter extends SSTableWriter
                                            metadataCollector,
                                            opType);
             checkNotNull(dw);
-            if (dw instanceof CompressedSequentialWriter)
+            // Encrypted as the data file is, whose parameters are the ones stored in the compression info file.
+            CompressionParams params = dw instanceof CompressedSequentialWriter ? ((CompressedSequentialWriter) dw).parameters()
+                                                                                : CompressionParams.noCompression();
+            ICompressor encryptor = params.getSstableCompressor() != null ? params.getSstableCompressor().encryptionOnly() : null;
+            File partitionsPath = descriptor.fileFor(Components.PARTITION_INDEX);
+            if (encryptor != null)
             {
-                // The partition index holds the partition keys and is not encrypted.
-                CompressionParams params = ((CompressedSequentialWriter) dw).parameters();
-                if (params.getSstableCompressor() != null && params.getSstableCompressor().encryptionOnly() != null)
-                    throw new UnsupportedOperationException("TrieTable SSTable format does not support encrypted tables: " + writeMetadata);
+                pe = CompressionMetadata.encryptedOnly(params);
+                pw = new EncryptedSequentialWriter(partitionsPath, ioOptions.writerOptions, encryptor);
             }
-            pw = new SequentialWriter(descriptor.fileFor(Components.PARTITION_INDEX), ioOptions.writerOptions);
-            this.partitionsFileBuilder = IndexComponent.fileBuilder(Components.PARTITION_INDEX, builder, opType)
-                                                       .withMmappedRegionsCache(builder.getMmappedRegionsCache());
+            else
+            {
+                pw = new SequentialWriter(partitionsPath, ioOptions.writerOptions);
+            }
+            this.partitionsFileBuilder = BtiTableReaderLoadingBuilder.withIndexEncryption(IndexComponent.fileBuilder(Components.PARTITION_INDEX, builder, opType)
+                                                                                                        .withMmappedRegionsCache(builder.getMmappedRegionsCache()),
+                                                                                          descriptor,
+                                                                                          pe);
             bf = FilterFactory.getFilterForWrite(Math.max(1L, keyCount), writeMetadata.params.bloomFilterFpChance, opType);
             pi = new TrieTablePartitionIndex.Writer(pw, writeMetadata.params.minIndexInterval);
             this.dataWriter = dw;
             this.partitionsWriter = pw;
+            this.partitionsEncryption = pe;
             this.bloomFilter = bf;
             this.partitionIndex = pi;
-            this.dataOut = new TrieTableOutput(dw, 0, true);
+            this.dataOut = new TrieTableOutput(dw, TrieTablePartitionIndex.PageLayout.PLAIN, 0, true);
             TrieTableSerDe.ContentSerDe contentSerDe = new TrieTableSerDe.ContentSerDe(header);
             TrieTableSerDe.MarkerSerDe markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
             this.trieWriter = OnDiskDeletionAwareTrieWriter.create(contentSerDe, markerSerDe, dataOut, OnDiskNodeWriter.Type.IMMEDIATE, null);
@@ -272,14 +288,10 @@ public class TrieTableWriter extends SSTableWriter
                 dataFlushedTo = position;
                 maybeCompleteEarlyOpen();
             });
-            pw.setPostFlushListener(position -> {
-                partitionsFlushedTo = position;
-                maybeCompleteEarlyOpen();
-            });
         }
         catch (RuntimeException | Error ex)
         {
-            Throwables.closeNonNullAndAddSuppressed(ex, partWriter, pi, bf, pw, dw);
+            Throwables.closeNonNullAndAddSuppressed(ex, partWriter, pi, bf, pw, pe, dw);
             handleConstructionFailure(ex);
             throw ex;
         }
@@ -782,19 +794,18 @@ public class TrieTableWriter extends SSTableWriter
         maybeCompleteEarlyOpen();
     }
 
-    /// Brings the flushed lengths back to those of the truncated files. If a file was truncated below what was flushed,
+    /// Brings the flushed length of `Data.db` back to that of the truncated file. If a file was truncated below what was flushed,
     /// a reader opened early may have cached the part that is rewritten, so the handles opened from now on use a fresh
     /// id in the chunk cache, as [org.apache.cassandra.io.sstable.format.bti.BtiTableWriter] does.
     private void afterTruncation(long dataFlushedBefore, long partitionsFlushedBefore)
     {
         dataFlushedTo = dataWriter.getLastFlushOffset();
-        partitionsFlushedTo = partitionsWriter.getLastFlushOffset();
         if (dataFlushedTo < dataFlushedBefore)
         {
             invalidateChunkCache(dataChunkCache(), Components.DATA);
             lastEarlyOpenDataLength = 0;
         }
-        if (partitionsFlushedTo < partitionsFlushedBefore)
+        if (partitionsWriter.getLastFlushOffset() < partitionsFlushedBefore)
         {
             invalidateChunkCache(chunkCache, Components.PARTITION_INDEX);
             lastEarlyOpenPartitionsLength = 0;
@@ -1292,7 +1303,7 @@ public class TrieTableWriter extends SSTableWriter
         return ((CompressedSequentialWriter) dataWriter).parameters();
     }
 
-    /// An early open waiting for the files to be flushed up to the lengths it needs.
+    /// An early open waiting for `Data.db` to be flushed up to the length it needs.
     private static final class EarlyOpen
     {
         final Consumer<SSTableReader> callWhenReady;
@@ -1318,8 +1329,8 @@ public class TrieTableWriter extends SSTableWriter
         }
     }
 
-    /// Opens a reader of the partitions written so far once `Data.db` and `Partitions.db` are flushed far enough. The
-    /// index nodes that are not written yet are given to the reader from memory.
+    /// Opens a reader of the partitions written so far once `Data.db` is flushed far enough. The part of the index that
+    /// is not written yet is given to the reader from memory.
     @Override
     public void openEarly(Consumer<SSTableReader> doWhenReady)
     {
@@ -1330,11 +1341,11 @@ public class TrieTableWriter extends SSTableWriter
             return;
         try (DataOutputBuffer tail = new DataOutputBuffer())
         {
-            long root = partitionIndex.writePartialRoot(tail);
+            long root = partitionIndex.writeTail(tail);
             pendingEarlyOpen = new EarlyOpen(doWhenReady,
                                              root,
                                              tail.asNewBuffer(),
-                                             partitionIndex.filePosition(),
+                                             partitionIndex.flushedPosition(),
                                              dataLength,
                                              count,
                                              last,
@@ -1343,17 +1354,8 @@ public class TrieTableWriter extends SSTableWriter
         }
         catch (IOException e)
         {
-            // The partial nodes are written to memory.
+            // The tail is written to memory.
             throw new AssertionError(e);
-        }
-        // Flushing the index does not leave a partial chunk, as it is neither compressed nor encrypted.
-        try
-        {
-            partitionsWriter.flush();
-        }
-        catch (IOException e)
-        {
-            throw new FSWriteError(e, descriptor.fileFor(Components.PARTITION_INDEX));
         }
         maybeCompleteEarlyOpen();
     }
@@ -1363,7 +1365,7 @@ public class TrieTableWriter extends SSTableWriter
         EarlyOpen open = pendingEarlyOpen;
         // Complete only between partitions so a compressed chunk covered by the early reader cannot be truncated if
         // the next partition aborts.
-        if (open == null || activeKey != null || dataFlushedTo < open.dataLength || partitionsFlushedTo < open.partitionsCutoff)
+        if (open == null || activeKey != null || dataFlushedTo < open.dataLength)
             return;
         pendingEarlyOpen = null;
         TrieTableFooter footer = footerBuilder().rootPosition(open.root)
@@ -1497,7 +1499,7 @@ public class TrieTableWriter extends SSTableWriter
 
     private FileHandle openPartitionsFile()
     {
-        partitionsWriter.updateFileHandle(partitionsFileBuilder);
+        partitionsFileBuilder.withLengthOverride(partitionsWriter.getLastFlushOffset());
         FileHandle partitionsFile = partitionsFileBuilder.complete();
         try
         {
@@ -1585,7 +1587,7 @@ public class TrieTableWriter extends SSTableWriter
         @Override
         protected Throwable doPostCleanup(Throwable accumulate)
         {
-            accumulate = Throwables.close(accumulate, partitionWriter, partitionIndex, bloomFilter);
+            accumulate = Throwables.close(accumulate, partitionWriter, partitionIndex, bloomFilter, partitionsEncryption);
             bloomFilter = null;
             return super.doPostCleanup(accumulate);
         }

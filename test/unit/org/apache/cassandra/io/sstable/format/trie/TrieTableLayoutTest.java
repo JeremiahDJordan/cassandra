@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import com.google.common.base.Throwables;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -76,7 +77,6 @@ import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
@@ -93,6 +93,7 @@ import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -101,6 +102,8 @@ import static org.junit.Assert.assertTrue;
 public class TrieTableLayoutTest extends CQLTester
 {
     private static final String SAVED_STORAGE_COMPAT_MODE = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString();
+    private static final String ENCRYPTION = "{'class': 'Encryptor', 'cipher_algorithm': 'AES/CBC/PKCS5Padding', 'secret_key_strength': 128, "
+                                             + "'key_provider': '" + EncryptorTest.KeyProviderFactoryStub.class.getName() + "'}";
 
     static
     {
@@ -1397,35 +1400,133 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
-    public void testEncryptedTableFallsBackToWritableFormatWhenTrieSelected() throws Throwable
+    public void testEncryptedTable() throws Throwable
     {
-        assertEquals(TrieTableFormat.NAME, DatabaseDescriptor.getSelectedSSTableFormat().name());
-        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) "
-                    + "WITH memtable = 'trie' AND compression = {'class': 'Encryptor', "
-                    + "'cipher_algorithm': 'AES/ECB/PKCS5Padding', "
-                    + "'secret_key_strength': 128, "
-                    + "'key_provider': '" + EncryptorTest.KeyProviderFactoryStub.class.getName() + "'}");
+        // Enough keys for an index of many pages, which each hold less than 4 KiB of it.
+        int partitions = 2000;
+        createTable("CREATE TABLE %s (pk text, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND compression = " + ENCRYPTION);
         disableCompaction();
-        for (int ck = 0; ck < 20; ck++)
-            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, "enc_" + ck);
+        for (int pk = 0; pk < partitions; pk++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 1, ?)", secretKey(pk), "v" + pk);
         flush();
-        for (int ck = 10; ck < 30; ck++)
-            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, "enc2_" + ck);
+        for (int pk = 0; pk < partitions; pk += 2)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 2, ?)", secretKey(pk), "w" + pk);
         flush();
-
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         assertEquals(2, cfs.getLiveSSTables().size());
-        for (SSTableReader r : cfs.getLiveSSTables())
-            assertEquals(BtiFormat.NAME, r.descriptor.getFormat().name());
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+            assertEncryptedAndReadable(cfs, sstable);
+        assertEncryptedTableContent(partitions);
 
         compact();
-        assertEquals(1, cfs.getLiveSSTables().size());
-        SSTableReader compacted = cfs.getLiveSSTables().iterator().next();
-        assertEquals(BtiFormat.NAME, compacted.descriptor.getFormat().name());
-        assertEquals(30, execute("SELECT ck FROM %s WHERE pk = 1").size());
-        assertRows(execute("SELECT v FROM %s WHERE pk = 1 AND ck = 15"), row("enc2_15"));
+        assertEncryptedAndReadable(cfs, Iterables.getOnlyElement(cfs.getLiveSSTables()));
+        assertEncryptedTableContent(partitions);
 
         cfs.scrub(true, IScrubber.options().checkData().build(), 1);
-        assertEquals(30, execute("SELECT ck FROM %s WHERE pk = 1").size());
+        assertEncryptedAndReadable(cfs, Iterables.getOnlyElement(cfs.getLiveSSTables()));
+        assertEncryptedTableContent(partitions);
+    }
+
+    @Test
+    public void testOpenEarlyOfEncryptedTable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk text, ck int, v blob, PRIMARY KEY (pk, ck)) WITH compression = " + ENCRYPTION);
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata metadata = cfs.metadata();
+        List<DecoratedKey> keys = new ArrayList<>();
+        for (int pk = 0; pk < 1000; pk++)
+            keys.add(cfs.decorateKey(UTF8Type.instance.decompose(secretKey(pk))));
+        Collections.sort(keys);
+
+        File dir = new File(Files.createTempDirectory("trietable-early-"));
+        List<SSTableReader> readers = new ArrayList<>();
+        try
+        {
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+            {
+                TrieTableWriter writer = newWriter(cfs, dir, txn);
+                for (int i = 0; i < keys.size(); i++)
+                {
+                    if (i == 450)
+                    {
+                        // Drops a part of the index that takes more than a page.
+                        writer.mark();
+                        for (int j = i; j < i + 300; j++)
+                            writer.append(filledPartition(metadata, keys.get(j), 1, (byte) 2));
+                        writer.resetAndTruncate();
+                    }
+                    writer.append(filledPartition(metadata, keys.get(i), 1, (byte) 1));
+                    if (i % 100 == 99)
+                        writer.openEarly(readers::add);
+                }
+                readers.add(writer.finish(true, null));
+                txn.finish();
+            }
+            assertTrue(readers.size() + " readers", readers.size() > 5);
+            // The readers opened earlier are read after the later ones, which share their chunks in the cache.
+            for (SSTableReader reader : Lists.reverse(readers))
+            {
+                int count = keys.indexOf(reader.getLast()) + 1;
+                assertEquals(count, reader.estimatedKeys());
+                for (DecoratedKey key : keys.subList(0, count))
+                    assertEquals(1, rowCount(reader, key));
+                try (KeyReader keyReader = reader.keyReader())
+                {
+                    for (DecoratedKey key : keys.subList(0, count))
+                    {
+                        assertEquals(key, cfs.decorateKey(keyReader.key()));
+                        keyReader.advance();
+                    }
+                    assertTrue(keyReader.isExhausted());
+                }
+            }
+        }
+        finally
+        {
+            for (SSTableReader reader : readers)
+                reader.selfRef().release();
+            dir.deleteRecursive();
+        }
+    }
+
+    private static String secretKey(int pk)
+    {
+        return "secret-" + pk + "-xxxxxxxxxxxxxxxxxxxx";
+    }
+
+    private void assertEncryptedTableContent(int partitions) throws Throwable
+    {
+        for (int pk = 0; pk < partitions; pk++)
+        {
+            if (pk % 2 == 0)
+                assertRows(execute("SELECT ck, v FROM %s WHERE pk = ?", secretKey(pk)), row(1, "v" + pk), row(2, "w" + pk));
+            else
+                assertRows(execute("SELECT ck, v FROM %s WHERE pk = ?", secretKey(pk)), row(1, "v" + pk));
+        }
+        assertEquals(partitions * 3 / 2, execute("SELECT * FROM %s").size());
+    }
+
+    /// Checks that no file of the sstable holds a key in the clear, and that the sstable can be opened from its files.
+    private static void assertEncryptedAndReadable(ColumnFamilyStore cfs, SSTableReader sstable) throws Throwable
+    {
+        assertTrue(sstable instanceof TrieTableReader);
+        Descriptor descriptor = sstable.descriptor;
+        for (Component component : descriptor.discoverComponents())
+        {
+            String content = new String(Files.readAllBytes(descriptor.fileFor(component).toPath()), StandardCharsets.ISO_8859_1);
+            assertFalse(component + " holds a partition key", content.contains("secret-"));
+        }
+
+        SSTableReader opened = SSTableReader.openNoValidation(descriptor, descriptor.discoverComponents(), cfs);
+        try (IVerifier verifier = opened.getVerifier(cfs, new OutputHandler.LogOutput(), true,
+                                                     IVerifier.options().extendedVerification(true).build()))
+        {
+            verifier.verify();
+            assertEquals(contents(sstable), contents(opened));
+        }
+        finally
+        {
+            opened.selfRef().release();
+        }
     }
 }

@@ -37,6 +37,7 @@ import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SortedTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.format.TOCComponent;
+import org.apache.cassandra.io.sstable.format.bti.BtiTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
@@ -72,9 +73,9 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
                                .withCrcCheckChance(() -> tableMetadataRef.getLocal().params.crcCheckChance)
                                .complete();
             FileHandle pFile = null;
-            try
+            try (CompressionMetadata partitionsEncryption = BtiTableReaderLoadingBuilder.indexEncryptionMetadata(descriptor, compressionMetadata))
             {
-                pFile = partitionsFileBuilder().complete();
+                pFile = partitionsFileBuilder(partitionsEncryption).complete();
                 TrieTableFooter footer = TrieTableFooter.read(pFile);
                 return TrieTableReader.openStandaloneKeyReader(dFile, pFile, footer, metadata);
             }
@@ -115,7 +116,10 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
             TrieTableFooter footer = null;
             try
             {
-                builder.setPartitionsFile(partitionsFileBuilder().complete());
+                try (CompressionMetadata partitionsEncryption = BtiTableReaderLoadingBuilder.indexEncryptionMetadata(descriptor, builder.getDataFile().compressionMetadata().orElse(null)))
+                {
+                    builder.setPartitionsFile(partitionsFileBuilder(partitionsEncryption).complete());
+                }
                 footer = TrieTableFooter.read(builder.getPartitionsFile());
                 if (footer.dataLength != builder.getDataFile().dataLength())
                     throw new CorruptSSTableException(new IOException(String.format("TrieTable Data.db has length %d, its index expects %d",
@@ -207,11 +211,12 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
                       .build();
     }
 
-    private FileHandle.Builder partitionsFileBuilder()
+    private FileHandle.Builder partitionsFileBuilder(@Nullable CompressionMetadata partitionsEncryption)
     {
-        return StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.PARTITION_INDEX)
-                                       .withChunkCache(chunkCache)
-                                       .mmapped(ioOptions.indexDiskAccessMode);
+        FileHandle.Builder builder = StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.PARTITION_INDEX)
+                                                             .withChunkCache(chunkCache)
+                                                             .mmapped(ioOptions.indexDiskAccessMode);
+        return BtiTableReaderLoadingBuilder.withIndexEncryption(builder, descriptor, partitionsEncryption);
     }
 
     /// Builds the filter from the keys of the partition index, without reading the data file.

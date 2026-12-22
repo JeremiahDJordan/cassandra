@@ -35,7 +35,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.IPartitioner;
-import org.apache.cassandra.io.compress.ICompressor;
+import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -51,13 +51,13 @@ import org.apache.cassandra.io.sstable.format.SSTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.sstable.format.bti.BtiTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.OutputHandler;
@@ -199,14 +199,6 @@ public class TrieTableFormat extends AbstractSSTableFormat<TrieTableReader, Trie
         return true;
     }
 
-    /// The partition index holds the partition keys and is not encrypted, so encrypted tables cannot be written.
-    @Override
-    public boolean canWrite(TableMetadata metadata)
-    {
-        ICompressor compressor = metadata.params.compression.getSstableCompressor();
-        return compressor == null || compressor.encryptionOnly() == null;
-    }
-
     @Override
     public IScrubber getScrubber(ColumnFamilyStore cfs, LifecycleTransaction transaction, OutputHandler outputHandler, IScrubber.Options options)
     {
@@ -280,7 +272,8 @@ public class TrieTableFormat extends AbstractSSTableFormat<TrieTableReader, Trie
             File partitionsFile = descriptor.fileFor(Components.PARTITION_INDEX);
             if (!partitionsFile.exists())
                 return null;
-            try (FileHandle fh = new FileHandle.Builder(partitionsFile).complete())
+            try (CompressionMetadata partitionsEncryption = BtiTableReaderLoadingBuilder.maybeLoadIndexEncryptionMetadata(descriptor);
+                 FileHandle fh = BtiTableReaderLoadingBuilder.withIndexEncryption(new FileHandle.Builder(partitionsFile), descriptor, partitionsEncryption).complete())
             {
                 TrieTableFooter footer = TrieTableFooter.read(fh);
                 if (footer.firstKey == null || footer.lastKey == null)
@@ -435,7 +428,7 @@ public class TrieTableFormat extends AbstractSSTableFormat<TrieTableReader, Trie
         @Override
         public boolean indicesAreEncrypted()
         {
-            return false;
+            return true;
         }
 
         @Override

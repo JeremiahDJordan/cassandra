@@ -55,6 +55,7 @@ import org.apache.cassandra.db.streaming.CassandraOutgoingFile;
 import org.apache.cassandra.db.streaming.DseStreamTestUtil;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.compress.EncryptorTest;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
@@ -580,8 +581,20 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
     @Test
     public void testStreamingWholeFileAndLegacyFallback() throws Throwable
     {
+        testStreamingWholeFileAndLegacyFallback("{'class': 'LZ4Compressor'}");
+    }
+
+    @Test
+    public void testStreamingOfEncryptedTable() throws Throwable
+    {
+        testStreamingWholeFileAndLegacyFallback("{'class': 'Encryptor', 'cipher_algorithm': 'AES/CBC/PKCS5Padding', 'secret_key_strength': 128, " +
+                                                "'key_provider': '" + EncryptorTest.KeyProviderFactoryStub.class.getName() + "'}");
+    }
+
+    private void testStreamingWholeFileAndLegacyFallback(String compression) throws Throwable
+    {
         createTable("CREATE TABLE %s (pk int, ck int, s text static, payload text, PRIMARY KEY (pk, ck)) " +
-                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
+                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy'} AND compression = " + compression);
         disableCompaction();
 
         // Include a > 64 KiB value so TrieTableLegacyStreamWriter flushes multiple LZ4 stream chunks.

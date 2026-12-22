@@ -35,12 +35,15 @@ import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.io.compress.CompressionMetadata;
+import org.apache.cassandra.io.compress.EncryptedSequentialWriter;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
-import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.DataPosition;
+import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.io.util.SequentialWriter;
@@ -67,6 +70,9 @@ import org.apache.cassandra.utils.Throwables;
 /// space, in which `Data.db` takes the positions below [#PARTITIONS_BASE] and `Partitions.db` the ones from it, so the
 /// index and the partitions form one deletion-aware trie of the whole sstable. Its nodes are followed by a table of
 /// sampled keys (see [Samples]) and the [TrieTableFooter].
+///
+/// As it holds the partition keys, `Partitions.db` is encrypted if `Data.db` is, page by page like the indexes of
+/// [org.apache.cassandra.io.sstable.format.bti.BtiFormat] (see [PageLayout]).
 public final class TrieTablePartitionIndex
 {
     /// The position `Partitions.db` starts at in the address space the readers see. `Data.db` must be shorter.
@@ -107,6 +113,64 @@ public final class TrieTablePartitionIndex
     static int frameHeaderSize(int keyLength)
     {
         return 4 + 2 + keyLength;
+    }
+
+    /// Where the content of `Partitions.db` is in the file. Each page of an encrypted file ends with bytes used for the
+    /// encryption. All positions in the index are content positions, which leave those out.
+    static final class PageLayout
+    {
+        static final PageLayout PLAIN = new PageLayout(PageAware.PAGE_SIZE);
+
+        private final int contentPerPage;
+
+        private PageLayout(int contentPerPage)
+        {
+            this.contentPerPage = contentPerPage;
+        }
+
+        static PageLayout of(SequentialWriter file)
+        {
+            return new PageLayout(file.maxBytesInPage());
+        }
+
+        static PageLayout of(FileHandle file)
+        {
+            CompressionMetadata metadata = file.compressionMetadata().orElse(null);
+            if (metadata == null || !metadata.isEncryptionOnly())
+                return PLAIN;
+            return new PageLayout(EncryptedSequentialWriter.maxBytesInPage(metadata.compressor().encryptionOnly()));
+        }
+
+        boolean isPlain()
+        {
+            return contentPerPage == PageAware.PAGE_SIZE;
+        }
+
+        long contentPosition(long filePosition)
+        {
+            return isPlain() ? filePosition
+                             : filePosition / PageAware.PAGE_SIZE * contentPerPage + filePosition % PageAware.PAGE_SIZE;
+        }
+
+        long filePosition(long contentPosition)
+        {
+            return isPlain() ? contentPosition
+                             : contentPosition / contentPerPage * PageAware.PAGE_SIZE + contentPosition % contentPerPage;
+        }
+
+        /// The number of bytes to add after `contentPosition` to fill its page. Only pages of encrypted files are filled.
+        int paddingAt(long contentPosition)
+        {
+            return isPlain() ? 0 : (int) ((contentPerPage - contentPosition % contentPerPage) % contentPerPage);
+        }
+    }
+
+    /// The content of `Partitions.db` at its content positions (see [PageLayout]).
+    static RebuffererFactory contentOf(FileHandle partitionsFile)
+    {
+        PageLayout layout = PageLayout.of(partitionsFile);
+        RebuffererFactory file = partitionsFile.rebuffererFactory();
+        return layout.isPlain() ? file : new ContentRebuffererFactory(file, layout);
     }
 
     /// The trie of the partition keys alone, read from `Partitions.db` without touching `Data.db`: each entry gives the
@@ -157,6 +221,7 @@ public final class TrieTablePartitionIndex
     static final class Writer implements AutoCloseable
     {
         private final SequentialWriter file;
+        private final PageLayout layout;
         private final TrieTableOutput out;
         private final ForwardOnDiskTrieWriter<Void> trie;
         private final SamplesBuilder samples;
@@ -165,7 +230,8 @@ public final class TrieTablePartitionIndex
         Writer(SequentialWriter file, int sampleInterval)
         {
             this.file = file;
-            this.out = new TrieTableOutput(file, PARTITIONS_BASE, false);
+            this.layout = PageLayout.of(file);
+            this.out = new TrieTableOutput(file, layout, PARTITIONS_BASE, false);
             this.trie = new ForwardOnDiskTrieWriter<>(out, (o, v) -> { throw new AssertionError(); });
             this.samples = new SamplesBuilder(Math.max(1, sampleInterval), maxSampleKeyBytes());
         }
@@ -182,19 +248,18 @@ public final class TrieTablePartitionIndex
             return count;
         }
 
-        /// The position in `Partitions.db` everything written so far ends at.
-        long filePosition()
+        /// The content position in `Partitions.db` up to which it is flushed.
+        long flushedPosition()
         {
-            return file.position();
+            return layout.contentPosition(file.getLastFlushOffset());
         }
 
-        /// Writes the nodes that the entries added so far still need to `tail`, which is placed after what is written
-        /// to the file, and returns the root of the index they form.
-        long writePartialRoot(DataOutputBuffer tail) throws IOException
+        /// Writes what readers of the entries added so far need after [#flushedPosition] to `tail`: what is not flushed
+        /// and the nodes that are not finished. Returns the root of the index they form.
+        long writeTail(DataOutputBuffer tail) throws IOException
         {
-            long tailStart = out.position();
-            DataOutputPlus tailOut = new TrieTableOutput(tail, tailStart, false);
-            return trie.finishPartial(tailOut);
+            tail.write(file.unflushedContent());
+            return trie.finishPartial(new TrieTableOutput(tail, PageLayout.PLAIN, PARTITIONS_BASE + flushedPosition(), false));
         }
 
         Samples samplesSoFar()
@@ -220,7 +285,7 @@ public final class TrieTablePartitionIndex
         TrieTableFooter complete(TrieTableFooter.Builder footer) throws IOException
         {
             long root = trie.finish();
-            long samplesOffset = file.position();
+            long samplesOffset = layout.contentPosition(file.position());
             byte[] sampleBytes = samples.serialize();
             file.write(sampleBytes);
             CRC32C crc = new CRC32C();
@@ -574,31 +639,14 @@ public final class TrieTablePartitionIndex
         }
     }
 
-    /// The part of `Partitions.db` that is written up to `cutoff`, followed by `tail`, the nodes an sstable opened early
-    /// needs that are not written yet.
-    static final class TailRebuffererFactory implements RebuffererFactory
+    /// A view of `Partitions.db` that changes what or where is read. The file belongs to the reader.
+    private abstract static class PartitionsView implements RebuffererFactory
     {
-        private final RebuffererFactory file;
-        private final ByteBuffer tail;
-        private final long cutoff;
+        final RebuffererFactory file;
 
-        TailRebuffererFactory(RebuffererFactory file, ByteBuffer tail, long cutoff)
+        PartitionsView(RebuffererFactory file)
         {
             this.file = file;
-            this.tail = tail;
-            this.cutoff = cutoff;
-        }
-
-        @Override
-        public Rebufferer instantiateRebufferer(boolean isScan)
-        {
-            return new TailOverridingRebufferer(file.instantiateRebufferer(isScan), cutoff, tail);
-        }
-
-        @Override
-        public Rebufferer instantiateUncachedRebufferer()
-        {
-            return new TailOverridingRebufferer(file.instantiateUncachedRebufferer(), cutoff, tail);
         }
 
         @Override
@@ -616,19 +664,12 @@ public final class TrieTablePartitionIndex
         @Override
         public void close()
         {
-            // The file belongs to the reader.
         }
 
         @Override
         public ChannelProxy channel()
         {
             return file.channel();
-        }
-
-        @Override
-        public long fileLength()
-        {
-            return cutoff + tail.limit();
         }
 
         @Override
@@ -656,40 +697,82 @@ public final class TrieTablePartitionIndex
         }
     }
 
-    /// The index of an sstable opened without validation, as for a scrub, when it cannot be read: every read of it
-    /// fails with the cause.
-    static final class UnreadableRebuffererFactory implements RebuffererFactory
+    /// The content of an encrypted `Partitions.db`, at its content positions (see [PageLayout]).
+    private static final class ContentRebuffererFactory extends PartitionsView
     {
-        private final RebuffererFactory file;
-        private final Throwable cause;
+        private final PageLayout layout;
 
-        UnreadableRebuffererFactory(RebuffererFactory file, Throwable cause)
+        ContentRebuffererFactory(RebuffererFactory file, PageLayout layout)
         {
-            this.file = file;
-            this.cause = cause;
+            super(file);
+            this.layout = layout;
         }
 
         @Override
         public Rebufferer instantiateRebufferer(boolean isScan)
         {
-            throw new CorruptSSTableException(cause, file.channel().filePath());
+            return new ContentRebufferer(file.instantiateRebufferer(isScan), layout);
         }
 
         @Override
-        public int chunkSize()
+        public Rebufferer instantiateUncachedRebufferer()
         {
-            return file.chunkSize();
+            return new ContentRebufferer(file.instantiateUncachedRebufferer(), layout);
+        }
+
+        @Override
+        public boolean supportsConcurrentHolders(boolean isScan)
+        {
+            return file.supportsConcurrentHolders(isScan);
         }
 
         @Override
         public void invalidateIfCached(long position)
         {
+            file.invalidateIfCached(layout.filePosition(position));
+        }
+
+        @Override
+        public long fileLength()
+        {
+            return layout.contentPosition(file.fileLength());
+        }
+    }
+
+    private static final class ContentRebufferer implements Rebufferer
+    {
+        private final Rebufferer file;
+        private final PageLayout layout;
+
+        ContentRebufferer(Rebufferer file, PageLayout layout)
+        {
+            this.file = file;
+            this.layout = layout;
+        }
+
+        @Override
+        public BufferHolder rebuffer(long position)
+        {
+            BufferHolder holder = file.rebuffer(layout.filePosition(position));
+            return new OffsetBufferHolder(holder, layout.contentPosition(holder.offset()) - holder.offset());
+        }
+
+        @Override
+        public boolean supportsConcurrentHolders()
+        {
+            return file.supportsConcurrentHolders();
+        }
+
+        @Override
+        public void closeReader()
+        {
+            file.closeReader();
         }
 
         @Override
         public void close()
         {
-            // The file belongs to the reader.
+            file.close();
         }
 
         @Override
@@ -701,7 +784,7 @@ public final class TrieTablePartitionIndex
         @Override
         public long fileLength()
         {
-            return 0;
+            return layout.contentPosition(file.fileLength());
         }
 
         @Override
@@ -724,6 +807,69 @@ public final class TrieTablePartitionIndex
 
         @Override
         public long remainingBytes(long position)
+        {
+            return Math.max(0, fileLength() - position);
+        }
+    }
+
+    /// The part of `Partitions.db` that is written up to `cutoff`, followed by `tail`, what an sstable opened early
+    /// needs that is not written yet.
+    static final class TailRebuffererFactory extends PartitionsView
+    {
+        private final ByteBuffer tail;
+        private final long cutoff;
+
+        TailRebuffererFactory(RebuffererFactory file, ByteBuffer tail, long cutoff)
+        {
+            super(file);
+            this.tail = tail;
+            this.cutoff = cutoff;
+        }
+
+        @Override
+        public Rebufferer instantiateRebufferer(boolean isScan)
+        {
+            return new TailOverridingRebufferer(file.instantiateRebufferer(isScan), cutoff, tail);
+        }
+
+        @Override
+        public Rebufferer instantiateUncachedRebufferer()
+        {
+            return new TailOverridingRebufferer(file.instantiateUncachedRebufferer(), cutoff, tail);
+        }
+
+        @Override
+        public long fileLength()
+        {
+            return cutoff + tail.limit();
+        }
+    }
+
+    /// The index of an sstable opened without validation, as for a scrub, when it cannot be read: every read of it
+    /// fails with the cause.
+    static final class UnreadableRebuffererFactory extends PartitionsView
+    {
+        private final Throwable cause;
+
+        UnreadableRebuffererFactory(RebuffererFactory file, Throwable cause)
+        {
+            super(file);
+            this.cause = cause;
+        }
+
+        @Override
+        public Rebufferer instantiateRebufferer(boolean isScan)
+        {
+            throw new CorruptSSTableException(cause, file.channel().filePath());
+        }
+
+        @Override
+        public void invalidateIfCached(long position)
+        {
+        }
+
+        @Override
+        public long fileLength()
         {
             return 0;
         }

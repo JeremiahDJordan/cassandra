@@ -381,11 +381,10 @@ New features
     - An opt-in trie SSTable format (`trie`, version `aa`) is available when `storage_compatibility_mode: NONE`. Older
       releases and nodes in any other storage compatibility mode cannot read `trie` SSTables. Before a rollback, select
       `bti` or `big` and rewrite them with `nodetool upgradesstables -a`. A `trie` SSTable keeps its partitions in
-      `Data.db` and their index in `Partitions.db`, which is not encrypted. Tables whose compression includes encryption
-      automatically fall back to `bti` (or another writable format) when `trie` is selected. Storage-attached indexes on
-      `trie` SSTables need index version `ba` or later. Creating an index at version `aa` is refused, and so is
-      selecting `trie` while `cassandra.sai.latest.version` is `aa`. Nodes in a storage compatibility mode other than
-      `NONE` refuse whole `trie` SSTables in streams, so select `trie` only once every node runs with
+      `Data.db` and their index in `Partitions.db`, which is encrypted if the table's compression includes encryption.
+      Storage-attached indexes on `trie` SSTables need index version `ba` or later. Creating an index at version `aa` is
+      refused, and so is selecting `trie` while `cassandra.sai.latest.version` is `aa`. Nodes in a storage compatibility
+      mode other than `NONE` refuse whole `trie` SSTables in streams, so select `trie` only once every node runs with
       `storage_compatibility_mode: NONE`. A node that writes `trie` SSTables writes the partitions it receives from
       peers that do not send whole `trie` SSTables in the `trie` format as well. Scrub finds the partitions of a `trie`
       SSTable from `Data.db` alone and skips those whose checksum fails or whose key is not after the previous

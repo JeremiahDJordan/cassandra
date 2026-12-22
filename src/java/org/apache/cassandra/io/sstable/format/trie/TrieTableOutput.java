@@ -24,19 +24,22 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.io.util.DataOutputPlus;
 
 /// The output the tries of a [TrieTableFormat] sstable are written through. It gives the positions of the address space
-/// the readers see (see [TrieTablePartitionIndex#PARTITIONS_BASE]), which for `Partitions.db` start at an offset, and for
-/// `Data.db` keeps the checksum of the partition frame being written.
+/// the readers see (see [TrieTablePartitionIndex#PARTITIONS_BASE]), which for `Partitions.db` start at an offset and
+/// leave out what [TrieTablePartitionIndex.PageLayout] does, and for `Data.db` keeps the checksum of the partition frame
+/// being written.
 final class TrieTableOutput implements DataOutputPlus
 {
     private final DataOutputPlus out;
+    private final TrieTablePartitionIndex.PageLayout layout;
     private final long positionOffset;
     @Nullable
     private final CRC32C checksum;
     private final byte[] scratch = new byte[8];
 
-    TrieTableOutput(DataOutputPlus out, long positionOffset, boolean checksummed)
+    TrieTableOutput(DataOutputPlus out, TrieTablePartitionIndex.PageLayout layout, long positionOffset, boolean checksummed)
     {
         this.out = out;
+        this.layout = layout;
         this.positionOffset = positionOffset;
         this.checksum = checksummed ? new CRC32C() : null;
     }
@@ -157,7 +160,7 @@ final class TrieTableOutput implements DataOutputPlus
     @Override
     public long position()
     {
-        return out.position() + positionOffset;
+        return layout.contentPosition(out.position()) + positionOffset;
     }
 
     @Override

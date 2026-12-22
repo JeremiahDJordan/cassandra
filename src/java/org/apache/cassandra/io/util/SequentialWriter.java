@@ -428,6 +428,16 @@ public class SequentialWriter extends BufferedDataOutputStreamPlus implements Tr
         return lastFlushOffset;
     }
 
+    /**
+     * @return a view of what was written since the last flush, valid until the next write
+     */
+    public ByteBuffer unflushedContent()
+    {
+        ByteBuffer content = buffer.duplicate();
+        content.flip();
+        return content;
+    }
+
     public void truncate(long toSize)
     {
         try
