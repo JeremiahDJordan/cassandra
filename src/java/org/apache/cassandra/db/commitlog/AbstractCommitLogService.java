@@ -18,6 +18,7 @@
 package org.apache.cassandra.db.commitlog;
 
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 
 import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
@@ -63,7 +64,7 @@ public abstract class AbstractCommitLogService
     private volatile boolean syncError = false;
 
     // counts of total written, and pending, log messages
-    private final AtomicLong written = new AtomicLong(0);
+    private final LongAdder written = new LongAdder();
     protected final AtomicLong pending = new AtomicLong(0);
 
     // signal that writers can wait on to be notified of a completed sync
@@ -290,7 +291,7 @@ public abstract class AbstractCommitLogService
     public void finishWriteFor(Allocation alloc)
     {
         maybeWaitForSync(alloc);
-        written.incrementAndGet();
+        written.increment();
     }
 
     protected abstract void maybeWaitForSync(Allocation alloc);
@@ -345,7 +346,7 @@ public abstract class AbstractCommitLogService
 
     public long getCompletedTasks()
     {
-        return written.get();
+        return written.sum();
     }
 
     public long getPendingTasks()
