@@ -2159,8 +2159,6 @@ public abstract class ReadCommand extends AbstractReadQuery
         {
             boolean isDigest = isDigest(flags);
             boolean acceptsTransient = acceptsTransient(flags);
-            if (version < MessagingService.VERSION_40 && isForThrift(flags) && DseCompat.isDse51())
-                throw DseCompat.refuseDse51ThriftRead("the Thrift flag");
             PotentialTxnConflicts potentialTxnConflicts = potentialTxnConflicts(flags);
             boolean hasIndex = hasIndex(flags);
             boolean needsReconciliation = needsReconciliation(flags);
@@ -2227,6 +2225,8 @@ public abstract class ReadCommand extends AbstractReadQuery
             int flags = in.readByte();
             // Shouldn't happen or it's a user error (see comment above) but
             // better complain loudly than doing the wrong thing.
+            if (version < MessagingService.VERSION_40 && isForThrift(flags) && DseCompat.isDse51())
+                throw DseCompat.refuseDse51ThriftRead("the Thrift flag");
             if (isForThrift(flags))
                 throw new IllegalStateException("Received a command with the thrift flag set. "
                                                 + "This means thrift is in use in a mixed 3.0/3.X and 4.0+ cluster, "

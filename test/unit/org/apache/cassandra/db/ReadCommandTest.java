@@ -39,7 +39,6 @@ import com.google.common.collect.Sets;
 
 import org.junit.Assert;
 import org.junit.BeforeClass;
-import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
@@ -1842,7 +1841,6 @@ public class ReadCommandTest
      * 3.x's Thrift flag (0x02), is refused when its message is read, and counted. With {@code NONE} and in
      * {@code DSE_6_8} it fails as before, with Apache's {@link IllegalStateException}, not counted.
      */
-    @Ignore("this release refuses the Thrift flag of a read before the DSE_5_1 refusal counts it")
     @Test
     public void thriftReadsOfADse51CoordinatorAreRefusedAndCounted() throws Exception
     {
