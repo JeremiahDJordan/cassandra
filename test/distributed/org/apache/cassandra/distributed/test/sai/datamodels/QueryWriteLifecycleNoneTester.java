@@ -17,26 +17,18 @@
 package org.apache.cassandra.distributed.test.sai.datamodels;
 
 import org.junit.BeforeClass;
-import org.junit.Test;
 
-import org.apache.cassandra.index.sai.cql.datamodels.IndexQuerySupport;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
- * {@link QueryWriteLifecycleTest} in storage compatibility mode NONE, which also runs the BETWEEN queries that the
+ * {@link QueryWriteLifecycleTester} in storage compatibility mode NONE, which also runs the BETWEEN queries that the
  * modes before 6.0 refuse.
  */
-public class QueryWriteLifecycleNoneTest extends MultiNodeQueryTester
+abstract class QueryWriteLifecycleNoneTester extends QueryWriteLifecycleTester
 {
     @BeforeClass
     public static void setupCluster() throws Exception
     {
         setupCluster(StorageCompatibilityMode.NONE);
-    }
-
-    @Test
-    public void testWriteLifecycle() throws Throwable
-    {
-        IndexQuerySupport.writeLifecycle(executor, dataModel.get(), sets);
     }
 }
