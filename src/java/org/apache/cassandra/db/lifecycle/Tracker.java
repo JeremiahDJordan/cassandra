@@ -210,19 +210,46 @@ public class Tracker
         addSSTablesInternal(sstables, false, true, true);
     }
 
+    /**
+     * Adds the sstables if {@code addToView} runs the step it is given, which makes them live, and returns true.
+     *
+     * @return whether the sstables were added
+     */
+    public boolean addSSTables(Iterable<SSTableReader> sstables, Predicate<Runnable> addToView)
+    {
+        return addSSTablesInternal(sstables, false, true, true, addToView);
+    }
+
     private void addSSTablesInternal(Iterable<SSTableReader> sstables,
                                      boolean isInitialSSTables,
                                      boolean maybeIncrementallyBackup,
                                      boolean updateSize)
     {
-        if (!isDummy())
-            setupOnline(sstables);
-        apply(updateLiveSet(emptySet(), sstables));
+        addSSTablesInternal(sstables, isInitialSSTables, maybeIncrementallyBackup, updateSize, add -> {
+            add.run();
+            return true;
+        });
+    }
+
+    private boolean addSSTablesInternal(Iterable<SSTableReader> sstables,
+                                        boolean isInitialSSTables,
+                                        boolean maybeIncrementallyBackup,
+                                        boolean updateSize,
+                                        Predicate<Runnable> addToView)
+    {
+        if (!addToView.apply(() -> {
+            if (!isDummy())
+                setupOnline(sstables);
+            apply(updateLiveSet(emptySet(), sstables));
+        }))
+            return false;
+
         if(updateSize)
             maybeFail(updateSizeTracking(emptySet(), sstables, null));
         if (maybeIncrementallyBackup)
             maybeIncrementallyBackup(sstables);
         notifyAdded(sstables, isInitialSSTables);
+        return true;
     }
 
     /** (Re)initializes the tracker, purging all references. */
