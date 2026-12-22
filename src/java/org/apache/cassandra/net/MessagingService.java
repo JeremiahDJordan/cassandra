@@ -1049,23 +1049,28 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         return pool.connectionFor(messageOut).isConnected();
     }
 
-    public void listen()
+    private Future<Void> openInboundSockets()
     {
         // before any connection: the DSE 6 peers are not sent the 4.0-style first message DSE fails to parse
         DseDialectVersions.seedFromSavedPeers(versions);
-        inboundSockets.open();
+        return inboundSockets.open();
+    }
+
+    public void listen()
+    {
+        openInboundSockets();
     }
 
     public void waitUntilListening() throws InterruptedException
     {
-        inboundSockets.open().await();
+        openInboundSockets().await();
     }
 
     public void waitUntilListeningUnchecked()
     {
         try
         {
-            inboundSockets.open().await();
+            openInboundSockets().await();
         }
         catch (InterruptedException e)
         {
