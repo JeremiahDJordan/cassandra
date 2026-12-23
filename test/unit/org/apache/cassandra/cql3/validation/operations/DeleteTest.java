@@ -1554,6 +1554,36 @@ public class DeleteTest extends CQLTester
         assertRows(execute("SELECT * FROM %s WHERE k = 1 ORDER BY c DESC"), row(1, 320, "live"));
     }
 
+    @Test
+    public void testReadsOfRowsWrittenAfterDeletion() throws Throwable
+    {
+        for (String memtable : new String[]{ "skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3" })
+        {
+            createTable("CREATE TABLE %s (k int, c int, v int, w int, PRIMARY KEY (k, c)) WITH memtable = '" + memtable + '\'');
+            for (int c = 1; c <= 5; c++)
+                execute("INSERT INTO %s (k, c, v, w) VALUES (0, ?, 1, 1) USING TIMESTAMP 1", c);
+            flush();
+
+            for (int c = 2; c <= 4; c++)
+                execute("DELETE FROM %s USING TIMESTAMP 2 WHERE k = 0 AND c = ?", c);
+            for (int c = 2; c <= 3; c++)
+                execute("INSERT INTO %s (k, c, v) VALUES (0, ?, 2) USING TIMESTAMP 3", c);
+
+            beforeAndAfterFlush(() -> {
+                assertRows(execute("SELECT c, v, w FROM %s WHERE k = 0"),
+                           row(1, 1, 1), row(2, 2, null), row(3, 2, null), row(5, 1, 1));
+                assertRows(execute("SELECT c, v, w FROM %s WHERE k = 0 ORDER BY c DESC"),
+                           row(5, 1, 1), row(3, 2, null), row(2, 2, null), row(1, 1, 1));
+                assertRows(execute("SELECT c, v, w FROM %s WHERE k = 0 AND c >= 2 AND c <= 4 ORDER BY c DESC"),
+                           row(3, 2, null), row(2, 2, null));
+                assertRows(execute("SELECT c, v, w FROM %s WHERE k = 0 AND c < 4 ORDER BY c DESC LIMIT 1"),
+                           row(3, 2, null));
+                assertRows(execute("SELECT c, v, w FROM %s WHERE k = 0 AND c IN (1, 2, 4) ORDER BY c DESC"),
+                           row(2, 2, null), row(1, 1, 1));
+            });
+        }
+    }
+
     /**
      * Checks if the memtable is empty or not
      * @return {@code true} if the memtable is empty, {@code false} otherwise.
