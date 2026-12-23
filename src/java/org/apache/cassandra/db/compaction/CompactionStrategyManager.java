@@ -57,6 +57,7 @@ import org.apache.cassandra.db.compaction.PendingRepairManager.CleanupTask;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
+import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
@@ -315,9 +316,9 @@ public class CompactionStrategyManager implements INotificationConsumer
         writeLock.lock();
         try
         {
-            for (SSTableReader sstable : cfs.getSSTables(SSTableSet.CANONICAL))
+            for (SSTableReader sstable : getSSTablesForStartup())
             {
-                if (sstable.openReason != SSTableReader.OpenReason.EARLY)
+                if (sstable.openReason != SSTableReader.OpenReason.EARLY && !sstable.isMarkedCompacted())
                     compactionStrategyFor(sstable).addSSTable(sstable);
             }
             holders.forEach(AbstractStrategyHolder::startup);
@@ -333,6 +334,38 @@ public class CompactionStrategyManager implements INotificationConsumer
 
         if (repaired.first().logAll)
             compactionLogger.enable();
+    }
+
+    /**
+     * Returns the canonical sstables, corrected for transactions that have published their changes but have not yet
+     * unmarked their sstables as compacting: the live instance of an sstable replaces the one that the transaction started
+     * with, which can't be acquired any more, and the results of a compaction are included.
+     */
+    private List<SSTableReader> getSSTablesForStartup()
+    {
+        View view = cfs.getTracker().getView();
+
+        Set<SSTableReader> live = new HashSet<>();
+        for (SSTableReader sstable : view.select(SSTableSet.LIVE))
+        {
+            // the start of a source of a running compaction moves, its canonical instance has the original one
+            if (sstable.openReason != SSTableReader.OpenReason.MOVED_START)
+                live.add(sstable);
+        }
+
+        List<SSTableReader> sstables = new ArrayList<>();
+        for (SSTableReader sstable : view.select(SSTableSet.CANONICAL))
+        {
+            if (!live.contains(sstable))
+                sstables.add(sstable);
+        }
+        // The sources of a compaction, which are no longer live or older than its results, come first:
+        // LeveledCompactionStrategy rewrites the level of an sstable that overlaps one it already has. The files of a
+        // source may be deleted at that time, and it has to keep its level if the compaction is aborted.
+        List<SSTableReader> liveByAge = new ArrayList<>(live);
+        liveByAge.sort(SSTableReader.idComparator);
+        sstables.addAll(liveByAge);
+        return sstables;
     }
 
     /**
