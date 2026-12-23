@@ -56,6 +56,7 @@ final class HintEvent extends DiagnosticEvent
     private final HintEventType type;
     private final HintsDispatcher dispatcher;
     private final UUID targetHostId;
+    @Nullable
     private final InetAddressAndPort targetAddress;
     @Nullable
     private final HintResult dispatchResult;
@@ -68,7 +69,7 @@ final class HintEvent extends DiagnosticEvent
     @Nullable
     private final Long pageHintsRetryDifferentSystem;
 
-    HintEvent(HintEventType type, HintsDispatcher dispatcher, UUID targetHostId, InetAddressAndPort targetAddress,
+    HintEvent(HintEventType type, HintsDispatcher dispatcher, UUID targetHostId, @Nullable InetAddressAndPort targetAddress,
               @Nullable HintResult dispatchResult, @Nullable Long pageHintsSuccessful,
               @Nullable Long pageHintsFailed, @Nullable Long pageHintsTimeout,
               @Nullable Long pageHintsRetryDifferentSystem)
@@ -94,7 +95,7 @@ final class HintEvent extends DiagnosticEvent
         // be extra defensive against nulls and bugs
         HashMap<String, Serializable> ret = new HashMap<>();
         ret.put("targetHostId", targetHostId);
-        ret.put("targetAddress", targetAddress.getHostAddressAndPort());
+        if (targetAddress != null) ret.put("targetAddress", targetAddress.getHostAddressAndPort());
         if (dispatchResult != null) ret.put("dispatchResult", dispatchResult.name());
         if (pageHintsSuccessful != null || pageHintsFailed != null || pageHintsTimeout != null)
         {
