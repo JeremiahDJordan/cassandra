@@ -29,7 +29,7 @@ set -o pipefail
 [ "x${DIST_DIR}" != "x" ] || DIST_DIR="${CASSANDRA_DIR}/build"
 
 # target types
-TARGET_TYPES="build_dtest_jars stress-test fqltool-test microbench microbench-test test-burn long-test cqlsh-test simulator-dtest test test-cdc test-compression test-scm-none test-system-keyspace-directory test-latest jvm-dtest jvm-dtest-upgrade jvm-dtest-novnode jvm-dtest-upgrade-novnode jvm-dtest-apache-5.0.9 jvm-dtest-apache-latest jvm-dtest-datastax-4.0"
+TARGET_TYPES="build_dtest_jars stress-test fqltool-test microbench microbench-test test-burn long-test cqlsh-test simulator-dtest test test-cdc test-compression test-scm-none test-system-keyspace-directory test-bigtable test-latest jvm-dtest jvm-dtest-upgrade jvm-dtest-novnode jvm-dtest-upgrade-novnode jvm-dtest-apache-5.0.9 jvm-dtest-apache-latest jvm-dtest-datastax-4.0"
 TARGET_TYPES="${TARGET_TYPES} jvm-dtest-dse"
 
 error() {
@@ -181,6 +181,13 @@ _list_tests() {
 _list_dse_dialect_tests() {
   grep -rlE --include='*Test.java' '^public class [A-Za-z0-9_]+ extends DseDialectTestBase' test/distributed \
     | sed "s;^test/distributed/;;g" | sort
+}
+
+# the unit tests that check whether the selected sstable format is BIG, or has the key cache or index summaries that only BIG
+# has, in the form _list_tests "unit" prints them. The other target types select BTI and skip what needs BIG
+_list_big_format_tests() {
+  local -r support='Support\.isSupportedBy\(DatabaseDescriptor\.getSelectedSSTableFormat\(\)\)'
+  grep -rlE --include='*Test.java' "BigFormat\.isSelected\(\)|assumeFalse\(.*BtiFormat\.isSelected\(\)|${support}" test/unit | sed "s;^test/unit/;;g" | sort
 }
 
 _split_tests() {
@@ -562,6 +569,11 @@ _main() {
       ;;
     "test-system-keyspace-directory")
       _run_testlist "unit" "testclasslist-system-keyspace-directory" "${test_name_regexp}" "${split_chunk}" "$(_timeout_for 'test.timeout')" "${repeat_count}"
+      ;;
+    "test-bigtable")
+      # without test names, only the classes that check for BIG
+      [ -n "${test_name_regexp}" ] || test_name_regexp="$(_list_big_format_tests | _split_tests "${split_chunk}")"
+      _run_testlist "unit" "testclasslist-bigtable" "${test_name_regexp}" "" "$(_timeout_for 'test.timeout')" "${repeat_count}"
       ;;
     "test-latest")
       _run_testlist "unit" "testclasslist-latest" "${test_name_regexp}" "${split_chunk}" "$(_timeout_for 'test.timeout')" "${repeat_count}"
