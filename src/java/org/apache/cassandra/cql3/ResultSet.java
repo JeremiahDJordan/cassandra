@@ -172,6 +172,11 @@ public class ResultSet
         {
             ResultMetadata.codec.encode(rs.metadata, dest, version);
             dest.writeInt(rs.rows.size());
+            if (rs.rows instanceof EncodedRows)
+            {
+                ((EncodedRows) rs.rows).writeTo(dest);
+                return;
+            }
             for (List<ByteBuffer> row : rs.rows)
             {
                 // Note that we do only want to serialize only the first columnCount values, even if the row
@@ -184,6 +189,8 @@ public class ResultSet
         public int encodedSize(ResultSet rs, ProtocolVersion version)
         {
             int size = ResultMetadata.codec.encodedSize(rs.metadata, version) + 4;
+            if (rs.rows instanceof EncodedRows)
+                return size + ((EncodedRows) rs.rows).encodedSize();
             for (List<ByteBuffer> row : rs.rows)
             {
                 for (int i = 0; i < rs.metadata.columnCount; i++)

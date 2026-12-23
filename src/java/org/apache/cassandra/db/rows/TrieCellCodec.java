@@ -88,14 +88,8 @@ public final class TrieCellCodec
     /// The number of bytes before the value in the payload of a cell.
     public static int cellHeaderLength(ByteBuffer payload) throws IOException
     {
-        int header = payload.get(payload.position());
-        int times = 0;
-        if ((header & HAS_TIMES) != 0)
-            times = (header & IS_EXPIRING) != 0 ? 3 : (header & IS_DELETED) != 0 ? 2 : 1;
-        else if ((header & HAS_ROW_TIMES) != 0 && (header & IS_DELETED) != 0)
-            times = 1;
         int length = 1;
-        for (; times > 0; --times)
+        for (int times = timeCount(payload.get(payload.position())); times > 0; --times)
         {
             int size = VIntCoding.computeUnsignedVIntSize(payload, payload.position() + length, payload.limit());
             if (size < 0 || length + size > payload.remaining())
@@ -103,6 +97,20 @@ public final class TrieCellCodec
             length += size;
         }
         return length;
+    }
+
+    /// Reads what is between the unsigned byte `header`, which the payload of a cell starts with, and the value.
+    public static void skipTimes(int header, DataInputPlus in) throws IOException
+    {
+        for (int times = timeCount(header); times > 0; --times)
+            in.readUnsignedVInt();
+    }
+
+    private static int timeCount(int header)
+    {
+        if ((header & HAS_TIMES) != 0)
+            return (header & IS_EXPIRING) != 0 ? 3 : (header & IS_DELETED) != 0 ? 2 : 1;
+        return (header & HAS_ROW_TIMES) != 0 && (header & IS_DELETED) != 0 ? 1 : 0;
     }
 
     /// The longest payload of a valid cell or liveness, from `max_value_size`.

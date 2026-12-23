@@ -331,7 +331,7 @@ public class QueryProcessor implements QueryHandler
         {
             result = processNodeLocalStatement(statement, queryState, options, requestTime);
         }
-        else if (statement instanceof SelectStatement && clientState.isTrieFormatEnabled())
+        else if (statement instanceof SelectStatement && DatabaseDescriptor.isTrieReadPathEnabled())
         {
             result = ((SelectStatement) statement).executeForClient(queryState, options, requestTime);
         }

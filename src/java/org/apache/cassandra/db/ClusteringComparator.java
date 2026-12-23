@@ -398,31 +398,44 @@ public class ClusteringComparator implements Comparator<Clusterable>
         int cc = 0;
         V[] components = accessor.createArray(size());
 
-        while (true)
+        while (sep != TERMINATOR)
         {
-            switch (sep)
-            {
-            case NEXT_CLUSTERING_NULL:
-                components[cc] = null;
-                break;
-            case NEXT_COMPONENT_NULL:
-            case NEXT_COMPONENT_NULL_REVERSED:
-                components[cc] = subtype(cc).fromComparableBytes(accessor, null, version);
-                break;
-            case NEXT_COMPONENT:
-                // Decode the next component, consuming bytes from orderedBytes.
-                components[cc] = subtype(cc).fromComparableBytes(accessor, orderedBytes, version);
-                break;
-            case TERMINATOR:
-                assert cc == size() : "Terminator should be after " + size() + " components, got " + cc;
-                return accessor.factory().clustering(components);
-            case EXCLUDED:
-                throw new AssertionError("Unexpected static terminator after the first component");
-            default:
-                throw new AssertionError("Unexpected separator " + Integer.toHexString(sep) + " in Clustering encoding");
-            }
+            components[cc] = clusteringComponentFromByteComparable(accessor, cc, sep, orderedBytes, version);
             ++cc;
             sep = orderedBytes.next();
+        }
+        assert cc == size() : "Terminator should be after " + size() + " components, got " + cc;
+        return accessor.factory().clustering(components);
+    }
+
+    /**
+     * Decodes one component of a clustering, consuming its bytes from the given source.
+     *
+     * @param accessor Accessor to use to construct the component.
+     * @param index The position of the component in the clustering.
+     * @param separator The byte before the component, which was already read from the source.
+     * @param orderedBytes The rest of the clustering encoded as a byte-comparable sequence.
+     * @param version The version of the byte-comparable encoding.
+     */
+    public <V> V clusteringComponentFromByteComparable(ValueAccessor<V> accessor,
+                                                       int index,
+                                                       int separator,
+                                                       ByteSource.Peekable orderedBytes,
+                                                       ByteComparable.Version version)
+    {
+        switch (separator)
+        {
+        case NEXT_CLUSTERING_NULL:
+            return null;
+        case NEXT_COMPONENT_NULL:
+        case NEXT_COMPONENT_NULL_REVERSED:
+            return subtype(index).fromComparableBytes(accessor, null, version);
+        case NEXT_COMPONENT:
+            return subtype(index).fromComparableBytes(accessor, orderedBytes, version);
+        case EXCLUDED:
+            throw new AssertionError("Unexpected static terminator after the first component");
+        default:
+            throw new AssertionError("Unexpected separator " + Integer.toHexString(separator) + " in Clustering encoding");
         }
     }
 

@@ -956,7 +956,7 @@ public interface ByteSource
         return preencoded(b, 0, b.length);
     }
 
-    public static Duplicatable preencoded(byte[] b, int offset, int length)
+    public static PreencodedBytes preencoded(byte[] b, int offset, int length)
     {
         checkArgument(offset >= 0 && offset <= b.length);
         checkArgument(length >= 0 && offset + length <= b.length);
@@ -1008,6 +1008,12 @@ public interface ByteSource
         public Duplicatable duplicate()
         {
             return new PreencodedBytes(b, pos, end);
+        }
+
+        /** The index in the array of the next byte. */
+        public int position()
+        {
+            return pos;
         }
     }
 

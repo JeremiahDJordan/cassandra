@@ -336,7 +336,7 @@ public abstract class Selection
         return null;
     }
 
-    /// The layout of this selection's results in the trie format, or `null` if they cannot be returned in it.
+    /// What native trie reads need to return this selection, or `null` if it is not one of plain columns.
     @Nullable
     public TrieProjection trieProjection()
     {

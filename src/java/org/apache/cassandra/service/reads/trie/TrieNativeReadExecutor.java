@@ -81,7 +81,8 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 /// Coordinator pass-through executor that serves pre-planned [TrieReadPlan.NativePlan] queries directly as
-/// [ResultMessage.TrieRows] without materializing intermediate `PartitionIterator` or `ResultSet` rows.
+/// [ResultMessage.TrieRows], or as encoded [ResultMessage.Rows] for other clients, without materializing intermediate
+/// `PartitionIterator` or `ResultSet` rows.
 public final class TrieNativeReadExecutor
 {
     private static final Logger logger = LoggerFactory.getLogger(TrieNativeReadExecutor.class);
@@ -90,13 +91,17 @@ public final class TrieNativeReadExecutor
     {
     }
 
-    /// Executes a pre-planned [TrieReadPlan.NativePlan] and returns [ResultMessage.TrieRows].
+    /// Executes a pre-planned [TrieReadPlan.NativePlan] and returns [ResultMessage.TrieRows] or [ResultMessage.Rows].
     /// Returns `null` only if rare runtime contention or a rolling-schema drop mismatch requires legacy execution.
     @Nullable
-    public static ResultMessage.TrieRows execute(TrieReadPlan.NativePlan plan, Dispatcher.RequestTime requestTime)
+    public static ResultMessage<?> execute(TrieReadPlan.NativePlan plan, Dispatcher.RequestTime requestTime)
     {
         if (plan.mode == TrieReadPlan.NativeMode.EMPTY)
-            return new ResultMessage.TrieRows(trieResultMetadata(plan), plan.projection.layout, Collections.emptyList());
+        {
+            return plan.returnsTrieRows
+                   ? new ResultMessage.TrieRows(resultMetadata(plan), plan.projection.layout, Collections.emptyList())
+                   : new ResultMessage.Rows(new ResultSet(resultMetadata(plan)));
+        }
 
         TableMetadata table = plan.table;
         ConsistencyLevel cl = plan.consistencyLevel;
@@ -178,10 +183,14 @@ public final class TrieNativeReadExecutor
                 }
             }
 
-            // Convert raw TrieDataResponse segments into wire TRIE_ROWS segments without deserializing or copying trie bytes.
             int duplicateProjectionFactor = computeDuplicateProjectionFactor(plan.projection.columns);
 
-            wireSegments = new ArrayList<>(rawSegments.size());
+            // Wire TRIE_ROWS segments share the bytes of the raw TrieDataResponse segments; ROWS are encoded from them.
+            TrieRowsEncoder encoder = null;
+            if (plan.returnsTrieRows)
+                wireSegments = new ArrayList<>(rawSegments.size());
+            else
+                encoder = new TrieRowsEncoder(table, plan.projection.columns, plan.options.getProtocolVersion(), rowOrder != null);
             int totalRows = 0;
             long totalProjectedBytes = 0L;
             TrieReadResponse.TrieDataResponse lastWithRows = null;
@@ -195,12 +204,16 @@ public final class TrieNativeReadExecutor
                 totalRows += rsp.rowCount;
                 totalProjectedBytes += estimateProjectedSegmentBytes(rsp, duplicateProjectionFactor);
                 lastWithRows = rsp;
-                wireSegments.add(buildWireSegment(plan.projection.columns, rsp, rowOrder));
+                if (encoder == null)
+                    wireSegments.add(buildWireSegment(plan.projection.columns, rsp, rowOrder));
+                else
+                    encoder.add(rsp);
             }
 
-            enforceCoordinatorReadSize(table, plan.options, plan.restrictions, totalRows, totalProjectedBytes);
+            if (encoder == null)
+                enforceCoordinatorReadSize(table, plan.options, plan.restrictions, totalRows, totalProjectedBytes);
 
-            ResultSet.ResultMetadata resultMetadata = trieResultMetadata(plan);
+            ResultSet.ResultMetadata resultMetadata = resultMetadata(plan);
             if (plan.isPaging && lastWithRows != null)
             {
                 int newRemaining = plan.userLimit == DataLimits.NO_LIMIT
@@ -223,6 +236,8 @@ public final class TrieNativeReadExecutor
 
             recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
             ClientRequestSizeMetrics.recordReadResponseMetrics(totalRows, plan.restrictions, plan.selection);
+            if (encoder != null)
+                return new ResultMessage.Rows(new ResultSet(resultMetadata, encoder.build(rowOrder)));
             ResultMessage.TrieRows result = new ResultMessage.TrieRows(resultMetadata, plan.projection.layout, wireSegments);
             returnedTrieRows = true;
             return result;
@@ -606,9 +621,10 @@ public final class TrieNativeReadExecutor
         return Math.max(1, Math.min(maxConcurrency, needed));
     }
 
-    private static ResultSet.ResultMetadata trieResultMetadata(TrieReadPlan.NativePlan plan)
+    private static ResultSet.ResultMetadata resultMetadata(TrieReadPlan.NativePlan plan)
     {
-        return plan.selection.getResultMetadata().copyWithResultMetadataId(plan.projection.resultMetadataId);
+        ResultSet.ResultMetadata metadata = plan.selection.getResultMetadata();
+        return plan.returnsTrieRows ? metadata.copyWithResultMetadataId(plan.projection.resultMetadataId) : metadata.copy();
     }
 
     private static void cancelSingleBatch(TrieCoordinatorExecutor.AsyncSinglePartitionRead[] batch, int fromIdx)
@@ -676,7 +692,7 @@ public final class TrieNativeReadExecutor
         return maxDup;
     }
 
-    private static int findTrieColId(ByteBuffer colName, int hintIdx, ByteBuffer[] names, int[] indexes)
+    static int findTrieColId(ByteBuffer colName, int hintIdx, ByteBuffer[] names, int[] indexes)
     {
         if (hintIdx >= 0 && hintIdx < names.length && colName.equals(names[hintIdx]))
             return indexes[hintIdx];

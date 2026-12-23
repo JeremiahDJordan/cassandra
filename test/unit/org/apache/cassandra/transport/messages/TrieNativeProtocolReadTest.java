@@ -39,6 +39,7 @@ import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.EncodedRows;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
@@ -67,6 +68,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.memory.BufferPools;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -546,6 +548,74 @@ public class TrieNativeProtocolReadTest extends CQLTester
         {
             DatabaseDescriptor.setSelectedSSTableFormat(prevFormat);
         }
+    }
+
+    @Test
+    public void testRowsForClientsWithoutTrieFormat() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (x int, y text, z int)");
+        createTable("CREATE TABLE %s (p1 int, p2 text, c1 int, c2 text, s text static, sm map<int, text> static, "
+                    + "a text, b int, m map<text, int>, l list<int>, t set<text>, u " + type + ", f frozen<list<int>>, "
+                    + "PRIMARY KEY ((p1, p2), c1, c2)) WITH CLUSTERING ORDER BY (c1 DESC, c2 ASC)");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+        String[] clusterings = { "", "c", "c\0", "c\0d" };
+        for (int p1 = 0; p1 < 3; p1++)
+        {
+            execute("INSERT INTO %s (p1, p2, s, sm) VALUES (?, 'p', ?, {2: 'two', 1: 'one'})", p1, "static" + p1);
+            for (int i = 0; i < p1 * 5; i++)
+            {
+                execute("INSERT INTO %s (p1, p2, c1, c2, a, b, m, l, t, u, f) "
+                        + "VALUES (?, 'p', ?, ?, ?, ?, {'k': 1, '': 2}, [3, 1, 2], {'t', 'r'}, {x: 1, z: 3}, [4, 5])",
+                        p1, i / 4, clusterings[i % 4], i % 2 == 0 ? "" : "a" + i, (i * 5) % 7);
+            }
+            execute("INSERT INTO %s (p1, p2, c1, c2, a) VALUES (?, 'q', 1, 'c', null)", p1);
+            execute("UPDATE %s SET m['u'] = 1 WHERE p1 = ? AND p2 = 'q' AND c1 = 2 AND c2 = 'c'", p1);
+        }
+
+        String[] queries = { "SELECT * FROM %s WHERE p1 = 2 AND p2 = 'p'",
+                             "SELECT * FROM %s WHERE p1 = 2 AND p2 = 'p' ORDER BY c1 ASC, c2 DESC",
+                             "SELECT * FROM %s WHERE p1 = 2 AND p2 = 'p' AND c1 = 1 AND c2 = ''",
+                             "SELECT * FROM %s WHERE p1 = 0 AND p2 = 'p'",
+                             "SELECT * FROM %s WHERE p1 = 9 AND p2 = 'p'",
+                             "SELECT * FROM %s WHERE p1 IN (0, 1, 2) AND p2 IN ('p', 'q') LIMIT 7",
+                             "SELECT * FROM %s",
+                             "SELECT u, a, c2, a, p2, s FROM %s",
+                             "SELECT sm, m, l FROM %s WHERE p1 = 1 AND p2 = 'p' ORDER BY c1 ASC, c2 DESC LIMIT 2",
+                             "SELECT a FROM %s WHERE p1 = 1 AND p2 = 'q'",
+                             "SELECT a, b, t FROM %s WHERE p1 = 2 AND p2 = 'p' ORDER BY b DESC LIMIT 6" };
+        beforeAndAfterFlush(() -> {
+            for (String query : queries)
+            {
+                DatabaseDescriptor.setTrieReadPathEnabled(false);
+                ResultSet expected = ((ResultMessage.Rows) executeCql(legacyQueryState(), formatQuery(query), PageSize.NONE, null)).result;
+                DatabaseDescriptor.setTrieReadPathEnabled(true);
+                ResultSet actual = ((ResultMessage.Rows) executeCql(legacyQueryState(), formatQuery(query), PageSize.NONE, null)).result;
+                assertTrue(query, actual.rows instanceof EncodedRows);
+                assertEquals(query, expected.rows, actual.rows);
+
+                ByteBuf encoded = Unpooled.buffer();
+                ResultSet.codec.encode(actual, encoded, ProtocolVersion.V4);
+                assertEquals(query, encoded.readableBytes(), ResultSet.codec.encodedSize(actual, ProtocolVersion.V4));
+                assertEquals(query, expected.rows, ResultSet.codec.decode(encoded, ProtocolVersion.V4).rows);
+            }
+        });
+    }
+
+    @Test
+    public void testReadSizeThresholdsForClientsWithoutTrieFormat() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 'a value')");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 'a value')");
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+
+        // The size of the values of one row
+        DatabaseDescriptor.setCoordinatorReadSizeFailThreshold(new DataStorageSpec.LongBytesBound(15));
+        assertEquals(2, ((ResultMessage.Rows) executeCql(legacyQueryState(), formatQuery("SELECT * FROM %s WHERE pk = 0"), PageSize.NONE, null)).result.size());
+        DatabaseDescriptor.setCoordinatorReadSizeFailThreshold(new DataStorageSpec.LongBytesBound(14));
+        assertEquals(1, ((ResultMessage.Rows) executeCql(legacyQueryState(), formatQuery("SELECT * FROM %s WHERE pk = 0 LIMIT 1"), PageSize.NONE, null)).result.size());
+        assertThatThrownBy(() -> executeCql(legacyQueryState(), formatQuery("SELECT * FROM %s WHERE pk = 0"), PageSize.NONE, null))
+        .isInstanceOf(ReadSizeAbortException.class);
     }
 
     /// A client can get the pages of a query from coordinators that use different read paths.

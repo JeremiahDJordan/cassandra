@@ -25,21 +25,24 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.transport.messages.TrieLayoutDescriptor;
 import org.apache.cassandra.utils.MD5Digest;
 
-/// What the `TRIE_ROWS` results of a selection have in common, which a [Selection] keeps for its next executions.
+/// What the results of a selection of plain columns have in common, which a [Selection] keeps for its next executions.
 public final class TrieProjection
 {
     final List<ColumnMetadata> columns;
+    /// The layout of `TRIE_ROWS` results and the id of their metadata, or null if they cannot be returned in that format.
+    @Nullable
     final TrieLayoutDescriptor layout;
+    @Nullable
     final MD5Digest resultMetadataId;
 
-    private TrieProjection(List<ColumnMetadata> columns, TrieLayoutDescriptor layout, MD5Digest resultMetadataId)
+    private TrieProjection(List<ColumnMetadata> columns, @Nullable TrieLayoutDescriptor layout, @Nullable MD5Digest resultMetadataId)
     {
         this.columns = columns;
         this.layout = layout;
         this.resultMetadataId = resultMetadataId;
     }
 
-    /// Returns null if the selection cannot be returned as `TRIE_ROWS`.
+    /// Returns null if the selection is not one of plain columns.
     @Nullable
     public static TrieProjection of(TableMetadata table, Selection selection)
     {
@@ -48,7 +51,7 @@ public final class TrieProjection
             return null;
         TrieLayoutDescriptor layout = TrieLayoutDescriptor.from(table, columns);
         if (layout == null)
-            return null;
+            return new TrieProjection(columns, null, null);
         return new TrieProjection(columns, layout, layout.computeResultMetadataId(selection.getResultMetadata().getResultMetadataId()));
     }
 }
