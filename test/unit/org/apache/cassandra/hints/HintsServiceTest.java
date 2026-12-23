@@ -19,7 +19,6 @@ package org.apache.cassandra.hints;
 
 import java.net.UnknownHostException;
 import java.nio.file.Files;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -30,7 +29,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -43,21 +41,14 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.Uninterruptibles;
-import org.junit.After;
-import org.junit.AfterClass;
-import org.junit.Before;
-import org.junit.BeforeClass;
 import org.junit.Test;
 
 import com.codahale.metrics.Counter;
 import com.datastax.driver.core.utils.MoreFutures;
-import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DurationSpec;
-import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
-import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.gms.Gossiper;
@@ -74,13 +65,10 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
-import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.MockMessagingService;
 import org.apache.cassandra.net.MockMessagingSpy;
-import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.transport.Dispatcher;
@@ -101,14 +89,11 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
-import static org.apache.cassandra.hints.HintsTestUtil.*;
 import static org.junit.Assert.assertEquals;
 
 import org.awaitility.Awaitility;
 import org.awaitility.core.ConditionFactory;
 
-import static org.apache.cassandra.Util.dk;
-import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_REWRITING_HINTS_ON_HOST_LEFT;
 import static org.apache.cassandra.net.Verb.HINT_REQ;
 import static org.apache.cassandra.net.Verb.HINT_RSP;
 import static org.apache.cassandra.net.MockMessagingService.verb;
@@ -119,66 +104,8 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
-public class HintsServiceTest
+public class HintsServiceTest extends HintsServiceTester
 {
-    private static final String KEYSPACE = "hints_service_test";
-    private static final String TABLE = "table";
-    private final MockFailureDetector failureDetector = new MockFailureDetector();
-    private static TableMetadata metadata;
-    private final AtomicBoolean isAlive = new AtomicBoolean(true);
-    private final List<InetAddressAndPort> members = new ArrayList<>();
-
-    @BeforeClass
-    public static void defineSchema()
-    {
-        SKIP_REWRITING_HINTS_ON_HOST_LEFT.setBoolean(true);
-        SchemaLoader.prepareServer();
-        StorageService.instance.initServer();
-        SchemaLoader.createKeyspace(KEYSPACE,
-                KeyspaceParams.simple(1),
-                SchemaLoader.standardCFMD(KEYSPACE, TABLE));
-        metadata = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
-    }
-
-    @AfterClass
-    public static void tearDown()
-    {
-        System.clearProperty(SKIP_REWRITING_HINTS_ON_HOST_LEFT.getKey());
-    }
-
-    @After
-    public void cleanup()
-    {
-        MockMessagingService.cleanup();
-        members.forEach(StorageService.instance.getTokenMetadata()::removeEndpoint);
-        members.clear();
-    }
-
-    @Before
-    public void reinstanciateService() throws Throwable
-    {
-        MessagingService.instance().inboundSink.clear();
-        MessagingService.instance().outboundSink.clear();
-
-        // Hint service has to know the endpoint version to be able to send the hints. Otherwise,
-        // it wouldn't be able to make a decision whether to decode (rewrap) or not.
-        MessagingService.instance().versions.set(
-            HintsEndpointProvider.instance.endpointForHost(StorageService.instance.getLocalHostUUID()),
-            MessagingService.current_version);
-
-        if (!HintsService.instance.isShutDown())
-        {
-            HintsService.instance.shutdownBlocking();
-            HintsService.instance.deleteAllHints();
-        }
-
-        isAlive.set(true);
-
-        HintsService.instance = new HintsService(e -> isAlive.get());
-
-        HintsService.instance.startDispatch();
-    }
-
     @Test
     public void testHintsDroppedForUnknownHost()
     {
@@ -676,56 +603,6 @@ public class HintsServiceTest
     }
 
     @Test
-    public void testPageRetry() throws InterruptedException, ExecutionException, TimeoutException
-    {
-        // create spy for hint messages, but only create responses for 5 hints
-        MockMessagingSpy spy = sendHintsAndResponses(metadata, 20, 5);
-
-        Futures.allAsList(
-                // the dispatcher will always send all hints within the current page
-                // and only wait for the acks before going to the next page
-                spy.interceptMessageOut(20),
-                spy.interceptNoMsg(200, TimeUnit.MILLISECONDS),
-
-                // next tick will trigger a retry of the same page as we only replied with 5/20 acks
-                spy.interceptMessageOut(20)
-        ).get();
-
-        // marking the destination node as dead should stop sending hints
-        isAlive.set(false);
-        spy.interceptNoMsg(20, TimeUnit.SECONDS).get();
-    }
-
-    @Test
-    public void testPageSeek() throws InterruptedException, ExecutionException
-    {
-        // create spy for hint messages, stop replying after 12k (should be on 3rd page)
-        MockMessagingSpy spy = sendHintsAndResponses(metadata, 20000, 12000);
-
-        // At this point the dispatcher will constantly retry the page we stopped acking,
-        // thus we receive the same hints from the page multiple times and in total more than
-        // all written hints. Lets just consume them for a while and then pause the dispatcher.
-        spy.interceptMessageOut(22000).get();
-        HintsService.instance.pauseDispatch();
-        Thread.sleep(1000);
-
-        // verify that we have a dispatch offset set for the page we're currently stuck at
-        HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
-        AtomicReference<HintsDescriptor> hintDescriptorRef = new AtomicReference<>();
-        Awaitility.waitAtMost(20, TimeUnit.SECONDS).until(() -> {
-            HintsDescriptor descriptor = store.poll();
-            if (descriptor != null)
-                hintDescriptorRef.set(descriptor);
-            return descriptor != null;
-        });
-        HintsDescriptor descriptor = hintDescriptorRef.get();
-        store.offerFirst(descriptor); // add again for cleanup during re-instanciation
-        InputPosition dispatchOffset = store.getDispatchOffset(descriptor);
-        assertTrue(dispatchOffset != null);
-        assertTrue(((ChecksummedDataInput.Position) dispatchOffset).sourcePosition > 0);
-    }
-
-    @Test
     public void testDeleteHintsForEndpoint() throws UnknownHostException
     {
         int numHints = 10;
@@ -852,62 +729,6 @@ public class HintsServiceTest
         {
             executor.shutdownBlocking();
             HintsService.instance.deleteAllHints();
-        }
-    }
-
-    private MockMessagingSpy sendHintsAndResponses(TableMetadata ignored, int noOfHints, int noOfResponses)
-    {
-        return sendHintsAndResponses(noOfHints, noOfResponses);
-    }
-
-    private MockMessagingSpy sendHintsAndResponses(int noOfHints, int noOfResponses)
-    {
-        // create spy for hint messages, but only create responses for noOfResponses hints
-        Message<NoPayload> message = Message.internalResponse(HINT_RSP, NoPayload.noPayload);
-
-        MockMessagingSpy spy;
-        if (noOfResponses != -1)
-        {
-            spy = MockMessagingService.when(verb(HINT_REQ)).respondN(message, noOfResponses);
-        }
-        else
-        {
-            spy = MockMessagingService.when(verb(HINT_REQ)).respond(message);
-        }
-
-        writeHints(StorageService.instance.getLocalHostUUID(), noOfHints);
-        return spy;
-    }
-
-    private HintsStore writeAndFlushHints(TableMetadata ignored, UUID hostId, int noOfHints)
-    {
-        return writeAndFlushHints(hostId, noOfHints);
-    }
-
-    private HintsStore writeAndFlushHints(UUID hostId, int noOfHints)
-    {
-        writeHints(hostId, noOfHints);
-        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId));
-
-        // close the write so hints are available for dispatching
-        HintsStore store = HintsService.instance.getCatalog().get(hostId);
-        store.closeWriter();
-
-        return store;
-    }
-
-    private void writeHints(UUID hostId, int noOfHints)
-    {
-        // create and write noOfHints using service
-        for (int i = 0; i < noOfHints; i++)
-        {
-            long now = System.currentTimeMillis();
-            DecoratedKey dkey = dk(String.valueOf(i));
-            TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
-            PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, dkey).timestamp(now);
-            builder.row("column0").add("val", "value0");
-            Hint hint = Hint.create(builder.buildAsMutation(), now);
-            HintsService.instance.write(hostId, hint);
         }
     }
 
