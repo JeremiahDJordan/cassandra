@@ -1793,8 +1793,9 @@ public class SSTableReaderTest
             for (SSTableReader sstable : sstables)
                 compactionMetadataField.set(sstable, Optional.empty());
 
-            // in this case the cardinality is not available, so we fallback to the index summary
-            assertEquals(50, SSTableReader.getApproximateKeyCount(sstables));
+            // in this case the cardinality is not available, so we fallback to the index summary, whose estimate is a multiple
+            // of min_index_interval (128), or to the key count of the BTI partition index
+            assertEquals(BigFormat.isSelected() ? 256 : 50, SSTableReader.getApproximateKeyCount(sstables));
         }
     }
 
