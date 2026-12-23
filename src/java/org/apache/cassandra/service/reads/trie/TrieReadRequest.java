@@ -43,6 +43,7 @@ import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
@@ -555,7 +556,7 @@ final class TrieReadRequest
                                             : MessageParams.addToMessage(Message.internalResponse(internalRespVerb, localRsp)).header.params();
             stored = recordSuccess(slot, self, localRsp, params, false);
         }
-        catch (QueryCancelledException e)
+        catch (QueryCancelledException | AbortedOperationException e)
         {
             recordFailure(self, RequestFailureReason.TIMEOUT, null);
         }
