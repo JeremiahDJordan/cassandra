@@ -1692,7 +1692,10 @@ public class StorageProxy implements StorageProxyMBean
     {
         if (SensorsFactory.instance == SensorsFactory.NOOP_SENSORS_FACTORY)
             return NoOpRequestSensors.instance;
-        return SensorsFactory.instance.createRequestSensors(mutations.stream().map(IMutation::getKeyspaceName).collect(Collectors.toSet()));
+        Set<String> keyspaces = new HashSet<>();
+        for (IMutation mutation : mutations)
+            keyspaces.add(mutation.getKeyspaceName());
+        return SensorsFactory.instance.createRequestSensors(keyspaces);
     }
 
     /**
@@ -2479,11 +2482,13 @@ public class StorageProxy implements StorageProxyMBean
 
     private static void performMutationLocally(Stage stage, Replica localReplica, IMutation mutation, RequestCallback<?> handler, Dispatcher.RequestTime requestTime)
     {
-        Collection<TableMetadata> tables =
-                mutation.getPartitionUpdates().stream()
-                        .map(PartitionUpdate::metadata)
-                        .filter(tm -> !tm.isIndex())
-                        .collect(Collectors.toList());
+        Collection<PartitionUpdate> updates = mutation.getPartitionUpdates();
+        List<TableMetadata> tables = new ArrayList<>(updates.size());
+        for (PartitionUpdate update : updates)
+        {
+            if (!update.metadata().isIndex())
+                tables.add(update.metadata());
+        }
 
         stage.maybeExecuteImmediately(new LocalMutationRunnable(localReplica, requestTime)
         {
