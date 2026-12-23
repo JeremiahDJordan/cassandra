@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.hints;
 
+import java.nio.channels.ClosedByInterruptException;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -260,6 +261,14 @@ final class HintsDispatchExecutor
                 }
                 catch (FSReadError e)
                 {
+                    // the read was interrupted, the file isn't corrupt
+                    if (e.getCause() instanceof ClosedByInterruptException)
+                    {
+                        logger.info("Dispatch of hints file {} was interrupted", descriptor.fileName());
+                        store.offerFirst(descriptor);
+                        break;
+                    }
+
                     logger.error(String.format("Failed to dispatch hints file %s: file is corrupted", descriptor.fileName()), e);
                     store.cleanUp(descriptor);
                     store.markCorrupted(descriptor);
