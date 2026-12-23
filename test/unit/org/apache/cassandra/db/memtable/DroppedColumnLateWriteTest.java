@@ -58,7 +58,7 @@ import org.apache.cassandra.utils.FBUtilities;
 @RunWith(Parameterized.class)
 public class DroppedColumnLateWriteTest extends CQLTester
 {
-    private static final String SELECT_WITHOUT_DROPPED = "SELECT pk, ck, v, s FROM %s";
+    protected static final String SELECT_WITHOUT_DROPPED = "SELECT pk, ck, v, s FROM %s";
     private static final String SELECT_WITH_READDED = "SELECT pk, ck, v, s, c FROM %s";
 
     public enum Kind
@@ -96,7 +96,7 @@ public class DroppedColumnLateWriteTest extends CQLTester
         return parameters;
     }
 
-    private TableMetadata createTableAndDropColumn() throws Throwable
+    protected TableMetadata createTableAndDropColumn() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, v int, s int static, c " + kind.type + (kind.isStatic ? " static" : "") +
                     ", PRIMARY KEY (pk, ck)) WITH memtable = '" + memtable + '\'');

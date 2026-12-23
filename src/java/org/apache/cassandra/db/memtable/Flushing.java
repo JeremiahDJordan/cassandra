@@ -46,7 +46,6 @@ import org.apache.cassandra.io.FSDiskFullWriteError;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
-import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.service.ActiveRepairService;
@@ -304,11 +303,7 @@ public class Flushing
 
         private static boolean canDirectFlushTrie(TrieMemtable memtable, TableMetadata currentMetadata)
         {
-            return memtable.actualMetadata().regularAndStaticColumns().equals(currentMetadata.regularAndStaticColumns())
-                   && !TrieSchemaNormalizer.mayHoldDroppedData(
-                          currentMetadata,
-                          memtable.actualMetadata().regularAndStaticColumns(),
-                          memtable.getMinTimestamp());
+            return memtable.remapping(TrieMemtable.withDroppedColumns(currentMetadata)).isIdentity();
         }
 
         @Override

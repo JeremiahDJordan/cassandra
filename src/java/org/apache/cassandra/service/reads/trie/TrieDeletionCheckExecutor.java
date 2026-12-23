@@ -477,15 +477,7 @@ public final class TrieDeletionCheckExecutor
                 DeletionAwareTrie<Object, TrieTombstoneMarker> raw = tm.partitionTrie(dk);
                 if (raw == null)
                     continue;
-                TableMetadata memMeta = tm.actualMetadata();
-                if (!memMeta.regularAndStaticColumns().equals(currentMeta.regularAndStaticColumns())
-                    || TrieSchemaNormalizer.mayHoldDroppedData(currentMeta, memMeta.regularAndStaticColumns(), tm.getMinTimestamp()))
-                {
-                    int[] sIdx = TrieSchemaNormalizer.staticColumnIndexesFor(memMeta, memMeta.regularAndStaticColumns().statics);
-                    int[] rIdx = TrieSchemaNormalizer.regularColumnIndexesFor(memMeta, memMeta.regularAndStaticColumns().regulars);
-                    raw = TrieSchemaNormalizer.normalizePartition(raw, memMeta.regularAndStaticColumns(), sIdx, rIdx, tm.getMinTimestamp(), currentMeta);
-                }
-                sources.add(raw);
+                sources.add(tm.remapping(currentMeta).apply(raw));
             }
             else
             {

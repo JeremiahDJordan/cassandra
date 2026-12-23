@@ -274,12 +274,15 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
      * Column ids are positions in one version of the table's columns. The update may have been built with another
      * version than the destination's (a write in flight during a schema change is decoded before, and applied after,
      * the memtable switch, or the other way round), so its columns are resolved by name against the destination's.
-     * An update with the destination's columns is not converted, see {@link PartitionUpdateTrieView}.
+     * An update with the destination's columns, or one that is not a trie and only has columns of the destination, is not
+     * converted, see {@link PartitionUpdateTrieView}.
      */
     public static BasicDeletionAwareTrie<Object, TrieTombstoneMarker> asMergableTrie(PartitionUpdate update, TableMetadata destination)
     {
         if (hasSameColumns(update.metadata(), destination))
             return PartitionUpdateTrieView.mergableTrie(update);
+        if (!(update instanceof TriePartitionUpdate) && hasColumns(destination, update.columns()))
+            return PartitionUpdateTrieView.of(update, destination);
 
         try (UnfilteredRowIterator iterator = update.unfilteredIterator())
         {
@@ -290,6 +293,18 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     private static boolean hasSameColumns(TableMetadata a, TableMetadata b)
     {
         return a == b || a.regularAndStaticColumns().equals(b.regularAndStaticColumns());
+    }
+
+    /** Whether the given version of a table's metadata has all of the given columns. */
+    public static boolean hasColumns(TableMetadata metadata, RegularAndStaticColumns columns)
+    {
+        for (ColumnMetadata column : columns)
+        {
+            ColumnMetadata metadataColumn = metadata.getColumn(column.name);
+            if (metadataColumn == null || metadataColumn.kind != column.kind)
+                return false;
+        }
+        return true;
     }
 
     /**

@@ -222,7 +222,8 @@ public class TrieTableWriter extends SSTableWriter
         }
 
         TableMetadataRef ref = builder.getTableMetadataRef();
-        this.writeMetadata = ref.getLocal();
+        // Data of dropped columns that is newer than the drop is kept, as other formats do.
+        this.writeMetadata = TrieMemtable.withDroppedColumns(ref.getLocal(), header.columns());
         this.isInternalKeyspace = SchemaConstants.isInternalKeyspace(writeMetadata.keyspace);
         this.crcCheckChanceSupplier = () -> ref.getLocal().params.crcCheckChance;
         this.chunkCache = builder.getChunkCache();

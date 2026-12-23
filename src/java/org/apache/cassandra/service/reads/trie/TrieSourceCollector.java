@@ -47,7 +47,6 @@ import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionData;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.schema.TableMetadata;
@@ -235,20 +234,7 @@ final class TrieSourceCollector
         Object rootObj = rawTail.get(ByteComparable.EMPTY);
         TrieMemtable.PartitionData pd = rootObj instanceof TrieMemtable.PartitionData ? (TrieMemtable.PartitionData) rootObj : null;
 
-        TableMetadata memMeta = tm.actualMetadata();
-        DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = rawTail;
-        if (!memMeta.regularAndStaticColumns().equals(currentMeta.regularAndStaticColumns())
-            || TrieSchemaNormalizer.mayHoldDroppedData(currentMeta, memMeta.regularAndStaticColumns(), tm.getMinTimestamp()))
-        {
-            int[] staticIdx = TrieSchemaNormalizer.staticColumnIndexesFor(memMeta, memMeta.regularAndStaticColumns().statics);
-            int[] regularIdx = TrieSchemaNormalizer.regularColumnIndexesFor(memMeta, memMeta.regularAndStaticColumns().regulars);
-            normalized = TrieSchemaNormalizer.normalizePartition(rawTail,
-                                                                 memMeta.regularAndStaticColumns(),
-                                                                 staticIdx,
-                                                                 regularIdx,
-                                                                 tm.getMinTimestamp(),
-                                                                 currentMeta);
-        }
+        DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = tm.remapping(currentMeta).apply(rawTail);
 
         boolean hasDel = pd != null ? pd.hasMaxDeletionOrExpiringTimestamp() : tm.hasDeletionOrExpiringTimestamp();
         long maxDelTs = pd != null ? pd.maxDeletionOrExpiringTimestamp() : tm.maxDeletionOrExpiringTimestamp();

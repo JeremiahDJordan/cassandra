@@ -105,7 +105,7 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
 
     Stage nextStage;
 
-    PartitionIteratorTrieStream(UnfilteredPartitionIterator source, long nowInSeconds, Direction direction)
+    PartitionIteratorTrieStream(UnfilteredPartitionIterator source, TableMetadata columnIdsSource, long nowInSeconds, Direction direction)
     {
         if (!direction.isForward())
             throw new IllegalArgumentException("Trie view conversion only works in forward direction.");
@@ -113,8 +113,8 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
         this.metadata = source.metadata();
         this.comparator = metadata.comparator;
         this.nowInSeconds = nowInSeconds;
-        this.columnIdsStatic = metadata.hasStaticColumns() ? TrieBackedRow.columnIdsMap(metadata.staticColumns()) : null;
-        this.columnIdsRegular = TrieBackedRow.columnIdsMap(metadata.regularColumns());
+        this.columnIdsStatic = columnIdsSource.hasStaticColumns() ? TrieBackedRow.columnIdsMap(columnIdsSource.staticColumns()) : null;
+        this.columnIdsRegular = TrieBackedRow.columnIdsMap(columnIdsSource.regularColumns());
 
         this.source = source;
 

@@ -88,7 +88,7 @@ public final class TrieTableLegacyStreamWriter
     {
         Version wireVersion = BigFormat.getInstance().getLatestVersion();
         // Both passes present the partitions with the same metadata, so that the second writes what the first counted.
-        TableMetadata metadata = sstable.metadata();
+        TableMetadata metadata = sstable.storedMetadata();
         SerializationHeader header = new SerializationHeader(true,
                                                              metadata,
                                                              metadata.regularAndStaticColumns(),

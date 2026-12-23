@@ -29,6 +29,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Predicates;
 import com.google.common.collect.MapMaker;
@@ -85,6 +87,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.metrics.TrieMemtableMetricsView;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
@@ -157,6 +160,10 @@ public class TrieMemtable extends AbstractShardedMemtable
 
     @Unmetered
     private final TableMetadata actualMetadata;
+
+    /// Made for the first read with a version of the table's metadata, and kept for the next.
+    @Unmetered
+    private volatile ReadRemapping readRemapping;
 
     /// The table's metadata when this memtable was created, i.e. `actualMetadata` without the dropped columns put
     /// back. Writes are usually built with this same object, which is how `predatesColumnsOf` recognizes them.
@@ -238,6 +245,72 @@ public class TrieMemtable extends AbstractShardedMemtable
             builder.addColumn(new ColumnMetadata(column.ksName, column.cfName, column.name, column.type, ColumnMetadata.NO_POSITION, column.kind, null, false));
         }
         return builder == null ? metadata : builder.build();
+    }
+
+    /// How the partitions of this memtable are presented with the columns of the given version of the table's metadata.
+    public TrieSchemaNormalizer.Remapping remapping(TableMetadata target)
+    {
+        ReadRemapping last = readRemapping;
+        if (last == null || last.target != target)
+            readRemapping = last = new ReadRemapping(target, actualMetadata);
+        return last.latestDropTime == Long.MIN_VALUE || isNewerThan(last.latestDropTime) ? last.withoutDropTimes : last.withDropTimes;
+    }
+
+    private boolean isNewerThan(long timestamp)
+    {
+        long minTimestamp = getMinTimestamp();
+        return minTimestamp != NO_MIN_TIMESTAMP && minTimestamp > timestamp;
+    }
+
+    private static TrieSchemaNormalizer.Remapping remapping(TableMetadata source, TableMetadata target, long minTimestamp)
+    {
+        RegularAndStaticColumns columns = source.regularAndStaticColumns();
+        return TrieSchemaNormalizer.remapping(target,
+                                              columns,
+                                              TrieSchemaNormalizer.staticColumnIndexesFor(source, columns.statics),
+                                              TrieSchemaNormalizer.regularColumnIndexesFor(source, columns.regulars),
+                                              minTimestamp);
+    }
+
+    /// The remappings to the metadata that reads used last. The data of a column dropped and added again only has to be
+    /// compared to the time of the drop if the memtable has data that old.
+    private static class ReadRemapping
+    {
+        final TableMetadata target;
+        /// The latest time one of the target's columns was dropped at before it was added again, or `Long.MIN_VALUE`.
+        final long latestDropTime;
+        final TrieSchemaNormalizer.Remapping withDropTimes;
+        final TrieSchemaNormalizer.Remapping withoutDropTimes;
+
+        ReadRemapping(TableMetadata target, TableMetadata source)
+        {
+            this.target = target;
+            long latest = Long.MIN_VALUE;
+            for (DroppedColumn dropped : target.droppedColumns.values())
+            {
+                if (target.getColumn(dropped.column.name) != null)
+                    latest = Math.max(latest, dropped.droppedTime);
+            }
+            this.latestDropTime = latest;
+            this.withDropTimes = remapping(source, target, EncodingStats.TIMESTAMP_EPOCH);
+            this.withoutDropTimes = remapping(source, target, Long.MAX_VALUE);
+        }
+    }
+
+    /// The renumbering of the columns of updates built with `source`, or null if this memtable does not have them all.
+    private static class UpdateRemapping
+    {
+        final TableMetadata source;
+        @Nullable
+        final TrieSchemaNormalizer.Remapping remapping;
+
+        UpdateRemapping(TableMetadata source, TableMetadata target)
+        {
+            this.source = source;
+            this.remapping = TriePartitionUpdate.hasColumns(target, source.regularAndStaticColumns())
+                             ? remapping(source, target, Long.MAX_VALUE)
+                             : null;
+        }
     }
 
     @Override
@@ -1001,6 +1074,10 @@ public class TrieMemtable extends AbstractShardedMemtable
 
         private final TableMetadata metadata;
 
+        /// Made for the first update built with a version of the table's metadata, and kept for the next.
+        @Unmetered
+        private volatile UpdateRemapping updateRemapping;
+
         private TriePartitionUpdater noIndexUpdater;
         private TriePartitionUpdaterLegacyIndex legacyIndexUpdater;
 
@@ -1045,12 +1122,29 @@ public class TrieMemtable extends AbstractShardedMemtable
             }
         }
 
+        /// The update's trie with the column ids of this memtable. If the table has dropped columns, these are not the
+        /// ids of the table's columns, and the columns of an update without deletions are renumbered as it is walked.
+        private BasicDeletionAwareTrie<Object, TrieTombstoneMarker> asMergableTrie(PartitionUpdate update)
+        {
+            TableMetadata source = update.metadata();
+            if (source != metadata && update instanceof TriePartitionUpdate)
+            {
+                UpdateRemapping last = updateRemapping;
+                if (last == null || last.source != source)
+                    updateRemapping = last = new UpdateRemapping(source, metadata);
+                DeletionAwareTrie<Object, TrieTombstoneMarker> trie = ((TriePartitionUpdate) update).trie();
+                if (last.remapping != null && (last.remapping.isIdentity() || !trie.hasDeletionBranchAtRoot()))
+                    return last.remapping.apply(trie).prefixedBy(update.partitionKey());
+            }
+            return TriePartitionUpdate.asMergableTrie(update, metadata);
+        }
+
         public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
         {
             // An update that is not a TriePartitionUpdate is presented by a view that generates the trie's content
             // as the mutation walks it. The cells are keyed with the column ids of this memtable's metadata, which the
             // update may not have been built with; such an update is converted before taking the lock.
-            BasicDeletionAwareTrie<Object, TrieTombstoneMarker> mergableTrie = TriePartitionUpdate.asMergableTrie(update, metadata);
+            BasicDeletionAwareTrie<Object, TrieTombstoneMarker> mergableTrie = asMergableTrie(update);
 
             boolean locked = writeLock.tryLock();
             if (locked)

@@ -55,7 +55,6 @@ import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -254,7 +253,7 @@ public class TrieTableScrubberTest extends CQLTester
     }
 
     @Test
-    public void testScrubWritesHeaderOfCurrentSchema() throws Throwable
+    public void testScrubOfSSTableWithDroppedColumn() throws Throwable
     {
         TrieTableReader reader = writePartitions();
         execute("ALTER TABLE %s DROP dropped");
@@ -264,8 +263,7 @@ public class TrieTableScrubberTest extends CQLTester
         IScrubber.ScrubResult result = scrub(reader);
         assertEquals(PARTITIONS, result.goodPartitions);
         SSTableReader scrubbed = cfs.getLiveSSTables().iterator().next();
-        assertEquals(cfs.metadata().regularAndStaticColumns(), scrubbed.header.columns());
-        assertFalse(hasColumn(scrubbed.header.columns().regulars, "dropped"));
+        assertTrue(hasColumn(scrubbed.header.columns().regulars, "dropped"));
         assertPartitions(-1);
     }
 

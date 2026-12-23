@@ -41,6 +41,7 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.UnfilteredValidation;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.BTreeRow;
@@ -365,6 +366,13 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                                                                  TableMetadata targetMetadata)
     {
         return tail == null ? null : remapping(targetMetadata).apply(tail);
+    }
+
+    /// The metadata to read all data of this sstable with, to write it to another or to compare it with a replica's: it has
+    /// the dropped columns of the sstable, whose data is kept if it is newer than the drop.
+    public TableMetadata storedMetadata()
+    {
+        return TrieMemtable.withDroppedColumns(metadata(), header.columns());
     }
 
     /// The remapping of the partitions of this sstable to `targetMetadata`. The minimum timestamp is the one of the
@@ -935,15 +943,16 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Override
     public ISSTableScanner getScanner()
     {
-        return getScanner(ColumnFilter.all(metadata()), null, SSTableReadsListener.NOOP_LISTENER, true);
+        TableMetadata metadata = storedMetadata();
+        return getScanner(metadata, ColumnFilter.all(metadata), null, SSTableReadsListener.NOOP_LISTENER, true);
     }
 
     public ISSTableScanner getScanner(ColumnFilter columns, DataRange dataRange, SSTableReadsListener listener)
     {
-        return getScanner(columns, dataRange, listener, false);
+        return getScanner(metadata(), columns, dataRange, listener, false);
     }
 
-    private ISSTableScanner getScanner(ColumnFilter columns, DataRange dataRange, SSTableReadsListener listener, boolean isSimpleScanner)
+    private ISSTableScanner getScanner(TableMetadata metadata, ColumnFilter columns, DataRange dataRange, SSTableReadsListener listener, boolean isSimpleScanner)
     {
         List<AbstractBounds<PartitionPosition>> boundsList;
         if (dataRange != null)
@@ -961,7 +970,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             boundsList = Collections.emptyList();
         }
         long length = computeLengthForBounds(boundsList);
-        return new TrieTableScanner(this, columns, dataRange, boundsList.iterator(), listener, length, isSimpleScanner);
+        return new TrieTableScanner(this, metadata, columns, dataRange, boundsList.iterator(), listener, length, isSimpleScanner);
     }
 
     @Override
@@ -969,7 +978,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                                          DataRange dataRange,
                                                          SSTableReadsListener listener)
     {
-        return getScanner(columnFilter, dataRange, listener, false);
+        return getScanner(metadata(), columnFilter, dataRange, listener, false);
     }
 
     @Override
@@ -977,7 +986,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
     {
         if (ranges == null)
             return getScanner();
-        return getScanner(ranges, metadata());
+        return getScanner(ranges, storedMetadata());
     }
 
     /// A scanner of the partitions in `ranges` that presents them with `metadata` until it is closed, whatever the
@@ -994,7 +1003,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Override
     public ISSTableScanner getScanner(Iterator<AbstractBounds<PartitionPosition>> rangeIterator)
     {
-        return new TrieTableScanner(this, ColumnFilter.all(metadata()), null, rangeIterator, SSTableReadsListener.NOOP_LISTENER, uncompressedLength(), true);
+        TableMetadata metadata = storedMetadata();
+        return new TrieTableScanner(this, metadata, ColumnFilter.all(metadata), null, rangeIterator, SSTableReadsListener.NOOP_LISTENER, uncompressedLength(), true);
     }
 
     private long computeLengthForBounds(List<AbstractBounds<PartitionPosition>> boundsList)
