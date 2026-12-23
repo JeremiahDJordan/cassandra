@@ -44,6 +44,7 @@ import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
@@ -396,6 +397,14 @@ final class HintsDispatchExecutor
                 }
                 catch (FSReadError e)
                 {
+                    // the read was interrupted, the file isn't corrupt
+                    if (Throwables.isCausedByInterrupt(e))
+                    {
+                        logger.info("Dispatch of hints file {} was interrupted", descriptor.fileName());
+                        store.offerFirst(descriptor);
+                        return false;
+                    }
+
                     // DSE's file (version -1, loaded only in the DSE 6 mode) stays as written, read again at the next
                     // start, never sent to the disk failure policy
                     if (descriptor.version == HintsDescriptor.VERSION_DSE_6)
