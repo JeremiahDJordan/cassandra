@@ -849,18 +849,13 @@ public class HintsServiceTest
             // all written hints. Lets just consume them for a while and then pause the dispatcher.
             spy.interceptMessageOut(22000).get();
             HintsService.instance.pauseDispatch();
-            Thread.sleep(1000);
+
+            // the dispatch puts its file back in front of the others once the current page is done
+            HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
+            HintsService.instance.dispatcherExecutor().completeDispatchBlockingly(store);
 
             // verify that we have a dispatch offset set for the page we're currently stuck at
-            HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
-            AtomicReference<HintsDescriptor> hintDescriptorRef = new AtomicReference<>();
-            Awaitility.waitAtMost(20, SECONDS).until(() -> {
-                HintsDescriptor descriptor = store.poll();
-                if (descriptor != null)
-                    hintDescriptorRef.set(descriptor);
-                return descriptor != null;
-            });
-            HintsDescriptor descriptor = hintDescriptorRef.get();
+            HintsDescriptor descriptor = store.poll();
             store.offerFirst(descriptor); // add again for cleanup during re-instanciation
             InputPosition dispatchOffset = store.getDispatchOffset(descriptor);
             assertTrue(dispatchOffset != null);
