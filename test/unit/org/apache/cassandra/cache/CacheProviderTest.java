@@ -47,6 +47,7 @@ import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertTrue;
@@ -149,6 +150,29 @@ public class CacheProviderTest
         CachedBTreePartition partition = createPartition();
         simpleCase(partition, cache);
         concurrentCase(partition, cache);
+    }
+
+    @Test
+    public void testReplaceRemovedEntry()
+    {
+        testReplaceRemovedEntry(new OHCProvider().create());
+        testReplaceRemovedEntry(new SerializingCacheProvider().create());
+    }
+
+    private void testReplaceRemovedEntry(ICache<RowCacheKey, IRowCacheEntry> cache)
+    {
+        RowCacheKey key = new RowCacheKey(cfm.id, null, ByteBuffer.wrap(new byte[]{ 1, 2, 3, 4 }));
+        RowCacheSentinel sentinel = new RowCacheSentinel();
+
+        assertTrue(cache.putIfAbsent(key, sentinel));
+        assertTrue(cache.replace(key, sentinel, createPartition()));
+        assertTrue(cache.containsKey(key));
+
+        cache.remove(key);
+        assertTrue(cache.putIfAbsent(key, sentinel));
+        cache.remove(key);
+        assertFalse(cache.replace(key, sentinel, createPartition()));
+        assertFalse(cache.containsKey(key));
     }
 
     @Test
