@@ -50,8 +50,14 @@ import org.apache.cassandra.net.MessageFlag;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.ParamType;
+import org.apache.cassandra.net.ReadRequestCallback;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.ExecutionTimeSensorAccumulator;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.reads.AlwaysSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.NeverSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
@@ -157,6 +163,10 @@ final class TrieReadRequest
     private boolean speculated;
     private boolean speculationChecked;
 
+    @Nullable
+    private final RequestSensors requestSensors = RequestTracker.instance.get();
+    private final ExecutionTimeSensorAccumulator executionTimes;
+
     TrieReadRequest(List<Replica> initialReplicas,
                     List<ReadCommand> initialCommands,
                     Verb verb,
@@ -181,6 +191,7 @@ final class TrieReadRequest
         this.cl = cl;
         this.blockFor = blockFor;
         this.required = Math.min(maxSlots, Math.max(1, blockFor));
+        this.executionTimes = new ExecutionTimeSensorAccumulator(required);
         this.requireData = requireData;
         this.singleResponse = singleResponse;
         this.cfs = cfs;
@@ -466,7 +477,7 @@ final class TrieReadRequest
         Message<ReadCommand> msg = Message.outWithFlags(verb, cmd, requestTime, flags);
         if (cmd instanceof PartitionRangeReadCommand)
             msg = ((PartitionRangeReadCommand) cmd).addReplicatedRanges(msg);
-        MessagingService.instance().sendWithCallback(msg, replica.endpoint(), new RequestCallback<TrieReadResponse>()
+        MessagingService.instance().sendWithCallback(msg, replica.endpoint(), new ReadRequestCallback<TrieReadResponse>()
         {
             @Override
             public void onResponse(Message<TrieReadResponse> response)
@@ -485,6 +496,24 @@ final class TrieReadRequest
             {
                 return true;
             }
+
+            @Override
+            public Context sensorsContext()
+            {
+                return Context.from(baseCommand);
+            }
+
+            @Override
+            public RequestSensors getRequestSensors()
+            {
+                return requestSensors;
+            }
+
+            @Override
+            public void accumulateExecutionTimeSensor(Context context, Type type, double value)
+            {
+                executionTimes.accumulate(context, type, value);
+            }
         });
     }
 
@@ -502,7 +531,9 @@ final class TrieReadRequest
         boolean stored = false;
         try
         {
+            long startNanos = Clock.Global.nanoTime();
             localRsp = executeLocally(cmd, singleResponse, requestTime, deadlineNanos);
+            executionTimes.accumulate(Context.from(cmd), Type.READ_EXECUTION_TIME, Clock.Global.nanoTime() - startNanos);
             if (Clock.Global.nanoTime() >= deadlineNanos)
             {
                 recordFailure(self, RequestFailureReason.TIMEOUT, null);
@@ -570,6 +601,7 @@ final class TrieReadRequest
                 return false;
             }
         }
+        executionTimes.onResponse(requestSensors);
         if (retainPayload)
             rsp.retain();
         results[slot] = rsp;

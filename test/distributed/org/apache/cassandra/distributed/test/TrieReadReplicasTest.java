@@ -17,29 +17,48 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.List;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.QueryHandler;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.sensors.ActiveSensorsFactory;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SENSORS_FACTORY;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SENSORS_VIA_NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /// Tests of trie reads from several replicas, on one cluster.
 public class TrieReadReplicasTest extends TestBaseImpl
 {
+    private static WithProperties properties;
     private static Cluster cluster;
 
     @BeforeClass
     public static void startCluster() throws IOException
     {
+        properties = new WithProperties().set(SENSORS_FACTORY, ActiveSensorsFactory.class.getName())
+                                         .set(SENSORS_VIA_NATIVE_PROTOCOL, true);
         cluster = init(Cluster.build(3)
                               .withConfig(cfg -> cfg.with(Feature.NETWORK, Feature.GOSSIP)
                                                     .set("storage_compatibility_mode", StorageCompatibilityMode.NONE.name())
@@ -53,6 +72,7 @@ public class TrieReadReplicasTest extends TestBaseImpl
     {
         if (cluster != null)
             cluster.close();
+        properties.close();
     }
 
     @Test
@@ -67,5 +87,47 @@ public class TrieReadReplicasTest extends TestBaseImpl
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 1")), row(1, 1, 1));
         assertEquals(2, cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck FROM %s.t_keys"), ConsistencyLevel.ALL).length);
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 2")), row(2, 1, 1));
+    }
+
+    @Test
+    public void testSensors()
+    {
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_sensors (pk int, ck int, v text, PRIMARY KEY (pk, ck))"));
+        for (int ck = 0; ck < 10; ck++)
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_sensors (pk, ck, v) VALUES (1, ?, 'value')"), ConsistencyLevel.ALL, ck);
+
+        for (String select : List.of("SELECT * FROM %s.t_sensors WHERE pk = 1",
+                                     "SELECT * FROM %s.t_sensors",
+                                     "SELECT count(*) FROM %s.t_sensors WHERE pk = 1"))
+        {
+            String query = withKeyspace(select);
+            for (boolean forClient : new boolean[]{ false, true })
+            {
+                double bytes = readSensor(query, "ONE", forClient, "READ_BYTES");
+                assertTrue(query, bytes > 0);
+                assertEquals(query, 3 * bytes, readSensor(query, "ALL", forClient, "READ_BYTES"), 0);
+                assertTrue(query, readSensor(query, "ALL", forClient, "READ_EXECUTION_TIME") > 0);
+            }
+        }
+    }
+
+    private static double readSensor(String query, String consistency, boolean forClient, String type)
+    {
+        return cluster.get(1).callOnInstance(() -> {
+            ByteBuffer value = execute(query, consistency, forClient).getCustomPayload().get(type + "_REQUEST." + KEYSPACE + ".t_sensors");
+            return value == null ? 0 : ByteBufferUtil.toDouble(value);
+        });
+    }
+
+    private static ResultMessage<?> execute(String query, String consistency, boolean forClient)
+    {
+        QueryHandler.Prepared prepared = QueryProcessor.prepareInternal(query);
+        SelectStatement select = (SelectStatement) prepared.statement;
+        QueryOptions options = QueryOptions.create(org.apache.cassandra.db.ConsistencyLevel.valueOf(consistency),
+                                                   null, false, PageSize.inRows(100), null, null,
+                                                   ProtocolVersion.CURRENT, prepared.keyspace);
+        Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
+        return forClient ? select.executeForClient(QueryProcessor.internalQueryState(), options, requestTime)
+                         : select.execute(QueryProcessor.internalQueryState(), options, requestTime);
     }
 }

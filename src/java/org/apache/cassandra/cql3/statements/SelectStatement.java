@@ -539,7 +539,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 if (result instanceof ResultMessage.Rows)
                     checkReadSize(((ResultMessage.Rows) result).result, options);
                 if (result != null)
+                {
+                    addSensors(result, options);
                     return result;
+                }
             }
         }
 
@@ -883,25 +886,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         }
         // The iterator is now closed: any doOnClose callbacks (e.g. StorageProxy.getRangeSlice's populateCostSensors)
         // have fired and sensor values are fully populated before we read them below.
-        RequestSensors sensors = RequestTracker.instance.get();
-        if (sensors != null)
-        {
-            sensors.syncAllSensors();
-
-            Context context = Context.from(this.table);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_BYTES);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_EXECUTION_TIME);
-            Context requestContext = Context.from(sensors);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.READ_COST);
-            // Registered only for SERIAL/LOCAL_SERIAL reads (to cover the Paxos write work); absent for regular reads
-            // and silently skipped by addSensorToCQLResponse in that case.
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.WRITE_COST);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.TOTAL_COST);
-            // Non-zero only for SERIAL/LOCAL_SERIAL reads (Paxos Prepare+Propose+optional replay Commit); zero
-            // for regular reads and silently skipped by addSensorToCQLResponse's zero-value guard in that case.
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_EXECUTION_TIME);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_BYTES);
-        }
+        addSensors(msg, options);
         return msg;
     }
 
@@ -1044,25 +1029,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         }
         // The iterator is now closed: any doOnClose callbacks (e.g. StorageProxy.getRangeSlice's populateCostSensors)
         // have fired and sensor values are fully populated before we read them below.
-        RequestSensors sensors = RequestTracker.instance.get();
-        if (sensors != null)
-        {
-            sensors.syncAllSensors();
-
-            Context context = Context.from(this.table);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_BYTES);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_EXECUTION_TIME);
-            Context requestContext = Context.from(sensors);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.READ_COST);
-            // Registered only for SERIAL/LOCAL_SERIAL reads (to cover the Paxos write work); absent for regular reads
-            // and silently skipped by addSensorToCQLResponse in that case.
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.WRITE_COST);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.TOTAL_COST);
-            // Non-zero only for SERIAL/LOCAL_SERIAL reads (Paxos Prepare+Propose+optional replay Commit); zero
-            // for regular reads and silently skipped by addSensorToCQLResponse's zero-value guard in that case.
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_EXECUTION_TIME);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_BYTES);
-        }
+        addSensors(msg, options);
 
         // Please note that the isExhausted state of the pager only gets updated when we've closed the page, so this
         // shouldn't be moved inside the 'try' above.
@@ -1091,6 +1058,30 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     {
         ResultSet rset = process(partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
         return new ResultMessage.Rows(rset);
+    }
+
+    /// Adds the sensors of the request to its response.
+    private void addSensors(ResultMessage<?> msg, QueryOptions options)
+    {
+        RequestSensors sensors = RequestTracker.instance.get();
+        if (sensors != null)
+        {
+            sensors.syncAllSensors();
+
+            Context context = Context.from(this.table);
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_BYTES);
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_EXECUTION_TIME);
+            Context requestContext = Context.from(sensors);
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.READ_COST);
+            // Registered only for SERIAL/LOCAL_SERIAL reads (to cover the Paxos write work); absent for regular reads
+            // and silently skipped by addSensorToCQLResponse in that case.
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.WRITE_COST);
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.TOTAL_COST);
+            // Non-zero only for SERIAL/LOCAL_SERIAL reads (Paxos Prepare+Propose+optional replay Commit); zero
+            // for regular reads and silently skipped by addSensorToCQLResponse's zero-value guard in that case.
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_EXECUTION_TIME);
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_BYTES);
+        }
     }
 
     @Override

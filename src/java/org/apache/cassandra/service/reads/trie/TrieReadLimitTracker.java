@@ -44,6 +44,10 @@ import org.apache.cassandra.io.sstable.format.trie.LiveSummary;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
@@ -259,6 +263,9 @@ final class TrieReadLimitTracker
 
     void recordMetricsAndWarnings()
     {
+        RequestSensors sensors = RequestTracker.instance.get();
+        if (sensors != null)
+            sensors.incrementSensor(Context.from(command), Type.READ_BYTES, logicalLiveDataSize);
         boolean isTombstoneWarningTriggered = tombstoneCounter.checkAndTriggerWarning();
         cfs.metric.incLiveRows(rowCount);
         cfs.metric.incTombstones(visitedTombstones, isTombstoneWarningTriggered);
