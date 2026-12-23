@@ -262,6 +262,14 @@ Upgrading
       error counts the nodes that own data. It is also refused if no node has joined the ring.
     - A node that starts while a peer is down shows that peer as DN in `nodetool status`, instead of ?N, and stops
       storing hints for it after max_hint_window.
+    - Data of a table that is being streamed to a node while the table is truncated is not added any more. A bootstrap,
+      rebuild, decommission or move discards it and goes on. It fails if the data is complete while the node is still
+      truncating the table, and that truncation then fails or the node has to wait for it longer than
+      truncate_request_timeout. A repair or bulk load (sstableloader) of the table always fails. An operation that
+      failed has to be resumed or run again. Before, the truncated rows came back in all of these cases. They still do
+      on nodes that are not upgraded yet, and can when the data to stream was chosen before the TRUNCATE and starts to
+      be streamed once the receiving node is truncated. A view update that was sent before the TRUNCATE and arrives
+      after it can also leave a row in a materialized view.
 
 Deprecation
 -----------
