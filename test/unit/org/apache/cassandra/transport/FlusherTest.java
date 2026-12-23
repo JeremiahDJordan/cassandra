@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.transport;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -32,10 +33,13 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.exceptions.ExceptionCode;
+import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.metrics.ClientMessageSizeMetrics;
 import org.apache.cassandra.net.FrameEncoder;
 import org.apache.cassandra.net.FrameEncoderCrc;
+import org.apache.cassandra.service.reads.trie.RefCountedTrieBuffer;
 import org.apache.cassandra.transport.messages.ErrorMessage;
 import org.apache.cassandra.transport.messages.EventMessage;
 import org.apache.cassandra.transport.messages.ResultMessage;
@@ -257,6 +261,52 @@ public class FlusherTest
         Assertions.assertThat(written.buffer.getShort(2)).as("stream id in the written frame").isEqualTo((short) 42);
         written.release();
         Assertions.assertThat(request.body.refCnt()).as("request should have been released").isZero();
+    }
+
+    @Test
+    public void testTrieRowsAreReleasedByFlusher() throws IOException
+    {
+        // sent, closed channel, and an encoding that fails as a value of the custom payload has no key
+        for (boolean open : new boolean[]{ true, false })
+        {
+            for (boolean encodes : new boolean[]{ true, false })
+            {
+                EmbeddedChannel channel = new EmbeddedChannel();
+                if (!open)
+                    channel.close().syncUninterruptibly();
+
+                long pooledBefore = RefCountedTrieBuffer.activePooledCount();
+                RefCountedTrieBuffer buffer;
+                try (DataInputBuffer in = new DataInputBuffer(new byte[]{ 1 }))
+                {
+                    buffer = RefCountedTrieBuffer.readPooled(in, 1);
+                }
+                ResultSet.ResultMetadata metadata = new ResultSet.ResultMetadata(Collections.emptyList());
+                metadata.setSkipMetadata();
+                Message.Response response = new ResultMessage.TrieRows(metadata, null, Collections.singletonList(
+                    ResultMessage.TrieRows.Segment.builder().rowCount(1).liveTrie(buffer).build()));
+                if (!encodes)
+                    response.setCustomPayload(Collections.singletonMap(null, ByteBufferUtil.bytes("value")));
+
+                Envelope request = envelope(ProtocolVersion.V5, 16);
+                Flusher flusher = Flusher.immediate(channel.eventLoop());
+                flusher.enqueue(new Flusher.FlushItem.Framed(channel, response, ProtocolVersion.V5, 1, request, FrameEncoder.PayloadAllocator.simple, item -> {
+                    item.requestEnvelope.release();
+                    item.response.release();
+                }));
+                Assertions.assertThat(buffer.refCount()).as("the event loop has yet to encode the segment").isOne();
+                flusher.run();
+
+                Assertions.assertThat(RefCountedTrieBuffer.activePooledCount()).isEqualTo(pooledBefore);
+                FrameEncoder.Payload written = channel.readOutbound();
+                Assertions.assertThat(written != null).isEqualTo(open);
+                if (written != null)
+                {
+                    Assertions.assertThat(written.buffer.get(4)).isEqualTo((byte) (encodes ? Message.Type.RESULT : Message.Type.ERROR).opcode);
+                    written.release();
+                }
+            }
+        }
     }
 
     @Test
