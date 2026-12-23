@@ -87,6 +87,7 @@ import org.apache.cassandra.cache.RowCacheKey;
 import org.apache.cassandra.cache.RowCacheSentinel;
 import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.concurrent.FutureTask;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLog;
@@ -188,6 +189,7 @@ import org.apache.cassandra.service.snapshot.SnapshotType;
 import org.apache.cassandra.service.snapshot.TableSnapshot;
 import org.apache.cassandra.streaming.TableStreamManager;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
@@ -380,6 +382,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
     }
     private volatile STATUS status = STATUS.VALID;
+
+    /**
+     * Whether the files of the live sstables stay on disk when this table is dropped, as its snapshot failed.
+     */
+    private volatile boolean keepsDroppedSSTables = false;
 
     /**
      * The factory of the current memtable, which creates the memtables. A schema change sets it in its {@link #reload},
@@ -4462,7 +4469,32 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (logger.isTraceEnabled())
             logger.trace("CFS {} is being dropped: compactions stopped", name);
 
-        data.notifyDropped(DatabaseDescriptor.getAutoSnapshotTtl());
+        try
+        {
+            data.notifyDropped(DatabaseDescriptor.getAutoSnapshotTtl());
+        }
+        catch (Throwable t)
+        {
+            // the drop is part of the cluster metadata, so this node has to apply it without the snapshot
+            keepsDroppedSSTables = true;
+            logger.error("Unable to take a snapshot of dropped table {}. Its data files stay in {}. Rows that weren't flushed can be " +
+                         "missing from them. Restore the table from them, for example with nodetool import before you create its " +
+                         "indexes, or delete them by hand. " +
+                         "Move them away before you create a table with the same id, or with the same name if the directory has no id " +
+                         "in its name, as this node loads them otherwise.",
+                         getKeyspaceTableName(), directories.getCFDirectories(), t);
+            // The disk failure policy can stop the native transport and gossip or exit. That waits until the drop is applied,
+            // and doesn't block the thread that applies it.
+            Stage.MISC.execute(() -> {
+                ClusterMetadataService.instance().log().waitForHighestConsecutive();
+                JVMStabilityInspector.inspectThrowable(t);
+            });
+        }
+    }
+
+    public boolean keepsDroppedSSTables()
+    {
+        return keepsDroppedSSTables;
     }
 
     void onTableDroppedPostCommitlogSegmentRecycling()
@@ -4669,11 +4701,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                                   .skipFlush()
                                   .cfs(this)
                                   .build();
-        List<TableSnapshot> snapshots = SnapshotManager.instance.takeSnapshot(options);
-        // TakeSnapshotTask logs and drops a snapshot it fails to create
-        if (snapshots.isEmpty())
-            throw new RuntimeException(String.format("Unable to create snapshot %s for %s", snapshotName, getKeyspaceTableName()));
-        return snapshots.get(0);
+        return SnapshotManager.instance.takeSnapshot(options).get(0);
     }
 
     /**

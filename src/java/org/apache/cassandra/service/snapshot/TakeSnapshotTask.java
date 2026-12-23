@@ -19,11 +19,12 @@
 package org.apache.cassandra.service.snapshot;
 
 import java.io.IOException;
-import java.io.PrintStream;
+import java.io.Writer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -47,9 +48,9 @@ import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.utils.Throwables;
 
 public class TakeSnapshotTask extends AbstractSnapshotTask<List<TableSnapshot>>
 {
@@ -114,9 +115,17 @@ public class TakeSnapshotTask extends AbstractSnapshotTask<List<TableSnapshot>>
         assert snapshotName != null : "You need to call getSnapshotsToCreate() first";
 
         List<TableSnapshot> createdSnapshots = new ArrayList<>();
+        List<String> failedTables = new ArrayList<>();
+        Throwable failure = null;
 
         for (Map.Entry<ColumnFamilyStore, TableSnapshot> entry : snapshotsToCreate.entrySet())
         {
+            // an ephemeral snapshot can be taken again, which adds to its directories
+            List<File> newDirectories = new ArrayList<>();
+            for (File directory : entry.getValue().getDirectories())
+                if (!directory.exists())
+                    newDirectories.add(directory);
+
             try
             {
                 ColumnFamilyStore cfs = entry.getKey();
@@ -136,13 +145,40 @@ public class TakeSnapshotTask extends AbstractSnapshotTask<List<TableSnapshot>>
             catch (Throwable t)
             {
                 logger.warn(String.format("Unable to create snapshot %s for %s", entry.getValue().getTag(), entry.getKey().getKeyspaceTableName()), t);
+                // files left behind would be loaded as a snapshot when the node restarts
+                failure = Throwables.merge(failure, deleteDirectories(newDirectories, t));
+                failedTables.add(entry.getKey().getKeyspaceTableName());
                 // if we fail to take a snapshot, there is its phantom / in-progress representation among manager's taken snapshots,
                 // so we need to remove it from there to not appear in the outputs / not leak
-                manager.getSnapshots().remove(entry.getValue());
+                if (!entry.getValue().isCompleted())
+                    manager.getSnapshots().remove(entry.getValue());
             }
         }
 
+        if (failure != null)
+            throw new RuntimeException(String.format("Unable to create snapshot %s for %s", snapshotName, String.join(", ", failedTables)), failure);
+
         return createdSnapshots;
+    }
+
+    private static Throwable deleteDirectories(List<File> directories, Throwable accumulate)
+    {
+        for (File directory : directories)
+        {
+            try
+            {
+                if (directory.exists())
+                    directory.deleteRecursive();
+                // the directory of a legacy index is below the one of the snapshot, which another snapshot can use
+                if (Directories.isSecondaryIndexFolder(directory))
+                    directory.parent().tryDelete();
+            }
+            catch (Throwable t)
+            {
+                accumulate = Throwables.merge(accumulate, t);
+            }
+        }
+        return accumulate;
     }
 
     private void createSnapshot(ColumnFamilyStore cfs, TableSnapshot snapshotToCreate, String snapshotName, Instant creationTime)
@@ -309,10 +345,13 @@ public class TakeSnapshotTask extends AbstractSnapshotTask<List<TableSnapshot>>
             if (!schemaFile.parent().exists())
                 schemaFile.parent().tryCreateDirectories();
 
-            try (PrintStream out = new PrintStream(new FileOutputStreamPlus(schemaFile)))
+            // unlike a PrintStream, a Writer throws the errors of a write
+            try (Writer out = schemaFile.newWriter(File.WriteMode.OVERWRITE))
             {
-                SchemaCQLHelper.reCreateStatementsForSchemaCql(cfs.metadata(), cfs.keyspace.getMetadata())
-                               .forEach(out::println);
+                Iterator<String> statements = SchemaCQLHelper.reCreateStatementsForSchemaCql(cfs.metadata(), cfs.keyspace.getMetadata())
+                                                             .iterator();
+                while (statements.hasNext())
+                    out.append(statements.next()).append('\n');
             }
         }
         catch (IOException e)

@@ -405,7 +405,28 @@ public class Tracker
 
     public Throwable dropSSTables(Throwable accumulate)
     {
+        if (!isDummy() && cfstore.keepsDroppedSSTables())
+            return releaseSSTables(accumulate);
         return dropSSTables(Predicates.alwaysTrue(), OperationType.DROP_TABLE, accumulate);
+    }
+
+    /**
+     * Removes all sstables that aren't compacting from the live set, and leaves their files on disk.
+     */
+    private Throwable releaseSSTables(Throwable accumulate)
+    {
+        Pair<View, View> result = apply(view -> {
+            Set<SSTableReader> toRelease = copyOf(filter(view.sstables, notIn(view.compacting)));
+            return updateLiveSet(toRelease, emptySet(), maybeGetSSTableIntervalTreeLatencyMetrics()).apply(view);
+        });
+
+        Set<SSTableReader> released = Sets.difference(result.left.sstables, result.right.sstables);
+        if (released.isEmpty())
+            return accumulate;
+
+        accumulate = updateSizeTracking(released, emptySet(), accumulate);
+        accumulate = release(selfRefs(released), accumulate);
+        return notifySSTablesChanged(released, Collections.emptySet(), OperationType.DROP_TABLE, Optional.empty(), accumulate);
     }
 
     /**

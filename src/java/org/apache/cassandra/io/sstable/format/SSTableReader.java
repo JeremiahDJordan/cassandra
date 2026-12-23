@@ -2102,6 +2102,8 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
                 return;
             }
 
+            stopReadMeterPersistence();
+
             try
             {
                 // don't ideally want to dropPageCache for the file until all instances have been released
