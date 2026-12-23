@@ -196,7 +196,8 @@ final class HintsDispatchExecutor
         private boolean transfer(UUID hostId)
         {
             catalog.stores()
-                   .map(store -> new DispatchHintsTask(store, hostId, true))
+                   // hints for Accord mutations aren't for a host, this node delivers them itself
+                   .map(store -> new DispatchHintsTask(store, store.hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID) ? store.hostId : hostId, true))
                    .forEach(Runnable::run);
 
             return !catalog.hasFiles();
