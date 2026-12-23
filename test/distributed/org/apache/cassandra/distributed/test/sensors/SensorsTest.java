@@ -52,6 +52,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.sensors.ActiveSensorsFactory;
 import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.SensorsCustomParams;
 import org.apache.cassandra.sensors.TestCostCalculator;
 import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.transport.Dispatcher;
@@ -496,8 +497,8 @@ public class SensorsTest extends TestBaseImpl
         // work around serializability of @Parameterized.Parameter by providing a locally scoped variable
         String query = this.testQuery;
         boolean paging = this.paging;
-        // The cluster is shared across scenarios, so SENSORS_VIA_NATIVE_PROTOCOL must be set inside the node's
-        // classloader via runOnInstance rather than on the outer test JVM — the node won't see outer JVM property changes.
+        // The cluster is shared across scenarios, so the propagation must be switched inside the node's
+        // classloader via runOnInstance rather than on the outer test JVM — the node won't see changes in the outer JVM.
         // Any methods used inside the runOnInstance() block should be static, otherwise java.io.NotSerializableException will be thrown
         // Passed as a String: the node runs in an isolated classloader, so the dtest-api enum is converted by name there.
         String serialCL = this.serialConsistency == null ? null : this.serialConsistency.name();
@@ -511,7 +512,7 @@ public class SensorsTest extends TestBaseImpl
         cluster.get(1).acceptsOnInstance(
                (IIsolatedExecutor.SerializableConsumer<AtomicReference<Map<String, ByteBuffer>>>)
                (reference) -> {
-                   CassandraRelevantProperties.SENSORS_VIA_NATIVE_PROTOCOL.setBoolean(propagateViaNativeProtocol);
+                   SensorsCustomParams.setViaNativeProtocol(propagateViaNativeProtocol);
                    ResultMessage<?> result = serialCL != null ? executeWithResultSerial(query, serialCL, paging)
                                                               : paging ? executeWithResult(query)
                                                                        : executeWithResultNoPaging(query);
@@ -604,7 +605,7 @@ public class SensorsTest extends TestBaseImpl
         cluster.get(1).acceptsOnInstance(
                (IIsolatedExecutor.SerializableConsumer<AtomicReference<Map<String, ByteBuffer>>>)
                (reference) -> {
-                   CassandraRelevantProperties.SENSORS_VIA_NATIVE_PROTOCOL.setBoolean(true);
+                   SensorsCustomParams.setViaNativeProtocol(true);
                    reference.set(executeWithResult(insert).getCustomPayload());
                })
                .accept(refNoTrace);
@@ -629,7 +630,7 @@ public class SensorsTest extends TestBaseImpl
         cluster.get(1).acceptsOnInstance(
                (IIsolatedExecutor.SerializableConsumer<Object[]>)
                (result) -> {
-                   CassandraRelevantProperties.SENSORS_VIA_NATIVE_PROTOCOL.setBoolean(true);
+                   SensorsCustomParams.setViaNativeProtocol(true);
                    // Ensure stopSession() waits for all Stage.TRACING futures so that
                    // system_traces.sessions is durable before we query it after the call.
                    int prevTimeout = TraceStateImpl.WAIT_FOR_PENDING_EVENTS_TIMEOUT_SECS;
