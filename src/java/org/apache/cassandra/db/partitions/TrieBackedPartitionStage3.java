@@ -136,7 +136,7 @@ public class TrieBackedPartitionStage3 implements Partition
                                    livenessInfo,
                                    Row.Deletion.regular(deletion),
                                    columnsBTree,
-                                   minLocalDeletionTime);
+                                   deletion.isLive() ? minLocalDeletionTime : Long.MIN_VALUE);
         }
 
         public int dataSize()
