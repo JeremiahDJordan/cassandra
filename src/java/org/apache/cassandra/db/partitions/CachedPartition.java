@@ -43,15 +43,14 @@ public interface CachedPartition extends Partition, IRowCacheEntry
     public int rowCount();
 
     /**
-     * The number of rows that were live at the time the partition was cached.
+     * Whether all the rows of the partition were cached.
      *
      * See {@link org.apache.cassandra.db.ColumnFamilyStore#isFilterFullyCoveredBy} to see why we need this.
      *
-     * @return the number of rows in this partition that were live at the time the
-     * partition was cached (this can be different from the number of live rows now
-     * due to expiring cells).
+     * @return whether the partition had fewer live rows than the table cached per partition at the time the
+     * partition was cached (both can be different now).
      */
-    public int cachedLiveRows();
+    public boolean isFullyCached();
 
     /**
      * The number of rows in this cached partition that have at least one non-expiring
