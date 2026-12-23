@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -35,6 +36,7 @@ import com.vdurmont.semver4j.Semver;
 import com.vdurmont.semver4j.Semver.SemverType;
 
 import org.junit.After;
+import org.junit.AfterClass;
 import org.junit.Assume;
 import org.junit.BeforeClass;
 
@@ -53,10 +55,13 @@ import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.DistributedTestBase;
 import org.apache.cassandra.distributed.shared.ThrowingRunnable;
 import org.apache.cassandra.distributed.shared.Versions;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.SimpleGraph;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_SETTLE_MIN_WAIT_MS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_SETTLE_POLL_INTERVAL_MS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_40_DTEST_JAR_DIR;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.shared.Versions.Version;
@@ -66,10 +71,13 @@ import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
+import static org.awaitility.Awaitility.await;
 
 public class UpgradeTestBase extends DistributedTestBase
 {
     private static final Logger logger = LoggerFactory.getLogger(UpgradeTestBase.class);
+
+    private static final WithProperties gossipSettleProperties = new WithProperties();
 
     @After
     public void afterEach()
@@ -81,8 +89,17 @@ public class UpgradeTestBase extends DistributedTestBase
     public static void beforeClass() throws Throwable
     {
         ICluster.setup();
+
+        // tests wait for the nodes to see each other instead, see awaitLiveMembers
+        gossipSettleProperties.set(GOSSIP_SETTLE_MIN_WAIT_MS, 0)
+                              .set(GOSSIP_SETTLE_POLL_INTERVAL_MS, 250);
     }
 
+    @AfterClass
+    public static void afterClass()
+    {
+        gossipSettleProperties.close();
+    }
 
     public UpgradeableCluster.Builder builder()
     {
@@ -485,6 +502,7 @@ public class UpgradeTestBase extends DistributedTestBase
                                     cluster.get(n).config().set("storage_compatibility_mode", mode.toString());
                                 runBeforeNodeRestart.run(cluster, n);
                                 cluster.get(n).startup();
+                                awaitLiveMembers(cluster);
                                 runAfterNodeUpgrade.run(cluster, n);
                             }
 
@@ -542,6 +560,20 @@ public class UpgradeTestBase extends DistributedTestBase
             return this;
         }
      }
+
+    /**
+     * Waits until every running node sees every running node up. Nodes without gossip don't wait.
+     */
+    protected static void awaitLiveMembers(UpgradeableCluster cluster)
+    {
+        await().atMost(1, TimeUnit.MINUTES)
+               .until(() -> {
+                   long running = cluster.stream().filter(i -> !i.isShutdown()).count();
+                   return cluster.stream()
+                                 .filter(i -> !i.isShutdown() && i.config().has(GOSSIP))
+                                 .allMatch(i -> i.liveMemberCount() == running);
+               });
+    }
 
     private static void triggerGC()
     {
