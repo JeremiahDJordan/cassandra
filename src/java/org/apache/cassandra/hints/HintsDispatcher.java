@@ -272,6 +272,7 @@ final class HintsDispatcher implements AutoCloseable
         while ((hint = hintsNeedingRehinting.poll()) != null)
         {
             HintsService.instance.writeForAllReplicas(hint);
+            Hint rehinted = hint;
             Mutation mutation = hint.mutation;
             // Also may need to apply locally because it's possible this is from the batchlog
             // and we never applied it locally
@@ -290,7 +291,9 @@ final class HintsDispatcher implements AutoCloseable
                     public void run()
                     {
                         approxStartTimeNanos = MonotonicClock.Global.approxTime.now();
-                        mutation.apply();
+                        Mutation filtered = rehinted.filterOutdated(mutation);
+                        if (filtered != null)
+                            filtered.apply();
                     }
 
                     @Override
@@ -420,10 +423,12 @@ final class HintsDispatcher implements AutoCloseable
         SplitMutation<Mutation> splitMutation = ConsensusMigrationMutationHelper.instance().splitMutationIntoAccordAndNormal(hint.mutation, cm);
         if (splitMutation.accordMutation == null)
             return new SplitHint(null, hint);
+        // unlike the normal part, it isn't filtered by the replicas
+        Mutation accordMutation = hint.filterOutdated(splitMutation.accordMutation);
         if (splitMutation.normalMutation == null)
-            return new SplitHint(splitMutation.accordMutation, null);
+            return new SplitHint(accordMutation, null);
         Hint normalHint = Hint.create(splitMutation.normalMutation, hint.creationTime, splitMutation.normalMutation.smallestGCGS());
-        return new SplitHint(splitMutation.accordMutation, normalHint);
+        return new SplitHint(accordMutation, normalHint);
     }
 
     /*
