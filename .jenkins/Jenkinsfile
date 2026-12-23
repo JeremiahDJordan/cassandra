@@ -230,7 +230,7 @@ def tasks() {
     'jvm-dtest-apache-5.0.9': [splits: 1],
     'jvm-dtest-apache-latest': [splits: 1],
     'jvm-dtest-datastax-4.0': [splits: 1],
-    'simulator-dtest': [splits: 1, size: 'large'],
+    'simulator-dtest': [splits: 2, size: 'large'],
     'dtest': [splits: 64, size: 'large'],
     'dtest-novnode': [splits: 64, size: 'large'],
     'dtest-latest': [splits: 64, size: 'large'],
