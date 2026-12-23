@@ -68,7 +68,7 @@ abstract class LegacyAbstractCompactionStrategy extends AbstractCompactionStrate
         @SuppressWarnings("resource")
         public Collection<AbstractCompactionTask> getNextBackgroundTasks(long gcBefore)
         {
-            CompactionPick previous = null;
+            Set<Set<CompactionSSTable>> tried = new HashSet<>();
             while (true)
             {
                 CompactionAggregate compaction = getNextBackgroundAggregate(gcBefore);
@@ -77,7 +77,7 @@ abstract class LegacyAbstractCompactionStrategy extends AbstractCompactionStrate
 
                 // Already tried acquiring references without success. It means there is a race with
                 // the tracker but candidate SSTables were not yet replaced in the compaction strategy manager
-                if (compaction.getSelected().equals(previous))
+                if (!tried.add(compaction.getSelected().sstables()))
                 {
                     logger.warn("Could not acquire references for compacting SSTables {} which is not a problem per se," +
                                 "unless it happens frequently, in which case it must be reported. Will retry later.",
@@ -101,8 +101,6 @@ abstract class LegacyAbstractCompactionStrategy extends AbstractCompactionStrate
                 // no longer present (due to races in getting the notification), or because we still haven't
                 // received any replace notifications. Remove any non-live sstables we track and try again.
                 removeDeadSSTables();
-
-                previous = selected;
             }
         }
 
