@@ -164,6 +164,9 @@ Upgrading
       nb ones as they are; with bti selected (HCD_1 only) it rewrites both at bti cc. A tool whose cassandra.yaml has
       no storage_compatibility_mode writes as a node with that file runs, in HCD_1; a client without the property
       still writes as in NONE.
+    - nodetool relocatesstables, and nodetool compact of a table that does not use UnifiedCompactionStrategy, now fail
+      with an error if the running compactions of the table can not be stopped. Before, relocatesstables reported
+      success although nothing was done.
 
 5.0.7
 ======
