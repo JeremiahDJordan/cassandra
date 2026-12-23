@@ -33,6 +33,7 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -55,6 +56,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
@@ -148,6 +150,7 @@ import org.apache.cassandra.service.AsyncCompletion;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.RequestContext;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.AggregationQueryPager;
 import org.apache.cassandra.service.pager.PagingState;
@@ -162,6 +165,7 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
@@ -478,8 +482,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     }
 
     /**
-     * As {@link #executeForClient}, but the returned future may complete on another thread. A read that the trie read
-     * path takes runs on the calling thread.
+     * As {@link #executeForClient}, but the returned future may complete on another thread.
      */
     @Override
     public Future<ResultMessage> executeAsync(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
@@ -545,6 +548,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         if (options.isReadThresholdsEnabled())
             query.trackWarnings();
 
+        // UDFs, including those of column masks, may wait for their own threads, so the thread that completes the read
+        // must not run them. A read with a row filter may be read again (see executeForRows).
+        boolean completesAsync = async
+                                 && !usesUserFunctions
+                                 && !table.hasMaskedColumns()
+                                 && query.rowFilter().isEmpty();
+
         if (forClient && externalQuery == null && aggregationSpec == null)
         {
             TrieReadPlan.NativePlan nativePlan = TrieReadPlan.planNativeRead(table,
@@ -558,16 +568,22 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                                              userLimit,
                                                                              userPerPartitionLimit,
                                                                              userOffset != NO_OFFSET);
+            if (nativePlan != null && completesAsync)
+            {
+                // nothing may fail between startAsyncRead, which counts the read as in flight, and executeAsync
+                RequestContext context = RequestContext.capture();
+                if (TrieNativeReadExecutor.startAsyncRead(nativePlan))
+                    return trieResultOr(TrieNativeReadExecutor.executeAsync(nativePlan, requestTime),
+                                        options,
+                                        () -> executeForRows(state, options, cl, query, false, selectors, aggregationSpec, nowInSec, userLimit,
+                                                             userOffset, pageSize, unmask, requestTime, false),
+                                        context);
+            }
             if (nativePlan != null)
             {
                 ResultMessage<?> result = TrieNativeReadExecutor.execute(nativePlan, requestTime);
-                if (result instanceof ResultMessage.Rows)
-                    checkReadSize(((ResultMessage.Rows) result).result, options);
                 if (result != null)
-                {
-                    addSensors(result, options);
-                    return ImmediateFuture.success(result);
-                }
+                    return ImmediateFuture.success(afterTrieRead(result, options));
             }
         }
 
@@ -583,15 +599,93 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             }
         }
 
+        return executeForRows(state, options, cl, query, externalQuery != null, selectors, aggregationSpec, nowInSec, userLimit,
+                              userOffset, pageSize, unmask, requestTime, completesAsync);
+    }
+
+    /**
+     * Checks the size of a result encoded from the responses of trie reads, and adds the sensors of the request to it.
+     */
+    private ResultMessage<?> afterTrieRead(ResultMessage<?> result, QueryOptions options)
+    {
+        try
+        {
+            if (result instanceof ResultMessage.Rows)
+                checkReadSize(((ResultMessage.Rows) result).result, options);
+            addSensors(result, options);
+            return result;
+        }
+        catch (Throwable t)
+        {
+            result.release();
+            throw t;
+        }
+    }
+
+    /**
+     * Returns the result of a trie read, or what {@code legacyRead} returns if that is {@code null}. That read may block,
+     * so it runs on the request executor.
+     */
+    private Future<ResultMessage> trieResultOr(Future<ResultMessage<?>> trieResult,
+                                               QueryOptions options,
+                                               Supplier<Future<ResultMessage>> legacyRead,
+                                               RequestContext context)
+    {
+        AsyncPromise<ResultMessage> result = new AsyncPromise<>();
+        trieResult.addCallback((read, failure) -> {
+            if (failure != null)
+            {
+                result.tryFailure(failure);
+            }
+            else if (read != null)
+            {
+                ResultMessage<?> response;
+                try
+                {
+                    response = afterTrieRead(read, options);
+                }
+                catch (Throwable t)
+                {
+                    result.tryFailure(t);
+                    return;
+                }
+                result.trySuccess(response);
+            }
+            else
+            {
+                AsyncCompletion.execute(Stage.NATIVE_TRANSPORT_REQUESTS.executor(), () -> context.run(() -> {
+                    try
+                    {
+                        result.trySuccess(legacyRead.get().syncUninterruptibly().getNow());
+                    }
+                    catch (Throwable t)
+                    {
+                        result.tryFailure(t);
+                    }
+                }), context, result, ignored -> {});
+            }
+        });
+        return result;
+    }
+
+    private Future<ResultMessage> executeForRows(QueryState state,
+                                                 QueryOptions options,
+                                                 ConsistencyLevel cl,
+                                                 ReadQuery query,
+                                                 boolean isExternalQuery,
+                                                 Selectors selectors,
+                                                 AggregationSpecification aggregationSpec,
+                                                 long nowInSec,
+                                                 int userLimit,
+                                                 int userOffset,
+                                                 PageSize pageSize,
+                                                 boolean unmask,
+                                                 Dispatcher.RequestTime requestTime,
+                                                 boolean completesAsync)
+    {
         if (query.limits().isGroupByLimit() && pageSize != null && pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES)
             throw new InvalidRequestException("Paging in bytes cannot be specified for aggregation queries");
 
-        // UDFs, including those of column masks, may wait for their own threads, so the thread that completes the read
-        // must not run them. A read with a row filter may be read again below.
-        boolean completesAsync = async
-                                 && !usesUserFunctions
-                                 && !table.hasMaskedColumns()
-                                 && query.rowFilter().isEmpty();
         Future<ResultMessage> rows = executeQuery(query, cl, state, options, selectors, pageSize, nowInSec, userLimit, userOffset,
                                                   aggregationSpec, requestTime, unmask, completesAsync);
         if (completesAsync || !(rows.cause() instanceof ReadFailureException))
@@ -600,9 +694,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // Nodes below DS 10 refuse a filter that the coordinator made strict when it didn't know of them yet (see
         // RowFilter#relaxableForPeersBelowDS10). Read again from the same paging state, with a row filter built as
         // if those nodes were known.
-        ReadQuery retry = externalQuery == null
-                          ? withRelaxableRowFilter(query, options, state.getClientState())
-                          : null;
+        ReadQuery retry = isExternalQuery
+                          ? null
+                          : withRelaxableRowFilter(query, options, state.getClientState());
         if (retry == null)
             return rows;
 

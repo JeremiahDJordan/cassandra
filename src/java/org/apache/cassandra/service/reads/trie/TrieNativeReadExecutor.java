@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableMap;
@@ -30,6 +31,7 @@ import com.google.common.collect.Iterables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -54,6 +56,7 @@ import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrie;
+import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
@@ -86,7 +89,11 @@ import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 /// Coordinator pass-through executor that serves pre-planned [TrieReadPlan.NativePlan] queries directly as
 /// [ResultMessage.TrieRows], or as encoded [ResultMessage.Rows] for other clients, without materializing intermediate
@@ -111,32 +118,172 @@ public final class TrieNativeReadExecutor
                    : new ResultMessage.Rows(new ResultSet(resultMetadata(plan)));
         }
 
+        ReadState read = new ReadState(plan);
+        return complete(plan, requestTime, read, 0L, () -> {
+            switch (plan.mode)
+            {
+                case TOP_K_SINGLE:
+                    return RawSegments.of(TrieCoordinatorExecutor.executeSinglePartition(plan.topKSinglePlan, requestTime, read.tracker));
+                case TOP_K_RANGE:
+                    return RawSegments.of(TrieCoordinatorExecutor.executeTopKRange(plan.topKRangePlan, requestTime, read.tracker));
+                case SINGLE_PARTITION_GROUP:
+                case COUNT:
+                    return RawSegments.of(executeSinglePartitionGroup(plan, requestTime, read.tracker));
+                case RANGE:
+                    return RawSegments.of(executeRange(plan, requestTime, read.tracker));
+                default:
+                    throw new IllegalStateException("Unexpected native read plan mode: " + plan.mode);
+            }
+        });
+    }
+
+    /// Whether to run the given plan with [#executeAsync]. The read then counts as in flight until that completes (see
+    /// [AsyncTrieRead#tryStart]).
+    public static boolean startAsyncRead(TrieReadPlan.NativePlan plan)
+    {
+        return plan.mode == TrieReadPlan.NativeMode.SINGLE_PARTITION_GROUP
+               && plan.singlePartitionPlans.size() == 1
+               && StorageProxy.canCompleteAsync((SinglePartitionReadCommand.Group) plan.query, plan.consistencyLevel)
+               && AsyncTrieRead.tryStart(plan.singlePartitionPlans);
+    }
+
+    /// As [#execute], for a plan that [#startAsyncRead] allows, but without waiting for the replicas. The returned future
+    /// completes on the thread of the response that completes the read, with the thread-local state of the calling thread.
+    public static Future<ResultMessage<?>> executeAsync(TrieReadPlan.NativePlan plan, Dispatcher.RequestTime requestTime)
+    {
+        ReadState read;
+        AsyncTrieRead<List<TrieReadResponse.TrieDataResponse>> pending;
+        try
+        {
+            read = new ReadState(plan);
+            try
+            {
+                pending = TrieCoordinatorExecutor.executeSinglePartitionsAsync(plan.singlePartitionPlans,
+                                                                               requestTime,
+                                                                               read.tracker,
+                                                                               Stage.NATIVE_TRANSPORT_REQUESTS.executor());
+            }
+            catch (Throwable t)
+            {
+                complete(plan, requestTime, read, 0L, () -> { throw Throwables.throwAsUncheckedException(t); });
+                throw t;
+            }
+        }
+        catch (Throwable t)
+        {
+            StorageProxy.finishAsyncRead();
+            return ImmediateFuture.failure(t);
+        }
+
+        AsyncPromise<ResultMessage<?>> result = new AsyncPromise<>();
+        pending.result().addCallback((resolved, failure) -> {
+            // the in-flight slot covers the completion work that the result's listeners run on this thread
+            try
+            {
+                ResultMessage<?> rows;
+                try
+                {
+                    rows = complete(plan, requestTime, read, pending.completionWaitNanos(), () -> {
+                        if (failure != null)
+                            throw Throwables.throwAsUncheckedException(failure);
+                        return RawSegments.of(resolved);
+                    });
+                }
+                catch (Throwable t)
+                {
+                    result.tryFailure(t);
+                    return;
+                }
+                result.trySuccess(rows);
+            }
+            finally
+            {
+                StorageProxy.finishAsyncRead();
+            }
+        });
+        return result;
+    }
+
+    /// The sensors, tracker, metrics and start time of a read, registered before its requests are sent.
+    private static final class ReadState
+    {
+        private final RequestSensors previousSensors;
+        private final RequestSensors sensors;
+        private final QueryInfoTracker.ReadTracker tracker;
+        private final ClientRequestsMetrics metrics;
+        private final long startNanos;
+
+        private ReadState(TrieReadPlan.NativePlan plan)
+        {
+            TableMetadata table = plan.table;
+            ConsistencyLevel cl = plan.consistencyLevel;
+            ReadQuery query = plan.query;
+            if (plan.isSingle)
+                StorageProxy.checkSinglePartitionReadGates((SinglePartitionReadCommand.Group) query, cl);
+            else
+                StorageProxy.checkRangeReadGates((PartitionRangeReadCommand) query);
+
+            previousSensors = RequestTracker.instance.get();
+            sensors = SensorsFactory.instance.createRequestSensors(Set.of(table.keyspace));
+            Context tableContext = Context.from(table);
+            sensors.registerSensor(tableContext, Type.READ_BYTES);
+            sensors.registerSensor(tableContext, Type.READ_EXECUTION_TIME);
+            Context requestContext = Context.from(sensors);
+            sensors.registerSensor(requestContext, Type.READ_COST);
+            sensors.registerSensor(requestContext, Type.TOTAL_COST);
+            RequestTracker.instance.set(sensors);
+
+            tracker = plan.isSingle
+                ? StorageProxy.queryTracker().onRead(plan.state.getClientState(), table, ((SinglePartitionReadCommand.Group) query).queries, cl)
+                : StorageProxy.queryTracker().onRangeRead(plan.state.getClientState(), table, (PartitionRangeReadCommand) query, cl);
+            metrics = ClientRequestsMetricsProvider.instance.metrics(table.keyspace);
+            startNanos = Clock.Global.nanoTime();
+        }
+    }
+
+    private static final class RawSegments
+    {
+        private final List<TrieReadResponse.TrieDataResponse> segments;
+        @Nullable
+        private final int[] rowOrder;
+
+        private RawSegments(List<TrieReadResponse.TrieDataResponse> segments, @Nullable int[] rowOrder)
+        {
+            this.segments = segments;
+            this.rowOrder = rowOrder;
+        }
+
+        @Nullable
+        private static RawSegments of(@Nullable TrieReadResult result)
+        {
+            return result == null ? null : new RawSegments(result.segments(), result.rowOrder());
+        }
+
+        @Nullable
+        private static RawSegments of(@Nullable List<TrieReadResponse.TrieDataResponse> segments)
+        {
+            return segments == null ? null : new RawSegments(segments, null);
+        }
+    }
+
+    /// Makes the response of a read from the segments that `segmentReader` returns, and records its metrics, sensors
+    /// and errors. Runs once for each [ReadState]. Releases the segments, and on failure also what the response would
+    /// have kept of them. Returns `null` if the read requires legacy execution.
+    @Nullable
+    private static ResultMessage<?> complete(TrieReadPlan.NativePlan plan,
+                                             Dispatcher.RequestTime requestTime,
+                                             ReadState read,
+                                             long completionWaitNanos,
+                                             Supplier<RawSegments> segmentReader)
+    {
         TableMetadata table = plan.table;
         ConsistencyLevel cl = plan.consistencyLevel;
         ReadQuery query = plan.query;
         boolean isSingle = plan.isSingle;
-
-        if (isSingle)
-            StorageProxy.checkSinglePartitionReadGates((SinglePartitionReadCommand.Group) query, cl);
-        else
-            StorageProxy.checkRangeReadGates((PartitionRangeReadCommand) query);
-
-        RequestSensors previousSensors = RequestTracker.instance.get();
-        RequestSensors requestSensors = SensorsFactory.instance.createRequestSensors(Set.of(table.keyspace));
-        Context tableContext = Context.from(table);
-        requestSensors.registerSensor(tableContext, Type.READ_BYTES);
-        requestSensors.registerSensor(tableContext, Type.READ_EXECUTION_TIME);
-        Context requestContext = Context.from(requestSensors);
-        requestSensors.registerSensor(requestContext, Type.READ_COST);
-        requestSensors.registerSensor(requestContext, Type.TOTAL_COST);
-        RequestTracker.instance.set(requestSensors);
-
-        QueryInfoTracker.ReadTracker readTracker = isSingle
-            ? StorageProxy.queryTracker().onRead(plan.state.getClientState(), table, ((SinglePartitionReadCommand.Group) query).queries, cl)
-            : StorageProxy.queryTracker().onRangeRead(plan.state.getClientState(), table, (PartitionRangeReadCommand) query, cl);
-
-        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(table.keyspace);
-        long startNanos = Clock.Global.nanoTime();
+        RequestSensors requestSensors = read.sensors;
+        QueryInfoTracker.ReadTracker readTracker = read.tracker;
+        ClientRequestsMetrics metrics = read.metrics;
+        long startNanos = read.startNanos;
         boolean fellBack = false;
         boolean errored = false;
         List<TrieReadResponse.TrieDataResponse> rawSegments = null;
@@ -144,39 +291,14 @@ public final class TrieNativeReadExecutor
         boolean returnedTrieRows = false;
         try
         {
-            int[] rowOrder = null;
-            switch (plan.mode)
-            {
-                case TOP_K_SINGLE:
-                {
-                    TrieReadResult topK = TrieCoordinatorExecutor.executeSinglePartition(plan.topKSinglePlan, requestTime, readTracker);
-                    rawSegments = topK == null ? null : topK.segments();
-                    rowOrder = topK == null ? null : topK.rowOrder();
-                    break;
-                }
-                case TOP_K_RANGE:
-                {
-                    TrieReadResult topK = TrieCoordinatorExecutor.executeTopKRange(plan.topKRangePlan, requestTime, readTracker);
-                    rawSegments = topK == null ? null : topK.segments();
-                    rowOrder = topK == null ? null : topK.rowOrder();
-                    break;
-                }
-                case SINGLE_PARTITION_GROUP:
-                case COUNT:
-                    rawSegments = executeSinglePartitionGroup(plan, requestTime, readTracker);
-                    break;
-                case RANGE:
-                    rawSegments = executeRange(plan, requestTime, readTracker);
-                    break;
-                default:
-                    throw new IllegalStateException("Unexpected native read plan mode: " + plan.mode);
-            }
-
-            if (rawSegments == null)
+            RawSegments raw = segmentReader.get();
+            if (raw == null)
             {
                 fellBack = true;
                 return null;
             }
+            rawSegments = raw.segments;
+            int[] rowOrder = raw.rowOrder;
 
             // Guard against lagging-replica pre-drop cells when coordinator has dropped columns: require schema match.
             UUID coordSchemaVer = TrieReadMergeResolver.tableSchemaVersion(table);
@@ -194,7 +316,7 @@ public final class TrieNativeReadExecutor
 
             if (plan.mode == TrieReadPlan.NativeMode.COUNT)
             {
-                recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
+                recordReadMetrics(isSingle, query, cl, metrics, startNanos, completionWaitNanos, requestTime);
                 return countResult(plan, rawSegments.get(0));
             }
 
@@ -252,7 +374,7 @@ public final class TrieNativeReadExecutor
                 }
             }
 
-            recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
+            recordReadMetrics(isSingle, query, cl, metrics, startNanos, completionWaitNanos, requestTime);
             ClientRequestSizeMetrics.recordReadResponseMetrics(totalRows, plan.restrictions, plan.selection);
             if (encoder != null)
                 return new ResultMessage.Rows(new ResultSet(resultMetadata, encoder.build(rowOrder)));
@@ -275,7 +397,7 @@ public final class TrieNativeReadExecutor
             }
             errored = true;
             readTracker.onError(e);
-            recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
+            recordReadMetrics(isSingle, query, cl, metrics, startNanos, completionWaitNanos, requestTime);
             throw e;
         }
         catch (ReadTimeoutException e)
@@ -293,7 +415,7 @@ public final class TrieNativeReadExecutor
             }
             errored = true;
             readTracker.onError(e);
-            recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
+            recordReadMetrics(isSingle, query, cl, metrics, startNanos, completionWaitNanos, requestTime);
             throw e;
         }
         catch (ReadAbortException e)
@@ -304,7 +426,7 @@ public final class TrieNativeReadExecutor
                 metrics.rangeMetrics.markAbort(e);
             errored = true;
             readTracker.onError(e);
-            recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
+            recordReadMetrics(isSingle, query, cl, metrics, startNanos, completionWaitNanos, requestTime);
             throw e;
         }
         catch (ReadFailureException e)
@@ -320,7 +442,15 @@ public final class TrieNativeReadExecutor
             }
             errored = true;
             readTracker.onError(e);
-            recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
+            recordReadMetrics(isSingle, query, cl, metrics, startNanos, completionWaitNanos, requestTime);
+            throw e;
+        }
+        catch (OverloadedException e)
+        {
+            // the request executor rejected the completion of an asynchronous read
+            errored = true;
+            readTracker.onError(e);
+            recordReadMetrics(isSingle, query, cl, metrics, startNanos, completionWaitNanos, requestTime);
             throw e;
         }
         finally
@@ -330,7 +460,7 @@ public final class TrieNativeReadExecutor
                 releaseWireSegments(wireSegments);
             if (fellBack)
             {
-                RequestTracker.instance.set(previousSensors);
+                RequestTracker.instance.set(read.previousSensors);
                 readTracker.onDone();
             }
             else if (errored)
@@ -733,9 +863,11 @@ public final class TrieNativeReadExecutor
                                           ConsistencyLevel cl,
                                           ClientRequestsMetrics metrics,
                                           long startNanos,
+                                          long completionWaitNanos,
                                           Dispatcher.RequestTime requestTime)
     {
-        long endTime = Clock.Global.nanoTime();
+        // a read that waits on its own thread doesn't wait for the request executor
+        long endTime = Clock.Global.nanoTime() - completionWaitNanos;
         long latency = endTime - startNanos;
         long serviceLatency = endTime - requestTime.startedAtNanos();
         if (isSingle)

@@ -51,9 +51,11 @@ import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
@@ -64,6 +66,7 @@ import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
+import org.apache.cassandra.service.reads.trie.RefCountedTrieBuffer;
 import org.apache.cassandra.transport.Connection;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.Message;
@@ -71,6 +74,8 @@ import org.apache.cassandra.transport.ProtocolException;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.MD5Digest;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
+import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -902,6 +907,45 @@ public class TrieNativeProtocolReadTest extends CQLTester
         assertFalse(changedTrie.metadata.getFlags().contains(ResultSet.Flag.NO_METADATA));
         assertFalse("Clustering direction change must change TRIE_ROWS resultMetadataId", trieId1.equals(changedTrie.metadata.getResultMetadataId()));
         assertTrue(changedTrie.layout.clusteringComponents.get(0).reversed);
+    }
+
+    @Test
+    public void testFailureAfterProcessingReleasesSegments() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 10)");
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+
+        ResultMessage.TrieRows rows = (ResultMessage.TrieRows) executeCql(trieQueryState(), formatQuery("SELECT v FROM %s WHERE pk = 1"), PageSize.NONE, null);
+        responsesToRelease.clear();
+        Message.Response error = ErrorMessage.fromException(new InvalidRequestException("failed"), e -> false).message;
+        // the read completed before the response was asked for, or completes after it
+        for (boolean completed : new boolean[]{ true, false })
+        {
+            RefCountedTrieBuffer buffer;
+            try (DataInputBuffer in = new DataInputBuffer(new byte[]{ 1 }))
+            {
+                buffer = RefCountedTrieBuffer.readPooled(in, 1);
+            }
+            ResultMessage pooledRows = new ResultMessage.TrieRows(rows.metadata, rows.layout, Collections.singletonList(
+                ResultMessage.TrieRows.Segment.builder().rowCount(1).liveTrie(buffer).build()));
+
+            AsyncPromise<ResultMessage> processed = new AsyncPromise<>();
+            if (completed)
+                processed.setSuccess(pooledRows);
+            Future<Message.Response> response = AsyncStatements.respond(processed,
+                                                                        result -> { throw new IllegalStateException(); },
+                                                                        e -> error,
+                                                                        "completed",
+                                                                        true);
+            assertEquals(completed, response.isDone());
+            if (!completed)
+                processed.setSuccess(pooledRows);
+            assertEquals(error, response.getNow());
+            assertEquals(0, buffer.refCount());
+        }
+        rows.release();
     }
 
     private static QueryState trieQueryState()

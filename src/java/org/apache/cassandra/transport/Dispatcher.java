@@ -574,9 +574,16 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
 
     public boolean isDone()
     {
-        return requestExecutor.getPendingTaskCount() == 0 && requestExecutor.getActiveTaskCount() == 0
+        // the last asynchronous read may have queued the legacy read that replaces it before it stopped counting
+        return isIdle(requestExecutor)
                && StorageProxy.asyncReadsInFlight() == 0
-               && StorageProxy.asyncWritesInFlight() == 0;
+               && StorageProxy.asyncWritesInFlight() == 0
+               && isIdle(requestExecutor);
+    }
+
+    private static boolean isIdle(ExecutorPlus executor)
+    {
+        return executor.getPendingTaskCount() == 0 && executor.getActiveTaskCount() == 0;
     }
 
     public static void shutdown()

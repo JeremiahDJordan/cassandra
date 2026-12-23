@@ -216,6 +216,46 @@ public final class TrieCoordinatorExecutor
         return new AsyncSinglePartitionRead(plan, requestTime, deadlineNanos, req).awaitResult();
     }
 
+    /// Executes pre-planned reads of partitions, other than top-k reads, without waiting for the replicas. Its result has
+    /// the response of each partition, or is `null` if the trie read path can't serve one after all; it is `null` only on
+    /// `executor`.
+    public static AsyncTrieRead<List<TrieReadResponse.TrieDataResponse>> executeSinglePartitionsAsync(List<TrieReadPlan.SinglePartitionPlan> plans,
+                                                                                                      Dispatcher.RequestTime requestTime,
+                                                                                                      QueryInfoTracker.ReadTracker readTracker,
+                                                                                                      ExecutorService executor)
+    {
+        AsyncSinglePartitionRead[] reads = startSinglePartitions(plans, requestTime, readTracker);
+        return AsyncTrieRead.of(requests(reads), reads[0].deadlineNanos, () -> resolveSinglePartitions(reads), executor);
+    }
+
+    @Nullable
+    private static List<TrieReadResponse.TrieDataResponse> resolveSinglePartitions(AsyncSinglePartitionRead[] reads)
+    {
+        List<TrieReadResponse.TrieDataResponse> responses = new ArrayList<>(reads.length);
+        boolean complete = false;
+        try
+        {
+            for (AsyncSinglePartitionRead read : reads)
+            {
+                TrieDataResolver.ResolvedRead resolved = read.awaitResolved(false);
+                if (resolved == null)
+                    return null;
+                responses.add(resolved.response);
+            }
+            complete = true;
+            return responses;
+        }
+        finally
+        {
+            if (!complete)
+            {
+                cancelRemaining(reads, 0);
+                for (int i = 0; i < responses.size(); i++)
+                    responses.get(i).release();
+            }
+        }
+    }
+
     /// Starts reads of partitions concurrently; only the last may run a local read on the calling thread.
     private static AsyncSinglePartitionRead[] startSinglePartitions(List<TrieReadPlan.SinglePartitionPlan> plans,
                                                                     Dispatcher.RequestTime requestTime,
