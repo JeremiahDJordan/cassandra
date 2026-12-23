@@ -42,7 +42,6 @@ import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.Trie;
-import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -167,7 +166,7 @@ final class TrieRowsEncoder
 
         try (Cursor<Content> cursor = partitions.cursor(isReversed ? Direction.REVERSE : Direction.FORWARD))
         {
-            Path path = new Path();
+            TrackedPath path = new TrackedPath();
             Content next = BasicCursor.content(cursor, cursor.getPositionAndAssertFresh());
             if (next == null)
                 next = cursor.advanceToContent(path);
@@ -211,7 +210,7 @@ final class TrieRowsEncoder
         finishPartition();
     }
 
-    private ByteBuffer partitionKey(Path path)
+    private ByteBuffer partitionKey(TrackedPath path)
     {
         ByteSource.Peekable source = ByteSource.peekable(ByteSource.preencoded(path.keyBytes, 0, path.keyPos));
         return ByteBuffer.wrap(DecoratedKey.keyFromByteSource(source, TrieBackedPartition.BYTE_COMPARABLE_VERSION, table.partitioner));
@@ -234,7 +233,7 @@ final class TrieRowsEncoder
         hasStaticCells = false;
     }
 
-    private void readClustering(Path path, int start)
+    private void readClustering(TrackedPath path, int start)
     {
         // A component only ends at a 0 if the byte after it doesn't escape it, so that one has to be the same too.
         int shared = 0;
@@ -256,14 +255,14 @@ final class TrieRowsEncoder
             return;
         try (Cursor<Content> cursor = row.cursor(Direction.FORWARD))
         {
-            Path path = new Path();
+            TrackedPath path = new TrackedPath();
             readRow(cursor, path, content, statics);
         }
     }
 
     /// Reads the cells of the row that `cursor` is at, and returns the content after them, where the cursor is then.
     @Nullable
-    private Content readRow(Cursor<Content> cursor, Path path, Content content, @Nullable Cells cells)
+    private Content readRow(Cursor<Content> cursor, TrackedPath path, Content content, @Nullable Cells cells)
     {
         int rowEnd = path.keyPos;
         path.commonLength = rowEnd;
@@ -355,19 +354,6 @@ final class TrieRowsEncoder
     {
         if (position > 0)
             buffers.add(ByteBuffer.wrap(buffer, 0, position));
-    }
-
-    /// The path to where the cursor is, with the length of the part that did not change since [#commonLength] was set.
-    private static final class Path extends TriePathReconstructor
-    {
-        int commonLength;
-
-        @Override
-        public void resetPathLength(int newLength)
-        {
-            super.resetPathLength(newLength);
-            commonLength = Math.min(commonLength, newLength);
-        }
     }
 
     /// What the cursor is at: a type of [TrieCellCodec], and the position and the length of its value if it is a cell.

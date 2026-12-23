@@ -46,6 +46,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DataRange;
@@ -57,6 +58,7 @@ import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
@@ -75,8 +77,10 @@ import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.TrieBackedRow;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
+import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.ExcludingBounds;
@@ -106,8 +110,14 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class TrieLocalReadExecutorTest extends CQLTester
 {
@@ -1054,6 +1064,16 @@ public class TrieLocalReadExecutorTest extends CQLTester
                     for (ClusteringIndexFilter filter : filters)
                         commands.add(SinglePartitionReadCommand.create(meta, nowInSec, columns, RowFilter.none(), DataLimits.NONE,
                                                                        meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)), filter));
+        List<ReadCommand> withSlices = new ArrayList<>(commands);
+        ClusteringComparator comparator = meta.comparator;
+        Slice slice = Slice.make(ClusteringBound.inclusiveStartOf(comparator.make(CLUSTERINGS[1])), ClusteringBound.exclusiveEndOf(comparator.make(CLUSTERINGS[3])));
+        for (ColumnFilter columns : columnFilters)
+            for (int pk = 0; pk < 3; pk++)
+                for (Slices slices : new Slices[]{ Slices.ALL, Slices.with(comparator, slice) })
+                    for (DataLimits limits : new DataLimits[]{ DataLimits.NONE, DataLimits.cqlLimits(2) })
+                        withSlices.add(SinglePartitionReadCommand.create(meta, now, columns, RowFilter.none(), limits,
+                                                                         meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)),
+                                                                         new ClusteringIndexSliceFilter(slices, false)));
 
         Random random = new Random(20261223);
         long timestamp = 1000;
@@ -1067,15 +1087,32 @@ public class TrieLocalReadExecutorTest extends CQLTester
                     writer.write(random, ++timestamp);
             }
             List<List<String>> expected = readAll(commands, cfs);
-            List<List<String>> expectedRows = readQueriedData(commands, cfs, false);
-            assertEquals(expectedRows, readQueriedData(commands, cfs, true));
+            List<List<String>> expectedRows = readQueriedData(withSlices, cfs, false);
+            checkQueriedData(expectedRows, withSlices, cfs);
             flush();
             assertEquals(expected, readAll(commands, cfs));
-            assertEquals(expectedRows, readQueriedData(commands, cfs, true));
+            checkQueriedData(expectedRows, withSlices, cfs);
             compact();
             assertEquals(1, cfs.getLiveSSTables().size());
             assertEquals(expected, readAll(commands, cfs));
-            assertEquals(expectedRows, readQueriedData(commands, cfs, true));
+            checkQueriedData(expectedRows, withSlices, cfs);
+        }
+    }
+
+    private static void checkQueriedData(List<List<String>> expected, List<ReadCommand> commands, ColumnFamilyStore cfs)
+    {
+        assertEquals(expected, readQueriedData(commands, cfs, true));
+        int budget = DatabaseDescriptor.getTrieReadExactTombstoneBudget();
+        try
+        {
+            // Too few to list the deletions of a partition before its rows are merged
+            DatabaseDescriptor.setTrieReadExactTombstoneBudget(1);
+            assertEquals(expected, readQueriedData(commands, cfs, true));
+            assertEquals(expected, readQueriedData(commands, cfs, false));
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadExactTombstoneBudget(budget);
         }
     }
 
@@ -2414,5 +2451,31 @@ public class TrieLocalReadExecutorTest extends CQLTester
         int colIdx = TrieBackedRow.columnIdsMap(meta.regularAndStaticColumns().regulars).getValue(col.name);
         byte[] colBytes = TrieReadMergeResolver.toOss50Bytes(TrieBackedRow.encodeUnsignedInt(colIdx));
         return TrieReadMergeResolver.concat(rowPrefix, colBytes);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testDeletionCursorsAreClosedIfOneFails()
+    {
+        IllegalStateException failure = new IllegalStateException();
+        RangeCursor<TrieTombstoneMarker> first = mock(RangeCursor.class);
+        RangeCursor<TrieTombstoneMarker> second = mock(RangeCursor.class);
+        when(second.advanceToContent(any())).thenThrow(failure);
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> PartitionDeletions.walk(Arrays.asList(first, second))));
+        verify(first).close();
+        verify(second).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testAllDeletionCursorsAreClosedIfClosingOneFails()
+    {
+        IllegalStateException failure = new IllegalStateException();
+        RangeCursor<TrieTombstoneMarker> first = mock(RangeCursor.class);
+        RangeCursor<TrieTombstoneMarker> second = mock(RangeCursor.class);
+        doThrow(failure).when(first).close();
+        PartitionDeletions.Walk walk = PartitionDeletions.walk(Arrays.asList(first, second));
+        assertSame(failure, assertThrows(IllegalStateException.class, walk::close));
+        verify(second).close();
     }
 }

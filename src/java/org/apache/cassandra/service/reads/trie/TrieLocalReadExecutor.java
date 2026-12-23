@@ -63,6 +63,7 @@ import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskCursor;
+import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
@@ -80,6 +81,7 @@ import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.ObjectSizes;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.memory.HeapCloner;
@@ -435,7 +437,7 @@ public final class TrieLocalReadExecutor
         final TrieLiveSink sink;
         final TrieDeletionSummaryBuilder deletionSummaryBuilder;
 
-        /// The deletions of the current partition, or null if there are too many of them to list.
+        /// The deletions of the current partition, or only of its requested rows, or null if there are too many to list.
         @Nullable
         private PartitionDeletions deletions;
         private int pkPrefixLength;
@@ -630,7 +632,10 @@ public final class TrieLocalReadExecutor
 
             // The deletions of each source, or null if there are too many of them to list.
             List<PartitionDeletions> sourceDeletions = readDeletions(sources);
-            deletions = sourceDeletions != null ? PartitionDeletions.merge(sourceDeletions) : null;
+            if (sourceDeletions != null)
+                deletions = PartitionDeletions.merge(sourceDeletions);
+            else
+                deletions = requestedRows != null ? deletionSummaryBuilder.readDeletionsOfRows(sources, slices) : null;
             pkPrefixLength = pkPrefix.length;
 
             // Step A: Partition-level maxTimestamp skip (O(1) per source).
@@ -667,7 +672,7 @@ public final class TrieLocalReadExecutor
             Direction dir = clusteringFilter.isReversed() ? Direction.REVERSE : Direction.FORWARD;
             TrieReadMergeResolver resolver = TrieReadMergeResolver.of(dir);
 
-            boolean mergeByPath = deletions != null && dir == Direction.FORWARD && liveCandidates.size() > 1;
+            boolean mergeByPath = dir == Direction.FORWARD && liveCandidates.size() > 1;
             // Step B: Range-level maxTimestamp skip for older sources shadowed by newer deletion branches. A single row is
             // not worth it.
             boolean mayHaveManyRows = currentMeta.comparator.size() > 0;
@@ -772,7 +777,7 @@ public final class TrieLocalReadExecutor
                     ForwardPartitionState fwd = new ForwardPartitionState(emittedPartitionMarker, hasLiveStaticRow, staticRowLogicalBytes,
                                                                           rowsInPartition, hasRowInPartition, truncatedByLimit);
                     Cursor<Object> cursor = mergeByPath
-                                            ? mergeByPath(liveTries, liveCandidates, sliceSet, deletions)
+                                            ? mergeByPath(liveTries, liveCandidates, sliceSet, deletions != null ? deletions.walk() : walkDeletions(sources, sliceSet))
                                             : openForward(mergeTries(liveTries, resolver), liveCandidates.get(0), sliceSet);
                     scanForwardPartition(dk, pkPrefix, cursor, hasMemtableSource, readStaticInline, perPartitionAllowed, fwd);
                     emittedPartitionMarker = fwd.emittedPartitionMarker;
@@ -930,7 +935,7 @@ public final class TrieLocalReadExecutor
         private static Cursor<Object> mergeByPath(List<DeletionAwareTrie<Object, TrieTombstoneMarker>> tries,
                                                   List<TrieSourceCollector.PartitionSource> sources,
                                                   @Nullable TrieSet slices,
-                                                  PartitionDeletions deletions)
+                                                  PartitionDeletions.Walk deletions)
         {
             List<Cursor<Object>> cursors = new ArrayList<>(tries.size());
             try
@@ -941,10 +946,29 @@ public final class TrieLocalReadExecutor
             }
             catch (Throwable t)
             {
-                for (int i = 0; i < cursors.size(); i++)
-                    cursors.get(i).close();
+                Throwables.close(Throwables.close(t, cursors), deletions);
                 throw t;
             }
+        }
+
+        private static PartitionDeletions.Walk walkDeletions(List<TrieSourceCollector.PartitionSource> sources, @Nullable TrieSet slices)
+        {
+            List<RangeCursor<TrieTombstoneMarker>> cursors = new ArrayList<>(sources.size());
+            try
+            {
+                for (int i = 0; i < sources.size(); i++)
+                {
+                    RangeCursor<TrieTombstoneMarker> cursor = sources.get(i).openDeletions(slices);
+                    if (cursor != null)
+                        cursors.add(cursor);
+                }
+            }
+            catch (Throwable t)
+            {
+                Throwables.close(t, cursors);
+                throw t;
+            }
+            return PartitionDeletions.walk(cursors);
         }
 
         /// Whether the column or cell at a path in a partition is fetched.

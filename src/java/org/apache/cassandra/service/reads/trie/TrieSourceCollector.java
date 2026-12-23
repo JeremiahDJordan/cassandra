@@ -47,6 +47,8 @@ import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
+import org.apache.cassandra.db.tries.RangeCursor;
+import org.apache.cassandra.db.tries.TrieSet;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.exceptions.QueryCancelledException;
@@ -543,10 +545,20 @@ final class TrieSourceCollector
 
         PartitionDeletions readDeletions()
         {
+            RangeCursor<TrieTombstoneMarker> cursor = openDeletions(null);
+            return cursor == null ? PartitionDeletions.NONE : PartitionDeletions.read(cursor);
+        }
+
+        /// Opens a forward cursor over the deletions in the given slices, or all if they are null. Returns null if the
+        /// partition has none.
+        @Nullable
+        RangeCursor<TrieTombstoneMarker> openDeletions(@Nullable TrieSet slices)
+        {
             if (deletionsDropped || !mayHaveDeletionBranch())
-                return PartitionDeletions.NONE;
-            return PartitionDeletions.read(openedPartition != null ? openedPartition.deletions()
-                                                                   : trie.deletionBranchAtRoot().cursor(Direction.FORWARD));
+                return null;
+            if (slices != null)
+                return trie.deletionBranchAtRoot().intersect(slices).cursor(Direction.FORWARD);
+            return openedPartition != null ? openedPartition.deletions() : trie.deletionBranchAtRoot().cursor(Direction.FORWARD);
         }
 
         @Nullable

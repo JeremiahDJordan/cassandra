@@ -254,4 +254,24 @@ public class TrieCoordinatorReadTest extends CQLTester
         assertRowsNet(executeNet("SELECT pk, ck, m['k1'] FROM %s WHERE pk = 2"),
                       row(2, 1, null));
     }
+
+    @Test
+    public void testRowDeletionAfterReplacedCell() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        for (int ck = 1; ck <= 3; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, 1) USING TIMESTAMP 10", ck);
+        // Newer than the deletion of the row, so that it does not cover all of the sstable.
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 4, 1) USING TIMESTAMP 100");
+        flush();
+        execute("DELETE v FROM %s USING TIMESTAMP 20 WHERE pk = 1 AND ck = 1");
+        flush();
+        compact();
+        execute("UPDATE %s USING TIMESTAMP 30 SET v = 3 WHERE pk = 1 AND ck = 1");
+        execute("DELETE FROM %s USING TIMESTAMP 30 WHERE pk = 1 AND ck = 3");
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        beforeAndAfterFlush(() -> assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 3), row(2, 1), row(4, 1)));
+    }
 }

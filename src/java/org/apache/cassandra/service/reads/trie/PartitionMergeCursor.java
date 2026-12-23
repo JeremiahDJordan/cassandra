@@ -21,9 +21,11 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// A forward walk over the live content of several sources of a partition, merged and with their deletions applied.
@@ -38,7 +40,7 @@ final class PartitionMergeCursor implements Cursor<Object>
     private static final class Source
     {
         final Cursor<Object> cursor;
-        final TriePathReconstructor path = new TriePathReconstructor();
+        final TrackedPath path = new TrackedPath();
         /// What is at `path`, or null if the source is exhausted.
         @Nullable
         Object content;
@@ -54,14 +56,34 @@ final class PartitionMergeCursor implements Cursor<Object>
         {
             content = cursor.advanceToContent(path);
         }
+
+        void skipTo(long encodedSkipPosition)
+        {
+            long position = cursor.skipTo(encodedSkipPosition);
+            if (Cursor.isExhausted(position))
+            {
+                content = null;
+                return;
+            }
+            path.resetPathLength(Cursor.depth(position) - 1);
+            path.addPathByte(Cursor.incomingTransition(position));
+            content = BasicCursor.content(cursor, position);
+            if (content == null)
+                advance();
+        }
     }
 
     private final TrieReadMergeResolver resolver = TrieReadMergeResolver.INSTANCE;
     private final PartitionDeletions.Walk deletions;
-    /// The first `active` of these are not exhausted, and of those the first `matching` are at the current content.
+    /// The first `active` of these are not exhausted. They are in the order of their paths, and the first `matching` of them
+    /// are at the current content.
     private final Source[] sources;
     private int active;
     private int matching;
+    /// If only one source is at the current content, it is the first as long as this much of its path is the same.
+    private int decisiveLength;
+    /// Where the paths compared last differ.
+    private int lastMismatch;
 
     /// The current content and its path. The walk is at the first `depth` bytes of the path.
     @Nullable
@@ -71,9 +93,9 @@ final class PartitionMergeCursor implements Cursor<Object>
     private int depth;
     private long position = Cursor.rootPosition(Direction.FORWARD);
 
-    PartitionMergeCursor(List<? extends Cursor<Object>> cursors, PartitionDeletions deletions)
+    PartitionMergeCursor(List<? extends Cursor<Object>> cursors, PartitionDeletions.Walk deletions)
     {
-        this.deletions = deletions.new Walk();
+        this.deletions = deletions;
         this.sources = new Source[cursors.size()];
         for (int i = 0; i < sources.length; i++)
         {
@@ -83,7 +105,7 @@ final class PartitionMergeCursor implements Cursor<Object>
             else
                 sources[active].cursor.close();
         }
-        selectNext();
+        selectNext(active);
         if (matching > 0 && content == null)
             fetchNext();
     }
@@ -93,60 +115,100 @@ final class PartitionMergeCursor implements Cursor<Object>
     {
         do
         {
+            if (matching == 1)
+            {
+                advanceFirst();
+                continue;
+            }
+            int moved = matching;
             for (int i = matching - 1; i >= 0; i--)
-                advance(i);
-            selectNext();
+            {
+                sources[i].advance();
+                if (removeIfExhausted(i))
+                    --moved;
+            }
+            selectNext(moved);
         }
         while (matching > 0 && content == null);
     }
 
-    private void advance(int i)
+    /// Advances the only source at the current content. Most often that has the next content too, which can be told without
+    /// comparing paths.
+    private void advanceFirst()
     {
-        Source source = sources[i];
-        source.advance();
-        if (source.content != null)
-            return;
-        source.cursor.close();
-        sources[i] = sources[--active];
-        sources[active] = source;
+        Source first = sources[0];
+        first.path.commonLength = pathLength;
+        first.advance();
+        if (first.content != null && first.path.commonLength >= decisiveLength)
+            takeContent(first.path.commonLength);
+        else
+            selectNext(removeIfExhausted(0) ? 0 : 1);
     }
 
-    /// Finds the sources with the first of the paths, and takes their content.
-    private void selectNext()
+    private boolean removeIfExhausted(int i)
     {
-        matching = 0;
-        for (int i = 0; i < active; i++)
+        if (sources[i].content != null)
+            return false;
+        sources[i].cursor.close();
+        System.arraycopy(sources, i + 1, sources, i, --active - i);
+        return true;
+    }
+
+    /// Puts the first `moved` sources in order again after they moved, and takes the content of those that are first.
+    private void selectNext(int moved)
+    {
+        int comparison = 0;
+        for (int i = moved - 1; i >= 0; i--)
         {
             Source source = sources[i];
-            if (matching > 0)
-            {
-                TriePathReconstructor first = sources[0].path;
-                int comparison = Arrays.compareUnsigned(source.path.keyBytes, 0, source.path.keyPos, first.keyBytes, 0, first.keyPos);
-                if (comparison > 0)
-                    continue;
-                if (comparison < 0)
-                    matching = 0;
-            }
-            sources[i] = sources[matching];
-            sources[matching++] = source;
+            int j = i;
+            comparison = -1;
+            while (j + 1 < active && (comparison = compare(source, sources[j + 1])) > 0)
+                sources[j] = sources[++j];
+            sources[j] = source;
+            if (j > i)
+                comparison = 0;
         }
+        matching = Math.min(1, active);
+        while (comparison == 0 && matching > 0 && matching < active && compare(sources[0], sources[matching]) == 0)
+            ++matching;
         if (matching == 0)
         {
             content = null;
             return;
         }
 
-        TriePathReconstructor next = sources[0].path;
-        depth = Arrays.mismatch(path, 0, depth, next.keyBytes, 0, next.keyPos);
+        TrackedPath next = sources[0].path;
+        if (matching == 1)
+            decisiveLength = active == 1 ? 0 : lastMismatch == next.keyPos ? Integer.MAX_VALUE : lastMismatch + 1;
+        int mismatch = Arrays.mismatch(path, 0, pathLength, next.keyBytes, 0, next.keyPos);
+        takeContent(mismatch < 0 ? pathLength : mismatch);
+    }
+
+    /// Takes the content of the first sources, whose path has the given length in common with the current one.
+    private void takeContent(int commonLength)
+    {
+        TrackedPath next = sources[0].path;
+        depth = Math.min(depth, commonLength);
         pathLength = next.keyPos;
         if (path.length < pathLength)
             path = Arrays.copyOf(path, Math.max(pathLength, path.length * 2));
-        System.arraycopy(next.keyBytes, 0, path, 0, pathLength);
+        System.arraycopy(next.keyBytes, commonLength, path, commonLength, pathLength - commonLength);
 
         content = sources[0].content;
         for (int i = 1; i < matching; i++)
             content = TrieReadMergeResolver.mergeContentPair(content, sources[i].content);
-        content = resolver.applyMarker(deletions.stateAt(path, pathLength), content);
+        content = resolver.applyMarker(deletions.stateAt(path, pathLength, commonLength), content);
+    }
+
+    private int compare(Source a, Source b)
+    {
+        lastMismatch = Arrays.mismatch(a.path.keyBytes, 0, a.path.keyPos, b.path.keyBytes, 0, b.path.keyPos);
+        if (lastMismatch < 0)
+            return 0;
+        if (lastMismatch == a.path.keyPos)
+            return -1;
+        return lastMismatch == b.path.keyPos ? 1 : Byte.compareUnsigned(a.path.keyBytes[lastMismatch], b.path.keyBytes[lastMismatch]);
     }
 
     @Override
@@ -212,13 +274,32 @@ final class PartitionMergeCursor implements Cursor<Object>
     @Override
     public long skipTo(long encodedSkipPosition)
     {
-        long next;
-        do
+        int length = Cursor.depth(encodedSkipPosition);
+        assert length > 0 && length <= depth + 1 : "Cannot skip from depth " + depth + " to " + length;
+        int moved = 0;
+        while (moved < active && isBefore(sources[moved].path, length, Cursor.incomingTransition(encodedSkipPosition)))
+            ++moved;
+        for (int i = moved - 1; i >= 0; i--)
         {
-            next = advance();
+            sources[i].skipTo(encodedSkipPosition);
+            if (removeIfExhausted(i))
+                --moved;
         }
-        while (Cursor.compare(next, encodedSkipPosition) < 0);
-        return next;
+        selectNext(moved);
+        if (matching > 0 && content == null)
+            fetchNext();
+        return matching > 0 ? descend() : exhausted();
+    }
+
+    /// Whether the path of a source is before the one with the given length that ends with the given transition, and has the
+    /// bytes of the current path before it.
+    private boolean isBefore(TriePathReconstructor sourcePath, int length, int transition)
+    {
+        int parentLength = length - 1;
+        if (sourcePath.keyPos <= parentLength)
+            return Arrays.equals(sourcePath.keyBytes, 0, sourcePath.keyPos, path, 0, sourcePath.keyPos);
+        return (sourcePath.keyBytes[parentLength] & 0xFF) < transition
+               && Arrays.equals(sourcePath.keyBytes, 0, parentLength, path, 0, parentLength);
     }
 
     @Override
@@ -230,7 +311,9 @@ final class PartitionMergeCursor implements Cursor<Object>
     @Override
     public void close()
     {
+        Throwable failure = null;
         for (int i = 0; i < active; i++)
-            sources[i].cursor.close();
+            failure = Throwables.close(failure, sources[i].cursor);
+        Throwables.maybeFail(Throwables.close(failure, deletions));
     }
 }

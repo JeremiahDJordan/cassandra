@@ -35,7 +35,7 @@ import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
-import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.TrieSet;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -174,6 +174,12 @@ final class TrieDeletionSummaryBuilder
         return markers;
     }
 
+    /// The deletions in the given slices of a partition, which are those of requested rows.
+    PartitionDeletions readDeletionsOfRows(List<TrieSourceCollector.PartitionSource> sources, Slices slices)
+    {
+        return readDeletions(sources, bounds(slices), true);
+    }
+
     /// The deletions in the given bounds of a partition whose deletions were not listed, or null if there are too many.
     @Nullable
     private PartitionDeletions readDeletions(List<TrieSourceCollector.PartitionSource> sources, byte[][] bounds, boolean areRowsRequested)
@@ -187,10 +193,13 @@ final class TrieDeletionSummaryBuilder
         List<PartitionDeletions> deletions = new ArrayList<>(sources.size() + 1);
         for (int i = 0; i < sources.size(); i++)
         {
+            RangeCursor<TrieTombstoneMarker> cursor = sources.get(i).openDeletions(requested);
+            if (cursor == null)
+                continue;
+            deletions.add(PartitionDeletions.read(cursor));
             TrieTombstoneMarker.Covering partitionDeletion = TrieTombstoneMarker.applicableDeletionAtRoot(sources.get(i).trie);
             if (partitionDeletion != null)
                 deletions.add(PartitionDeletions.ofPartition(partitionDeletion));
-            deletions.add(PartitionDeletions.read(sources.get(i).trie.deletionBranchAtRoot().intersect(requested).cursor(Direction.FORWARD)));
         }
         return PartitionDeletions.merge(deletions);
     }
