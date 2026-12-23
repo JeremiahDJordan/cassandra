@@ -1022,6 +1022,8 @@ public class HintsServiceTest
         UUID hostId = StorageService.instance.getLocalHostUUID();
         InetAddressAndPort endpoint = HintsEndpointProvider.instance.endpointForHost(hostId);
         NodeProximity savedProximity = DatabaseDescriptor.getNodeProximity();
+        replaceServiceWithoutDispatch(hostId);
+        HintsService.instance.resumeDispatch(); // a new service is paused
 
         try
         {
