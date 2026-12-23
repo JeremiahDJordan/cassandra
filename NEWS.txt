@@ -139,6 +139,17 @@ Upgrading
       (CASSANDRA-XXXXX)
     - Automatic snapshots are also taken on a node that joins with nodetool join. TRUNCATE no longer fails while such a
       node is joining.
+    - TRUNCATE fails if a node can't write the automatic snapshot, for example because its disk is full. That node
+      keeps its data; the others can have truncated theirs, so run TRUNCATE again. nodetool snapshot, scrub, full
+      repairs with --sequential or --dc-parallel, compactions with snapshot_before_compaction and the start after an
+      upgrade also fail if their snapshot can't be written. The files of a snapshot that failed are deleted. If
+      nodetool snapshot fails for some of several tables, take it again only for the tables that the error names, as
+      the others have their snapshot.
+    - DROP TABLE, DROP MATERIALIZED VIEW and DROP KEYSPACE succeed even if a node can't write the automatic snapshot.
+      That node keeps the data files of the table and logs an error with their directories. Rows that weren't flushed
+      can be missing from them. Restore the table from them, for example with nodetool import before you create its
+      indexes, or delete them by hand. Move them away on every affected node before you create a table with the same id
+      (WITH ID), or with the same name if the directory has no id in its name, as the node loads them otherwise.
 
 Deprecation
 -----------
