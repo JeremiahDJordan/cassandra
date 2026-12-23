@@ -49,6 +49,7 @@ public class ApacheUpgradePathSchemaTest extends ApacheMixedClusterTestBase
             current.shutdown().get();
             current.config().set("storage_compatibility_mode", "UPGRADING");
             current.startup(cluster);
+            awaitLiveMembers(cluster);
             assertSchemaAgreement(cluster);
 
             // the Apache node doesn't push to the node of this build, which pulls each change
@@ -66,6 +67,7 @@ public class ApacheUpgradePathSchemaTest extends ApacheMixedClusterTestBase
             current.shutdown().get();
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH comment = 'pulled'"), true, apache);
             current.startup(cluster);
+            awaitLiveMembers(cluster);
             assertSchemaAgreement(cluster);
 
             assertThatThrownBy(() -> current.coordinator().execute(withKeyspace("ALTER TABLE %s.tbl WITH comment = 'altered'"), ALL))

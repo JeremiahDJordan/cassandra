@@ -65,6 +65,7 @@ public class MaxSSTablesPerShardFactorSchemaUpgradeTest extends ApacheMixedClust
             node1.setVersion(CURRENT_VERSION);
             node1.config().set("storage_compatibility_mode", "CASSANDRA_5");
             node1.startup(cluster);
+            awaitLiveMembers(cluster);
             assertSchemaAgreement(cluster);
 
             // 21 single row flushes on node 1 give 21 disjoint sstables in one shard, one more than the default allows
@@ -85,6 +86,7 @@ public class MaxSSTablesPerShardFactorSchemaUpgradeTest extends ApacheMixedClust
             node1.setVersion(apache);
             node1.config().set("storage_compatibility_mode", "NONE");
             node1.startup(cluster);
+            awaitLiveMembers(cluster);
             assertSchemaAgreement(cluster);
 
             // Without the option in the schema both Apache nodes accept ALTER TABLE ... ADD
