@@ -76,21 +76,22 @@ public class RandomSchemaTest extends CQLTester.InMemory
         Gen<AbstractTypeGenerators.ValueDomain> domainGen = SourceDSL.integers().between(1, 100).map(i -> i < 2 ? AbstractTypeGenerators.ValueDomain.NULL : i < 4 ? AbstractTypeGenerators.ValueDomain.EMPTY_BYTES : AbstractTypeGenerators.ValueDomain.NORMAL);
 
         Gen<SSTableFormat<?, ?>> sstableFormatGen = CassandraGenerators.sstableFormat();
+        // the tables and types of an example stay for the next ones
+        Gen<String> schemaName = Generators.unique(IDENTIFIER_GEN);
         qt().checkAssert(random -> {
             resetSchema();
 
             // TODO : when table level override of sstable format is allowed, migrate to that
             if (!STRESS_CURSOR_COMPACTION) TestDatabaseDescriptor.setUnsafeSelectedSSTableFormat(sstableFormatGen.generate(random));
 
-            Gen<String> udtName = Generators.unique(IDENTIFIER_GEN);
-
             TypeGenBuilder withoutUnsafeEquality = AbstractTypeGenerators.withoutUnsafeEquality()
-                                                                         .withUDTNames(udtName);
+                                                                         .withUDTNames(schemaName);
             TableMetadata metadata;
             do
             {
                 metadata = new TableMetadataBuilder()
                            .withKeyspaceName(KEYSPACE)
+                           .withTableName(schemaName)
                            .withTableKinds(TableMetadata.Kind.REGULAR)
                            .withKnownMemtables()
                            .withDefaultTypeGen(AbstractTypeGenerators.builder()
@@ -98,7 +99,7 @@ public class RandomSchemaTest extends CQLTester.InMemory
                                                                      .withMaxDepth(2)
                                                                      .withDefaultSetKey(withoutUnsafeEquality)
                                                                      .withoutTypeKinds(AbstractTypeGenerators.TypeKind.COUNTER)
-                                                                     .withUDTNames(udtName))
+                                                                     .withUDTNames(schemaName))
                            .withPartitionColumnsCount(1)
                            .withPrimaryColumnTypeGen(new TypeGenBuilder(withoutUnsafeEquality)
                                                      // map of vector of map crossed the size cut-off for one of the tests, so changed max depth from 2 to 1, so we can't have the second map
