@@ -26,6 +26,7 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.utils.MonotonicClock;
@@ -147,6 +148,17 @@ public class QueryContext
     {
         checkThreadOwnership();
         return MonotonicClock.Global.approxTime.now() - queryStartTimeNanos;
+    }
+
+    /**
+     * @return the row limit of this query or of its page, or {@link Integer#MAX_VALUE} when it is unbounded, not in
+     * token order or has a limit per partition, as {@code DISTINCT} does
+     */
+    public int rowLimit()
+    {
+        if (command == null || command.isTopK() || command.limits().perPartitionCount() != DataLimits.NO_LIMIT)
+            return Integer.MAX_VALUE;
+        return command.limits().rows();
     }
 
     public void addSstablesHit(long val)

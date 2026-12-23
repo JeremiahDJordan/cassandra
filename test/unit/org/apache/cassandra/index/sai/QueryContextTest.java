@@ -1106,6 +1106,22 @@ public class QueryContextTest extends SAITester.Versioned
         return version.after(Version.AA);
     }
 
+    @Test
+    public void testRowLimit()
+    {
+        createTable("CREATE TABLE %s (k int, c int, a int, PRIMARY KEY (k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
+        assertEquals(5, rowLimit("SELECT * FROM %s WHERE a > 0 LIMIT 5"));
+        assertEquals(Integer.MAX_VALUE, rowLimit("SELECT * FROM %s WHERE a > 0"));
+        // the query skips the other rows of each partition
+        assertEquals(Integer.MAX_VALUE, rowLimit("SELECT * FROM %s WHERE a > 0 PER PARTITION LIMIT 1 LIMIT 5"));
+    }
+
+    private int rowLimit(String query)
+    {
+        return new QueryContext(parseReadCommand(query)).rowLimit();
+    }
+
     private QueryContext.Snapshot queryContext(String query, Object[]... rows)
     {
         // First execute the query with the normal test path to validate the results

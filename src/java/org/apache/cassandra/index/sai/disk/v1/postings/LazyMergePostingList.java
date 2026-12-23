@@ -51,6 +51,8 @@ public final class LazyMergePostingList implements PostingList
      * as to open the list, so neither a short read nor one that opens the lists again pays much more than it has to.
      */
     private static final int POSTINGS_PER_LIST = 16;
+    /** With a row limit, at least one of this many lists should have a posting in the first window. */
+    private static final int LISTS_PER_POSTING = 4;
     /** The walk cuts the first window once it has this many times the postings that it should have. */
     private static final int MAX_WINDOW_EXCESS = 4;
     /** How many times larger each window is than the one before it, unless the read skipped more than a window. */
@@ -96,13 +98,22 @@ public final class LazyMergePostingList implements PostingList
     private boolean closed;
 
     /**
+     * Merges the posting lists of the source for a read without a row limit, see {@link #merge(Source, int, int)}.
+     */
+    public static PostingList merge(Source source, int maxCapacity) throws IOException
+    {
+        return merge(source, Integer.MAX_VALUE, maxCapacity);
+    }
+
+    /**
      * Merges the posting lists of the source, of which it takes ownership: the returned posting list closes it, and
      * so does this method if it fails. If there are no more than {@code maxCapacity} non-empty lists, they are all
      * kept open and merged by a {@link MergePostingList}.
      *
+     * @param expectedRows the number of rows that the read is expected to need. A value less than 1 counts as 1.
      * @param maxCapacity the largest number of open posting lists. A value less than 1 counts as 1.
      */
-    public static PostingList merge(Source source, int maxCapacity) throws IOException
+    public static PostingList merge(Source source, int expectedRows, int maxCapacity) throws IOException
     {
         maxCapacity = Math.max(1, maxCapacity);
         List<OrdinalPostingList> lists = new ArrayList<>();
@@ -116,7 +127,7 @@ public final class LazyMergePostingList implements PostingList
                 {
                     List<OrdinalPostingList> open = lists;
                     lists = null;
-                    LazyMergePostingList lazy = new LazyMergePostingList(source, open, ids, id, maxCapacity);
+                    LazyMergePostingList lazy = new LazyMergePostingList(source, open, ids, id, Math.max(1, expectedRows), maxCapacity);
                     if (lazy.hasRows())
                         return lazy;
                     lazy.close();
@@ -156,12 +167,12 @@ public final class LazyMergePostingList implements PostingList
      * Takes over the open lists, with their ids, and walks the rest of the source from the given id. It closes all the
      * lists, but not the source.
      */
-    private LazyMergePostingList(Source source, List<OrdinalPostingList> lists, long[] ids, long nextId, int maxCapacity) throws IOException
+    private LazyMergePostingList(Source source, List<OrdinalPostingList> lists, long[] ids, long nextId, int expectedRows, int maxCapacity) throws IOException
     {
         this.source = source;
         this.maxCapacity = maxCapacity;
-        this.firstWindowPostings = (long) POSTINGS_PER_LIST * maxCapacity;
-        this.closedLists = new ClosedLists(maxCapacity);
+        this.firstWindowPostings = Math.min((long) POSTINGS_PER_LIST * maxCapacity, Math.max(maxCapacity / LISTS_PER_POSTING, expectedRows));
+        this.closedLists = new ClosedLists(Math.min(maxCapacity, expectedRows));
         int taken = 0;
         try
         {

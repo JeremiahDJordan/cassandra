@@ -55,13 +55,14 @@ public class LazyMergePostingListTest
         {
             int[][] lists = randomLists(random);
             int maxCapacity = 1 + random.nextInt(7);
+            int expectedRows = random.nextBoolean() ? Integer.MAX_VALUE : 1 + random.nextInt(10);
             TreeSet<Integer> expected = union(lists);
             InstrumentedSource source = new InstrumentedSource(lists, maxCapacity);
             source.lastRow = random.nextInt(source.lastRow + 1);
             // vary reported list size to exercise both partial and final windows
             source.listSize = random.nextBoolean() ? 100_000 : -1;
             List<Integer> actual = new ArrayList<>();
-            try (PostingList merged = LazyMergePostingList.merge(source, maxCapacity))
+            try (PostingList merged = LazyMergePostingList.merge(source, expectedRows, maxCapacity))
             {
                 for (int row = merged.nextPosting(); row != PostingList.END_OF_STREAM; row = merged.nextPosting())
                     actual.add(row);
@@ -84,6 +85,7 @@ public class LazyMergePostingListTest
         {
             int[][] lists = randomLists(random);
             int maxCapacity = 1 + random.nextInt(7);
+            int expectedRows = random.nextBoolean() ? Integer.MAX_VALUE : 1 + random.nextInt(10);
 
             TreeSet<Integer> expected = union(lists);
             InstrumentedSource source = new InstrumentedSource(lists, maxCapacity);
@@ -92,7 +94,7 @@ public class LazyMergePostingListTest
             source.lastRow = random.nextInt(source.lastRow + 1);
             // vary reported list size to exercise both partial and final windows
             source.listSize = random.nextBoolean() ? 100_000 : -1;
-            try (PostingList merged = LazyMergePostingList.merge(source, maxCapacity))
+            try (PostingList merged = LazyMergePostingList.merge(source, expectedRows, maxCapacity))
             {
                 int target = source.firstRow;
                 while (true)
@@ -472,6 +474,27 @@ public class LazyMergePostingListTest
             source.failOnCheckpoint = true;
             assertFails(merged::nextPosting, "Simulated abort");
             assertFails(() -> merged.advance(20), "Simulated abort");
+        }
+        source.assertAllClosed();
+    }
+
+    /** A read that is expected to need a few rows reads a few postings of each list, and keeps no list open. */
+    @Test
+    public void testExpectedRowsLimitPostingsRead() throws IOException
+    {
+        int[][] lists = new int[200][5];
+        for (int i = 0; i < lists.length; i++)
+            for (int j = 0; j < 5; j++)
+                lists[i][j] = i + j * 200;
+
+        InstrumentedSource source = new InstrumentedSource(lists, 64);
+        try (PostingList merged = LazyMergePostingList.merge(source, 4, 64))
+        {
+            assertEquals(0, source.openCount);
+            for (int row = 0; row < 10; row++)
+                assertEquals(row, merged.nextPosting());
+            assertEquals(lists.length, source.opened.size());
+            assertTrue("read " + source.postingsRead, source.postingsRead < 2 * lists.length);
         }
         source.assertAllClosed();
     }

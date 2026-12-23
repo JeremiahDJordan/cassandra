@@ -482,7 +482,17 @@ public class TermsReader implements Closeable
                 throw t;
             }
             return LazyMergePostingList.merge(new RangePostingLists(reader, postingsInput, postingsSummaryInput),
+                                              expectedRows(),
                                               maxLazyPostingLists);
+        }
+
+        /**
+         * @return the number of rows that the query is expected to read: its row limit, with some room for rows that
+         * it filters out
+         */
+        private int expectedRows()
+        {
+            return (int) Math.min(Integer.MAX_VALUE, 2L * context.rowLimit());
         }
 
         /**
