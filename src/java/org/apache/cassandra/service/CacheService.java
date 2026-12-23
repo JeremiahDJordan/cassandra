@@ -346,6 +346,10 @@ public class CacheService implements CacheServiceMBean
         if (capacity < 0)
             throw new RuntimeException("capacity should not be negative.");
 
+        // Writes don't invalidate cached partitions while the capacity is 0
+        if (rowCache.getCapacity() == 0)
+            rowCache.clear();
+
         rowCache.setCapacity(capacity * 1024 * 1024);
     }
 
@@ -434,7 +438,7 @@ public class CacheService implements CacheServiceMBean
                 SinglePartitionReadCommand cmd = SinglePartitionReadCommand.fullPartitionRead(cfs.metadata(), nowInSec, key);
                 try (ReadExecutionController controller = cmd.executionController(); UnfilteredRowIterator iter = cmd.queryMemtableAndDisk(cfs, controller))
                 {
-                    CachedPartition toCache = CachedBTreePartition.create(DataLimits.cqlLimits(rowsToCache).filter(iter, nowInSec, true), nowInSec);
+                    CachedPartition toCache = CachedBTreePartition.create(DataLimits.cqlLimits(rowsToCache).filter(iter, nowInSec, true), rowsToCache, nowInSec);
                     return Pair.create(new RowCacheKey(cfs.metadata(), key), toCache);
                 }
             });

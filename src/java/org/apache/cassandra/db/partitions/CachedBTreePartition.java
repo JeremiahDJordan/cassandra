@@ -36,35 +36,36 @@ public class CachedBTreePartition extends ImmutableBTreePartition implements Cac
 {
     private final long createdAtInSec;
 
-    private final int cachedLiveRows;
+    private final boolean isFullyCached;
     private final int rowsWithNonExpiringCells;
 
     private CachedBTreePartition(TableMetadata metadata,
                                  DecoratedKey partitionKey,
                                  BTreePartitionData holder,
                                  long createdAtInSec,
-                                 int cachedLiveRows,
+                                 boolean isFullyCached,
                                  int rowsWithNonExpiringCells)
     {
         super(metadata, partitionKey, holder);
         this.createdAtInSec = createdAtInSec;
-        this.cachedLiveRows = cachedLiveRows;
+        this.isFullyCached = isFullyCached;
         this.rowsWithNonExpiringCells = rowsWithNonExpiringCells;
     }
 
     /**
-     * Creates an {@code ArrayBackedCachedPartition} holding all the data of the provided iterator.
+     * Creates an {@code ArrayBackedCachedPartition} holding all the data of the provided iterator, which has all the
+     * rows of the partition.
      *
      * Warning: Note that this method does not close the provided iterator and it is
      * up to the caller to do so.
      *
      * @param iterator the iterator got gather in memory.
-     * @param nowInSec the time of the creation in seconds. This is the time at which {@link #cachedLiveRows} applies.
+     * @param nowInSec the time of the creation in seconds.
      * @return the created partition.
      */
     public static CachedBTreePartition create(UnfilteredRowIterator iterator, long nowInSec)
     {
-        return create(iterator, 16, nowInSec);
+        return create(iterator, Integer.MAX_VALUE, nowInSec);
     }
 
     /**
@@ -74,14 +75,13 @@ public class CachedBTreePartition extends ImmutableBTreePartition implements Cac
      * up to the caller to do so.
      *
      * @param iterator the iterator got gather in memory.
-     * @param initialRowCapacity sizing hint (in rows) to use for the created partition. It should ideally
-     * correspond or be a good estimation of the number or rows in {@code iterator}.
-     * @param nowInSec the time of the creation in seconds. This is the time at which {@link #cachedLiveRows} applies.
+     * @param rowsToCache the number of live rows after which the iterator stops, even if the partition has more.
+     * @param nowInSec the time of the creation in seconds. This is the time at which {@link #isFullyCached} applies.
      * @return the created partition.
      */
-    public static CachedBTreePartition create(UnfilteredRowIterator iterator, int initialRowCapacity, long nowInSec)
+    public static CachedBTreePartition create(UnfilteredRowIterator iterator, int rowsToCache, long nowInSec)
     {
-        BTreePartitionData holder = ImmutableBTreePartition.build(iterator, initialRowCapacity);
+        BTreePartitionData holder = ImmutableBTreePartition.build(iterator, 16);
 
         int cachedLiveRows = 0;
         int rowsWithNonExpiringCells = 0;
@@ -110,22 +110,21 @@ public class CachedBTreePartition extends ImmutableBTreePartition implements Cac
                                         iterator.partitionKey(),
                                         holder,
                                         nowInSec,
-                                        cachedLiveRows,
+                                        cachedLiveRows < rowsToCache,
                                         rowsWithNonExpiringCells);
     }
 
     /**
-     * The number of rows that were live at the time the partition was cached.
+     * Whether all the rows of the partition were cached.
      *
      * See {@link ColumnFamilyStore#isFilterFullyCoveredBy} to see why we need this.
      *
-     * @return the number of rows in this partition that were live at the time the
-     * partition was cached (this can be different from the number of live rows now
-     * due to expiring cells).
+     * @return whether the partition had fewer live rows than the table cached per partition at the time the
+     * partition was cached (both can be different now).
      */
-    public int cachedLiveRows()
+    public boolean isFullyCached()
     {
-        return cachedLiveRows;
+        return isFullyCached;
     }
 
     /**
@@ -152,7 +151,7 @@ public class CachedBTreePartition extends ImmutableBTreePartition implements Cac
             CachedBTreePartition p = (CachedBTreePartition)partition;
 
             out.writeInt(CassandraUInt.fromLong(p.createdAtInSec));
-            out.writeInt(p.cachedLiveRows);
+            out.writeBoolean(p.isFullyCached);
             out.writeInt(p.rowsWithNonExpiringCells);
             partition.metadata().id.serialize(out);
             try (UnfilteredRowIterator iter = p.unfilteredIterator())
@@ -173,7 +172,7 @@ public class CachedBTreePartition extends ImmutableBTreePartition implements Cac
             //      is slightly faster.
 
             long createdAtInSec = CassandraUInt.toLong(in.readInt());
-            int cachedLiveRows = in.readInt();
+            boolean isFullyCached = in.readBoolean();
             int rowsWithNonExpiringCells = in.readInt();
 
 
@@ -191,7 +190,7 @@ public class CachedBTreePartition extends ImmutableBTreePartition implements Cac
                                             header.key,
                                             holder,
                                             createdAtInSec,
-                                            cachedLiveRows,
+                                            isFullyCached,
                                             rowsWithNonExpiringCells);
 
         }
@@ -206,7 +205,7 @@ public class CachedBTreePartition extends ImmutableBTreePartition implements Cac
             try (UnfilteredRowIterator iter = p.unfilteredIterator())
             {
                 return TypeSizes.INT_SIZE //createdAtInSec
-                     + TypeSizes.sizeof(p.cachedLiveRows)
+                     + TypeSizes.sizeof(p.isFullyCached)
                      + TypeSizes.sizeof(p.rowsWithNonExpiringCells)
                      + partition.metadata().id.serializedSize()
                      + UnfilteredRowIteratorSerializer.serializer.serializedSize(iter, null, MessagingService.current_version, p.rowCount());
