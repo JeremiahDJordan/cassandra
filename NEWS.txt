@@ -488,6 +488,12 @@ Upgrading
       Apache Cassandra does: such views failed every base table write they applied to and their builds. CREATE
       MATERIALIZED VIEW no longer warns about such an =, nor refuses it as ambiguous when the column also has a
       non-analyzed index; UPDATE and DELETE with = on a non-key column fail without that warning or ambiguity error.
+    - An incremental repair with --push no longer marks sstables as repaired. It copies data only from the node that
+      coordinates it to the others. That node can miss data that the others have, and later incremental repairs skipped
+      it. If you ran such repairs without -hosts, -dc and -local, run a full repair (nodetool repair -full) on each
+      node that coordinated one, of all ranges that they covered. Do it before the tombstones in them reach
+      gc_grace_seconds if possible, as deleted data can come back otherwise. Until all nodes are upgraded, use --push
+      only with -full.
 
 4.0.20
 ======

@@ -521,8 +521,8 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
     {
         // we only want to set repairedAt for incremental repairs including all replicas for a token range. For non-global incremental repairs, full repairs, the UNREPAIRED_SSTABLE value will prevent
         // sstables from being promoted to repaired or preserve the repairedAt/pendingRepair values, respectively. For forced repairs, repairedAt time is only set to UNREPAIRED_SSTABLE if we actually
-        // end up skipping replicas
-        if (options.isIncremental() && options.isGlobal() && ! force)
+        // end up skipping replicas. A push repair copies nothing to its coordinator, so sstables aren't repaired after it either.
+        if (options.isIncremental() && options.isGlobal() && !options.isPushRepair() && ! force)
         {
             return System.currentTimeMillis();
         }
