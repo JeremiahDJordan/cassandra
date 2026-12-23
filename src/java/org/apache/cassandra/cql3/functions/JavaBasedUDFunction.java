@@ -428,7 +428,16 @@ public final class JavaBasedUDFunction extends UDFunction
      */
     private static Set<String> verifyBytecode(FunctionName name, String className, byte[] classData, String implName, String implDesc)
     {
-        Set<String> errors = verifier().verify(className, classData, implName, implDesc);
+        Set<String> errors;
+        try
+        {
+            errors = verifier().verify(className, classData, implName, implDesc);
+        }
+        catch (RuntimeException | LinkageError e)
+        {
+            logger.error("Unable to verify the bytecode of function {}", name, e);
+            throw new InvalidRequestException(String.format("Internal error while verifying function '%s': %s", name, e));
+        }
         if (!errors.isEmpty())
             throw new InvalidRequestException("Java UDF validation failed: " + errors);
         return UDFSecurityMechanism.current() == UDFSecurityMechanism.SECURITY_MANAGER
