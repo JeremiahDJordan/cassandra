@@ -519,14 +519,16 @@ public class VerifyTest
         try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().invokeDiskFailurePolicy(true)
                                                                            .extendedVerification(true).build()))
         {
-            // Extended verify withotu validating all rows won't detect corruption inside partition
+            // Extended verify without validating all rows won't detect corruption inside partition, except in the BIG format,
+            // whose verifier always reads all rows to find duplicates
             try
             {
                 verifier.verify();
+                assertFalse("Extended verify should have read all rows", BigFormat.isSelected());
             }
             catch (CorruptSSTableException err)
             {
-                fail("Simple verify should have succeeded as corruption is in the middle of partition");
+                assertTrue("Extended verify should have succeeded as corruption is in the middle of partition", BigFormat.isSelected());
             }
         }
         try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().invokeDiskFailurePolicy(true)
