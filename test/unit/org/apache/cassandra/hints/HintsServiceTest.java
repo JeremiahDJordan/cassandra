@@ -985,6 +985,30 @@ public class HintsServiceTest
         assertEquals(hints, StorageMetrics.totalHints.getCount());
     }
 
+    @Test
+    public void testHintsKeptWhenShutdownInterruptsDispatch() throws InterruptedException, ExecutionException
+    {
+        // the hint must not time out, which would keep the file by itself
+        DurationSpec.LongMillisecondsBound savedTimeout = DatabaseDescriptor.getRawConfig().hints_request_timeout;
+        DatabaseDescriptor.getRawConfig().hints_request_timeout = new DurationSpec.LongMillisecondsBound("60s");
+        try
+        {
+            // no response to the only hint, which the dispatcher waits for
+            MockMessagingSpy spy = sendHintsAndResponses(metadata, 1, 0);
+            spy.interceptMessageOut(1).get();
+
+            HintsService.instance.shutdownBlocking();
+
+            HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
+            assertTrue(store.hasFiles());
+        }
+        finally
+        {
+            DatabaseDescriptor.getRawConfig().hints_request_timeout = savedTimeout;
+            HintsService.instance.deleteAllHints(); // not done for a service that is shut down
+        }
+    }
+
     private static void mutateAtAny(Mutation mutation)
     {
         mutateAtAny(Collections.singletonList(mutation));
