@@ -206,18 +206,11 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                 }
 
                 ActiveRepairService.ParentRepairSession prs = ctx.repair().getParentRepairSession(desc.parentSessionId);
-                if (prs.setHasSnapshots())
+                if (prs.setHasSnapshot(cfs.metadata.id))
                 {
                     state.getOrCreateJob(desc).snapshot();
-                    TableRepairManager repairManager = cfs.getRepairManager();
-                    if (prs.isGlobal)
-                    {
-                        repairManager.snapshot(desc.parentSessionId.toString(), prs.getRanges(), false);
-                    }
-                    else
-                    {
-                        repairManager.snapshot(desc.parentSessionId.toString(), desc.ranges, true);
-                    }
+                    // all sessions of the repair validate this snapshot, so it covers the ranges of the whole repair
+                    cfs.getRepairManager().snapshot(desc.parentSessionId.toString(), prs.getRanges(), false);
                     logger.debug("Enqueuing response to snapshot request {} to {}", desc.sessionId, message.from());
                 }
                 sendAck(message);
