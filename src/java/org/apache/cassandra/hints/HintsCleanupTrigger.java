@@ -50,8 +50,15 @@ final class HintsCleanupTrigger implements Runnable
             return;
 
         hintsCatalog.stores()
-                    .filter(store -> StorageService.instance.getEndpointForHostId(store.hostId) == null)
+                    .filter(HintsCleanupTrigger::isOrphaned)
                     .forEach(this::cleanup);
+    }
+
+    private static boolean isOrphaned(HintsStore store)
+    {
+        // the hints for Accord mutations never have an endpoint
+        return !store.hostId.equals(HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID)
+               && StorageService.instance.getEndpointForHostId(store.hostId) == null;
     }
 
     private void cleanup(HintsStore hintsStore)
