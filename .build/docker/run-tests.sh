@@ -218,7 +218,9 @@ cores=$(docker run --rm alpine:3.19.1 nproc --all) || { error 1 "Unable to check
 
 case $(uname) in
     "Linux")
-        mem=$(docker run --rm alpine:3.19.1 free -b | grep Mem: | awk '{print $2}') || { error 1 "Unable to check available memory"; }
+        # in kibibytes: free pads its columns to 12 characters, and byte counts of 100 GB and more run into each other
+        mem=$(docker run --rm alpine:3.19.1 free -k | grep Mem: | awk '{print $2}') || { error 1 "Unable to check available memory"; }
+        mem=$((mem * 1024))
         ;;
     "Darwin")
         mem=$(sysctl -n hw.memsize) || { error 1 "Unable to check available memory"; }
