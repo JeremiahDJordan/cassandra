@@ -68,6 +68,7 @@
 
     <target name="resolver-init" depends="init,_resolver_download" unless="resolver-ant-tasks.initialized" description="Initialize Resolver ANT Tasks">
         <!-- the simulator jars are built (simulator-jars), not resolved, and the simulator tests need them -->
+        <delete file="${build.dir}/resolved-libs.txt"/>
         <delete>
             <fileset dir="${build.dir.lib}" includes="**/*"/>
             <fileset dir="${test.lib}" includes="**/*" excludes="jars/simulator-asm.jar,jars/simulator-bootstrap.jar"/>
@@ -312,6 +313,19 @@
 
         <delete file="${build.lib}/netty-tcnative-boringssl-static-2.0.87.Final-windows-x86_64.jar" failonerror="false"/>
         <delete file="${build.dir.lib}/jars/netty-tcnative-boringssl-static-2.0.87.Final-windows-x86_64.jar" failonerror="false"/>
+
+        <!-- what is in place now, for .build/sh/_libs-resolved.sh. the build directory can be anywhere -->
+        <pathconvert property="resolved.libs" pathsep="${line.separator}" dirsep="/">
+            <fileset dir="${build.lib}"/>
+            <fileset dir="${build.dir.lib}"/>
+            <fileset dir="${test.lib}"/>
+            <!-- they can name other versions, so removing one counts as a change -->
+            <fileset dir="${basedir}" includes="build.properties,build.properties.default"/>
+            <map from="${build.dir}/" to="build/"/>
+            <map from="${basedir}/" to=""/>
+        </pathconvert>
+        <echo file="${build.dir}/resolved-libs.txt.tmp" message="${resolved.libs}${line.separator}"/>
+        <move file="${build.dir}/resolved-libs.txt.tmp" tofile="${build.dir}/resolved-libs.txt"/>
     </target>
 
     <target name="_resolver-dist-lib_get_files">
