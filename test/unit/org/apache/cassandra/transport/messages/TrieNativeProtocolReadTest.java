@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntPredicate;
 
 import org.junit.After;
 import org.junit.Before;
@@ -545,6 +546,86 @@ public class TrieNativeProtocolReadTest extends CQLTester
         {
             DatabaseDescriptor.setSelectedSSTableFormat(prevFormat);
         }
+    }
+
+    /// A client can get the pages of a query from coordinators that use different read paths.
+    @Test
+    public void testPagesOfBothReadPaths() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck))");
+        for (int pk = 0; pk < 4; pk++)
+        {
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, pk);
+            for (int ck = 0; ck < pk; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, ck);
+        }
+
+        for (String query : new String[]{ "SELECT pk, ck, s, v FROM %s WHERE pk IN (0, 1, 2, 3)",
+                                          "SELECT pk, ck, s, v FROM %s WHERE pk IN (0, 1, 2, 3) PER PARTITION LIMIT 2",
+                                          "SELECT pk, ck, s, v FROM %s WHERE pk = 0",
+                                          "SELECT pk, ck, s, v FROM %s WHERE pk = 3 PER PARTITION LIMIT 2" })
+        {
+            for (int pageSize = 1; pageSize < 5; pageSize++)
+            {
+                List<Integer> expected = pageSizes(query, pageSize, page -> false);
+                assertEquals(query, expected, pageSizes(query, pageSize, page -> true));
+                assertEquals(query, expected, pageSizes(query, pageSize, page -> page % 2 == 0));
+                assertEquals(query, expected, pageSizes(query, pageSize, page -> page % 2 == 1));
+            }
+        }
+    }
+
+    @Test
+    public void testPagingStateAfterLastRowOfPartition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, PRIMARY KEY (pk, ck))");
+        for (int pk = 0; pk < 7; pk++)
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, pk);
+        assertSamePagingStates("SELECT * FROM %s LIMIT 100");
+
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
+        for (int pk = 0; pk < 7; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, pk);
+        assertSamePagingStates("SELECT * FROM %s LIMIT 100");
+    }
+
+    private void assertSamePagingStates(String query) throws Throwable
+    {
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        for (int pageSize = 1; pageSize < 7; pageSize++)
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(false);
+            ResultMessage<?> rows = executeCql(trieQueryState(), formatQuery(query), PageSize.inRows(pageSize), null);
+            DatabaseDescriptor.setTrieReadPathEnabled(true);
+            ResultMessage<?> trieRows = executeCql(trieQueryState(), formatQuery(query), PageSize.inRows(pageSize), null);
+            assertEquals(((ResultMessage.Rows) rows).result.metadata.getPagingState(),
+                         ((ResultMessage.TrieRows) trieRows).metadata.getPagingState());
+        }
+    }
+
+    private List<Integer> pageSizes(String query, int pageSize, IntPredicate usesTriePath) throws Throwable
+    {
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        List<Integer> sizes = new ArrayList<>();
+        PagingState pagingState = null;
+        do
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(usesTriePath.test(sizes.size()));
+            ResultMessage<?> page = executeCql(trieQueryState(), formatQuery(query), PageSize.inRows(pageSize), pagingState);
+            assertEquals(usesTriePath.test(sizes.size()), page instanceof ResultMessage.TrieRows);
+            if (page instanceof ResultMessage.TrieRows)
+            {
+                sizes.add(((ResultMessage.TrieRows) page).totalRowCount());
+                pagingState = ((ResultMessage.TrieRows) page).metadata.getPagingState();
+            }
+            else
+            {
+                sizes.add(((ResultMessage.Rows) page).result.size());
+                pagingState = ((ResultMessage.Rows) page).result.metadata.getPagingState();
+            }
+        }
+        while (pagingState != null);
+        return sizes;
     }
 
     @Test

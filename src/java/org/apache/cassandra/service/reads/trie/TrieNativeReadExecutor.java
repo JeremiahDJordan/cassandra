@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -913,7 +914,18 @@ public final class TrieNativeReadExecutor
             newRemInPart = Math.max(0, prevRem - lastSeg.rowCount);
         }
 
+        boolean isPartitionDone = rowMark == null || table.comparator.size() == 0 || newRemInPart == 0;
+        if (isPartitionDone && query instanceof SinglePartitionReadCommand.Group)
+        {
+            // Continue with the next partition, as MultiPartitionPager does.
+            List<SinglePartitionReadCommand> queries = ((SinglePartitionReadCommand.Group) query).queries;
+            int next = 1 + Iterables.indexOf(queries, q -> q.partitionKey().getKey().equals(pk));
+            if (next == queries.size())
+                return null;
+            return new PagingState(queries.get(next).partitionKey().getKey(), null, newRemaining, userPerPartitionLimit);
+        }
+
         ByteBuffer pagingPk = singlePartitionQuery ? null : pk;
-        return new PagingState(pagingPk, rowMark, newRemaining, newRemInPart);
+        return new PagingState(pagingPk, rowMark, newRemaining, isPartitionDone ? 0 : newRemInPart);
     }
 }

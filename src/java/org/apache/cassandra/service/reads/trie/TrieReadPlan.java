@@ -530,13 +530,13 @@ public final class TrieReadPlan
         {
             SinglePartitionReadCommand origCmd = commands.get(i);
             SinglePartitionReadCommand cmd;
-            if (i == startIdx && incomingPaging != null)
+            if (i == startIdx && incomingPaging != null && incomingPaging.remainingInPartition == 0)
+                continue;
+            if (i == startIdx && pagingClustering != null)
             {
                 int remInPart = userPerPartitionLimit == DataLimits.NO_LIMIT
                                 ? DataLimits.NO_LIMIT
                                 : Math.min(userPerPartitionLimit, incomingPaging.remainingInPartition);
-                if (pagingClustering == null || remInPart == 0)
-                    continue;
                 PageSize clamped = clampPageSize(pageSize, remainingGlobal);
                 DataLimits pagedLimits = baseLimits.forPaging(clamped, origCmd.partitionKey().getKey(), remInPart);
                 ClusteringIndexFilter nextFilter = origCmd.clusteringIndexFilter().forPaging(table.comparator, pagingClustering, false);
