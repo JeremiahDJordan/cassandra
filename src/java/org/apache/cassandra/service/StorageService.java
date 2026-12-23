@@ -4382,7 +4382,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         for (ColumnFamilyStore cfs : getValidColumnFamilies(false, false, keyspaceName, tableNames))
         {
             CompactionManager.AllSSTableOpStatus oneStatus = cfs.relocateSSTables(jobs);
-            if (oneStatus != CompactionManager.AllSSTableOpStatus.SUCCESSFUL)
+            if (oneStatus.statusCode > status.statusCode)
                 status = oneStatus;
         }
         logger.info("Completed {} with status {}", OperationType.RELOCATE, status);
