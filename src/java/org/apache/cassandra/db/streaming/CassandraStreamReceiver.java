@@ -102,7 +102,8 @@ public class CassandraStreamReceiver implements StreamReceiver
 
     protected volatile boolean receivedEntireSSTable;
 
-    private final boolean requiresWritePath;
+    // decided when all files are received, as a view or CDC can be added to the table while they are streamed
+    private volatile boolean requiresWritePath;
 
     private final List<Range<Token>> ranges;
 
@@ -120,7 +121,6 @@ public class CassandraStreamReceiver implements StreamReceiver
         this.txn = new StreamingLifecycleTransaction();
         this.ranges = ranges;
         this.sstables = new ArrayList<>(totalFiles);
-        this.requiresWritePath = requiresWritePath(cfs);
         this.sstableAttachedIndexesAtStart = cfs.indexManager.listSSTableAttachedIndexes();
     }
 
@@ -293,7 +293,7 @@ public class CassandraStreamReceiver implements StreamReceiver
                                       , accordRanges, new LatencyRequestBookkeeping(cfs.metric.accordPostStreamRepair), startedAtNanos, deadlineNanos);
         }
 
-        boolean requiresWritePath = requiresWritePath(cfs);
+        requiresWritePath = requiresWritePath(cfs);
         Collection<SSTableReader> readers = sstables;
         boolean added;
 
@@ -305,35 +305,16 @@ public class CassandraStreamReceiver implements StreamReceiver
             }
             else
             {
-                Lock addLock;
-                try
-                {
-                    // Validate SSTable-attached indexes that should have streamed in an already complete state. When we
-                    // don't stream the entire SSTable, the indexes have just been written via the SSTable flush
-                    // observer, and an error there would have aborted the streaming transaction. However, the observer
-                    // only writes the indexes that existed when the SSTable writer was created, so build any index
-                    // created since then before the SSTables become live (see CASSANDRA-18670 for import). Any
-                    // exception thrown doing so will also fail the stream.
-                    addLock = cfs.indexManager.buildSSTableAttachedIndexesBeforeAdding(readers,
-                                                                                      receivedEntireSSTable ? Collections.emptySet() : sstableAttachedIndexesAtStart,
-                                                                                      receivedEntireSSTable,
-                                                                                      receivedEntireSSTable);
-                }
-                catch (Throwable t)
-                {
-                    // This fails the stream, but this task has already received all its files, so the session doesn't
-                    // abort the transaction, and the received SSTables would stay on disk until a restart.
-                    try
-                    {
-                        abort();
-                    }
-                    catch (Throwable t2)
-                    {
-                        t.addSuppressed(t2);
-                    }
-                    throw t;
-                }
-
+                // Validate SSTable-attached indexes that should have streamed in an already complete state. When we
+                // don't stream the entire SSTable, the indexes have just been written via the SSTable flush
+                // observer, and an error there would have aborted the streaming transaction. However, the observer
+                // only writes the indexes that existed when the SSTable writer was created, so build any index
+                // created since then before the SSTables become live (see CASSANDRA-18670 for import). Any
+                // exception thrown doing so will also fail the stream.
+                Lock addLock = cfs.indexManager.buildSSTableAttachedIndexesBeforeAdding(readers,
+                                                                                       receivedEntireSSTable ? Collections.emptySet() : sstableAttachedIndexesAtStart,
+                                                                                       receivedEntireSSTable,
+                                                                                       receivedEntireSSTable);
                 try
                 {
                     // add sstables (this will build non-SSTable-attached secondary indexes too, see CASSANDRA-10130)
@@ -397,12 +378,22 @@ public class CassandraStreamReceiver implements StreamReceiver
     @Override
     public void cleanup()
     {
-        // We don't keep the streamed sstables since we've applied them manually so we abort the txn and delete
-        // the streamed sstables.
-        if (requiresWritePath)
+        try
         {
-            cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.STREAMS_RECEIVED);
-            abort();
+            if (requiresWritePath)
+                cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.STREAMS_RECEIVED);
         }
+        finally
+        {
+            closeTransaction();
+        }
+    }
+
+    /**
+     * Deletes the streamed sstables, unless the transaction was finished to add them to the table.
+     */
+    private synchronized void closeTransaction()
+    {
+        txn.close();
     }
 }
