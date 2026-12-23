@@ -107,6 +107,10 @@ Upgrading
     - memtable_offheap_space: 0 is now rejected at startup when memtable_allocation_type is
     offheap_buffers or offheap_objects. Set a positive memtable_offheap_space, or an allocation
     type that does not allocate off-heap. See CASSANDRA-21019.
+    - In storage_compatibility_mode HCD_1 and CASSANDRA_4, the memtable option in the schema and in DESCRIBE leaves out
+      the parameters of SkipListMemtable, TrieMemtable and TrieMemtableStage1, such as shards: HCD 1.2 can't load a
+      table that has them. This release still uses those of cassandra.yaml. A table or view created by an earlier build
+      with such parameters keeps them in the schema until its next ALTER: alter it before a node goes back to HCD 1.2.
 
 5.0.7
 ======
