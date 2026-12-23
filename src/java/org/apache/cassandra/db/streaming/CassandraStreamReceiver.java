@@ -34,6 +34,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -83,9 +84,6 @@ public class CassandraStreamReceiver implements StreamReceiver
     protected final Collection<SSTableReader> sstables;
 
     protected volatile boolean receivedEntireSSTable;
-
-    // decided when all files are received, as a view or CDC can be added to the table while they are streamed
-    private volatile boolean requiresWritePath;
 
 
     public CassandraStreamReceiver(ColumnFamilyStore cfs, StreamSession session, int totalFiles)
@@ -259,7 +257,8 @@ public class CassandraStreamReceiver implements StreamReceiver
     @Override
     public void finished()
     {
-        requiresWritePath = requiresWritePath(cfs);
+        // decided when all files are received, as a view or CDC can be added to the table while they are streamed
+        boolean requiresWritePath = requiresWritePath(cfs);
         Collection<SSTableReader> readers = sstables;
         boolean added;
 
@@ -268,6 +267,15 @@ public class CassandraStreamReceiver implements StreamReceiver
             if (requiresWritePath)
             {
                 added = sendThroughWritePath(cfs, readers);
+                // Without CDC the rows and the view updates, also those in the batchlog, aren't in the commit log. The table
+                // is flushed last: if it has the rows and a view doesn't, a new repair doesn't bring them back.
+                if (added)
+                {
+                    if (cfs.viewManager.hasViews())
+                        SystemKeyspace.forceBlockingFlush(SystemKeyspace.BATCHES);
+                    cfs.viewManager.forceBlockingFlush(ColumnFamilyStore.FlushReason.STREAMS_RECEIVED);
+                    cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.STREAMS_RECEIVED);
+                }
             }
             else
             {
@@ -331,24 +339,11 @@ public class CassandraStreamReceiver implements StreamReceiver
                     session.planId(), session.peer, cfs.getKeyspaceName(), cfs.getTableName());
     }
 
-    @Override
-    public void cleanup()
-    {
-        try
-        {
-            if (requiresWritePath)
-                cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.STREAMS_RECEIVED);
-        }
-        finally
-        {
-            closeTransaction();
-        }
-    }
-
     /**
      * Deletes the streamed sstables, unless the transaction was finished to add them to the table.
      */
-    private synchronized void closeTransaction()
+    @Override
+    public synchronized void cleanup()
     {
         txn.close();
     }
