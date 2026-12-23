@@ -28,7 +28,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import javax.annotation.Nullable;
@@ -38,7 +37,6 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
 
-import org.awaitility.Awaitility;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -81,7 +79,6 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.MockFailureDetector;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
-import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.Util.spinAssertEquals;
 import static org.apache.cassandra.config.CassandraRelevantProperties.HINT_DISPATCH_INTERVAL_MS;
 import static org.apache.cassandra.hints.HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID;
@@ -229,18 +226,13 @@ public class HintsServiceTest
             // all written hints. Lets just consume them for a while and then pause the dispatcher.
             spy.interceptMessageOut(22000).get();
             HintsService.instance.pauseDispatch();
-            Thread.sleep(1000);
+
+            // the dispatch puts its file back in front of the others once the current page is done
+            HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
+            HintsService.instance.dispatchExecutor.completeDispatchBlockingly(store);
 
             // verify that we have a dispatch offset set for the page we're currently stuck at
-            HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
-            AtomicReference<HintsDescriptor> hintDescriptorRef = new AtomicReference<>();
-            Awaitility.waitAtMost(20, SECONDS).until(() -> {
-                HintsDescriptor descriptor = store.poll();
-                if (descriptor != null)
-                    hintDescriptorRef.set(descriptor);
-                return descriptor != null;
-            });
-            HintsDescriptor descriptor = hintDescriptorRef.get();
+            HintsDescriptor descriptor = store.poll();
             store.offerFirst(descriptor); // add again for cleanup during re-instanciation
             InputPosition dispatchOffset = store.getDispatchOffset(descriptor);
             assertTrue(dispatchOffset != null);
