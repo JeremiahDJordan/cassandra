@@ -181,6 +181,9 @@ Upgrading
     - TRUNCATE now fails with a TruncateException when it can't stop the compactions of the table (CASSANDRA-21527),
       instead of logging the failure and skipping the truncation. A coordinator of an earlier release reports such
       a failure of a replica of this release with the reason UNKNOWN.
+    - nodetool relocatesstables, and nodetool compact of a table that does not use UnifiedCompactionStrategy, now fail
+      with an error if the running compactions of the table can not be stopped. Before, relocatesstables reported
+      success although nothing was done.
     - Only SELECT, DESCRIBE and ALTER can be granted on system keyspaces and their tables: GRANT ALL and GRANT
       MODIFY on them, for example, are refused with an UnauthorizedException, and GRANT ... ON ALL KEYSPACES no
       longer applies to the system keyspaces (CASSANDRA-20090). system_traces is readable by every role.
