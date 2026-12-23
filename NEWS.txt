@@ -253,6 +253,12 @@ Upgrading
         partition instead of the row an index identified; the query now reads the row the index identified.
       - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
         or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
+    - An incremental repair with --push no longer marks sstables as repaired. It copies data only from the node that
+      coordinates it to the others. That node can miss data that the others have, and later incremental repairs skipped
+      it. If you ran such repairs without -hosts, -dc and -local, run a full repair (nodetool repair -full) on each
+      node that coordinated one, of all ranges that they covered. Do it before the tombstones in them reach
+      gc_grace_seconds if possible, as deleted data can come back otherwise. Until all nodes are upgraded, use --push
+      only with -full.
 
 5.0.7
 ======
