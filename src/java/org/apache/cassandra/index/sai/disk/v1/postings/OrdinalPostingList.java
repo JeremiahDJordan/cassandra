@@ -26,4 +26,9 @@ public interface OrdinalPostingList extends PostingList
      * @return the ordinal of the posting that will be returned on the next call to {@link #nextPosting()}
      */
     int getOrdinal();
+
+    /**
+     * @return the last posting of the list, or -1 if it is empty
+     */
+    int lastPosting();
 }

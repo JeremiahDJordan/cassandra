@@ -176,19 +176,13 @@ public class InvertedIndexSearcher extends IndexSearcher
             return lastRow;
         }
 
-        @Override
-        public int lastSegmentRow()
-        {
-            return (int) Math.min(metadata.maxSSTableRowId - metadata.segmentRowIdOffset, Integer.MAX_VALUE - 1);
-        }
-
         private void find()
         {
             if (found)
                 return;
             found = true;
             firstRow = 0;
-            lastRow = lastSegmentRow();
+            lastRow = (int) Math.min(metadata.maxSSTableRowId - metadata.segmentRowIdOffset, Integer.MAX_VALUE - 1);
             if (keyRange == null || keyRange instanceof Range && ((Range<?>) keyRange).isTrulyWrapAround())
                 return;
 
@@ -206,7 +200,7 @@ public class InvertedIndexSearcher extends IndexSearcher
                     long sstableRowId = primaryKeyMap.ceiling(indexContext.keyFactory().createTokenOnly(keyRange.left.getToken()));
                     // no row of the segment is at or after the left token if there is none in the sstable
                     firstRow = sstableRowId < 0
-                               ? lastSegmentRow() + 1
+                               ? lastRow + 1
                                : (int) Math.max(0, sstableRowId - metadata.segmentRowIdOffset);
                 }
                 if (after != null)
