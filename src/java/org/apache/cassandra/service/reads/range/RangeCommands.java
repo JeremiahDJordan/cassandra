@@ -81,7 +81,7 @@ public class RangeCommands
             // The trie path returns the top-k rows already in their final order, so they are not reordered again.
             TrieReadResult trieResult = TrieCoordinatorExecutor.executeTopKRange(topKPlan, requestTime, readTracker);
             if (trieResult != null)
-                return command.limits().filter(trieResult.toPartitionIterator(),
+                return command.limits().filter(trieResult.toPartitionIterator(readTracker),
                                                command.nowInSec(),
                                                command.selectsFullPartition(),
                                                command.metadata().enforceStrictLiveness());

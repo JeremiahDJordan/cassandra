@@ -242,7 +242,7 @@ public final class TrieCoordinatorExecutor
         if (cmdCount == 1)
         {
             TrieReadResult single = executeSinglePartition(plans.get(0), requestTime, readTracker);
-            return single == null ? null : single.toPartitionIterator();
+            return single == null ? null : single.toPartitionIterator(readTracker);
         }
 
         AsyncSinglePartitionRead[] inFlight = new AsyncSinglePartitionRead[cmdCount];
@@ -302,7 +302,7 @@ public final class TrieCoordinatorExecutor
                         deferredRepairs[idx].sendAndAwaitWrites(ReplicaPlan.shared(plans.get(idx).replicaPlan));
                         deferredRepairs[idx] = null;
                     }
-                    current = resolvedResults[idx].toPartitionIterator();
+                    current = resolvedResults[idx].toPartitionIterator(readTracker);
                 }
             }
 

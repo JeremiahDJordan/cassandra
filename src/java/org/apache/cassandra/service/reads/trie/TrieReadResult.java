@@ -33,6 +33,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.CellData;
@@ -54,6 +55,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
@@ -173,6 +175,12 @@ public final class TrieReadResult implements AutoCloseable
         {
             release();
         }
+    }
+
+    /// Like [#toPartitionIterator], reporting the partitions and rows to the given tracker as they are iterated.
+    public PartitionIterator toPartitionIterator(QueryInfoTracker.ReadTracker readTracker)
+    {
+        return PartitionIterators.filteredRowTrackingIterator(toPartitionIterator(), readTracker::onPartition, readTracker::onRow, readTracker::onRow);
     }
 
     /// Returns the rows of `partitions` in `rowOrder` order, grouping consecutive rows of the same partition.

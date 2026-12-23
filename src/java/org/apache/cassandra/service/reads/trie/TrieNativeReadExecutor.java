@@ -47,6 +47,8 @@ import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
@@ -163,7 +165,7 @@ public final class TrieNativeReadExecutor
                     rawSegments = executeSinglePartitionGroup(plan, requestTime, readTracker);
                     break;
                 case RANGE:
-                    rawSegments = executeRange(plan, requestTime);
+                    rawSegments = executeRange(plan, requestTime, readTracker);
                     break;
                 default:
                     throw new IllegalStateException("Unexpected native read plan mode: " + plan.mode);
@@ -194,6 +196,9 @@ public final class TrieNativeReadExecutor
                 recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
                 return countResult(plan, rawSegments.get(0));
             }
+
+            if (readTracker != QueryInfoTracker.ReadTracker.NOOP)
+                reportRows(plan, rawSegments, readTracker);
 
             int duplicateProjectionFactor = computeDuplicateProjectionFactor(plan.projection.columns);
 
@@ -351,6 +356,18 @@ public final class TrieNativeReadExecutor
                     throw t;
                 }
             }
+        }
+    }
+
+    /// Decodes the partitions and rows in the given segments for the tracker, which wants them in the form of the existing read path.
+    private static void reportRows(TrieReadPlan.NativePlan plan, List<TrieReadResponse.TrieDataResponse> segments, QueryInfoTracker.ReadTracker readTracker)
+    {
+        ReadCommand command = plan.isSingle ? ((SinglePartitionReadCommand.Group) plan.query).queries.get(0) : (PartitionRangeReadCommand) plan.query;
+        for (int i = 0; i < segments.size(); i++)
+            segments.get(i).retain();
+        try (PartitionIterator rows = new TrieReadResult(command, plan.table, segments).toPartitionIterator(readTracker))
+        {
+            PartitionIterators.consume(PartitionIterators.filteredRowTrackingIterator(rows, readTracker::onFilteredPartition, readTracker::onFilteredRow, readTracker::onFilteredRow));
         }
     }
 
@@ -527,7 +544,8 @@ public final class TrieNativeReadExecutor
 
     @Nullable
     private static List<TrieReadResponse.TrieDataResponse> executeRange(TrieReadPlan.NativePlan plan,
-                                                                        Dispatcher.RequestTime requestTime)
+                                                                        Dispatcher.RequestTime requestTime,
+                                                                        QueryInfoTracker.ReadTracker readTracker)
     {
         PartitionRangeReadCommand effectiveCmd = plan.effectiveRangeCommand;
         List<ReplicaPlan.ForRangeRead> rangePlans = plan.rangeReplicaPlans;
@@ -552,6 +570,7 @@ public final class TrieNativeReadExecutor
                 int batchSize = Math.min(concurrencyFactor, totalRanges - idx);
                 if (batchSize <= 1)
                 {
+                    readTracker.onReplicaPlan(rangePlans.get(idx));
                     TrieReadPlan.RangeSubQueryPlan subPlan = buildSubRangePlan(effectiveCmd, rangePlans.get(idx), idx == 0, remainingRows, limits.perPartitionCount(), trackWarnings);
                     TrieReadResult res = TrieCoordinatorExecutor.executeRangeSubQuery(subPlan, requestTime);
                     if (res == null)
@@ -580,6 +599,7 @@ public final class TrieNativeReadExecutor
                 {
                     for (int b = 0; b < batchSize; b++)
                     {
+                        readTracker.onReplicaPlan(rangePlans.get(idx + b));
                         TrieReadPlan.RangeSubQueryPlan subPlan = buildSubRangePlan(effectiveCmd, rangePlans.get(idx + b), (idx + b) == 0, remainingRows, limits.perPartitionCount(), trackWarnings);
                         batch[b] = TrieCoordinatorExecutor.startRangeSubQuery(subPlan, requestTime, false);
                     }

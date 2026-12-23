@@ -56,7 +56,10 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.QueryInfoTrackerTest;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.transport.Connection;
@@ -657,6 +660,50 @@ public class TrieNativeProtocolReadTest extends CQLTester
         for (int pk = 0; pk < 7; pk++)
             execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, pk);
         assertSamePagingStates("SELECT * FROM %s LIMIT 100");
+    }
+
+    @Test
+    public void testRowsAreReportedToQueryTracker() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck))");
+        for (int pk = 0; pk < 4; pk++)
+        {
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, pk);
+            for (int ck = 0; ck < pk; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, ck);
+        }
+
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        try
+        {
+            for (String query : new String[]{ "SELECT * FROM %s WHERE pk = 3",
+                                              "SELECT * FROM %s WHERE pk = 0",
+                                              "SELECT v FROM %s WHERE pk = 3 AND ck > 0",
+                                              "SELECT * FROM %s WHERE pk = 3 ORDER BY ck DESC LIMIT 2",
+                                              "SELECT * FROM %s WHERE pk IN (1, 2, 3) AND ck = 0",
+                                              "SELECT * FROM %s",
+                                              "SELECT count(*) FROM %s WHERE pk = 3" })
+            {
+                String expected = trackedRows(query, trieQueryState(), false);
+                assertEquals(query, expected, trackedRows(query, trieQueryState(), true));
+                assertEquals(query, expected, trackedRows(query, legacyQueryState(), true));
+            }
+        }
+        finally
+        {
+            StorageProxy.instance.registerQueryTracker(QueryInfoTracker.NOOP);
+        }
+    }
+
+    private String trackedRows(String query, QueryState state, boolean usesTriePath) throws Throwable
+    {
+        DatabaseDescriptor.setTrieReadPathEnabled(usesTriePath);
+        QueryInfoTrackerTest.TestQueryInfoTracker tracker = new QueryInfoTrackerTest.TestQueryInfoTracker(KEYSPACE);
+        StorageProxy.instance.registerQueryTracker(tracker);
+        executeCql(state, formatQuery(query), PageSize.NONE, null);
+        assertTrue(query, tracker.replicaPlans.get() > 0);
+        return tracker.readPartitions + " partitions, " + tracker.readRows + " rows, "
+               + tracker.readFilteredPartitions + " filtered partitions, " + tracker.readFilteredRows + " filtered rows";
     }
 
     private void assertSamePagingStates(String query) throws Throwable

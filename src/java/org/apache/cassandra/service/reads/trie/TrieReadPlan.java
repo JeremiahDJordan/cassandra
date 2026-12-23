@@ -57,7 +57,9 @@ import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.range.RangeCommands;
@@ -581,6 +583,9 @@ public final class TrieReadPlan
     {
         ConsistencyLevel cl = options.getConsistency();
         if (!DatabaseDescriptor.isTrieReadPathEnabled() || cl.isSerialConsistency() || options.getPagingState() != null)
+            return null;
+        // A tracker is told about the rows, which are not returned here.
+        if (StorageProxy.queryTracker() != QueryInfoTracker.NOOP)
             return null;
         if (SchemaConstants.isSystemKeyspace(table.keyspace) || table.isVirtual() || !TrieReadEligibility.isTableEligible(table))
             return null;

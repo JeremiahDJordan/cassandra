@@ -198,7 +198,7 @@ public class NonGroupingRangeCommandIterator extends RangeCommandIterator
                 TrieReadResult trieResult = asyncRead.awaitResult();
                 if (trieResult != null)
                 {
-                    delegate = trieResult.toPartitionIterator();
+                    delegate = trieResult.toPartitionIterator(readTracker);
                 }
                 else
                 {
