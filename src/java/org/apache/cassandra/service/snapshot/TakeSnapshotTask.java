@@ -49,7 +49,6 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.schema.SchemaConstants;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.Clock;
 
 public class TakeSnapshotTask extends AbstractSnapshotTask<List<TableSnapshot>>
@@ -75,9 +74,6 @@ public class TakeSnapshotTask extends AbstractSnapshotTask<List<TableSnapshot>>
 
     public Map<ColumnFamilyStore, TableSnapshot> getSnapshotsToCreate()
     {
-        if (StorageService.instance.operationMode() == StorageService.Mode.JOINING)
-            throw new RuntimeException("Cannot snapshot until bootstrap completes");
-
         // This is not in builder's build method on purpose in order to postpone the timestamp for as long as possible
         // until the actual snapshot is taken. If we constructed a task and have not done anything with it for 5 minutes
         // then by the time a snapshot would be taken the creation time would be quite off
