@@ -162,7 +162,14 @@ public class TrieBackedPartition implements Partition
 
     protected static ContentBuilder build(UnfilteredRowIterator iterator, boolean collectDataSize)
     {
-        ContentBuilder builder = new ContentBuilder(iterator.metadata(), iterator.partitionLevelDeletion(), iterator.isReverseOrder(), collectDataSize);
+        return build(iterator, iterator.metadata(), collectDataSize);
+    }
+
+    /// Build the content of the given iterator, keying cells with the column ids of the given version of the table's
+    /// metadata, which may be another one than the iterator's.
+    protected static ContentBuilder build(UnfilteredRowIterator iterator, TableMetadata metadata, boolean collectDataSize)
+    {
+        ContentBuilder builder = new ContentBuilder(metadata, iterator.partitionLevelDeletion(), iterator.isReverseOrder(), collectDataSize);
 
         builder.addStatic(iterator.staticRow());
 
@@ -173,7 +180,8 @@ public class TrieBackedPartition implements Partition
     }
 
     /// Create a row with the given properties and content, making sure to copy all off-heap data to keep it alive when
-    /// the given access mode requires it.
+    /// the given access mode requires it. The cells are keyed with the column ids of `metadata`. Partitions copied to
+    /// the heap, which reads get, report `droppedColumnsSource`, the table's current metadata.
     public static TrieBackedPartition create(DecoratedKey partitionKey,
                                              RegularAndStaticColumns columnMetadata,
                                              EncodingStats encodingStats,
@@ -240,7 +248,7 @@ public class TrieBackedPartition implements Partition
                                        Row untypedRow)
     {
         TrieBackedRow row;
-        if (untypedRow instanceof TrieBackedRow)
+        if (untypedRow instanceof TrieBackedRow && ((TrieBackedRow) untypedRow).usesColumnIdsOf(metadata))
             row = (TrieBackedRow) untypedRow;
         else
             row = TrieBackedRow.from(metadata, untypedRow);
@@ -561,7 +569,7 @@ public class TrieBackedPartition implements Partition
         @Override
         public TableMetadata metadata()
         {
-            return metadata;
+            return TrieBackedPartition.this.metadata();
         }
 
         @Override
@@ -609,7 +617,7 @@ public class TrieBackedPartition implements Partition
             Row staticRow = staticRow().filter(selection, droppedColumnsSource());
             if (staticRow == null)
                 staticRow = Rows.EMPTY_STATIC_ROW;
-            return UnfilteredRowIterators.noRowsIterator(metadata, partitionKey, staticRow, partitionLevelDeletion(), reversed);
+            return UnfilteredRowIterators.noRowsIterator(metadata(), partitionKey, staticRow, partitionLevelDeletion(), reversed);
         }
 
         DeletionAwareTrie<Object, TrieTombstoneMarker> slicedTrie =
@@ -683,6 +691,12 @@ public class TrieBackedPartition implements Partition
                                  TableMetadata droppedColumnsSource)
         {
             super(partitionKey, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, metadata, droppedColumnsSource);
+        }
+
+        @Override
+        public TableMetadata metadata()
+        {
+            return droppedColumnsSource;
         }
 
         /// Copies the row to the heap as a `BTreeRow`, built directly from the trie cells. Readers of memtable data
