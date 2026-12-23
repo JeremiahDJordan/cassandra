@@ -379,6 +379,23 @@ public class SerDeserTest
     }
 
     @Test
+    public void changedMetadataWithMorePagesSerializationTest()
+    {
+        ProtocolVersion version = ProtocolVersion.V5;
+        ColumnSpecification column = new ColumnSpecification("ks", "cf", new ColumnIdentifier("col", false), Int32Type.instance);
+
+        ResultSet.ResultMetadata meta = new ResultSet.ResultMetadata(Collections.singletonList(column));
+        meta.setMetadataChanged();
+        meta.setHasMorePages(Util.makeSomePagingState(version));
+        ByteBuf buf = Unpooled.buffer(ResultSet.ResultMetadata.codec.encodedSize(meta, version));
+        ResultSet.ResultMetadata.codec.encode(meta, buf, version);
+        ResultSet.ResultMetadata decodedMeta = ResultSet.ResultMetadata.codec.decode(buf, version);
+
+        assertEquals(meta, decodedMeta);
+        assertEquals(meta.getResultMetadataId(), decodedMeta.getResultMetadataId());
+    }
+
+    @Test
     public void queryOptionsSerDeserTest()
     {
         for (ProtocolVersion version : ProtocolVersion.SUPPORTED)

@@ -419,6 +419,10 @@ public class ResultSet
 
                 EnumSet<Flag> flags = Flag.deserialize(iflags);
 
+                PagingState state = null;
+                if (flags.contains(Flag.HAS_MORE_PAGES))
+                    state = PagingState.deserialize(CBUtil.readValueNoCopy(body), version);
+
                 MD5Digest resultMetadataId = null;
                 if (flags.contains(Flag.METADATA_CHANGED))
                 {
@@ -427,10 +431,6 @@ public class ResultSet
 
                     resultMetadataId = MD5Digest.wrap(CBUtil.readBytes(body));
                 }
-
-                PagingState state = null;
-                if (flags.contains(Flag.HAS_MORE_PAGES))
-                    state = PagingState.deserialize(CBUtil.readValueNoCopy(body), version);
 
                 if (flags.contains(Flag.NO_METADATA))
                     return new ResultMetadata(null, flags, null, columnCount, state);
