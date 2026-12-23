@@ -48,7 +48,7 @@ final class TrieDeletionSummaryBuilder
     private static final byte[] EMPTY_BYTES = new byte[0];
     private static final byte[] MAX_SUFFIX_BYTE = new byte[]{ (byte) 0xFF };
     private static final byte[] STATIC_ROW_START = TrieReadMergeResolver.toOss50Bytes(TrieBackedPartition.STATIC_CLUSTERING_PATH);
-    private static final byte[] STATIC_ROW_END = TrieReadMergeResolver.toOss50Bytes(TrieBackedPartition.BOTTOM_PATH);
+    static final byte[] STATIC_ROW_END = TrieReadMergeResolver.toOss50Bytes(TrieBackedPartition.BOTTOM_PATH);
     private static final int ESTIMATED_MARKER_WIRE_BYTES = 32;
     /// Listing more markers than this costs more than it saves when the sources of a partition are merged.
     private static final int MAX_LISTED_MARKERS = 256;
@@ -184,7 +184,7 @@ final class TrieDeletionSummaryBuilder
     @Nullable
     private PartitionDeletions readDeletions(List<TrieSourceCollector.PartitionSource> sources, byte[][] bounds, boolean areRowsRequested)
     {
-        if (!areRowsRequested && estimatedDeletionMarkers(sources) > exactMaxEntries)
+        if (!areRowsRequested && (describesDeletions ? estimatedDeletionMarkers(sources) > exactMaxEntries : !admitsListOfDeletions(sources)))
             return null;
         ByteComparable[] boundaries = new ByteComparable[bounds.length];
         for (int i = 0; i < bounds.length; i++)
@@ -204,8 +204,8 @@ final class TrieDeletionSummaryBuilder
         return PartitionDeletions.merge(deletions);
     }
 
-    /// Records the deletions in the given slices of a partition. `deletions` has the ones of all its sources, or is null
-    /// if they were not listed (see [#admitsListOfDeletions]).
+    /// Records the deletions in the given slices of a partition. `deletions` has the ones of all its sources, which are read
+    /// up to the end of the slices, or is null if they are not listed.
     ///
     /// If rows were read by their clusterings, `requestedRows` is given. Deletions that are too old to matter to them are left
     /// out, as they can be in sstables that some replicas have and others did not need to read.
@@ -226,7 +226,10 @@ final class TrieDeletionSummaryBuilder
             deletions = readDeletions(sources, bounds, requestedRows != null);
         if (deletions == null && describesDeletions)
             switchToSummarized();
-        if (deletions == null || deletions.size() == 0)
+        if (deletions == null)
+            return;
+        deletions.readTo(bounds.length == 0 ? EMPTY_BYTES : bounds[bounds.length - 1]);
+        if (deletions.size() == 0)
             return;
 
         irrelevantBefore = requestedRows != null ? Suppliers.memoize(() -> requestedRows.completeSince(sources)) : () -> Long.MIN_VALUE;

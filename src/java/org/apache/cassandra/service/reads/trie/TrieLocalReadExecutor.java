@@ -35,7 +35,6 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
@@ -442,6 +441,7 @@ public final class TrieLocalReadExecutor
         /// Whether a row is returned without the columns that are only fetched if something else of it is returned. Those
         /// matter if the response is merged, and to the size of the read.
         private final boolean omitsUnqueriedColumns;
+        private final boolean describesDeletions;
         /// Whether only the number of rows is used, so that no column matters once a row is known to exist.
         private final boolean countsRows;
         /// The least that a row counts towards the size of the read, to stand for the columns a count leaves out.
@@ -458,7 +458,8 @@ public final class TrieLocalReadExecutor
         final TrieLiveSink sink;
         final TrieDeletionSummaryBuilder deletionSummaryBuilder;
 
-        /// The deletions of the current partition, or only of its requested rows, or null if there are too many to list.
+        /// The deletions of the current partition, or only of its requested rows, or null if they are not listed, for example
+        /// as there are too many.
         @Nullable
         private PartitionDeletions deletions;
         private int pkPrefixLength;
@@ -570,6 +571,7 @@ public final class TrieLocalReadExecutor
                                    : TrieLiveSink.create(command, currentMeta, singlePartition, digestOnly, allowStreaming, streamStats);
             this.countsRows = countsRows;
             this.minRowSize = countsRows ? averageRowSize(view) : 0;
+            this.describesDeletions = describesDeletions;
             this.omitsUnqueriedColumns = !describesDeletions
                                          && (limitTracker.bytesLimit == DataLimits.NO_LIMIT || minRowSize > 0)
                                          && !limitTracker.trackLocalReadSize;
@@ -648,10 +650,21 @@ public final class TrieLocalReadExecutor
                 TrieSourceCollector.throwIfDamaged(dk, view, t);
                 throw t;
             }
+            finally
+            {
+                closeDeletions();
+            }
             if (limitTracker.rowCount > rowsBefore)
                 cfs.metric.topReadPartitionRowCount.addSample(dk.getKey(), limitTracker.rowCount - rowsBefore);
             if (limitTracker.visitedTombstones > tombstonesBefore)
                 cfs.metric.topReadPartitionTombstoneCount.addSample(dk.getKey(), limitTracker.visitedTombstones - tombstonesBefore);
+        }
+
+        private void closeDeletions()
+        {
+            if (deletions != null)
+                deletions.close();
+            deletions = null;
         }
 
         /// To be called for each row that is read, with the number of those up to it.
@@ -693,29 +706,19 @@ public final class TrieLocalReadExecutor
                 return;
             }
 
-            // The deletions of each source, or null if there are too many of them to list.
-            List<PartitionDeletions> sourceDeletions = readDeletions(sources);
-            if (sourceDeletions != null)
-                deletions = PartitionDeletions.merge(sourceDeletions);
-            else
-                deletions = requestedRows != null ? deletionSummaryBuilder.readDeletionsOfRows(sources, slices) : null;
-            pkPrefixLength = pkPrefix.length;
-
             // Step A: Partition-level maxTimestamp skip (O(1) per source).
             long maxPartDelTs = Long.MIN_VALUE;
-            boolean hasPartDel = false;
             int maxPartDelSourceIdx = -1;
             for (int i = 0; i < sources.size(); i++)
             {
-                DeletionTime pDel = sourceDeletions != null ? sourceDeletions.get(i).partitionDeletion()
-                                                            : TrieTombstoneMarker.applicableDeletionAtRoot(sources.get(i).trie);
-                if (pDel != null && !pDel.isLive() && (!hasPartDel || pDel.markedForDeleteAt() > maxPartDelTs))
+                long partDelTs = sources.get(i).partitionDeletionTimestamp();
+                if (partDelTs > maxPartDelTs)
                 {
-                    maxPartDelTs = pDel.markedForDeleteAt();
-                    hasPartDel = true;
+                    maxPartDelTs = partDelTs;
                     maxPartDelSourceIdx = i;
                 }
             }
+            boolean hasPartDel = maxPartDelSourceIdx >= 0;
 
             List<TrieSourceCollector.PartitionSource> liveCandidates = new ArrayList<>(sources.size());
             for (int i = 0; i < sources.size(); i++)
@@ -736,16 +739,29 @@ public final class TrieLocalReadExecutor
             TrieReadMergeResolver resolver = TrieReadMergeResolver.of(dir);
 
             boolean mergeByPath = dir == Direction.FORWARD && liveCandidates.size() > 1;
-            // Step B: Range-level maxTimestamp skip for older sources shadowed by newer deletion branches. A single row is
-            // not worth it.
+            pkPrefixLength = pkPrefix.length;
+            if (deletionSummaryBuilder.admitsListOfDeletions(sources))
+            {
+                // A merge by path reads the list as far as it gets. Otherwise only the part that was read is listed after it,
+                // unless cells that are found in the merge have to be dropped from the list.
+                if (mergeByPath || describesDeletions)
+                    deletions = PartitionDeletions.of(openDeletions(sources, null));
+                if (!mergeByPath && deletions != null && liveCandidates.size() > 1)
+                    deletions.readAll();
+            }
+            else if (requestedRows != null)
+            {
+                deletions = deletionSummaryBuilder.readDeletionsOfRows(sources, slices);
+            }
+            // Step B: Range-level maxTimestamp skip for older sources shadowed by newer deletion branches. A merge by path does
+            // this on its own.
             byte[] onlyRow = requestedRows != null && dir == Direction.FORWARD ? requestedRows.onlyRow() : null;
-            boolean mayHaveManyRows = currentMeta.comparator.size() > 0 && onlyRow == null;
             List<DeletionAwareTrie<Object, TrieTombstoneMarker>> liveTries = new ArrayList<>(liveCandidates.size());
             for (int i = 0; i < liveCandidates.size(); i++)
             {
                 TrieSourceCollector.PartitionSource ps = liveCandidates.get(i);
                 DeletionAwareTrie<Object, TrieTombstoneMarker> trie = ps.trie;
-                if (ps.maxTimestamp != Long.MAX_VALUE && sources.size() > 1 && (mayHaveManyRows || !mergeByPath))
+                if (ps.maxTimestamp != Long.MAX_VALUE && sources.size() > 1 && !mergeByPath)
                 {
                     RangeTrie<TrieTombstoneMarker> newerDels = collectNewerDeletionBranches(sources, ps, ps.maxTimestamp);
                     if (newerDels != null)
@@ -798,6 +814,9 @@ public final class TrieLocalReadExecutor
                     mergeTries(liveTries, resolver).tailTrie(TrieBackedPartition.STATIC_CLUSTERING_PATH, false);
                 if (staticTail != null)
                 {
+                    // The cells found here can replace tombstones in the list.
+                    if (deletions != null)
+                        deletions.readTo(TrieDeletionSummaryBuilder.STATIC_ROW_END);
                     List<PendingCell> staticCells = new ArrayList<>();
                     long[] bytesAcc = new long[1];
                     byte[] staticFullPrefix = singlePartition ? STATIC_CLUSTERING_BYTES : TrieReadMergeResolver.concat(pkPrefix, STATIC_CLUSTERING_BYTES);
@@ -841,7 +860,7 @@ public final class TrieLocalReadExecutor
                     ForwardPartitionState fwd = new ForwardPartitionState(emittedPartitionMarker, hasLiveStaticRow, staticRowLogicalBytes,
                                                                           rowsInPartition, hasRowInPartition, truncatedByLimit);
                     Cursor<Object> cursor = mergeByPath
-                                            ? mergeByPath(liveTries, liveCandidates, sliceSet, onlyRow, deletions != null ? deletions.walk() : walkDeletions(sources, sliceSet))
+                                            ? mergeByPath(liveTries, liveCandidates, sliceSet, onlyRow, deletions != null ? deletions.walk() : PartitionDeletions.walk(openDeletions(sources, sliceSet)))
                                             : openForward(mergeTries(liveTries, resolver), liveCandidates.get(0), sliceSet, onlyRow);
                     scanForwardPartition(dk, pkPrefix, cursor, hasMemtableSource, readStaticInline, perPartitionAllowed, fwd);
                     emittedPartitionMarker = fwd.emittedPartitionMarker;
@@ -1005,11 +1024,15 @@ public final class TrieLocalReadExecutor
                                                   PartitionDeletions.Walk deletions)
         {
             List<Cursor<Object>> cursors = new ArrayList<>(tries.size());
+            long[] maxTimestamps = new long[tries.size()];
             try
             {
                 for (int i = 0; i < tries.size(); i++)
+                {
                     cursors.add(openForward(tries.get(i), sources.get(i), slices, onlyRow));
-                return new PartitionMergeCursor(cursors, deletions);
+                    maxTimestamps[i] = sources.get(i).maxTimestamp;
+                }
+                return new PartitionMergeCursor(cursors, maxTimestamps, deletions);
             }
             catch (Throwable t)
             {
@@ -1018,7 +1041,8 @@ public final class TrieLocalReadExecutor
             }
         }
 
-        private static PartitionDeletions.Walk walkDeletions(List<TrieSourceCollector.PartitionSource> sources, @Nullable TrieSet slices)
+        /// Opens a cursor over the deletions in the given slices, or all if they are null, for each source that has some.
+        private static List<RangeCursor<TrieTombstoneMarker>> openDeletions(List<TrieSourceCollector.PartitionSource> sources, @Nullable TrieSet slices)
         {
             List<RangeCursor<TrieTombstoneMarker>> cursors = new ArrayList<>(sources.size());
             try
@@ -1035,7 +1059,7 @@ public final class TrieLocalReadExecutor
                 Throwables.close(t, cursors);
                 throw t;
             }
-            return PartitionDeletions.walk(cursors);
+            return cursors;
         }
 
         /// Whether the column or cell at a path in a partition is fetched.
@@ -1065,21 +1089,9 @@ public final class TrieLocalReadExecutor
 
         private void recordDeletions(byte[] pkPrefix, Slices slices, List<TrieSourceCollector.PartitionSource> sources)
         {
-            List<PartitionDeletions> sourceDeletions = readDeletions(sources);
-            deletionSummaryBuilder.recordPartitionDeletions(pkPrefix, slices, sources,
-                                                            sourceDeletions != null ? PartitionDeletions.merge(sourceDeletions) : null,
-                                                            requestedRows);
-        }
-
-        @Nullable
-        private List<PartitionDeletions> readDeletions(List<TrieSourceCollector.PartitionSource> sources)
-        {
-            if (!deletionSummaryBuilder.admitsListOfDeletions(sources))
-                return null;
-            List<PartitionDeletions> deletions = new ArrayList<>(sources.size());
-            for (int i = 0; i < sources.size(); i++)
-                deletions.add(sources.get(i).readDeletions());
-            return deletions;
+            if (deletionSummaryBuilder.admitsListOfDeletions(sources))
+                deletions = PartitionDeletions.of(openDeletions(sources, null));
+            deletionSummaryBuilder.recordPartitionDeletions(pkPrefix, slices, sources, deletions, requestedRows);
         }
 
         /// Whether the partition can be returned as it is in its sstable: that is the only source, all of the partition

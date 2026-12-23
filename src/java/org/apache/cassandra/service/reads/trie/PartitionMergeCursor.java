@@ -40,14 +40,17 @@ final class PartitionMergeCursor implements Cursor<Object>
     private static final class Source
     {
         final Cursor<Object> cursor;
+        /// Nothing in the source is newer.
+        final long maxTimestamp;
         final TrackedPath path = new TrackedPath();
         /// What is at `path`, or null if the source is exhausted.
         @Nullable
         Object content;
 
-        Source(Cursor<Object> cursor)
+        Source(Cursor<Object> cursor, long maxTimestamp)
         {
             this.cursor = cursor;
+            this.maxTimestamp = maxTimestamp;
             cursor.assertFresh();
             advance();
         }
@@ -55,6 +58,22 @@ final class PartitionMergeCursor implements Cursor<Object>
         void advance()
         {
             content = cursor.advanceToContent(path);
+        }
+
+        /// Advances from content that is deleted, beyond the rest of what is deleted with it if that has all of this source.
+        void advanceFromDeleted(PartitionDeletions.Walk deletions)
+        {
+            PartitionDeletions.ComparingWalk covering = maxTimestamp != Long.MAX_VALUE ? deletions.covering(maxTimestamp) : null;
+            if (covering == null)
+            {
+                advance();
+                return;
+            }
+            long end = covering.positionOfNext(path.keyBytes, path.keyPos);
+            if (Cursor.isExhausted(end))
+                content = null;
+            else
+                skipTo(end);
         }
 
         void skipTo(long encodedSkipPosition)
@@ -93,13 +112,14 @@ final class PartitionMergeCursor implements Cursor<Object>
     private int depth;
     private long position = Cursor.rootPosition(Direction.FORWARD);
 
-    PartitionMergeCursor(List<? extends Cursor<Object>> cursors, PartitionDeletions.Walk deletions)
+    /// @param maxTimestamps the newest timestamp in each source, or `Long.MAX_VALUE` if it is not known
+    PartitionMergeCursor(List<? extends Cursor<Object>> cursors, long[] maxTimestamps, PartitionDeletions.Walk deletions)
     {
         this.deletions = deletions;
         this.sources = new Source[cursors.size()];
         for (int i = 0; i < sources.length; i++)
         {
-            sources[active] = new Source(cursors.get(i));
+            sources[active] = new Source(cursors.get(i), maxTimestamps[i]);
             if (sources[active].content != null)
                 active++;
             else
@@ -123,7 +143,7 @@ final class PartitionMergeCursor implements Cursor<Object>
             int moved = matching;
             for (int i = matching - 1; i >= 0; i--)
             {
-                sources[i].advance();
+                advance(sources[i]);
                 if (removeIfExhausted(i))
                     --moved;
             }
@@ -138,11 +158,19 @@ final class PartitionMergeCursor implements Cursor<Object>
     {
         Source first = sources[0];
         first.path.commonLength = pathLength;
-        first.advance();
+        advance(first);
         if (first.content != null && first.path.commonLength >= decisiveLength)
             takeContent(first.path.commonLength);
         else
             selectNext(removeIfExhausted(0) ? 0 : 1);
+    }
+
+    private void advance(Source source)
+    {
+        if (content == null)
+            source.advanceFromDeleted(deletions);
+        else
+            source.advance();
     }
 
     private boolean removeIfExhausted(int i)

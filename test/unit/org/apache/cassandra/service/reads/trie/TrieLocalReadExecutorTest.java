@@ -1016,6 +1016,39 @@ public class TrieLocalReadExecutorTest extends CQLTester
         }
     }
 
+    /// Compaction drops the tombstone of a cell that has a newer value, also if that has expired.
+    @Test
+    public void testReadsOfReplacedStaticCellMatchCompactedSstable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, s text static, sm map<text, int> static, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        for (int pk = 1; pk <= 6; pk++)
+        {
+            execute("INSERT INTO %s (pk, ck) VALUES (?, 'row1') USING TIMESTAMP 1000", pk);
+            execute("INSERT INTO %s (pk, ck) VALUES (?, 'row2') USING TIMESTAMP 1000", pk);
+        }
+        flush();
+        for (int pk = 1; pk <= 6; pk++)
+            execute("DELETE s, sm['k'] FROM %s USING TIMESTAMP 2000 WHERE pk = ?", pk);
+        flush();
+        compact();
+        for (int pk = 1; pk <= 6; pk++)
+            execute("UPDATE %s USING TIMESTAMP 3000 AND TTL ? SET s = 's', sm['k'] = 1 WHERE pk = ?", pk % 2 * 10000, pk);
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        List<ReadCommand> commands = new ArrayList<>();
+        long now = FBUtilities.nowInSeconds();
+        for (long nowInSec : new long[]{ now, now + 20000 })
+            addCommands(commands, meta, nowInSec, ColumnFilter.all(meta), DataLimits.cqlLimits(1), new ClusteringIndexSliceFilter(slices(meta, "row1", "row2"), false));
+        List<List<String>> expected = readAll(commands, cfs);
+        flush();
+        assertEquals(expected, readAll(commands, cfs));
+        compact();
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertEquals(expected, readAll(commands, cfs));
+    }
+
     /// Of different lengths, and with bytes that can be taken for the index of a column.
     private static final String[] CLUSTERINGS = { "row0", "row0\1\1\1\1", "row1", "row1\1\0\1\0\1" };
 
@@ -1661,7 +1694,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
         int pk = 1 + random.nextInt(6);
         String ck = "row" + random.nextInt(10);
         String key = "k" + random.nextInt(5);
-        switch (random.nextInt(14))
+        switch (random.nextInt(16))
         {
             case 0:
                 execute("INSERT INTO %s (pk, ck, a, b, m) VALUES (?, ?, ?, 1, {'k1': 1, 'k2': 2, 'k3': 3}) USING TIMESTAMP ?", pk, ck, "a" + timestamp, timestamp);
@@ -1703,6 +1736,12 @@ public class TrieLocalReadExecutorTest extends CQLTester
             case 13:
                 if (random.nextInt(4) == 0)
                     execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ?", timestamp, pk);
+                break;
+            case 14:
+                execute("DELETE s FROM %s USING TIMESTAMP ? WHERE pk = ?", timestamp, pk);
+                break;
+            case 15:
+                execute("DELETE sm[?] FROM %s USING TIMESTAMP ? WHERE pk = ?", key, timestamp, pk);
                 break;
         }
     }

@@ -34,7 +34,7 @@ import org.apache.cassandra.utils.Throwables;
 
 /// The deletion markers of a partition with their paths, in the order of a forward walk. Reads use this for partitions
 /// with few markers, and otherwise a [Walk] over the deletion branches.
-final class PartitionDeletions
+final class PartitionDeletions implements AutoCloseable
 {
     static final PartitionDeletions NONE = new PartitionDeletions(0);
 
@@ -47,11 +47,101 @@ final class PartitionDeletions
     private int size;
     private boolean hasCellDeletions;
 
+    /// The deletions of the sources that are still to be read, or null if there are no more.
+    @Nullable
+    private List<ComparingWalk> unread;
+    private List<TrieTombstoneMarker> states;
+
     private PartitionDeletions(int capacity)
     {
         paths = new byte[capacity][];
         onReturnPath = new boolean[capacity];
         markers = new TrieTombstoneMarker[capacity];
+    }
+
+    private PartitionDeletions(List<ComparingWalk> unread)
+    {
+        this(4);
+        this.unread = unread;
+        this.states = new ArrayList<>(unread.size());
+    }
+
+    /// Adds the next combined deletion of the sources to the list. Returns false if there are no more.
+    private boolean readNext()
+    {
+        while (unread != null)
+        {
+            ComparingWalk first = null;
+            for (int i = 0; i < unread.size(); i++)
+            {
+                ComparingWalk source = unread.get(i);
+                if (source.next() != null && (first == null || compare(source, first) < 0))
+                    first = source;
+            }
+            if (first == null)
+            {
+                close();
+                return false;
+            }
+
+            for (int i = 0; i < unread.size(); i++)
+            {
+                ComparingWalk source = unread.get(i);
+                if (source.next() == null)
+                    continue;
+                source.isMatching = compare(source, first) == 0;
+                TrieTombstoneMarker state = source.isMatching ? source.next() : source.next().precedingState(Direction.FORWARD);
+                if (state != null)
+                    states.add(state);
+            }
+            TrieTombstoneMarker marker = states.size() == 1 ? states.get(0) : TrieTombstoneMarker.merge(states);
+            states.clear();
+            boolean isAdded = marker != null && marker.isBoundary();
+            if (isAdded)
+                add(Arrays.copyOf(first.nextPath(), first.nextLength()), first.isNextOnReturnPath(), marker);
+            for (int i = 0; i < unread.size(); i++)
+            {
+                if (unread.get(i).isMatching)
+                {
+                    unread.get(i).isMatching = false;
+                    unread.get(i).advance();
+                }
+            }
+            if (isAdded)
+                return true;
+        }
+        return false;
+    }
+
+    private static int compare(ComparingWalk a, ComparingWalk b)
+    {
+        return comparePositions(a.nextPath(), 0, a.nextLength(), a.isNextOnReturnPath(), b.nextPath(), 0, b.nextLength(), b.isNextOnReturnPath());
+    }
+
+    /// Reads all deletions that are not in the list yet.
+    void readAll()
+    {
+        while (readNext())
+        {
+        }
+    }
+
+    /// Reads the deletions up to the given path, and at least the first one.
+    void readTo(byte[] path)
+    {
+        while ((size == 0 || Arrays.compareUnsigned(paths[size - 1], path) < 0) && readNext())
+        {
+        }
+    }
+
+    @Override
+    public void close()
+    {
+        if (unread == null)
+            return;
+        Throwable failure = Throwables.close(null, unread);
+        unread = null;
+        Throwables.maybeFail(failure);
     }
 
     /// Reads the deletions from a forward cursor and closes it.
@@ -89,60 +179,42 @@ final class PartitionDeletions
     static PartitionDeletions merge(List<PartitionDeletions> sources)
     {
         PartitionDeletions only = NONE;
-        int total = 0;
+        List<ComparingWalk> walks = new ArrayList<>(sources.size());
         for (int i = 0; i < sources.size(); i++)
         {
-            PartitionDeletions source = sources.get(i);
-            if (source.size == 0)
+            if (sources.get(i).size == 0)
                 continue;
-            only = source;
-            total += source.size;
+            only = sources.get(i);
+            walks.add(only.walk());
         }
-        if (total == only.size)
+        if (walks.size() < 2)
             return only;
-
-        PartitionDeletions merged = new PartitionDeletions(total);
-        int[] next = new int[sources.size()];
-        List<TrieTombstoneMarker> states = new ArrayList<>(sources.size());
-        while (true)
-        {
-            PartitionDeletions first = null;
-            int firstIndex = 0;
-            for (int i = 0; i < next.length; i++)
-            {
-                PartitionDeletions source = sources.get(i);
-                if (next[i] < source.size && (first == null || compare(source, next[i], first, firstIndex) < 0))
-                {
-                    first = source;
-                    firstIndex = next[i];
-                }
-            }
-            if (first == null)
-                return merged;
-
-            for (int i = 0; i < next.length; i++)
-            {
-                PartitionDeletions source = sources.get(i);
-                if (next[i] == source.size)
-                    continue;
-                TrieTombstoneMarker state = source.markers[next[i]];
-                if (compare(source, next[i], first, firstIndex) == 0)
-                    next[i]++;
-                else
-                    state = state.precedingState(Direction.FORWARD);
-                if (state != null)
-                    states.add(state);
-            }
-            TrieTombstoneMarker marker = TrieTombstoneMarker.merge(states);
-            states.clear();
-            if (marker != null && marker.isBoundary())
-                merged.add(first.paths[firstIndex], first.onReturnPath[firstIndex], marker);
-        }
+        PartitionDeletions merged = new PartitionDeletions(walks);
+        merged.readAll();
+        return merged;
     }
 
-    private static int compare(PartitionDeletions a, int i, PartitionDeletions b, int j)
+    /// The combined deletions that the given forward cursors have. They are read when they are needed, and [#close] closes the
+    /// cursors.
+    static PartitionDeletions of(List<RangeCursor<TrieTombstoneMarker>> cursors)
     {
-        return comparePositions(a.paths[i], 0, a.paths[i].length, a.onReturnPath[i], b.paths[j], 0, b.paths[j].length, b.onReturnPath[j]);
+        return cursors.isEmpty() ? NONE : new PartitionDeletions(openWalks(cursors));
+    }
+
+    private static List<ComparingWalk> openWalks(List<RangeCursor<TrieTombstoneMarker>> cursors)
+    {
+        List<ComparingWalk> walks = new ArrayList<>(cursors.size());
+        try
+        {
+            for (int i = 0; i < cursors.size(); i++)
+                walks.add(new CursorWalk(cursors.get(i)));
+            return walks;
+        }
+        catch (Throwable t)
+        {
+            Throwables.close(t, cursors);
+            throw t;
+        }
     }
 
     /// Compares two positions in the order of a forward walk, in which a position on the return path follows all that is
@@ -240,7 +312,7 @@ final class PartitionDeletions
         return size > 0 && paths[0].length == 0 && !onReturnPath[0] ? markers[0].applicableToPointForward() : null;
     }
 
-    Walk walk()
+    ComparingWalk walk()
     {
         return new ListWalk();
     }
@@ -249,15 +321,8 @@ final class PartitionDeletions
     /// goes on.
     static Walk walk(List<RangeCursor<TrieTombstoneMarker>> cursors)
     {
-        try
-        {
-            return cursors.size() == 1 ? new CursorWalk(cursors.get(0)) : new MergedWalk(cursors);
-        }
-        catch (Throwable t)
-        {
-            Throwables.close(t, cursors);
-            throw t;
-        }
+        List<ComparingWalk> walks = openWalks(cursors);
+        return walks.size() == 1 ? walks.get(0) : new MergedWalk(walks);
     }
 
     /// Gives the deletions that apply to a series of ascending paths.
@@ -269,6 +334,11 @@ final class PartitionDeletions
         @Nullable
         abstract TrieTombstoneMarker stateAt(byte[] path, int length, int commonLength);
 
+        /// If all that is written at the given timestamp or before is deleted after the path of the last call of [#stateAt],
+        /// returns the walk of these deletions, whose next marker is where that may end.
+        @Nullable
+        abstract ComparingWalk covering(long timestamp);
+
         @Override
         public void close()
         {
@@ -276,8 +346,11 @@ final class PartitionDeletions
     }
 
     /// A walk that compares the paths with the next marker, unless the part of the path that decided this before is the same.
-    private static abstract class ComparingWalk extends Walk
+    static abstract class ComparingWalk extends Walk
     {
+        /// Used by the merge of several walks for those that are at the same marker.
+        private boolean isMatching;
+
         /// The last state, which is that of all paths that have this much in common with the last one.
         @Nullable
         private TrieTombstoneMarker state;
@@ -321,6 +394,27 @@ final class PartitionDeletions
             }
             stateLength = 0;
             return state = null;
+        }
+
+        @Override
+        ComparingWalk covering(long timestamp)
+        {
+            // Past the marker at the path itself.
+            if (state != null && state == next())
+                advance();
+            TrieTombstoneMarker.Covering deletion = next() != null ? next().precedingState(Direction.FORWARD) : null;
+            return deletion != null && deletion.markedForDeleteAt() >= timestamp ? this : null;
+        }
+
+        /// The position to skip to with a cursor at the given path, which is before the next marker, to get there.
+        long positionOfNext(byte[] path, int length)
+        {
+            int mismatch = Arrays.mismatch(nextPath(), 0, nextLength(), path, 0, length);
+            if (mismatch >= 0 && mismatch < nextLength())
+                return Cursor.encode(mismatch + 1, nextPath()[mismatch] & 0xFF, Direction.FORWARD);
+            // The marker is on the return path, after all that is below it.
+            return nextLength() == 0 ? Cursor.exhaustedPosition(Direction.FORWARD)
+                                     : Cursor.positionForSkippingBranch(Cursor.encode(nextLength(), nextPath()[nextLength() - 1] & 0xFF, Direction.FORWARD));
         }
     }
 
@@ -382,7 +476,7 @@ final class PartitionDeletions
         @Override
         TrieTombstoneMarker next()
         {
-            return next < size ? markers[next] : null;
+            return next < size || readNext() ? markers[next] : null;
         }
 
         @Override
@@ -412,35 +506,45 @@ final class PartitionDeletions
 
     private static final class MergedWalk extends Walk
     {
-        private final CursorWalk[] walks;
+        private final List<ComparingWalk> walks;
         private final List<TrieTombstoneMarker> states;
         @Nullable
         private TrieTombstoneMarker merged;
 
-        MergedWalk(List<RangeCursor<TrieTombstoneMarker>> cursors)
+        MergedWalk(List<ComparingWalk> walks)
         {
-            walks = new CursorWalk[cursors.size()];
-            for (int i = 0; i < walks.length; i++)
-                walks[i] = new CursorWalk(cursors.get(i));
-            states = new ArrayList<>(walks.length);
+            this.walks = walks;
+            this.states = new ArrayList<>(walks.size());
         }
 
         @Override
         TrieTombstoneMarker stateAt(byte[] path, int length, int commonLength)
         {
             boolean isSame = true;
-            for (CursorWalk walk : walks)
+            for (ComparingWalk walk : walks)
                 isSame &= walk.isSameAt(commonLength);
             if (isSame)
                 return merged;
             states.clear();
-            for (CursorWalk walk : walks)
+            for (ComparingWalk walk : walks)
             {
                 TrieTombstoneMarker state = walk.stateAt(path, length, commonLength);
                 if (state != null)
                     states.add(state);
             }
             return merged = states.size() < 2 ? Iterables.getFirst(states, null) : TrieTombstoneMarker.merge(states);
+        }
+
+        @Override
+        ComparingWalk covering(long timestamp)
+        {
+            for (ComparingWalk walk : walks)
+            {
+                ComparingWalk covering = walk.covering(timestamp);
+                if (covering != null)
+                    return covering;
+            }
+            return null;
         }
 
         @Override

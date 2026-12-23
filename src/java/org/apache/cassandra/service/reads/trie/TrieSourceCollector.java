@@ -543,12 +543,6 @@ final class TrieSourceCollector
             return deletionsDropped ? 0 : estimatedDeletionBranchMarkers;
         }
 
-        PartitionDeletions readDeletions()
-        {
-            RangeCursor<TrieTombstoneMarker> cursor = openDeletions(null);
-            return cursor == null ? PartitionDeletions.NONE : PartitionDeletions.read(cursor);
-        }
-
         /// Opens a forward cursor over the deletions in the given slices, or all if they are null. Returns null if the
         /// partition has none.
         @Nullable
