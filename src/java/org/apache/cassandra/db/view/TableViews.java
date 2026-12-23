@@ -108,8 +108,13 @@ public class TableViews extends AbstractCollection<View>
 
     public void forceBlockingFlush()
     {
-        for (ColumnFamilyStore viewCfs : allViewsCfs())
-            viewCfs.forceBlockingFlush();
+        for (View view : views)
+        {
+            // null if the view was dropped meanwhile
+            ColumnFamilyStore viewCfs = ColumnFamilyStore.getIfExists(view.getDefinition().metadata.id);
+            if (viewCfs != null)
+                viewCfs.forceBlockingFlush();
+        }
     }
 
     public void dumpMemtables()
