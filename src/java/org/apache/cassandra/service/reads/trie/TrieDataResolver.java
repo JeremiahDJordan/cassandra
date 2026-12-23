@@ -441,6 +441,19 @@ public final class TrieDataResolver
             winningCell = Cells.<CellData>reconcile(winningCell, other.cell);
         }
 
+        boolean hasCellPath()
+        {
+            return complexColPath != null && relCellPath.length > complexColPath.length;
+        }
+
+        /// The path of a cell that has one.
+        CellPath cellPath(CoordinatorColumns columns)
+        {
+            int start = complexColPath.length;
+            return TrieBackedRow.cellPath(columns.byIdx(isStatic)[dstColIdx],
+                                          ByteSource.peekable(ByteSource.preencoded(relCellPath, start, relCellPath.length - start)));
+        }
+
         /// The cell as returned by the given replica, or null if it didn't return it.
         @Nullable
         CellData<?, ?> returnedBy(int replicaIdx)
@@ -596,7 +609,26 @@ public final class TrieDataResolver
             return false;
         }
 
-        long liveLogicalBytes()
+        /// The data size of the live row, which is no more than `Row#liveDataSize` of the row it is returned as.
+        long liveDataSize(TableMetadata metadata, CoordinatorColumns columns)
+        {
+            long bytes = isStatic ? 0 : decodeClustering(metadata, clusteringPath).dataSize();
+            if (hasSurvivingLiveness())
+                bytes += winningLiveness.dataSize();
+            for (int i = 0; i < cells.size(); i++)
+            {
+                CellMerge cm = cells.get(i);
+                if (!cm.isAlive())
+                    continue;
+                bytes += cm.winningCell.dataSizeWithoutPath();
+                if (cm.hasCellPath())
+                    bytes += cm.cellPath(columns).dataSize();
+            }
+            return bytes;
+        }
+
+        /// Like [#liveDataSize], but with the lengths of the encoded clustering and cell paths, which can be longer.
+        long liveEncodedSize()
         {
             long bytes = clusteringPath.length;
             if (hasSurvivingLiveness())
@@ -1148,13 +1180,7 @@ public final class TrieDataResolver
             ColumnMetadata col = columns.byIdx(cm.isStatic)[cm.dstColIdx];
             if (!command.columnFilter().fetchedColumnIsQueried(col))
                 return false;
-            if (cm.complexColPath == null || cm.relCellPath.length == cm.complexColPath.length)
-                return true;
-            int tailOffset = cm.complexColPath.length;
-            CellPath cellPath = TrieBackedRow.cellPath(
-                col,
-                ByteSource.peekable(ByteSource.preencoded(cm.relCellPath, tailOffset, cm.relCellPath.length - tailOffset)));
-            return command.columnFilter().fetchedCellIsQueried(col, cellPath);
+            return !cm.hasCellPath() || command.columnFilter().fetchedCellIsQueried(col, cm.cellPath(columns));
         }
 
         private void applyDeletions(DecoratedKey dk, byte[] pkOss50, RowMerge row)
@@ -1865,6 +1891,12 @@ public final class TrieDataResolver
                               : null;
             }
 
+            /// A limit in bytes has to be reached by the data size of the rows, or the pager takes them for the last ones.
+            private long sizeOf(RowMerge row)
+            {
+                return bytesLimit != DataLimits.NO_LIMIT ? row.liveDataSize(metadata, columns) : row.liveEncodedSize();
+            }
+
             private boolean atLimit()
             {
                 return totalRows >= rowLimit || (bytesLimit != DataLimits.NO_LIMIT && totalBytes >= bytesLimit);
@@ -1933,7 +1965,7 @@ public final class TrieDataResolver
 
                 ++kept;
                 ++totalRows;
-                totalBytes += row.liveLogicalBytes();
+                totalBytes += sizeOf(row);
                 lastPk = partitionKey;
                 lastClustering = row.clusteringPath;
                 lastKept = row.clusteringPath;
@@ -1995,7 +2027,7 @@ public final class TrieDataResolver
                     }
                     writeHeader();
                     ++totalRows;
-                    totalBytes += staticRow.liveLogicalBytes();
+                    totalBytes += sizeOf(staticRow);
                     lastPk = partitionKey;
                     lastClustering = STATIC_CLUSTERING_BYTES;
                     perPartitionCounts.put(partitionKey, 1);

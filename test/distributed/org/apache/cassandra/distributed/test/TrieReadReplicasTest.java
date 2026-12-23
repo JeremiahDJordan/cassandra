@@ -24,6 +24,7 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -87,6 +88,26 @@ public class TrieReadReplicasTest extends TestBaseImpl
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 1")), row(1, 1, 1));
         assertEquals(2, cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck FROM %s.t_keys"), ConsistencyLevel.ALL).length);
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 2")), row(2, 1, 1));
+    }
+
+    @Test
+    public void testAggregationOfRowsThatReplicasDisagreeOn()
+    {
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_aggregation (pk int, ck blob, v int, PRIMARY KEY (pk, ck))"));
+        int rows = 100;
+        for (int i = 0; i < rows; i++)
+        {
+            // Zeros take more space in the byte-comparable encoding.
+            ByteBuffer ck = ByteBuffer.allocate(200);
+            for (int j = 1; j < ck.capacity(); j += 2)
+                ck.put(j, (byte) (i + 1));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_aggregation (pk, ck, v) VALUES (1, ?, 0) USING TIMESTAMP 100"), ConsistencyLevel.ALL, ck);
+            cluster.get(2).executeInternal(withKeyspace("INSERT INTO %s.t_aggregation (pk, ck, v) VALUES (1, ?, 1) USING TIMESTAMP 200"), ck);
+        }
+        cluster.get(1).runOnInstance(() -> DatabaseDescriptor.setAggregationSubPageSize(PageSize.inBytes(4096)));
+
+        assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT count(*), sum(v) FROM %s.t_aggregation WHERE pk = 1"), ConsistencyLevel.ALL),
+                   row((long) rows, rows));
     }
 
     @Test
