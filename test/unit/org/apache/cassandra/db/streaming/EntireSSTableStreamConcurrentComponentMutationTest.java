@@ -36,6 +36,7 @@ import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.junit.After;
 import org.junit.AfterClass;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -57,6 +58,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableTxnSingleStreamWriter;
 import org.apache.cassandra.io.sstable.SSTableUtils;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummaryManager;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummaryRedistribution;
 import org.apache.cassandra.io.util.DataInputBuffer;
@@ -94,6 +96,7 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import static java.util.Collections.emptyList;
 import static org.apache.cassandra.service.ActiveRepairService.NO_PENDING_REPAIR;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(BMUnitRunner.class)
@@ -189,16 +192,17 @@ public class EntireSSTableStreamConcurrentComponentMutationTest
 
     @Test
     @BMRule(name = "Delay saving index summary, manifest may link partially written file if there is no lock",
-            targetClass = "SSTableReader",
-            targetMethod = "saveSummary(Descriptor, DecoratedKey, DecoratedKey, IndexSummary)",
+            targetClass = "org.apache.cassandra.io.sstable.format.big.IndexSummaryComponent",
+            targetMethod = "save(File, boolean)",
             targetLocation = "AFTER INVOKE serialize",
-            condition = "$descriptor.cfname.contains(\"Standard1\")",
+            condition = "$deleteOnFailure && $summaryFile.path().contains(\"Standard1\")", // not when the receiver rebuilds it
             action = "org.apache.cassandra.db.streaming.EntireSSTableStreamConcurrentComponentMutationTest.countDown();Thread.sleep(5000);")
     public void testStreamWithIndexSummaryRedistributionDelaySavingSummary() throws Throwable
     {
+        Assume.assumeTrue("Only the BIG format has an index summary", BigFormat.isSelected());
         testStreamWithConcurrentComponentMutation(() -> {
             // wait until new index summary is partially written
-            latch.await(1, TimeUnit.MINUTES);
+            assertTrue(latch.await(1, TimeUnit.MINUTES));
             return null;
         }, this::indexSummaryRedistribution);
     }
@@ -239,6 +243,10 @@ public class EntireSSTableStreamConcurrentComponentMutationTest
         try (DataInputBuffer in = new DataInputBuffer(serializedFile.nioBuffer(), false))
         {
             CassandraStreamHeader header = CassandraStreamHeader.serializer.deserialize(in, MessagingService.current_version);
+            // the receiver rebuilds an incomplete summary
+            if (BigFormat.isSelected())
+                assertEquals(descriptor.fileFor(BigFormat.Components.SUMMARY).length(), header.componentManifest.sizeOf(BigFormat.Components.SUMMARY));
+
             CassandraEntireSSTableStreamReader reader = new CassandraEntireSSTableStreamReader(messageHeader, header, session);
             StreamingLifecycleTransaction stt = new StreamingLifecycleTransaction();
             SSTableTxnSingleStreamWriter writer = (SSTableTxnSingleStreamWriter) reader.read(in);
