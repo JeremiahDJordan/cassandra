@@ -79,6 +79,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
+import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.RangeCursor;
@@ -105,6 +106,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertEquals;
@@ -2587,5 +2589,16 @@ public class TrieLocalReadExecutorTest extends CQLTester
         PartitionDeletions.Walk walk = PartitionDeletions.walk(Arrays.asList(first, second));
         assertSame(failure, assertThrows(IllegalStateException.class, walk::close));
         verify(second).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testCursorOfBranchIsClosedIfItFails()
+    {
+        IllegalStateException failure = new IllegalStateException();
+        Cursor<Object> cursor = mock(Cursor.class);
+        when(cursor.descendAlong(any(ByteSource.class))).thenThrow(failure);
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> new BranchCursor<>(cursor, new byte[]{ 1 })));
+        verify(cursor).close();
     }
 }

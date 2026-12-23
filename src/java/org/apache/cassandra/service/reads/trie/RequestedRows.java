@@ -244,6 +244,13 @@ final class RequestedRows
         return clusterings.isEmpty() ? null : new RequestedRows(command, clusterings, metadata, isResponseMerged);
     }
 
+    /// The path of the only row that is requested, or null if there are several, or if it is all of the partition.
+    @Nullable
+    byte[] onlyRow()
+    {
+        return clusterings.size() == 1 && metadata.comparator.size() > 0 ? rows()[rows().length - 1].path : null;
+    }
+
     private RowTimestamps[] rows()
     {
         if (rows == null)
