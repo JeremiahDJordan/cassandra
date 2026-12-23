@@ -32,6 +32,9 @@ class CodahaleBufferPoolMetrics implements BufferPoolMetrics
     /** Total number of misses */
     private final Meter misses;
 
+    /** Total threshold for a certain type of buffer pool*/
+    private final Gauge<Long> capacity;
+
     /** Total size of buffer pools, in bytes, including overflow allocation */
     private final Gauge<Long> size;
 
@@ -52,6 +55,8 @@ class CodahaleBufferPoolMetrics implements BufferPoolMetrics
         hits = Metrics.meter(factory.createMetricName("Hits"));
 
         misses = Metrics.meter(factory.createMetricName("Misses"));
+
+        capacity = Metrics.register(factory.createMetricName("Capacity"), bufferPool::memoryUsageThreshold);
 
         overflowSize = Metrics.register(factory.createMetricName("OverflowSize"), bufferPool::overflowMemoryInBytes);
 
@@ -82,6 +87,12 @@ class CodahaleBufferPoolMetrics implements BufferPoolMetrics
     public long misses()
     {
         return misses.getCount();
+    }
+
+    @Override
+    public long capacity()
+    {
+        return capacity.getValue();
     }
 
     @Override

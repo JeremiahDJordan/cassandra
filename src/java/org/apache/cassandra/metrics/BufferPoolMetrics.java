@@ -37,6 +37,8 @@ public interface BufferPoolMetrics
 
     long misses();
 
+    long capacity();
+
     long overflowSize();
 
     long usedSize();

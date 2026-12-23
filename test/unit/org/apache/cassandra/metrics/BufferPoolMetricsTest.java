@@ -20,6 +20,7 @@ package org.apache.cassandra.metrics;
 
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -27,6 +28,9 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Tags;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.compress.BufferType;
@@ -40,6 +44,8 @@ import static org.junit.Assert.assertEquals;
 @RunWith(Parameterized.class)
 public class BufferPoolMetricsTest
 {
+    private static final AtomicInteger poolId = new AtomicInteger();
+
     private BufferPool bufferPool;
     private BufferPoolMetrics metrics;
 
@@ -64,8 +70,22 @@ public class BufferPoolMetricsTest
     {
         // The USE_MICROMETER value is used when the BufferPool constructor creates BufferPoolMetrics
         USE_MICROMETER.setBoolean(useMicrometerMetrics);
-        this.bufferPool = new BufferPool("test_" + System.currentTimeMillis(), 16 * 1024L * 1024L, true);
+        this.bufferPool = new BufferPool("test_" + poolId.incrementAndGet(), 16 * 1024L * 1024L, true);
         this.metrics = bufferPool.metrics();
+    }
+
+    @Test
+    public void testMetricsCapacity()
+    {
+        long capacity = 16 * 1024L * 1024L;
+        assertEquals(capacity, metrics.capacity());
+
+        if (useMicrometerMetrics)
+        {
+            MeterRegistry registry = new SimpleMeterRegistry();
+            ((MicrometerBufferPoolMetrics) metrics).register(registry, Tags.empty());
+            assertEquals(capacity, registry.get("buffer_pool_capacity_bytes").tag("pool_name", "test_" + poolId.get()).gauge().value(), 0);
+        }
     }
 
     @Test
