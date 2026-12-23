@@ -180,6 +180,26 @@ used because incremental repair doesn't include the transactions that
 are repaired by Paxos repair because it selects the data to include in
 the repair before running the Paxos repair.
 
+=== Repairs that don't count
+
+A repair drives migration to Accord forward only if all replicas have
+the data after it. These repairs drive neither phase forward:
+
+* previews (`--preview`, `--validate`)
+* repairs where `-local`, `-dc` or `-hosts` leaves out a replica of any of
+their ranges
+* pull and push repairs
+* full repairs with `--sequential` or `--dc-parallel`, because the
+snapshot they validate can be older than their Paxos repair or the start
+of the migration
+
+`nodetool repair` is incremental by default, which is enough for the
+first phase. The second phase needs a full repair with a Paxos repair:
+`nodetool repair -full` or `nodetool consensus++_++admin finish-migration`.
+A full repair started through JMX is sequential unless it sets
+`parallelism` to `parallel`, and doesn't run a Paxos repair unless it sets
+`repairPaxos` to `true`.
+
 == Migration from Accord
 
 Migration from Accord to Paxos occurs in a single phase and begins by

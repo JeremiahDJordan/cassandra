@@ -299,7 +299,7 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
                 }
                 cfs.metric.repairsCompleted.inc();
                 logger.info("Completing repair with excludedDeadNodes {}", session.excludedDeadNodes);
-                ConsensusMigrationRepairResult cmrs = ConsensusMigrationRepairResult.fromRepair(repairStartingEpoch, getUnchecked(accordRepair), session.repairData, doPaxosRepair, doAccordRepair, session.excludedDeadNodes, session.isIncremental);
+                ConsensusMigrationRepairResult cmrs = ConsensusMigrationRepairResult.fromRepair(repairStartingEpoch, getUnchecked(accordRepair), repairsAllReplicas(), doPaxosRepair, doAccordRepair, session.excludedDeadNodes, session.isIncremental);
                 trySuccess(new RepairResult(desc, stats, cmrs));
             }
 
@@ -326,6 +326,19 @@ public class RepairJob extends AsyncFuture<RepairResult> implements Runnable
                            : t);
             }
         }, taskExecutor);
+    }
+
+    /**
+     * @return true if the data that one of the replicas had when this job started is on all of them once it succeeded,
+     * which the migration to Accord relies on
+     */
+    private boolean repairsAllReplicas()
+    {
+        if (!session.repairData || session.previewKind.isPreview() || !session.allReplicas || session.pullRepair || session.pushRepair)
+            return false;
+
+        // The sessions of a repair validate the same snapshot, which can be older than this job and its Paxos repair
+        return session.isIncremental || parallelismDegree == RepairParallelism.PARALLEL;
     }
 
     private Future<List<SyncTask>> createSyncTasks(Future<AccordRepairResult> accordRepair, Future<?> allSnapshotTasks, List<InetAddressAndPort> allEndpoints)

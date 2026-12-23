@@ -1740,6 +1740,12 @@ Upgrading
     - Setting the native transport timeout over JMX (setNativeTransportTimeoutMillis of StorageService) takes effect at
       once for the deadlines of requests, load shedding and the requests that wait in the queue. Before, these kept the
       timeout of the first request.
+    - A repair advances the migration of a table to Accord only if all replicas have the data after it. Previews,
+      repairs where -local, -dc or -hosts leaves out a replica of any of their ranges, pull and push repairs and full
+      repairs with --sequential or --dc-parallel no longer do. Full repairs through JMX are sequential unless they set
+      parallelism to parallel. The node that coordinates a repair decides whether it counts, so don't run these
+      repairs, including scheduled previews, on tables that are migrating to Accord until all nodes are upgraded.
+      nodetool repair -full and nodetool consensus_admin finish-migration advance the migration as before.
 
 Deprecation
 -----------

@@ -89,12 +89,12 @@ public class OnInstanceRepair extends ClusterAction
 
     public OnInstanceRepair(KeyspaceActions actions, int on, RepairType repairType, Map.Entry<String, String> repairRange, boolean force)
     {
-        this(actions, on, repairType.modifiers(), repairType.modifiers(), repairType, repairRange, force);
+        this(actions, on, repairType, RepairParallelism.SEQUENTIAL, repairRange, force);
     }
 
-    public OnInstanceRepair(KeyspaceActions actions, int on, Modifiers self, Modifiers transitive, RepairType repairType, Map.Entry<String, String> repairRange, boolean force)
+    public OnInstanceRepair(KeyspaceActions actions, int on, RepairType repairType, RepairParallelism parallelism, Map.Entry<String, String> repairRange, boolean force)
     {
-        super("Repair on " + on, self, transitive, actions, on, invokableBlockingRepair(actions.keyspace, repairType, repairRange, force));
+        super("Repair on " + on, repairType.modifiers(), repairType.modifiers(), actions, on, invokableBlockingRepair(actions.keyspace, repairType, parallelism, repairRange, force));
     }
 
     private static IIsolatedExecutor.SerializableRunnable invokableBlockingRepair(String keyspaceName, RepairType repairType, boolean primaryRangeOnly, boolean force)
@@ -106,11 +106,11 @@ public class OnInstanceRepair extends ClusterAction
         };
     }
 
-    private static IIsolatedExecutor.SerializableRunnable invokableBlockingRepair(String keyspaceName, RepairType repairType, Map.Entry<String, String> repairRange, boolean force)
+    private static IIsolatedExecutor.SerializableRunnable invokableBlockingRepair(String keyspaceName, RepairType repairType, RepairParallelism parallelism, Map.Entry<String, String> repairRange, boolean force)
     {
         return () -> {
             Condition done = newOneTimeCondition();
-            invokeRepair(keyspaceName, repairType, () -> parseTokenRanges(singletonList(repairRange)), false, force, done::signal);
+            invokeRepair(keyspaceName, repairType, parallelism, () -> parseTokenRanges(singletonList(repairRange)), false, force, done::signal);
             done.awaitThrowUncheckedOnInterrupt();
         };
     }
@@ -119,17 +119,17 @@ public class OnInstanceRepair extends ClusterAction
     {
         Keyspace keyspace = Keyspace.open(keyspaceName);
         ClusterMetadata metadata = ClusterMetadata.current();
-        invokeRepair(keyspaceName, repairType,
+        invokeRepair(keyspaceName, repairType, RepairParallelism.SEQUENTIAL,
                      () -> primaryRangeOnly ? TokenRingUtils.getPrimaryRangesFor(metadata.tokenMap.tokens(), Collections.singleton(currentToken()))
                                             : keyspace.getReplicationStrategy().getAddressReplicas(metadata).get(getBroadcastAddressAndPort()).asList(Replica::range),
                      primaryRangeOnly, force, listener);
     }
 
-    private static void invokeRepair(String keyspaceName, RepairType repairType, IIsolatedExecutor.SerializableCallable<Collection<Range<Token>>> rangesSupplier, boolean isPrimaryRangeOnly, boolean force, Runnable listener)
+    private static void invokeRepair(String keyspaceName, RepairType repairType, RepairParallelism parallelism, IIsolatedExecutor.SerializableCallable<Collection<Range<Token>>> rangesSupplier, boolean isPrimaryRangeOnly, boolean force, Runnable listener)
     {
         Collection<Range<Token>> ranges = rangesSupplier.call();
         // no need to wait for completion, as we track all task submissions and message exchanges, and ensure they finish before continuing to next action
-        StorageService.instance.repair(keyspaceName, new RepairOption(RepairParallelism.SEQUENTIAL, isPrimaryRangeOnly, repairType.incremental, false, 1, ranges, false, force, PreviewKind.NONE, false, true, repairType.repairData, repairType.repairPaxos, false, repairType.repairAccord, false), singletonList((tag, event) -> {
+        StorageService.instance.repair(keyspaceName, new RepairOption(parallelism, isPrimaryRangeOnly, repairType.incremental, false, 1, ranges, false, force, PreviewKind.NONE, false, true, repairType.repairData, repairType.repairPaxos, false, repairType.repairAccord, false), singletonList((tag, event) -> {
             if (event.getType() == ProgressEventType.COMPLETE)
                 listener.run();
         }));
