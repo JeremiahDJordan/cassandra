@@ -276,7 +276,7 @@ final class HintsDispatchExecutor
             logger.trace("Dispatching hints file {}", descriptor.hintsFileName);
 
             InetAddressAndPort address = StorageService.instance.getEndpointForHostId(hostId);
-            if (address != null || hostId == RETRY_ON_DIFFERENT_SYSTEM_UUID)
+            if (address != null || hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID))
                 return deliver(descriptor, address);
 
             // address == null means the target no longer exist; find new home for each hint entry.
