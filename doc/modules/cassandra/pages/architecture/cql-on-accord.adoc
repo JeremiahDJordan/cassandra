@@ -393,7 +393,7 @@ After a data repair completes the second phase of migration to Accord
 begins and all operations are executed on Accord after Paxos key
 migration is run to ensure that the key being read by Accord has no
 unapplied Paxos transactions. After a Paxos repair {plus} data repair
-(full only) the remaining Paxos writes will be visible at `ALL` and
+(full, parallel and of all replicas) the remaining Paxos writes will be visible at `ALL` and
 Accord can begin executing reads at `ONE` instead of the requested
 consistency level and performing asynchronous commit and ignore the
 requested commit/write consistency level.
