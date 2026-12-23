@@ -2485,7 +2485,7 @@
       </jar>
   </target>
 
-  <target name="dtest-jar" depends="build-test, build" description="Create dtest-compatible jar, including all dependencies">
+  <target name="dtest-jar" depends="maybe-build-test, build" description="Create dtest-compatible jar, including all dependencies">
     <delete dir="${build.dir}/dtest/**" quiet="true"/>
 
     <copy todir="${build.dir}/dtest" quiet="true" overwrite="false">
