@@ -264,6 +264,14 @@ Upgrading
       repairs, including scheduled previews, on tables that are migrating to Accord until all nodes are upgraded.
       nodetool repair -full and nodetool consensus_admin finish-migration advance the migration as before.
       (CASSANDRA-XXXXX)
+    - A full repair with --sequential or --dc-parallel that is limited with -local, -dc or -hosts could leave out part
+      of the data and still report success, in 5.0-alpha2 to 5.0.9, 6.0-alpha1 and 6.0-alpha2. Run such repairs again
+      once all nodes are upgraded, if possible within gc_grace_seconds, as deleted data can come back otherwise. Before
+      the upgrade, use the default parallel repair of nodetool for them. 5.0 and 6.0 nodes can't repair together. This
+      includes full repairs that a tool starts through JMX with dataCenters or hosts, unless it sets parallelism to
+      parallel: sequential is the default there. Let such tools set it until all nodes are upgraded. A sequential or
+      DC-parallel full repair of several tables now takes a snapshot of each table; before, only of the first one.
+      (CASSANDRA-XXXXX)
 
 Deprecation
 -----------
