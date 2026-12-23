@@ -19,6 +19,7 @@ package org.apache.cassandra.hints;
 
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import javax.annotation.Nullable;
@@ -55,6 +56,7 @@ import static org.apache.cassandra.net.Verb.HINT_RSP;
 import static org.apache.cassandra.net.MockMessagingService.verb;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class HintsServiceTest
 {
@@ -180,6 +182,35 @@ public class HintsServiceTest
         InputPosition dispatchOffset = store.getDispatchOffset(descriptor);
         assertTrue(dispatchOffset != null);
         assertTrue(((ChecksummedDataInput.Position) dispatchOffset).sourcePosition > 0);
+    }
+
+    @Test
+    public void testTransferFailsWhenDispatchedHintsAreNotDelivered() throws Exception
+    {
+        // no periodic dispatch, and no response to the hint
+        HintsService.instance.shutdownBlocking();
+        HintsService.instance = new HintsService(failureDetector);
+        sendHintsAndResponses(1, 0);
+        UUID hostId = StorageService.instance.getLocalHostUUID();
+        HintsStore store = HintsService.instance.getCatalog().get(hostId);
+        HintsDispatchExecutor executor = HintsService.instance.dispatchExecutor;
+
+        // the same hints are dispatched during each attempt of the transfer
+        Future<?> transfer = HintsService.instance.transferHints(() -> {
+            executor.dispatch(store);
+            while (executor.isScheduled(store) && store.hasFiles())
+                Thread.yield();
+            return hostId;
+        });
+        try
+        {
+            transfer.get(1, TimeUnit.MINUTES);
+            fail("The hint was not delivered");
+        }
+        catch (ExecutionException e)
+        {
+            assertTrue(e.getMessage(), e.getMessage().contains("Failed to transfer all hints"));
+        }
     }
 
     private MockMessagingSpy sendHintsAndResponses(int noOfHints, int noOfResponses)
