@@ -558,7 +558,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     {
         if (DatabaseDescriptor.isDaemonInitialized())
             MessagingService.instance().versions.set(toCassandraInetAddressAndPort(endpoint), version);
-        else
+        else if (inInstancelogger != null)
             inInstancelogger.warn("Skipped setting messaging version for {} to {} as daemon not initialized yet. Stacktrace attached for debugging.",
                         endpoint, version, new RuntimeException());
     }
