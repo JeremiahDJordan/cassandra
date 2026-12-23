@@ -1780,6 +1780,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         public void tidy()
         {
             lookup.remove(desc);
+            stopReadMeterPersistence();
 
             if (obsoletion != null)
                 obsoletion.run();

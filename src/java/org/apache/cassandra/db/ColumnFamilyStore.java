@@ -77,6 +77,7 @@ import org.apache.cassandra.cache.RowCacheKey;
 import org.apache.cassandra.cache.RowCacheSentinel;
 import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.concurrent.FutureTask;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
@@ -157,6 +158,7 @@ import org.apache.cassandra.service.paxos.TablePaxosRepairHistory;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.streaming.TableStreamManager;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.DefaultValue;
@@ -283,6 +285,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     @Deprecated(since = "3.0")
     private final String oldMBeanName;
     private volatile boolean valid = true;
+
+    /**
+     * Whether the files of the live sstables stay on disk when this table is dropped, as its snapshot failed.
+     */
+    private volatile boolean keepsDroppedSSTables = false;
 
     private volatile Memtable.Factory memtableFactory;
 
@@ -3418,7 +3425,32 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
 
         CompactionManager.instance.interruptCompactionForCFs(concatWithIndexes(), (sstable) -> true, true);
 
-        data.notifyDropped(DatabaseDescriptor.getAutoSnapshotTtl());
+        try
+        {
+            data.notifyDropped(DatabaseDescriptor.getAutoSnapshotTtl());
+        }
+        catch (Throwable t)
+        {
+            // the drop is part of the cluster metadata, so this node has to apply it without the snapshot
+            keepsDroppedSSTables = true;
+            logger.error("Unable to take a snapshot of dropped table {}. Its data files stay in {}. Rows that weren't flushed can be " +
+                         "missing from them. Restore the table from them, for example with nodetool import before you create its " +
+                         "indexes, or delete them by hand. " +
+                         "Move them away before you create a table with the same id, or with the same name if the directory has no id " +
+                         "in its name, as this node loads them otherwise.",
+                         getKeyspaceTableName(), directories.getCFDirectories(), t);
+            // The disk failure policy can stop the native transport and gossip or exit. That waits until the drop is applied,
+            // and doesn't block the thread that applies it.
+            Stage.MISC.execute(() -> {
+                ClusterMetadataService.instance().log().waitForHighestConsecutive();
+                JVMStabilityInspector.inspectThrowable(t);
+            });
+        }
+    }
+
+    public boolean keepsDroppedSSTables()
+    {
+        return keepsDroppedSSTables;
     }
 
     void onTableDroppedPostCommitlogSegmentRecycling()
