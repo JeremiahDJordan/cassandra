@@ -318,7 +318,7 @@ public class CacheService implements CacheServiceMBean
         {
             RowCacheKey key = rowCacheIterator.next();
             if (key.sameTable(tableMetadata))
-                rowCacheIterator.remove();
+                rowCache.remove(key);
         }
     }
 
