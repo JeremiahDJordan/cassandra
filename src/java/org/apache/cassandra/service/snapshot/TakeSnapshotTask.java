@@ -51,7 +51,6 @@ import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.Clock;
-import org.apache.cassandra.utils.FBUtilities;
 
 public class TakeSnapshotTask extends AbstractSnapshotTask<List<TableSnapshot>>
 {
@@ -128,13 +127,11 @@ public class TakeSnapshotTask extends AbstractSnapshotTask<List<TableSnapshot>>
                 if (!options.skipFlush)
                 {
                     Memtable current = cfs.getTracker().getView().getCurrentMemtable();
-                    if (!current.isClean())
-                    {
-                        if (current.shouldSwitch(ColumnFamilyStore.FlushReason.SNAPSHOT))
-                            FBUtilities.waitOnFuture(cfs.switchMemtableIfCurrent(current, ColumnFamilyStore.FlushReason.SNAPSHOT));
-                        else
-                            current.performSnapshot(snapshotName);
-                    }
+                    if (!current.shouldSwitch(ColumnFamilyStore.FlushReason.SNAPSHOT) && !current.isClean())
+                        current.performSnapshot(snapshotName);
+                    // waits for the flushes that are running too, whose rows aren't in the current memtable any more
+                    if (cfs.hasRowsToFlush())
+                        cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.SNAPSHOT);
                 }
 
                 createSnapshot(cfs, entry.getValue(), snapshotName, creationTime);
