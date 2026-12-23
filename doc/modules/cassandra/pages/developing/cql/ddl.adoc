@@ -810,10 +810,11 @@ Instead, while it is down, run `nodetool abortbootstrap --ip <address>` on anoth
 A repair or bulk load of a table fails if the table is truncated while its data is being streamed; run it again.
 A bootstrap, rebuild, decommission or move goes on without the truncated rows.
 It fails if its data is complete while the receiving node is still truncating the table, and that truncation then fails or the node has to wait for it longer than `truncate_request_timeout`.
+A decommission, move or repair also fails if the table is truncated between the start of the operation and the sending of its data.
 To go on after a failed bootstrap, restart the node with `-Dcassandra.reset_bootstrap_progress=false` (see xref:cassandra:managing/operating/topo_changes.adoc[Adding, replacing, moving and removing nodes]); if it was started with that already, run `nodetool -Dcassandra.reset_bootstrap_progress=false bootstrap resume`.
 To go on after a failed move, run `nodetool move --resume`.
 Run a rebuild or decommission again.
-Avoid running `TRUNCATE` during any of these operations: nodes can choose the data they send long before they send it, and rows from before the `TRUNCATE` can still come back with it.
+Avoid running `TRUNCATE` during any of these operations: the nodes are not truncated at exactly the same time, and rows from before the `TRUNCATE` can still come back from a node that is truncated later than the one it sends its data to.
 An update of a materialized view that was sent before the `TRUNCATE` and arrives after it can also leave a row in the view.
 Running `TRUNCATE` again removes them, and also all rows that were written since.
 
