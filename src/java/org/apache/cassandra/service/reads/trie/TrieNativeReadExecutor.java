@@ -744,7 +744,12 @@ public final class TrieNativeReadExecutor
             metrics.readMetricsForLevel(cl).executionTimeMetrics.addNano(latency);
             metrics.readMetricsForLevel(cl).serviceTimeMetrics.addNano(serviceLatency);
             for (ReadCommand command : ((SinglePartitionReadCommand.Group) query).queries)
-                Keyspace.openAndGetStore(command.metadata()).metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            {
+                // the table may have been dropped during the read
+                ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(command.metadata());
+                if (cfs != null)
+                    cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
         }
         else
         {
