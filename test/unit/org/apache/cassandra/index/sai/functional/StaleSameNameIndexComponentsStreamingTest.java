@@ -25,13 +25,13 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.Iterables;
+
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.compaction.OperationType;
-import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.streaming.CassandraOutgoingFile;
 import org.apache.cassandra.db.streaming.CassandraStreamReceiver;
 import org.apache.cassandra.dht.Range;
@@ -62,8 +62,8 @@ public class StaleSameNameIndexComponentsStreamingTest extends SAITester
     private static final String SCHEMA = "CREATE TABLE %s (pk int PRIMARY KEY, t text, a ascii, o int)";
     private static final String INDEX = "stale_idx";
 
-    // the tracker whose addition of streamed SSTables the adding pause holds
-    private static volatile Tracker addingTo;
+    // the table whose addition of streamed SSTables the adding pause holds
+    private static volatile ColumnFamilyStore addingTo;
 
     private static final List<Throwable> validationFailures = new ArrayList<>();
 
@@ -95,9 +95,10 @@ public class StaleSameNameIndexComponentsStreamingTest extends SAITester
     }
 
     // called by Byteman
-    public static boolean isStreamAdding(Tracker tracker, OperationType operationType)
+    public static boolean isAdding(Iterable<SSTableReader> sstables)
     {
-        return tracker == addingTo && operationType == OperationType.STREAM;
+        ColumnFamilyStore cfs = addingTo;
+        return cfs != null && Iterables.all(sstables, sstable -> sstable.metadata().id.equals(cfs.metadata.id));
     }
 
     /**
@@ -121,13 +122,13 @@ public class StaleSameNameIndexComponentsStreamingTest extends SAITester
         {
             streamHold.awaitHeld();
             dropIndex("DROP INDEX %s." + INDEX);
-            addingTo = cfs.getTracker();
-            String condition = StaleSameNameIndexComponentsStreamingTest.class.getName() + ".isStreamAdding($0, $2)";
+            addingTo = cfs;
+            String condition = StaleSameNameIndexComponentsStreamingTest.class.getName() + ".isAdding($1)";
             Injections.Hold addingHold = Injections.newHold("adding")
                                                    .add(InvokePointBuilder.newInvokePoint()
-                                                                          .onClass(Tracker.class)
-                                                                          .onMethod("addSSTablesInternal")
-                                                                          .atInvoke("setupOnline"))
+                                                                          .onClass("org.apache.cassandra.db.lifecycle.Helpers")
+                                                                          .onMethod("setupOnline")
+                                                                          .atEntry())
                                                    .withLastActionBuilder(action -> action.conditions().when(condition))
                                                    .build();
             Injections.inject(addingHold);

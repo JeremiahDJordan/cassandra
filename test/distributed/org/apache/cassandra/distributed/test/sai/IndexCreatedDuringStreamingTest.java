@@ -109,7 +109,8 @@ public class IndexCreatedDuringStreamingTest extends TestBaseImpl
         result.asserts().failure();
         assertThat(result.getError()).hasStackTraceContaining("Incomplete per-SSTable index build");
         assertThat(receiver.executeInternal(withKeyspace("SELECT * FROM %s." + table))).isEmpty();
-        assertThat(receiver.callOnInstance(() -> dataFiles(table))).isZero();
+        // removed once the failure is reported
+        await().atMost(1, TimeUnit.MINUTES).until(() -> receiver.callOnInstance(() -> dataFiles(table)) == 0);
 
         // A new stream carries the components of the new index
         repair(table).asserts().success();
@@ -128,7 +129,8 @@ public class IndexCreatedDuringStreamingTest extends TestBaseImpl
         receiver.runOnInstance(() -> BBHelper.failBuild(null));
         result.asserts().failure();
         assertThat(receiver.executeInternal(withKeyspace("SELECT * FROM %s." + table))).isEmpty();
-        assertThat(receiver.callOnInstance(() -> dataFiles(table))).isZero();
+        // removed once the failure is reported
+        await().atMost(1, TimeUnit.MINUTES).until(() -> receiver.callOnInstance(() -> dataFiles(table)) == 0);
 
         // A new stream succeeds
         repair(table).asserts().success();

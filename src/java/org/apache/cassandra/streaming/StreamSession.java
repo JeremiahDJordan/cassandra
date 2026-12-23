@@ -181,6 +181,7 @@ public class StreamSession
     public volatile static MessageStateSink sink = MessageStateSink.NONE;
 
     private final StreamOperation streamOperation;
+    private final long createdAtNanos = nanoTime();
 
     /**
      * Streaming endpoint.
@@ -311,6 +312,14 @@ public class StreamSession
     public int sessionIndex()
     {
         return index;
+    }
+
+    /**
+     * The {@code nanoTime} at which this session was created, before any data was requested or picked for it by this node.
+     */
+    public long createdAtNanos()
+    {
+        return createdAtNanos;
     }
 
     public StreamOperation streamOperation()
@@ -851,8 +860,28 @@ public class StreamSession
             maybeCompleted();
     }
 
+    /**
+     * The data to send was picked before this session was connected, which can be long ago. If a table was truncated
+     * since, the peer can have been truncated before the session reached it, and would add the rows from before that.
+     */
+    private void failIfTruncatedSincePicked()
+    {
+        // the files of a bulk load aren't picked from the table, and there is no table in sstableloader
+        if (isPreview() || streamOperation() == StreamOperation.BULK_LOAD)
+            return;
+
+        for (StreamTransferTask task : transfers.values())
+        {
+            ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(task.tableId);
+            if (cfs != null && cfs.isTruncatedSince(createdAtNanos))
+                throw new RuntimeException(String.format("%s of %s.%s failed, as the table was truncated between the start of the operation and the sending of its data. Run it again.",
+                                                         streamOperation().getDescription(), cfs.getKeyspaceName(), cfs.getTableName()));
+        }
+    }
+
     private void prepareSynAck(PrepareSynAckMessage msg)
     {
+        failIfTruncatedSincePicked();
         if (StreamOperation.REPAIR == streamOperation())
             checkAvailableDiskSpaceAndCompactions(msg.summaries);
         if (!msg.summaries.isEmpty())

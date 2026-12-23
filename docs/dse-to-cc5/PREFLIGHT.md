@@ -146,8 +146,9 @@ file, see NO_PEERS_FILE)` or `not used (see UNREADABLE_INPUT)`), the result with
 DSE_6_9` (`DSE_6_8` on DSE 6.8, `none (release not supported)` otherwise). That value turns the DSE 6 compatibility mode
 on and selects the SAI on-disk version HCD 2.0 writes (runbook section 2), unless a selector class is set with
 `-Dcassandra.sai.version.selector.class`, which takes precedence over the mode (runbook section 2 says to leave it
-unset); nothing checks the mode against the DSE release later, so set the value the report gives. The settings to carry
-into HCD 2.0's configuration are in the runbook (section 3b step 3), not in the report.
+unset). On DSE's data HCD 2.0 refuses to start in any other mode, `NONE` included and on a single node too (runbook
+appendix A.1). The settings to carry into HCD 2.0's configuration are in the runbook (section 3b step 3), not in the
+report.
 
 ## 3. Node mode: every finding
 

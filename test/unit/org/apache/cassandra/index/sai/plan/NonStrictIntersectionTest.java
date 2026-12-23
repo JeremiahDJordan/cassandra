@@ -291,6 +291,39 @@ public class NonStrictIntersectionTest extends SAITester
         assertStrictMatches("a = 1 AND s CONTAINS 7 AND s CONTAINS 8 ALLOW FILTERING");
     }
 
+    /** An index doesn't store the empty values of a non-literal type, and can't search them. */
+    @Test
+    public void testUnindexedEmptyBounds()
+    {
+        insert(1, 1, 1, 0);
+        insert(2, 1, 2, 0);
+        insert(3, 2, 2, 0);
+
+        // in Memtable indexes, and then in indexes on unrepaired SSTables
+        for (int i = 0; i < 2; i++)
+        {
+            assertNonStrictMatches("a > blobAsInt(0x) AND b > blobAsInt(0x)", 1, 2, 3);
+            assertNonStrictMatches("a >= blobAsInt(0x) AND b = 5", 1, 2, 3);
+            assertThat(localMatches(command("a < blobAsInt(0x) AND b = 2", ConsistencyLevel.QUORUM))).isSubsetOf(2, 3);
+            // the disjunction doesn't use the index on a, so the coordinator doesn't refuse the equality
+            assertThat(localMatches(command("(a = blobAsInt(0x) OR d = 1) AND b = 2 ALLOW FILTERING", ConsistencyLevel.QUORUM))).contains(2, 3);
+            flush(keyspace);
+        }
+    }
+
+    /** The searches for true of the indexes on the keys and on the values of a map are ranges with the same bounds. */
+    @Test
+    public void testBooleanMapKeysAndValues()
+    {
+        createTable(keyspace, "CREATE TABLE %s (k int PRIMARY KEY, m map<boolean, boolean>, b int)");
+        createIndex(keyspace, "CREATE INDEX ON %s(KEYS(m)) USING 'sai'");
+        createIndex(keyspace, "CREATE INDEX ON %s(VALUES(m)) USING 'sai'");
+        executeFormattedQuery("INSERT INTO " + table() + " (k, m, b) VALUES (1, {false: true}, 1)");
+        assertThat(localMatches(command("m CONTAINS KEY true OR (m CONTAINS true AND b = 1) ALLOW FILTERING", ConsistencyLevel.QUORUM))).containsExactly(1);
+        flush(keyspace);
+        assertThat(localMatches(command("m CONTAINS KEY true OR (m CONTAINS true AND b = 1) ALLOW FILTERING", ConsistencyLevel.QUORUM))).containsExactly(1);
+    }
+
     private void insert(int k, int a, int b, int c)
     {
         execute("INSERT INTO " + table() + " (k, a, b, c) VALUES (?, ?, ?, ?)", k, a, b, c);

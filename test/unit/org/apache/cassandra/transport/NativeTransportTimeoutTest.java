@@ -44,6 +44,7 @@ import org.junit.runner.RunWith;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.metrics.ClientMetrics;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.MonotonicClock;
 
 @RunWith(BMUnitRunner.class)
@@ -113,6 +114,24 @@ public class NativeTransportTimeoutTest extends CQLTester
         finally
         {
             CassandraRelevantProperties.NATIVE_TRANSPORT_ASYNC_READ_WRITE_ENABLED.setBoolean(false);
+        }
+    }
+
+    @Test
+    public void testDeadlineFollowsTimeoutSetAtRuntime()
+    {
+        long timeoutMillis = StorageService.instance.getNativeTransportTimeoutMillis();
+        Dispatcher.RequestTime requestTime = new Dispatcher.RequestTime(0);
+        Assert.assertEquals(TimeUnit.MILLISECONDS.toNanos(timeoutMillis), requestTime.clientDeadline());
+
+        try
+        {
+            StorageService.instance.setNativeTransportTimeoutMillis(timeoutMillis + 5000);
+            Assert.assertEquals(TimeUnit.MILLISECONDS.toNanos(timeoutMillis + 5000), requestTime.clientDeadline());
+        }
+        finally
+        {
+            StorageService.instance.setNativeTransportTimeoutMillis(timeoutMillis);
         }
     }
 

@@ -511,13 +511,13 @@ public class CancelCompactionsTest extends CQLTester
     }
 
     @Test
-    public void testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled()
+    public void testSubmitMaximalThrowsWhenCompactionsCannotBeDisabled()
     {
-        testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(MockSchema.newCFS(builder -> builder.compaction(CompactionParams.stcs(Collections.emptyMap()))));
-        testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(MockSchema.newCFS(builder -> builder.compaction(CompactionParams.ucs(Collections.emptyMap()))));
+        testSubmitMaximalThrowsWhenCompactionsCannotBeDisabled(MockSchema.newCFS(builder -> builder.compaction(CompactionParams.stcs(Collections.emptyMap()))));
+        testSubmitMaximalThrowsWhenCompactionsCannotBeDisabled(MockSchema.newCFS(builder -> builder.compaction(CompactionParams.ucs(Collections.emptyMap()))));
     }
 
-    private void testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(ColumnFamilyStore cfs)
+    private void testSubmitMaximalThrowsWhenCompactionsCannotBeDisabled(ColumnFamilyStore cfs)
     {
         createSSTables(cfs, 3, 0);
 
@@ -525,8 +525,9 @@ public class CancelCompactionsTest extends CQLTester
         // to return null immediately.
         try (NonThrowingCloseable ignored = CompactionManager.instance.active.onOperationStart(p0Operation(cfs)))
         {
-            // submitMaximal should no-op on null getMaximalTasks result
-            assertTrue(CompactionManager.instance.submitMaximal(cfs, false, -1).isEmpty());
+            Assertions.assertThatThrownBy(() -> CompactionManager.instance.submitMaximal(cfs, false, -1))
+                      .isInstanceOf(RuntimeException.class)
+                      .hasMessageContaining("Unable to cancel in-progress compactions");
         }
     }
 

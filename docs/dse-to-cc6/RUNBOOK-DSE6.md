@@ -904,18 +904,25 @@ section 2):
    metadata_directory: <DSE's metadata directory, the one holding nodes/local and nodes/peers>
    ```
 Set the storage mode of the DSE release before the first start: the shipped file sets `HCD_2`. A start in another mode,
-or with a `metadata_directory` that is not DSE's, is refused before it changes any file (`nodes/local in the metadata
-directory names DSE release <release>: …` or `The data directories are those of a DSE 6 node, …`, appendix A.2). Leave
-`flush_compression` unset, or set it to `fast` or `table` (the DSE 6 mode refuses `adaptive` and `none`).
-`commitlog_compression` and `hints_compression`, if set, name `LZ4Compressor`, `SnappyCompressor` or `DeflateCompressor`
-with options DSE supports (appendix A.1). Nothing to add in `conf/jvm-server.options`: no
-`-Dcassandra.trie_index_format_version` line (the DSE 6 mode sets `bb` itself and refuses another value; a line `=bb` is
-harmless in the mode and is removed at the switch to `UPGRADING`, section 5), no SAI line (section 2), and no
-`-Dcassandra.sstable.compression.selector.class` or `-Dcassandra.sstable.checksums.type` (refused in the mode, appendix
-A.1). Leave `accord.default_transactional_mode` unset, or `off` (appendix A.1). Do not change the seed list. Configure
-the data center and rack DSE recorded (DSE's `cassandra-rackdc.properties`, `prefer_local` included, with
-`GossipingPropertyFileSnitch`): with others the node refuses to start (appendix A.2). With `Ec2MultiRegionSnitch`, the
-private and broadcast addresses as DSE had them.
+or with a `metadata_directory` without `nodes/local`, is refused before it changes any file (`nodes/local in the
+metadata directory names DSE release <release>: …` or `The data directories are those of a DSE 6 node, …`, appendix
+A.2). That holds for what the check recognises: never start with the metadata of another installation. `nodes/local` or
+`nodes.migrated` of an HCD node hides DSE's data from the check, so the start changes files before a later check refuses
+it, if one does, and the node can take the host id and the tokens of another node's `nodes/local`. Before the first
+start, check that `nodes/local` and `nodes/peers` in `metadata_directory` are those DSE wrote on this node, the same as
+in the copy of step 1. Keep `metadata_directory` the same through the whole upgrade, until F7 is done: it holds the
+upgrade marker, `upgrade_source_mode` and `nodes/`. After the first start, with another one the node refuses to start in
+a DSE mode, `UPGRADING` or `NONE` until F5 (`This node has no record of the release it upgrades from …`, appendix A.2),
+but can get past the checks in `HCD_2`. Leave `flush_compression` unset, or set it to `fast` or `table` (the DSE 6 mode
+refuses `adaptive` and `none`). `commitlog_compression` and `hints_compression`, if set, name `LZ4Compressor`,
+`SnappyCompressor` or `DeflateCompressor` with options DSE supports (appendix A.1). Nothing to add in
+`conf/jvm-server.options`: no `-Dcassandra.trie_index_format_version` line (the DSE 6 mode sets `bb` itself and refuses
+another value; a line `=bb` is harmless in the mode and is removed at the switch to `UPGRADING`, section 5), no SAI line
+(section 2), and no `-Dcassandra.sstable.compression.selector.class` or `-Dcassandra.sstable.checksums.type` (refused in
+the mode, appendix A.1). Leave `accord.default_transactional_mode` unset, or `off` (appendix A.1). Do not change the
+seed list. Configure the data center and rack DSE recorded (DSE's `cassandra-rackdc.properties`, `prefer_local`
+included, with `GossipingPropertyFileSnitch`): with others the node refuses to start (appendix A.2). With
+`Ec2MultiRegionSnitch`, the private and broadcast addresses as DSE had them.
 
    **Internode TLS** (the same settings on every node of every data center): carry the keys DSE sets in
    `server_encryption_options` under the names DataStax 6.0 accepts (`internode_encryption`, `optional`,
@@ -2150,7 +2157,7 @@ expected only with the fallback of section 3b step 6b. With `partition_denylist_
   it and the DSE 6 mode, as the text says, and start again.
 * `Unable to check the node metadata files for a DSE release: <reason>` — the metadata directory cannot be searched, or
   `nodes/` in it or the file the reason names cannot be read; or `Unable to check the data directories for those of a
-  DSE node: cannot list <directory>`, so the node cannot tell whether it holds DSE's data: give DataStax 6.0's user
+  DSE node: cannot read <path> (<error>)`, so the node cannot tell whether it holds DSE's data: give DataStax 6.0's user
   access and start again, before F2 in the DSE 6 mode. No file was changed.
 * `This node upgrades from <mode>; start it in …` — the node first started in another mode than the one now set, as
   `<metadata_directory>/upgrade_source_mode` records. Set the mode of the first start back; if that start is refused

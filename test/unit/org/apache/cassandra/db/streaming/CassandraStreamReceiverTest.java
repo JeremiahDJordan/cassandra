@@ -36,12 +36,15 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamSession;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 /**
@@ -192,8 +195,11 @@ public class CassandraStreamReceiverTest extends CQLTester
         cfs.getTracker().removeUnsafe(Collections.singleton(streamed));
 
         when(session.streamOperation()).thenReturn(StreamOperation.REPAIR);
-        CassandraStreamReceiver receiver = new CassandraStreamReceiver(cfs, session, Collections.EMPTY_LIST, 1);
-        assertTrue(receiver.requiresWritePath(cfs));
+        // keeps the streamed data in the memtable
+        ColumnFamilyStore withoutFlush = spy(cfs);
+        doReturn(CommitLogPosition.NONE).when(withoutFlush).forceBlockingFlush(ColumnFamilyStore.FlushReason.STREAMS_RECEIVED);
+        CassandraStreamReceiver receiver = new CassandraStreamReceiver(withoutFlush, session, Collections.EMPTY_LIST, 1);
+        assertTrue(receiver.requiresWritePath(withoutFlush));
         receiver.sstables.add(streamed);
         receiver.finished();
         Thread.sleep(2000);

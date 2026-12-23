@@ -61,6 +61,10 @@ abstract class Flusher implements Runnable
         void cleanup(FlushItem<T> item);
     }
 
+    // Cap unflushed frames per channel (~1 MiB at up to 128 KiB per frame) to bound memory held before flushing.
+    @VisibleForTesting
+    static final int MAX_UNFLUSHED_FRAMES = 8;
+
     /**
      * Responses are encoded by the flusher, on the channel's event loop, so that their buffers are allocated and released
      * by the same thread.
@@ -213,6 +217,7 @@ abstract class Flusher implements Runnable
             finally
             {
                 outbound.release();
+                flush.channel.flush();
             }
         }
         else
@@ -234,6 +239,7 @@ abstract class Flusher implements Runnable
         ByteBuffer buf;
         ByteBuf body = outbound.body;
         boolean firstFrame = true;
+        int frames = 0;
         // Highly unlikely that the body of a large message would be empty, but the check is cheap
         while (body.readableBytes() > 0 || firstFrame)
         {
@@ -262,11 +268,13 @@ abstract class Flusher implements Runnable
                 buf.put(body.slice(body.readerIndex(), remaining).nioBuffer());
 
             body.readerIndex(body.readerIndex() + remaining);
-            writeAndFlush(channel, payload);
+            write(channel, payload);
+            if (++frames % MAX_UNFLUSHED_FRAMES == 0)
+                channel.flush();
         }
     }
 
-    private void writeAndFlush(Channel channel, FrameEncoder.Payload payload)
+    private void write(Channel channel, FrameEncoder.Payload payload)
     {
         if (!channel.isOpen())
         {
@@ -275,7 +283,7 @@ abstract class Flusher implements Runnable
         }
         // we finish, but not "release" here since we're passing the buffer ownership to FrameEncoder#encode
         payload.finish();
-        channel.writeAndFlush(payload, channel.voidPromise());
+        channel.write(payload, channel.voidPromise());
     }
 
     protected boolean processQueue()
@@ -304,7 +312,16 @@ abstract class Flusher implements Runnable
 
         // Framed messages (V5) are grouped by channel, now encode them into payloads, write and flush
         for (FlushBuffer buffer : payloads.values())
-            buffer.finish();
+        {
+            try
+            {
+                buffer.finish();
+            }
+            finally
+            {
+                buffer.channel.flush();
+            }
+        }
 
         // Ultimately, this passes the flush item to the OnFlushCleanup configured in
         // whichever Dispatcher.FlushItemConverter implementation created it. Due to the quite
@@ -373,6 +390,7 @@ abstract class Flusher implements Runnable
             int messageSize;
             int writtenBytes = 0;
             int messagesToWrite = this.size();
+            int frames = 0;
             FrameEncoder.Payload sending = allocate(sizeInBytes, messagesToWrite);
             for (int i = 0; i < this.size(); i++)
             {
@@ -380,7 +398,9 @@ abstract class Flusher implements Runnable
                 messageSize = envelopeSize(f.header);
                 if (sending.remaining() < messageSize)
                 {
-                    writeAndFlush(channel, sending);
+                    write(channel, sending);
+                    if (++frames % MAX_UNFLUSHED_FRAMES == 0)
+                        channel.flush();
                     sending = allocate(sizeInBytes - writtenBytes, messagesToWrite);
                 }
 
@@ -389,7 +409,7 @@ abstract class Flusher implements Runnable
                 writtenBytes += messageSize;
                 messagesToWrite--;
             }
-            writeAndFlush(channel, sending);
+            write(channel, sending);
         }
     }
 

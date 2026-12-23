@@ -570,24 +570,29 @@ a second copy; uncomment those it has commented out):
 makes the node fill the reverse index of the permissions after the switch to `UPGRADING` (section 5, F4). Take
 `/var/lib/cassandra/metadata`, where the preflight tool and the rollback check look for it whatever DSE's directories
 are; another directory works if every inspection of a node by the tool, item 0's preflight included, and every
-`--rollback-check` names it with `--metadata-dir` (`--aggregate` takes no such option). Keep it the same at every start
-until the switch to `UPGRADING`. Leave `flush_compression` unset, or `fast` or `table`; leave `hints_compression` unset,
-or set one DSE 5.1 can build (`LZ4Compressor`, `SnappyCompressor` or `DeflateCompressor`; appendix A); leave
-`transient_replication_enabled` false, and `-Dcassandra.sstable.checksums.type` and
-`-Dcassandra.sstable.compression.selector.class` unset; start from `conf/cassandra.yaml`, not from
-`cassandra_latest.yaml`, which sets `paxos_variant: v2`; `paxos_variant: v1` is a comment there: uncomment it, or leave
-it, v1 being the default; leave `paxos_state_purging` unset, or `legacy`; leave `accord.default_transactional_mode`
-unset, or `off`. With internode TLS, keep `legacy_ssl_storage_port_enabled: false` (the node listens on
-`ssl_storage_port` for the DSE 5.1 nodes without it). Add no `-Dcassandra.sai.latest.version` (section 2) and no
-`-Dcassandra.storage_compatibility_mode.dse_version` (the node gossips the DSE version 5.1.51 itself). Do not change the
-seed list. Configure the data center and rack of the node's `system.local`: with others the node refuses to start
-([RUNBOOK-DSE6.md appendix A.2](RUNBOOK-DSE6.md#a2)). Set the storage mode before the first start: the shipped file sets
-`HCD_2`, and a start outside the DSE modes is refused before it changes any file (`The data directories are those of a
-DSE 5.1 node, with <directory>: …`, appendix A.2). Keep `storage_compatibility_mode: DSE_5_1` while the node runs in the
-mode: it is the value of the DSE release the cluster ran. In the mode, `system.local` records only the numbers of the
-release (`SELECT release_version FROM system.local` shows them, `nodetool version` the whole release): DSE 5.1 parses
-them after a rollback. A start in a DSE 6 mode is refused once the node has started in `DSE_5_1`: its upgrade marker
-names DSE 5.1 (appendix A.1).
+`--rollback-check` names it with `--metadata-dir` (`--aggregate` takes no such option). At the first start it holds no
+files of another installation: `nodes/` or `nodes.migrated` of an HCD node would hide DSE's data from the check of the
+mode, the node would take the host id and the tokens of such a `nodes/` if its gossip generation is newer than the
+node's, in `DSE_5_1` too, and an `upgrade_source_mode` that names another mode is refused (`This node upgrades from …`,
+appendix A.2). Keep it the same at every start through the whole upgrade, until F7 is done: with another one the node
+refuses to start in a DSE mode, `UPGRADING` or `NONE` until F5 (`This node has no record of the release it upgrades from
+…`, appendix A.2), but can get past the checks in `HCD_2`, the value of the shipped file. Leave `flush_compression`
+unset, or `fast` or `table`; leave `hints_compression` unset, or set one DSE 5.1 can build (`LZ4Compressor`,
+`SnappyCompressor` or `DeflateCompressor`; appendix A); leave `transient_replication_enabled` false, and
+`-Dcassandra.sstable.checksums.type` and `-Dcassandra.sstable.compression.selector.class` unset; start from
+`conf/cassandra.yaml`, not from `cassandra_latest.yaml`, which sets `paxos_variant: v2`; `paxos_variant: v1` is a
+comment there: uncomment it, or leave it, v1 being the default; leave `paxos_state_purging` unset, or `legacy`; leave
+`accord.default_transactional_mode` unset, or `off`. With internode TLS, keep `legacy_ssl_storage_port_enabled: false`
+(the node listens on `ssl_storage_port` for the DSE 5.1 nodes without it). Add no `-Dcassandra.sai.latest.version`
+(section 2) and no `-Dcassandra.storage_compatibility_mode.dse_version` (the node gossips the DSE version 5.1.51
+itself). Do not change the seed list. Configure the data center and rack of the node's `system.local`: with others the
+node refuses to start ([RUNBOOK-DSE6.md appendix A.2](RUNBOOK-DSE6.md#a2)). Set the storage mode before the first start:
+the shipped file sets `HCD_2`, and a start outside the DSE modes is refused before it changes any file (`The data
+directories are those of a DSE 5.1 node, with <directory>: …`, appendix A.2). Keep `storage_compatibility_mode: DSE_5_1`
+while the node runs in the mode: it is the value of the DSE release the cluster ran. In the mode, `system.local` records
+only the numbers of the release (`SELECT release_version FROM system.local` shows them, `nodetool version` the whole
+release): DSE 5.1 parses them after a rollback. A start in a DSE 6 mode is refused once the node has started in
+`DSE_5_1`: its upgrade marker names DSE 5.1 (appendix A.1).
 
 <a id="s3b-truststore"></a>**The truststore, with internode TLS.** DSE 5.1 opens the truststore without its password,
 DataStax 6.0 opens the same file with it, so the certificates in it must be unencrypted; otherwise DSE 5.1 fails with `No

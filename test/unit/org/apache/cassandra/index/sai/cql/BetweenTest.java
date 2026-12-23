@@ -20,7 +20,9 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -33,11 +35,14 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadQuery;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -242,6 +247,58 @@ public class BetweenTest extends SAITester
             .forEach(row -> paged.add(row.getInt("k")));
         Collections.sort(paged);
         assertEquals(restrictions, expected, paged);
+    }
+
+    /**
+     * BETWEEN with empty bounds gives what the two comparisons give: an index of a non-literal type doesn't hold the
+     * empty values, so the range of the empty value alone is refused, and any other is served.
+     */
+    @Test
+    public void testBetweenWithEmptyBounds() throws Throwable
+    {
+        String empty = "blobAsInt(0x)";
+        for (String order : new String[]{ "ASC", "DESC" })
+        {
+            String table = createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH CLUSTERING ORDER BY (c " + order + ')');
+            Map<String, String> indexes = new HashMap<>();
+            for (String column : new String[]{ "c", "v" })
+                indexes.put(column, createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex'"));
+            execute("INSERT INTO %s (k, c, v) VALUES (0, blobAsInt(0x), blobAsInt(0x))");
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 1)");
+            execute("INSERT INTO %s (k, c, v) VALUES (2, 3, 3)");
+
+            beforeAndAfterFlush(() -> {
+                for (String column : indexes.keySet())
+                {
+                    String index = indexes.get(column);
+                    for (String format : new String[]{ "%1$s BETWEEN %2$s AND %3$s", "%1$s >= %2$s AND %1$s <= %3$s" })
+                    {
+                        assertKeys(table, order, String.format(format, column, empty, "2"), 1);
+                        assertKeys(table, order, String.format(format, column, "1", empty));
+                        assertKeys(table, order, String.format(format, column, "1", "2"), 1);
+
+                        String selectsEmpty = String.format(format, column, empty, empty);
+                        assertRefused(table, order, selectsEmpty, String.format(IndexContext.UNINDEXED_EMPTY_VALUE_ERROR_MESSAGE, index, column, index));
+                        assertKeys(table, order, selectsEmpty + " ALLOW FILTERING WITH excluded_indexes = {" + index + '}', 0);
+                    }
+                    for (String bounds : new String[]{ "null AND 2", "1 AND null", "null AND " + empty, empty + " AND null" })
+                        assertRefused(table, order, column + " BETWEEN " + bounds, "Invalid null value for column " + column);
+                }
+            });
+        }
+    }
+
+    private void assertKeys(String table, String order, String restrictions, Integer... expected)
+    {
+        assertEquals(order + ' ' + restrictions, List.of(expected), keys(table, restrictions, false));
+    }
+
+    private void assertRefused(String table, String order, String restrictions, String message)
+    {
+        assertThatThrownBy(() -> keys(table, restrictions, false))
+        .as("%s %s", order, restrictions)
+        .isInstanceOf(InvalidRequestException.class)
+        .hasMessage(message);
     }
 
     private static boolean isFilteredBySAI(String table, String restrictions)

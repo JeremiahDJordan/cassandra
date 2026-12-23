@@ -82,6 +82,9 @@ public class Dse6StartupRefusalTest
     /** Written by the first start that passes the startup checks. */
     private static final String PAXOS_BALLOTS = "system/_paxos_repair_state/ballot.meta";
     private static final String PEERS_V2 = "system/peers_v2-c4325fbb8e5e3bafbd070f9250ed818e";
+    private static final String LOCAL = "system/local-7ad54392bcdd35a684174e047860b377";
+    private static final String HIDDEN_COLUMNS = "system_schema/hidden_columns-2461e8b28f6a31a1ac7230b9cd9c6ca5";
+    private static final String INSIGHTS_CONFIG = "dse_insights_local/insights_config-7ba4135a6fa13a9f8274ecb5ad677659";
 
     private static StorageCompatibilityMode storageModeBefore;
 
@@ -273,24 +276,12 @@ public class Dse6StartupRefusalTest
     @Test
     public void aMetadataDirectoryThatCannotBeSearchedRefusesTheStart() throws Exception
     {
-        Assume.assumeTrue("POSIX permissions", FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
         emptyDirectories();
         Path metadata = DatabaseDescriptor.getMetadataDirectory().toPath();
         DseFixtures.installNodesDirectory(metadata, DSE_6_9_26, false);
-        Map<String, String> before = content();
-        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(metadata);
-        Files.setPosixFilePermissions(metadata, PosixFilePermissions.fromString("---------"));
-        try
-        {
-            Assume.assumeFalse("the directory stays searchable (run as root?)", Files.isExecutable(metadata));
-            assertRefused("Unable to check the node metadata files for a DSE release: Failed to read the release version " +
-                          "from the node metadata file " + metadata.resolve("nodes").resolve("local.old"));
-        }
-        finally
-        {
-            Files.setPosixFilePermissions(metadata, permissions);
-        }
-        assertThat(content()).isEqualTo(before);
+        assertRefusedWithPermissions(metadata, "---------",
+                                     "Unable to check the node metadata files for a DSE release: Failed to read the release version " +
+                                     "from the node metadata file " + metadata.resolve("nodes").resolve("local.old"));
         emptyDirectories();
     }
 
@@ -298,6 +289,25 @@ public class Dse6StartupRefusalTest
     {
         Map<String, String> before = content();
         assertRefused(refusal, modes);
+        assertThat(content()).isEqualTo(before);
+    }
+
+    /** As {@link #assertRefusedWithNothingWritten}, while {@code directory} has only {@code permissions}. */
+    private static void assertRefusedWithPermissions(Path directory, String permissions, String refusal, StorageCompatibilityMode... modes) throws IOException
+    {
+        Assume.assumeTrue("POSIX permissions", FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
+        Map<String, String> before = content();
+        Set<PosixFilePermission> permissionsBefore = Files.getPosixFilePermissions(directory);
+        Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString(permissions));
+        try
+        {
+            Assume.assumeFalse("the directory stays searchable (run as root?)", Files.isExecutable(directory));
+            assertRefused(refusal, modes);
+        }
+        finally
+        {
+            Files.setPosixFilePermissions(directory, permissionsBefore);
+        }
         assertThat(content()).isEqualTo(before);
     }
 
@@ -348,12 +358,6 @@ public class Dse6StartupRefusalTest
             createTableDirectoriesOfThisSoftware(data[0]);
             assertRefused();
             assertStartsIn(StorageCompatibilityMode.DSE_5_1);
-
-            // a copy without the directories that are empty
-            for (File dataDirectory : data)
-                for (String keyspace : new String[]{ "dse_security", "dse_system" })
-                    new File(dataDirectory, keyspace).deleteRecursive();
-            assertRefused();
         });
     }
 
@@ -379,25 +383,77 @@ public class Dse6StartupRefusalTest
             });
     }
 
+    /** A copy of the tables of DSE that have files, without the directories that are empty. */
     @Test
-    public void aSystemDirectoryThatCannotBeListedRefusesTheStart() throws Exception
+    public void aStartOnACopyOfDseDataWithoutEmptyDirectoriesLeavesItAsItWas() throws Exception
     {
-        Assume.assumeTrue("POSIX permissions", FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
+        inTheDirectoriesOf(Arrays.asList(INSIGHTS_CONFIG, LOCAL), data -> {
+            assertRefused();
+            assertStartsIn(DSE_5_1);
+            createTableDirectoriesOfThisSoftware(data[0]);
+            assertRefused();
+            assertStartsIn(DSE_5_1);
+        });
+        inTheDirectoriesOf(Arrays.asList(INSIGHTS_CONFIG, HIDDEN_COLUMNS), data -> {
+            assertRefusedWithNothingWritten("The data directories are those of a DSE 6 node, with ", StorageCompatibilityMode.values());
+            // as the rollback in place to DSE 6 leaves them
+            createTableDirectoriesOfThisSoftware(data[0]);
+            Files.write(data[0].toPath().resolve(PEERS_V2).resolve("bb-1-bti-Data.db"), new byte[]{ 1 });
+            assertRefusedWithNothingWritten("The data directories are those of a DSE 6 node, with ", StorageCompatibilityMode.values());
+
+            Files.write(data[0].toPath().resolve(PAXOS_BALLOTS), new byte[]{ 1 });
+            assertStartsIn(StorageCompatibilityMode.values());
+        });
+    }
+
+    /** Only directories show DSE's data, also behind a link. */
+    @Test
+    public void filesAndDanglingLinksAreNotTheTablesOfDse() throws Exception
+    {
+        inTheDirectoriesOf(Arrays.asList(LOCAL, PEERS_V2, "system_schema", "dse_insights_local"), data -> {
+            // absolute, as the links resolve relative targets against their own directory
+            Path root = data[1].toPath().toAbsolutePath();
+            Path hiddenColumns = root.resolve(HIDDEN_COLUMNS);
+            Path insightsConfig = root.resolve(INSIGHTS_CONFIG);
+            Path missing = root.resolve("missing");
+            Path danglingLink = Files.createSymbolicLink(root.resolve(PEERS_V2).resolve("backups"), missing);
+            for (Path table : new Path[]{ hiddenColumns, insightsConfig })
+            {
+                Files.write(table, new byte[]{ 1 });
+                assertStartsIn(StorageCompatibilityMode.values());
+                Files.delete(table);
+                Files.createSymbolicLink(table, missing);
+                assertStartsIn(StorageCompatibilityMode.values());
+                Files.delete(table);
+            }
+
+            Files.delete(danglingLink);
+            Path target = Files.createDirectories(root.resolve("table"));
+            Files.createSymbolicLink(insightsConfig, target);
+            assertRefused();
+            Files.createSymbolicLink(hiddenColumns, target);
+            assertRefusedWithNothingWritten("The data directories are those of a DSE 6 node, with " + data[1].toPath().resolve(HIDDEN_COLUMNS), StorageCompatibilityMode.values());
+        });
+    }
+
+    @Test
+    public void dataDirectoriesThatCannotBeReadRefuseTheStart() throws Exception
+    {
+        String refusal = "Unable to check the data directories for those of a DSE node: cannot read ";
+        List<String> directories = Arrays.asList(LOCAL, "system/_paxos_repair_state", "system_schema", "dse_insights_local");
+        for (String directory : new String[]{ "system", "system/_paxos_repair_state", "system_schema", "dse_insights_local" })
+            inTheDirectoriesOf(directories, data -> {
+                assertStartsIn(StorageCompatibilityMode.values());
+                Path unreadable = data[1].toPath().resolve(directory);
+                assertRefusedWithPermissions(unreadable, "---------", refusal + unreadable, StorageCompatibilityMode.values());
+            });
+        // a directory that can be listed but not searched
         inTheDirectoriesOfDse51(data -> {
-            Path system = data[1].toPath().resolve("system");
-            Map<String, String> before = content();
-            Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(system);
-            Files.setPosixFilePermissions(system, PosixFilePermissions.fromString("---------"));
-            try
-            {
-                Assume.assumeFalse("the directory stays readable (run as root?)", Files.isReadable(system));
-                assertRefused("Unable to check the data directories for those of a DSE node: cannot list " + system);
-            }
-            finally
-            {
-                Files.setPosixFilePermissions(system, permissions);
-            }
-            assertThat(content()).isEqualTo(before);
+            Path ballots = data[1].toPath().resolve(PAXOS_BALLOTS);
+            Files.createDirectories(ballots.getParent());
+            Files.write(ballots, new byte[]{ 1 });
+            assertStartsIn(StorageCompatibilityMode.values());
+            assertRefusedWithPermissions(ballots.getParent(), "r--r--r--", refusal + ballots, StorageCompatibilityMode.values());
         });
     }
 

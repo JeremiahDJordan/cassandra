@@ -804,6 +804,22 @@ However, tables are the only object that can be truncated currently, and the `TA
 
 Truncating a table permanently removes all existing data from the table, but without removing the table itself.
 
+`TRUNCATE` fails if a node that owns data is down, or if no node has joined the ring.
+A joining node that already serves reads for the keyspace has to be up too.
+Before that, a joining node that is down or that the coordinator doesn't see as up yet is skipped: the truncated rows it has streamed come back when it resumes or ends its bootstrap.
+Instead, while it is down, run `nodetool abortbootstrap --ip <address>` on another node, then clear its data and bootstrap it from the start.
+Before the cluster metadata service is initialized, only clear its data.
+A repair or bulk load of a table fails if the table is truncated while its data is being streamed; run it again.
+A bootstrap, rebuild, decommission or move goes on without the truncated rows.
+It fails if its data is complete while the receiving node is still truncating the table, and that truncation then fails or the node has to wait for it longer than `truncate_request_timeout`.
+A decommission, move or repair also fails if the table is truncated between the start of the operation and the sending of its data.
+To go on after a failed bootstrap, restart the node with `-Dcassandra.reset_bootstrap_progress=false` (see xref:cassandra:managing/operating/topo_changes.adoc[Adding, replacing, moving and removing nodes]); if it was started with that already, run `nodetool -Dcassandra.reset_bootstrap_progress=false bootstrap resume`.
+To go on after a failed move, run `nodetool move --resume`; before the cluster metadata service is initialized, run the move again.
+Run a rebuild or decommission again.
+Avoid running `TRUNCATE` during any of these operations: the nodes are not truncated at exactly the same time, and rows from before the `TRUNCATE` can still come back from a node that is truncated later than the one it sends its data to.
+An update of a materialized view that was sent before the `TRUNCATE` and arrives after it can also leave a row in the view.
+Running `TRUNCATE` again removes them, and also all rows that were written since.
+
 [[comment-statement]]
 == COMMENT
 

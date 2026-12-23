@@ -194,7 +194,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * But later when we assemble the final key iterator according to the optimized Plan, we need those iterators
      * again. In order to avoid recreating them, which would be costly, we just keep them here in this map.
      */
-    private final Multimap<Pair<Expression, Plan.DataScope>, KeyRangeIterator> keyIterators = ArrayListMultimap.create();
+    private final Multimap<Pair<IndexContext, Pair<Expression, Plan.DataScope>>, KeyRangeIterator> keyIterators = ArrayListMultimap.create();
 
     private final Map<IndexContext, QueryView> queryViews = new HashMap<>();
 
@@ -794,8 +794,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (predicate.hasUnindexedEmptyValue())
         {
             // The index can't search an empty value it doesn't store, but we know which indexed values it selects.
-            // The searches and the estimates do the same rewrite (see KeyRangeTermIterator#build and
-            // #estimateMatchingRowCount); doing it here plans nothing or a full index scan instead.
+            // The searches, the estimates and the ordered scans get the rewritten predicate from the plan.
             if (predicate.getOp().isNonEquality())
             {
                 // The empty value matches no indexed value, so the negation matches all the keys
@@ -1030,8 +1029,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     continue;
                 }
 
-                KeyRangeIterator iterator = buildIterator(expression, Plan.DataScope.UNREPAIRED, false);
-                keyIterators.put(Pair.create(expression, Plan.DataScope.UNREPAIRED), iterator);
+                // the index can't search an empty value it doesn't store, as in #buildIndexScanPlan
+                Expression searchedExpression = expression.getOp().isNonEquality() ? expression : expression.withoutUnindexedEmptyBounds();
+                if (searchedExpression == null)
+                    continue;
+
+                KeyRangeIterator iterator = buildIterator(searchedExpression, Plan.DataScope.UNREPAIRED, false);
+                keyIterators.put(keyIteratorsKey(searchedExpression, Plan.DataScope.UNREPAIRED), iterator);
 
                 // The key count is only an upper bound, so we look for an actual match. The iterator keeps the key it
                 // finds, so it can still be used to execute the plan.
@@ -1073,7 +1077,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     @Override
     public Iterator<? extends PrimaryKey> getKeysFromIndex(Expression predicate, Plan.DataScope scope)
     {
-        Pair<Expression, Plan.DataScope> key = Pair.create(predicate, scope);
+        Pair<IndexContext, Pair<Expression, Plan.DataScope>> key = keyIteratorsKey(predicate, scope);
         Collection<KeyRangeIterator> rangeIterators = keyIterators.get(key);
         // This will be non-empty only if we created the iterator as part of the query planning process.
         if (!rangeIterators.isEmpty())
@@ -1101,15 +1105,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
         validateOrderingSupported();
 
-        Expression searched = predicate == null ? null : predicate.withoutUnindexedEmptyBounds();
-        if (predicate != null && searched == null)
-            return CloseableIterator.emptyIterator();
-        if (searched != null && searched.getOp() == Expression.Op.RANGE && searched.lower == null && searched.upper == null)
-            searched = null; // all the indexed values
-
-        Expression orderedPredicate = searched;
-        MemtableSearcher memtableSearcher = index -> index.orderBy(queryContext, orderer, orderedPredicate, mergeRange, softLimit);
-        SSTableSearcher ssTableSearcher = (index, totalRows) -> index.orderBy(orderer, orderedPredicate, mergeRange, queryContext, softLimit, totalRows);
+        MemtableSearcher memtableSearcher = index -> index.orderBy(queryContext, orderer, predicate, mergeRange, softLimit);
+        SSTableSearcher ssTableSearcher = (index, totalRows) -> index.orderBy(orderer, predicate, mergeRange, queryContext, softLimit, totalRows);
         return searchTopKRows(memtableSearcher, ssTableSearcher);
     }
 
@@ -1630,9 +1627,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         closeQueryViews();
     }
 
+    /**
+     * The expressions of two indexes can be equal: a search for true of the indexes on the keys and on the values of a
+     * map is a range with the same bounds.
+     */
+    private static Pair<IndexContext, Pair<Expression, Plan.DataScope>> keyIteratorsKey(Expression predicate, Plan.DataScope scope)
+    {
+        return Pair.create(predicate.context, Pair.create(predicate, scope));
+    }
+
     private void closeUnusedIterators()
     {
-        Iterator<Map.Entry<Pair<Expression, Plan.DataScope>, KeyRangeIterator>> entries = keyIterators.entries().iterator();
+        Iterator<Map.Entry<Pair<IndexContext, Pair<Expression, Plan.DataScope>>, KeyRangeIterator>> entries = keyIterators.entries().iterator();
         while (entries.hasNext())
         {
             FileUtils.closeQuietly(entries.next().getValue());
@@ -1742,16 +1748,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     private long estimateMatchingRowCount(Expression predicate, Plan.DataScope scope)
     {
-        if (predicate.hasUnindexedEmptyValue())
-        {
-            // the negation of such a value matches all the keys (see IndexContext#getNonEqIterator)
-            if (predicate.getOp().isNonEquality())
-                return planFactory.tableMetrics.rows;
-            predicate = predicate.withoutUnindexedEmptyBounds();
-            if (predicate == null)
-                return 0;
-        }
-
         switch (predicate.getOp())
         {
             case EQ:
@@ -1826,7 +1822,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     private long estimateMatchingRowCountUsingIndex(Expression predicate, Plan.DataScope scope)
     {
-        Pair<Expression, Plan.DataScope> key = Pair.create(predicate, scope);
+        Pair<IndexContext, Pair<Expression, Plan.DataScope>> key = keyIteratorsKey(predicate, scope);
 
         // Reuse the iterator if we already built one, e.g. to detect unrepaired matches
         Collection<KeyRangeIterator> cached = keyIterators.get(key);

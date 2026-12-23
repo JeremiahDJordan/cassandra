@@ -82,7 +82,9 @@ public class InetOrderTest extends SAITester.Versioned
                 assertMatches("i >= blobAsInet(0x)", 1, 2, 3, 4);
                 assertMatches("i > blobAsInet(0x) AND i < '127.0.0.1'", 2, 3, 4);
                 assertMatches("i < blobAsInet(0x)");
-                assertMatches("i <= blobAsInet(0x)");
+                // refused with the index, which doesn't store the empty value (see EmptyBoundsTest)
+                if (!indexInet)
+                    assertMatches("i <= blobAsInet(0x)");
             });
         }
     }

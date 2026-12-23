@@ -78,10 +78,7 @@ public class KeyRangeTermIterator extends KeyRangeIterator
     @SuppressWarnings("resource")
     public static KeyRangeTermIterator build(final Expression e, QueryView view, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer, boolean allowSubtraction)
     {
-        Expression searched = e.withoutUnindexedEmptyBounds();
-        KeyRangeIterator rangeIterator = searched == null
-                                         ? KeyRangeIterator.empty()
-                                         : buildRangeIterator(searched.searchedRanges(), view, keyRange, queryContext, defer, allowSubtraction);
+        KeyRangeIterator rangeIterator = buildRangeIterator(e.searchedRanges(), view, keyRange, queryContext, defer, allowSubtraction);
         return new KeyRangeTermIterator(rangeIterator, view.sstableIndexes, queryContext);
     }
 

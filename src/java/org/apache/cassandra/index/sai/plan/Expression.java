@@ -64,8 +64,9 @@ public class Expression
 {
     private static final Logger logger = LoggerFactory.getLogger(Expression.class);
 
-    /** The largest boolean value byte, which is true like any non-zero byte. */
-    private static final ByteBuffer LARGEST_BOOLEAN = ByteBuffer.wrap(new byte[]{ (byte) 0xFF });
+    /** The smallest and the largest true boolean value bytes: a boolean is true for any non-zero byte. */
+    private static final ByteBuffer SMALLEST_TRUE = ByteBuffer.wrap(new byte[]{ 1 });
+    private static final ByteBuffer LARGEST_TRUE = ByteBuffer.wrap(new byte[]{ (byte) 0xFF });
     private static final int IPV4_ADDRESS_SIZE = 4;
     private static final byte[] IPV4_MIN = new byte[]{ 0, 0, 0, 0 };
     private static final byte[] IPV4_MAX = new byte[]{ -1, -1, -1, -1 };
@@ -255,12 +256,14 @@ public class Expression
      * <p>
      * That is the case for the non-literal types of the reversed (DESC clustering) columns, whose terms are encoded
      * by {@code ReversedType}. It is not for the literal types: their terms are the raw bytes of the values at any
-     * clustering order, so the bounds of a range of values are the bounds of the range of terms. Nor is it for the
-     * types indexed unreversed (see {@link TypeUtil#isIndexedUnreversed}).
+     * clustering order, so the bounds of a range of values are the bounds of the range of terms. Nor is it for inet,
+     * varint and decimal, which are indexed unreversed (see {@link TypeUtil#isIndexedUnreversed}).
      */
     private boolean isReversedTerms()
     {
-        return context.getDefinition().isReversedType() && !TypeUtil.isLiteral(validator) && !TypeUtil.isIndexedUnreversed(validator);
+        return context.getDefinition().isReversedType()
+               && !TypeUtil.isLiteral(validator)
+               && !TypeUtil.isIndexedUnreversed(validator);
     }
 
     /**
@@ -305,13 +308,14 @@ public class Expression
 
     public Expression add(Operator op, ByteBuffer value)
     {
-        // A boolean is true for any non-zero byte, which the index stores as it is: an inclusive upper bound true
-        // covers all the non-zero bytes, and = true is the range of the non-zero bytes.
-        if (TypeUtil.isBoolean(validator) && (op == Operator.EQ || op == Operator.LTE) && isTrue(value))
+        // A boolean is true for any non-zero byte, which the index stores as it is: whatever non-zero byte the query
+        // value is, = true and CONTAINS true are the range of the non-zero bytes, an inclusive upper bound or an
+        // exclusive lower bound true is the largest true byte, and the other bounds true the smallest one.
+        if (TypeUtil.isBoolean(validator) && isTrue(value))
         {
-            if (op == Operator.EQ)
+            if (op == Operator.EQ || op == Operator.CONTAINS || op == Operator.CONTAINS_KEY)
                 return add(Operator.GTE, value).add(Operator.LTE, value);
-            value = LARGEST_BOOLEAN.duplicate();
+            value = (op == Operator.LTE || op == Operator.GT ? LARGEST_TRUE : SMALLEST_TRUE).duplicate();
         }
 
         boolean lowerInclusive, upperInclusive;
@@ -955,7 +959,7 @@ public class Expression
                 return null;
             case RANGE:
                 // The bounds are in the order of the index, which is the reverse of the order of the column's values
-                // for a descending clustering column whose terms are reversed (see #isReversedTerms and #add).
+                // for most non-literal types of a descending clustering column (see #isReversedTerms and #add).
                 if (isUnindexedEmpty(isReversedTerms() ? lower : upper))
                     return null;
 

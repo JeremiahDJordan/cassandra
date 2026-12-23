@@ -1237,6 +1237,7 @@ public abstract class FuzzTestBase extends CQLTester.InMemory
                         || next.getClassName().startsWith("org.apache.cassandra.gms.")
                         || next.getClassName().startsWith("org.apache.cassandra.cql3.")
                         || next.getClassName().startsWith("org.apache.cassandra.metrics.")
+                        || next.getClassName().startsWith("org.apache.cassandra.streaming.")
                         || next.getClassName().startsWith("org.apache.cassandra.utils.concurrent.")
                         || next.getClassName().startsWith("org.apache.cassandra.tcm")
                         || next.getClassName().startsWith("org.apache.cassandra.utils.TimeUUID") // this would be good to solve

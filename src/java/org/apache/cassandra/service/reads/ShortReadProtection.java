@@ -43,7 +43,8 @@ public class ShortReadProtection
      * Returns the number of rows or partitions that short read protection should request from a replica. For reads that
      * grow their requests (see {@link #growsFetches}), each request asks for twice as many as the previous one, up to
      * {@link #MAX_NON_STRICT_FETCH_SIZE}, and never fewer than are missing, as asking for the missing rows only would
-     * take a round trip per that many rows. Requests keep the byte and per-partition limits of the read.
+     * take a round trip per that many rows. Requests keep the byte and per-partition limits of the read, except those of
+     * GROUP BY reads.
      */
     static int fetchSize(ReadCommand command, int missing, int previous)
     {

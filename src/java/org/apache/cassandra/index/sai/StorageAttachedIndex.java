@@ -1803,7 +1803,11 @@ public class StorageAttachedIndex implements Index
         validateMapEntrySizes(command.rowFilter().root());
 
         var indexQueryPlan = command.indexQueryPlan();
-        if (indexQueryPlan == null || !indexQueryPlan.isTopK())
+        if (indexQueryPlan == null)
+            return;
+
+        indexContext.validateEmptyValues(command.rowFilter().root);
+        if (!indexQueryPlan.isTopK())
             return;
 
         // to avoid overflow HNSW internal data structure and avoid OOM when filtering top-k

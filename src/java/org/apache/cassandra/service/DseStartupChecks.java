@@ -17,12 +17,14 @@
 package org.apache.cassandra.service;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.FileSystemLoopException;
 import java.nio.file.FileVisitOption;
 import java.nio.file.FileVisitResult;
 import java.nio.file.FileVisitor;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -33,6 +35,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
@@ -97,13 +101,15 @@ public final class DseStartupChecks
     /** Accepted in {@code DSE_5_1}: the nb and oa of earlier builds, which nodetool upgradesstables rewrites at me. */
     private static final String DSE_5_1_MAX_BIG_VERSION = "oa";
 
-    /** A table of each of three keyspaces of DSE 5.1 and DSE 6. */
+    /** A table of each of four keyspaces of DSE 5.1 and DSE 6. */
     private static final Map<String, String> DSE_TABLES = ImmutableMap.of("dse_security", "role_options",
                                                                           "dse_leases", "leases",
-                                                                          "dse_system", "encrypted_keys");
+                                                                          "dse_system", "encrypted_keys",
+                                                                          "dse_insights_local", "insights_config");
 
-    /** A table of the system keyspace that only DSE 6 has. */
-    private static final String DSE_6_SYSTEM_TABLE = "nodesync_checkpoints";
+    /** A table of each of two system keyspaces that only DSE 6 has. */
+    private static final Map<String, String> DSE_6_TABLES = ImmutableMap.of(SchemaConstants.SYSTEM_KEYSPACE_NAME, "nodesync_checkpoints",
+                                                                            SchemaConstants.SCHEMA_KEYSPACE_NAME, "hidden_columns");
 
     /** Tables of the system keyspace that Apache Cassandra 4.0, HCD 1.2 or a later release has and DSE does not. */
     private static final Set<String> SYSTEM_TABLES_DSE_LACKS = ImmutableSet.of(SystemKeyspace.AVAILABLE_RANGES_V2,
@@ -231,7 +237,7 @@ public final class DseStartupChecks
         if (release == null)
         {
             // killed after it archived the directory, a start may not have written the files the check looks for
-            if (!Dse6UpgradeNodesPersistence.isNodesDirectoryArchived())
+            if (!Dse6UpgradeNodesPersistence.isNodesDirectoryArchived() && !hasPassedStartupChecks())
                 checkDseDataDirectories(mode);
             return;
         }
@@ -255,61 +261,127 @@ public final class DseStartupChecks
      * Refuses to start on the data directories of a DSE 6 node, whose node metadata files are missing here, and, outside
      * {@code DSE_5_1}, on those of a DSE 5.1 node: directories with a table of DSE's own and with {@code system.local}, but
      * without a file of a system table that DSE lacks. A first start that a later check refuses leaves the directories of
-     * these tables empty; one that passes them all writes the ballot file of {@code _paxos_repair_state}. Only that one
-     * counts next to DSE 6's tables: a rollback in place to DSE 6 deletes it and leaves files of others. What this misses
-     * is left to {@link StartupAdmission#checkLocal}.
+     * these tables empty. Their files don't count next to a table that only DSE 6 has: a rollback in place to DSE 6 leaves
+     * some. A copy of DSE's data can lack the directories that are empty. What this misses is left to
+     * {@link StartupAdmission#checkLocal}.
      */
     private static void checkDseDataDirectories(StorageCompatibilityMode mode) throws StartupException
     {
         boolean started = false;
-        boolean dse6 = false;
         boolean otherFiles = false;
         File dseTable = null;
+        File dse6Table = null;
         for (File dataDirectory : DatabaseDescriptor.getAllDataFileLocations())
         {
-            File system = dataDirectory.resolve(SchemaConstants.SYSTEM_KEYSPACE_NAME);
-            File[] systemTables = system.tryList(File::isDirectory);
-            if (systemTables == null && system.exists())
-                throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
-                                           "Unable to check the data directories for those of a DSE node: cannot list " + system);
-            for (File directory : systemTables == null ? new File[0] : systemTables)
+            for (File directory : list(dataDirectory.resolve(SchemaConstants.SYSTEM_KEYSPACE_NAME)))
             {
                 String table = StringUtils.substringBefore(directory.name(), "-");
+                started |= table.equals(SystemKeyspace.LOCAL) && isDirectory(directory);
                 if (SYSTEM_TABLES_DSE_LACKS.contains(table))
+                    otherFiles |= holdsFile(directory);
+            }
+            for (Map.Entry<String, String> table : DSE_6_TABLES.entrySet())
+            {
+                for (File directory : list(dataDirectory.resolve(table.getKey())))
                 {
-                    File[] files = directory.tryList(File::isFile);
-                    if (files != null && files.length > 0)
-                    {
-                        if (table.equals(SystemKeyspace.PAXOS_REPAIR_STATE))
-                            return;
-                        otherFiles = true;
-                    }
+                    if (directory.name().startsWith(table.getValue() + '-') && isDirectory(directory))
+                        dse6Table = directory;
                 }
-                started |= table.equals(SystemKeyspace.LOCAL);
-                dse6 |= table.equals(DSE_6_SYSTEM_TABLE);
             }
             for (Map.Entry<String, String> table : DSE_TABLES.entrySet())
             {
                 // the id DSE derives from the names, unlike that of a table a user made
-                String id = TableId.unsafeDeterministic(table.getKey(), table.getValue()).toHexString();
-                File directory = dataDirectory.resolve(table.getKey()).resolve(table.getValue() + '-' + id);
-                if (directory.isDirectory())
-                    dseTable = directory;
+                String name = table.getValue() + '-' + TableId.unsafeDeterministic(table.getKey(), table.getValue()).toHexString();
+                for (File directory : list(dataDirectory.resolve(table.getKey())))
+                {
+                    if (directory.name().equals(name) && isDirectory(directory))
+                        dseTable = directory;
+                }
             }
         }
-        if (!started || dseTable == null || (otherFiles && !dse6))
-            return;
-        if (dse6)
+        if (dse6Table != null)
             throw new StartupException(StartupException.ERR_WRONG_CONFIG,
                                        String.format("The data directories are those of a DSE 6 node, with %s, but the metadata " +
                                                      "directory %s has no nodes/local: set metadata_directory to DSE's and " +
                                                      "storage_compatibility_mode to DSE_6_8 or DSE_6_9, that of its DSE release",
-                                                     dseTable, DatabaseDescriptor.getMetadataDirectory()));
-        if (!mode.isDse51())
+                                                     dse6Table, DatabaseDescriptor.getMetadataDirectory()));
+        if (started && dseTable != null && !otherFiles && !mode.isDse51())
             throw new StartupException(StartupException.ERR_WRONG_CONFIG,
                                        String.format("The data directories are those of a DSE 5.1 node, with %s: start this " +
                                                      "node in storage_compatibility_mode %s, not %s",
                                                      dseTable, StorageCompatibilityMode.DSE_5_1, mode));
+    }
+
+    /** Whether a start of this software passed the startup checks here: it then writes the ballots of Paxos repair. */
+    private static boolean hasPassedStartupChecks() throws StartupException
+    {
+        for (File dataDirectory : DatabaseDescriptor.getAllDataFileLocations())
+        {
+            File system = dataDirectory.resolve(SchemaConstants.SYSTEM_KEYSPACE_NAME);
+            if (holdsFile(system.resolve(SystemKeyspace.PAXOS_REPAIR_STATE)))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean holdsFile(File directory) throws StartupException
+    {
+        for (File file : list(directory))
+        {
+            BasicFileAttributes attributes = attributes(file);
+            if (attributes != null && attributes.isRegularFile())
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean isDirectory(File file) throws StartupException
+    {
+        BasicFileAttributes attributes = attributes(file);
+        return attributes != null && attributes.isDirectory();
+    }
+
+    /** The attributes of {@code file}, null if it is absent, as the target of a link can be. */
+    @Nullable
+    private static BasicFileAttributes attributes(File file) throws StartupException
+    {
+        try
+        {
+            // not File.isFile or File.isDirectory, which are false too for a file in a directory that cannot be searched
+            return Files.readAttributes(file.toPath(), BasicFileAttributes.class);
+        }
+        catch (NoSuchFileException e)
+        {
+            return null;
+        }
+        catch (IOException e)
+        {
+            throw cannotRead(file, e);
+        }
+    }
+
+    /** The content of {@code directory}, empty if there is no such directory; one that cannot be read refuses the start. */
+    private static File[] list(File directory) throws StartupException
+    {
+        try
+        {
+            return directory.list();
+        }
+        catch (NoSuchFileException | NotDirectoryException e)
+        {
+            return new File[0];
+        }
+        catch (IOException | UncheckedIOException e)
+        {
+            throw cannotRead(directory, e);
+        }
+    }
+
+    private static StartupException cannotRead(File file, Exception e)
+    {
+        return new StartupException(StartupException.ERR_WRONG_DISK_STATE,
+                                    String.format("Unable to check the data directories for those of a DSE node: cannot read " +
+                                                  "%s (%s)", file, e), e);
     }
 
     /** In a DSE mode, refuses a DSE version this node may not gossip ({@link DseCompat#gossipedDseVersion}). */

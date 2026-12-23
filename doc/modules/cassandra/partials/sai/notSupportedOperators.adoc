@@ -1,4 +1,4 @@
-* Strings with an analyzer (the `case_sensitive: false`, `normalize`, `ascii`, `index_analyzer` or `query_analyzer`
+* Strings with an analyzer (the `index_analyzer`, `case_sensitive: false`, `normalize: true` or `ascii: true`
 options): `!=`, `NOT IN`, the range operators `<`, `>`, `<=`, `>=`, and `LIKE`
 * `blob` and frozen collections: `!=`, `NOT IN` and the range operators
 * Frozen collections: `IN` of several values

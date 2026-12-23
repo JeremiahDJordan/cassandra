@@ -45,6 +45,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DataStorageSpec;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ClusteringComparator;
@@ -63,6 +64,7 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.IntegerType;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Cell;
@@ -73,7 +75,6 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
-import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
@@ -99,6 +100,7 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.serializers.ListSerializer;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.utils.FBUtilities;
@@ -162,6 +164,10 @@ public class IndexContext
 
     public static final String MULTIPLE_HINTS_WITH_ORDER_BY_ERROR_MESSAGE =
     "Index hints including a SAI index used for ORDER BY cannot include any other index";
+
+    public static final String UNINDEXED_EMPTY_VALUE_ERROR_MESSAGE =
+    "Index %s doesn't index empty values, so it can't find the rows where %s is or holds an empty value: once " +
+    "all nodes are upgraded, add ALLOW FILTERING WITH excluded_indexes = {%s} to filter the rows without it";
 
     public static final String ENABLE_SEGMENT_COMPACTION_OPTION_NAME = "enable_segment_compaction";
 
@@ -877,8 +883,8 @@ public class IndexContext
         if (!subtractMatches
             || TypeUtil.supportsRounding(expression.validator)
             || !version.onDiskFormat().indexFeatureSet().isRowAware()
-            || !canSubtractMatches(expression)
-            || expression.hasUnindexedEmptyValue())
+            || expression.hasUnindexedEmptyValue()
+            || !canSubtractMatches(expression))
         {
             return allKeys;
         }
@@ -1110,10 +1116,10 @@ public class IndexContext
 
     /**
      * @return whether this index uses the components that Apache Cassandra wrote for an index of its name on an
-     * SSTable (see {@link IndexDescriptor}): not before the initial build of an index added to an existing table is
-     * over, as those components may belong to a dropped index of the same name; the initial build replaces them. In
-     * an Apache compatibility mode, from when the components of a same-name index have been discarded, as
-     * the components in that format are then this index's.
+     * SSTable (see {@link org.apache.cassandra.index.sai.disk.format.IndexDescriptor}): not before the initial build of
+     * an index added to an existing table is over, as those components may belong to a dropped index of the same name;
+     * the initial build replaces them. In an Apache compatibility mode, from when the components of a same-name index
+     * have been discarded, as the components in that format are then this index's.
      */
     public boolean usesApacheComponents()
     {
@@ -1170,9 +1176,9 @@ public class IndexContext
      * Whether this index supports the {@code LIKE} operators: prefix ({@code 'abc%'}), suffix ({@code '%abc'}),
      * contains ({@code '%abc%'}) and generic patterns with the {@code %} and {@code _} wildcards.
      * <p>
-     * These are supported on the indexes of plain {@code text}/{@code ascii} columns whose terms are the values
-     * (see {@link #hasValuesAsTerms()}): the prefixes map to contiguous scans of the terms dictionary and the other
-     * patterns to automaton intersections with it.
+     * These are supported on the indexes of plain {@code text}/{@code ascii} columns without an analyzer, whose terms
+     * are the values (see {@link #hasValuesAsTerms()}): the prefixes map to contiguous scans of the terms dictionary
+     * and the other patterns to automaton intersections with it.
      * <p>
      * Collections are not supported, frozen (the term is the whole serialized collection) or not: {@code LIKE}
      * is a restriction on the value of a column, and CQL defines no element-wise semantics for it, as it does for
@@ -1541,6 +1547,58 @@ public class IndexContext
         }
     }
 
+    /**
+     * Refuses an equality, IN, {@code <=}, CONTAINS or CONTAINS KEY on an empty value, or a BETWEEN two empty values, that
+     * the index doesn't index (see {@link Expression#hasUnindexedEmptyValue()}): the index would find none of the rows
+     * holding it, which filtering returns.
+     */
+    public void validateEmptyValues(RowFilter.FilterElement element)
+    {
+        if (!TypeUtil.skipsEmptyValue(getValidator()))
+            return;
+
+        for (RowFilter.Expression expression : element.expressions())
+        {
+            if (!expression.isUserDefined()
+                && expression.column().equals(column)
+                && supports(expression.operator())
+                && hasEmptyValue(expression))
+                throw new InvalidRequestException(String.format(UNINDEXED_EMPTY_VALUE_ERROR_MESSAGE, getIndexName(), column.name, ColumnIdentifier.maybeQuote(getIndexName())));
+        }
+        for (RowFilter.FilterElement child : element.children())
+            validateEmptyValues(child);
+    }
+
+    private static boolean hasEmptyValue(RowFilter.Expression expression)
+    {
+        ByteBuffer value = expression.getIndexValue();
+        switch (expression.operator())
+        {
+            case EQ:
+            case LTE:
+            case CONTAINS:
+            case CONTAINS_KEY:
+                return !value.hasRemaining();
+            case BETWEEN:
+                List<ByteBuffer> bounds = ListType.getInstance(expression.column().type, false).unpack(value);
+                return !bounds.get(0).hasRemaining() && !bounds.get(1).hasRemaining();
+            case IN:
+                // as in Operation#buildExpression
+                int size = ListSerializer.readCollectionSize(value, ByteBufferAccessor.instance);
+                int offset = ListSerializer.sizeOfCollectionSize();
+                for (int i = 0; i < size; i++)
+                {
+                    ByteBuffer element = ListSerializer.readValue(value, ByteBufferAccessor.instance, offset);
+                    if (element != null && !element.hasRemaining())
+                        return true;
+                    offset += ListSerializer.sizeOfValue(element, ByteBufferAccessor.instance);
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
     public boolean equals(Object obj)
     {
         if (obj == this)
@@ -1612,16 +1670,6 @@ public class IndexContext
             if (!perSSTableComponents.isComplete() || !perIndexComponents.isComplete())
             {
                 logger.debug(logMessage("An on-disk index build for SSTable {} has not completed (per-index components={})."), context.descriptor(), perIndexComponents.all());
-                return;
-            }
-
-            // Refused until the index is rebuilt
-            if (IndexDescriptor.hasObsoleteEncoding(perIndexComponents))
-            {
-                logger.error(logMessage("The index of SSTable {} was written with an obsolete encoding (the reversed " +
-                                        "encoding of a DESC decimal clustering column) and can't be used. Rebuild " +
-                                        "the index with nodetool rebuild_index."), context.descriptor());
-                invalid.add(context);
                 return;
             }
 

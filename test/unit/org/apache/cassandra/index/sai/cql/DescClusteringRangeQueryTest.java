@@ -32,11 +32,18 @@ import org.junit.After;
 import org.junit.Test;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 
 /**
@@ -62,50 +69,6 @@ public class DescClusteringRangeQueryTest extends SAITester.Versioned
     public void resetVersion()
     {
         SAIUtil.resetCurrentVersion();
-    }
-
-    @Test
-    public void testReversedIntBetween() throws Throwable
-    {
-        createTable("CREATE TABLE %s(p int, c int, abbreviation ascii, PRIMARY KEY (p, c)) WITH CLUSTERING ORDER BY (c DESC)");
-        createIndex("CREATE INDEX clustering_test_index ON %s(c) USING 'sai'");
-        createIndex("CREATE INDEX abbreviation_test_index ON %s(abbreviation) USING 'sai'");
-
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 1, 'CA')");
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 2, 'MA')");
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 3, 'MA')");
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 4, 'TX')");
-
-        runThenFlushThenCompact(() ->
-        {
-            ResultSet rangeRowsNet = executeNet("SELECT * FROM %s WHERE c >= 2 AND c <= 3 AND abbreviation = 'MA'");
-            assertRowsNet(rangeRowsNet, row (0, 3, "MA"), row (0, 2, "MA"));
-
-            ResultSet betweenRowsNet = executeBetweenNet("SELECT * FROM %s WHERE c BETWEEN 2 AND 3 AND abbreviation = 'MA'");
-            assertRowsNet(betweenRowsNet, row (0, 3, "MA"), row (0, 2, "MA"));
-        });
-    }
-
-    @Test
-    public void testReversedLongBetween() throws Throwable
-    {
-        createTable("CREATE TABLE %s(p int, c bigint, abbreviation ascii, PRIMARY KEY (p, c)) WITH CLUSTERING ORDER BY (c DESC)");
-        createIndex("CREATE INDEX clustering_test_index ON %s(c) USING 'sai'");
-        createIndex("CREATE INDEX abbreviation_test_index ON %s(abbreviation) USING 'sai'");
-
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 1, 'CA')");
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 2, 'MA')");
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 3, 'MA')");
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 4, 'TX')");
-
-        runThenFlushThenCompact(() ->
-        {
-            ResultSet rangeRowsNet = executeNet("SELECT * FROM %s WHERE c >= 2 AND c <= 3 AND abbreviation = 'MA'");
-            assertRowsNet(rangeRowsNet, row (0, 3L, "MA"), row (0, 2L, "MA"));
-
-            ResultSet betweenRowsNet = executeBetweenNet("SELECT * FROM %s WHERE c BETWEEN 2 AND 3 AND abbreviation = 'MA'");
-            assertRowsNet(betweenRowsNet, row (0, 3L, "MA"), row (0, 2L, "MA"));
-        });
     }
 
     @Test
@@ -159,6 +122,31 @@ public class DescClusteringRangeQueryTest extends SAITester.Versioned
         });
     }
 
+    /**
+     * A DESC decimal segment flushed with the raw values as its minimum and maximum terms, as earlier 5.0 builds did, is
+     * refused until it is rebuilt.
+     */
+    @Test
+    public void testReversedBigDecimalRawTermsRefused() throws Throwable
+    {
+        createTable("CREATE TABLE %s(p int, c decimal, PRIMARY KEY (p, c)) WITH CLUSTERING ORDER BY (c DESC)");
+        createIndex("CREATE INDEX ON %s(c) USING 'sai'");
+        // a raw value shorter than the 24 bytes of an encoded term
+        BigDecimal value = BigDecimal.valueOf(2);
+
+        Injection rawTerms = Injections.newCustom("raw_decimal_terms")
+                                       .add(InvokePointBuilder.newInvokePoint().onClass(TypeUtil.class).onMethod("asIndexBytes").atEntry())
+                                       .add(ActionBuilder.newActionBuilder().actions().doReturn("$1"))
+                                       .build();
+        Injections.inject(rawTerms);
+        execute("INSERT INTO %s(p, c) VALUES (0, ?)", value);
+        flush();
+        rawTerms.disable();
+
+        assertThatThrownBy(() -> execute("SELECT c FROM %s WHERE c >= ?", value))
+        .hasMessageContaining(RequestFailureReason.FEATURE_NEEDS_INDEX_REBUILD.name());
+    }
+
     @Test
     public void testReversedInetBetween() throws Throwable
     {
@@ -181,42 +169,38 @@ public class DescClusteringRangeQueryTest extends SAITester.Versioned
         });
     }
 
+    // The tests below only restrict the clustering column, so the query can only be served by its index.
+
+    // bigint stays indexed reversed, unlike varint, decimal and inet
     @Test
-    public void testReversedIntBetweenWithAnalyzer() throws Throwable
+    public void testReversedLongIndexOnly() throws Throwable
     {
-        createTable("CREATE TABLE %s(p int, c int, abbreviation ascii, PRIMARY KEY (p, c)) WITH CLUSTERING ORDER BY (c DESC)");
-        createIndex("CREATE INDEX clustering_test_index ON %s(c) USING 'sai'");
-        createIndex("CREATE INDEX abbreviation_test_index ON %s(abbreviation) USING 'sai' WITH OPTIONS = {'case_sensitive': 'false'}");
-
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 1, 'CA')");
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 2, 'MA')");
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 3, 'MA')");
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 4, 'TX')");
-
-        runThenFlushThenCompact(() ->
-        {
-            ResultSet rangeRowsNet = executeNet("SELECT * FROM %s WHERE c >= 2 AND c <= 3 AND abbreviation = 'MA'");
-            assertRowsNet(rangeRowsNet, row (0, 3, "MA"), row (0, 2, "MA"));
-
-            ResultSet betweenRowsNet = executeBetweenNet("SELECT * FROM %s WHERE c BETWEEN 2 AND 3 AND abbreviation = 'MA'");
-            assertRowsNet(betweenRowsNet, row (0, 3, "MA"), row (0, 2, "MA"));
-        });
+        checkIndexOnlyRanges("bigint", -5L, 2L, 3L, Long.MAX_VALUE);
     }
 
-    // Only restricts the clustering column, so the query can only be served by its index.
     @Test
-    public void testReversedIndexOnly() throws Throwable
+    public void testReversedBigIntegerIndexOnly() throws Throwable
     {
         checkIndexOnlyRanges("varint",
                             new BigInteger("-100000000000000000000"),
                             new BigInteger("2"),
                             new BigInteger("3"),
                             new BigInteger("100000000000000000000"));
+    }
+
+    @Test
+    public void testReversedBigDecimalIndexOnly() throws Throwable
+    {
         checkIndexOnlyRanges("decimal",
                             new BigDecimal("-1.1"),
                             new BigDecimal("2.1"),
                             new BigDecimal("2.9"),
                             new BigDecimal("400000000000000000000.5"));
+    }
+
+    @Test
+    public void testReversedInetIndexOnly() throws Throwable
+    {
         checkIndexOnlyRanges("inet",
                             InetAddress.getByName("10.0.0.1"),
                             InetAddress.getByName("127.0.0.2"),

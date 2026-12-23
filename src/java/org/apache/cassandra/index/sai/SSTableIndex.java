@@ -267,8 +267,8 @@ public class SSTableIndex implements Comparable<SSTableIndex>
         if (!subtractMatches
             || TypeUtil.supportsRounding(expression.validator)
             || !this.getVersion().onDiskFormat().indexFeatureSet().isRowAware()
-            || !IndexContext.canSubtractMatches(expression)
-            || expression.hasUnindexedEmptyValue())
+            || expression.hasUnindexedEmptyValue()
+            || !IndexContext.canSubtractMatches(expression))
         {
             return allKeys;
         }
