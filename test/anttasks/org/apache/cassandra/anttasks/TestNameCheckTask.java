@@ -53,6 +53,7 @@ public class TestNameCheckTask
     private boolean normalize = true;
     private boolean verbose = false;
     private String regex = ".*Test$";
+    private Reflections reflections;
 
     public TestNameCheckTask()
     {
@@ -93,7 +94,7 @@ public class TestNameCheckTask
         this.regex = regex;
     }
 
-    public void execute()
+    private Reflections scan()
     {
         List<URL> scanClassPathUrls = Arrays.stream(scanClassPath.split(File.pathSeparator)).map(Paths::get).map(path -> {
             try
@@ -106,12 +107,18 @@ public class TestNameCheckTask
             }
         }).collect(toList());
 
-        Reflections reflections = new Reflections(new ConfigurationBuilder()
-                                                  .forPackage(packageName)
-                                                  .setScanners(Scanners.MethodsAnnotated, Scanners.SubTypes)
-                                                  .setUrls(scanClassPathUrls)
-                                                  .setExpandSuperTypes(true)
-                                                  .setParallel(true));
+        return new Reflections(new ConfigurationBuilder()
+                               .forPackage(packageName)
+                               .setScanners(Scanners.MethodsAnnotated, Scanners.SubTypes)
+                               .setUrls(scanClassPathUrls)
+                               .setExpandSuperTypes(true)
+                               .setParallel(true));
+    }
+
+    public void execute()
+    {
+        if (reflections == null)
+            reflections = scan();
 
         Class<? extends Annotation> annotationClass;
         try
@@ -178,18 +185,27 @@ public class TestNameCheckTask
         return concreteTypes.stream();
     }
 
+    /**
+     * @param args pairs of an annotation name and the regular expression that the names of its classes match
+     */
     public static void main(String[] args)
     {
+        if (args.length == 0 || args.length % 2 != 0)
+            throw new IllegalArgumentException("Expected pairs of an annotation name and a regular expression");
+
         TestNameCheckTask check = new TestNameCheckTask();
         // checkstyle: suppress below 'blockSystemPropertyUsage'
         Optional.ofNullable(System.getProperty("scanClassPath")).ifPresent(check::setScanClassPath);
         Optional.ofNullable(System.getProperty("packageName")).ifPresent(check::setPackageName);
-        Optional.ofNullable(System.getProperty("annotationName")).ifPresent(check::setAnnotationName);
-        Optional.ofNullable(System.getProperty("regex")).ifPresent(check::setRegex);
         Optional.ofNullable(System.getProperty("expand")).map(Boolean::parseBoolean).ifPresent(check::setExpand);
         Optional.ofNullable(System.getProperty("normalize")).map(Boolean::parseBoolean).ifPresent(check::setNormalize);
         Optional.ofNullable(System.getProperty("verbose")).map(Boolean::parseBoolean).ifPresent(check::setVerbose);
-        check.execute();
+        for (int i = 0; i < args.length; i += 2)
+        {
+            check.setAnnotationName(args[i]);
+            check.setRegex(args[i + 1]);
+            check.execute();
+        }
     }
 
 }
