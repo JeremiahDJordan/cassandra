@@ -67,6 +67,9 @@ Upgrading
       max_mutation_size_in_kb or set native_transport_max_message_size_in_bytes; a value set explicitly must also
       cover the request body. Without THROW_ON_OVERLOAD, a multi-frame request within that size now waits until its
       bytes fit within the in-flight limits, as single-frame requests do. (CASSANDRA-21956)
+    - nodetool compact and nodetool relocatesstables now fail with an error if the running compactions of a table can
+      not be stopped. Before, relocatesstables reported success although nothing was done, and compact failed with a
+      NullPointerException.
 
 4.0.20
 ======
