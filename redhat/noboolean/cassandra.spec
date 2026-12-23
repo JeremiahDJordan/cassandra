@@ -72,7 +72,7 @@ Cassandra is a distributed (peer-to-peer) system for the management and storage 
 %build
 export LANG=en_US.UTF-8
 export JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8"
-ant db-all-jar -Dversion=%{upstream_version} -Dno-checkstyle=true -Drat.skip=true -Dant.gen-doc.skip=true
+ant db-all-jar -Dversion=%{upstream_version} %{?git_sha:-Dgit.sha=%{git_sha}} -Dno-checkstyle=true -Drat.skip=true -Dant.gen-doc.skip=true
 
 %install
 %{__rm} -rf %{buildroot}
