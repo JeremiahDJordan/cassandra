@@ -195,22 +195,6 @@ public final class TrieReadEligibility
         return false;
     }
 
-    /// Returns `true` only when the table currently writes into an active [TrieMemtable] (not merely because
-    /// historical `TrieTable` SSTables exist on disk).
-    public static boolean isWriteTableEligible(TableMetadata metadata)
-    {
-        if (metadata.isCounter() || metadata.isVirtual() || metadata.enforceStrictLiveness())
-            return false;
-        Keyspace ks = Schema.instance.getKeyspaceInstance(metadata.keyspace);
-        if (ks != null)
-        {
-            ColumnFamilyStore cfs = ks.getColumnFamilyStore(metadata.id);
-            if (cfs != null)
-                return cfs.getTracker().getView().getCurrentMemtable() instanceof TrieMemtable;
-        }
-        return false;
-    }
-
     public static boolean hasExactOss50KeyTypes(TableMetadata metadata)
     {
         for (ColumnMetadata pk : metadata.partitionKeyColumns())

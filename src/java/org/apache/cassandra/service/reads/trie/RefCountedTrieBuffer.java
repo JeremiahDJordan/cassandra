@@ -80,14 +80,6 @@ public final class RefCountedTrieBuffer
         return new RefCountedTrieBuffer(ByteBuffer.wrap(bytes), false);
     }
 
-    /// Wraps an unpooled [ByteBuffer] without taking pool ownership.
-    public static RefCountedTrieBuffer wrapUnpooled(ByteBuffer buffer)
-    {
-        if (buffer == null || !buffer.hasRemaining())
-            return EMPTY;
-        return new RefCountedTrieBuffer(buffer.duplicate(), false);
-    }
-
     /// Reads `length` bytes from `in` directly into a pooled off-heap buffer from [BufferPools#forNetworking()].
     public static RefCountedTrieBuffer readPooled(DataInputPlus in, int length) throws IOException
     {

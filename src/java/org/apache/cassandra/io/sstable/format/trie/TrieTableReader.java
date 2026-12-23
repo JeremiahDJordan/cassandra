@@ -531,15 +531,10 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Nullable
     public DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedPartitionTrie(DecoratedKey key, TableMetadata targetMetadata)
     {
-        return normalizedPartitionTrie(key, targetMetadata, false);
-    }
-
-    /// Variant of [#normalizedPartitionTrie] whose cell values are zero-copy off-heap slices when no schema
-    /// normalization is needed. Safe only for single-pass streaming readers.
-    @Nullable
-    public DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedPartitionTrieForStreamingRead(DecoratedKey key, TableMetadata targetMetadata)
-    {
-        return normalizedPartitionTrie(key, targetMetadata, true);
+        try (OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> partition = openPartition(key, false))
+        {
+            return partition == null ? null : normalizePartitionTrie(partition.tailTrie, targetMetadata);
+        }
     }
 
     /// Single-descent partition lookup result holding the normalized partition trie, its root metadata content, and
@@ -660,20 +655,6 @@ public class TrieTableReader extends SSTableReaderWithFilter
         finally
         {
             positioned.close();
-        }
-    }
-
-    @Nullable
-    private DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedPartitionTrie(DecoratedKey key,
-                                                                                   TableMetadata targetMetadata,
-                                                                                   boolean zeroCopyValueSlices)
-    {
-        boolean needsNorm = needsSchemaNormalization(targetMetadata);
-        try (OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> partition = openPartition(key, zeroCopyValueSlices && !needsNorm))
-        {
-            if (partition == null)
-                return null;
-            return needsNorm ? normalizePartitionTrie(partition.tailTrie, targetMetadata) : partition.tailTrie;
         }
     }
 

@@ -173,11 +173,6 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             this.spanFlags = spanFlags;
         }
 
-        public boolean coversStaticOrPartition()
-        {
-            return (spanFlags & SPAN_FLAG_STATIC_OR_PARTITION) != 0;
-        }
-
         public boolean hasCellOrExpiring()
         {
             return (spanFlags & SPAN_FLAG_HAS_CELL_OR_EXPIRING) != 0;

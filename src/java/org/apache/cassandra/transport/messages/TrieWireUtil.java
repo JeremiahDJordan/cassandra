@@ -53,11 +53,6 @@ public final class TrieWireUtil
         writeUnsignedVInt(Integer.toUnsignedLong(value), dest);
     }
 
-    public static void writeSignedVInt(long value, ByteBuf dest)
-    {
-        writeUnsignedVInt(VIntCoding.encodeZigZag64(value), dest);
-    }
-
     public static long readUnsignedVInt(ByteBuf body)
     {
         if (!body.isReadable())
@@ -82,18 +77,8 @@ public final class TrieWireUtil
         return (int) v;
     }
 
-    public static long readSignedVInt(ByteBuf body)
-    {
-        return VIntCoding.decodeZigZag64(readUnsignedVInt(body));
-    }
-
     public static int sizeOfUnsignedVInt(long value)
     {
         return VIntCoding.computeUnsignedVIntSize(value);
-    }
-
-    public static int sizeOfSignedVInt(long value)
-    {
-        return VIntCoding.computeVIntSize(value);
     }
 }

@@ -346,16 +346,6 @@ public final class TrieCoordinatorExecutor
         return startRangeSubQuery(plan, requestTime, true).awaitResult();
     }
 
-    @Nullable
-    public static TrieReadResult tryExecuteRangeSubQuery(PartitionRangeReadCommand rangeCommand,
-                                                         ReplicaPlan.ForRangeRead replicaPlan,
-                                                         boolean trackRepairedStatus,
-                                                         Dispatcher.RequestTime requestTime)
-    {
-        TrieReadPlan.RangeSubQueryPlan plan = TrieReadPlan.planRangeSubQuery(rangeCommand, replicaPlan, trackRepairedStatus);
-        return plan == null ? null : executeRangeSubQuery(plan, requestTime);
-    }
-
     /// Executes a pre-planned top-k range read over all sub-ranges' replica union.
     @Nullable
     public static TrieReadResult executeTopKRange(TrieReadPlan.TopKRangePlan plan,

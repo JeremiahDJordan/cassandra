@@ -2833,15 +2833,6 @@ public class StorageProxy implements StorageProxyMBean
                                                QueryInfoTracker.ReadTracker readTracker)
     throws UnavailableException, ReadFailureException, ReadTimeoutException
     {
-        return fetchRowsLegacy(commands, consistencyLevel, requestTime, readTracker);
-    }
-
-    private static PartitionIterator fetchRowsLegacy(List<SinglePartitionReadCommand> commands,
-                                                     ConsistencyLevel consistencyLevel,
-                                                     Dispatcher.RequestTime requestTime,
-                                                     QueryInfoTracker.ReadTracker readTracker)
-    throws UnavailableException, ReadFailureException, ReadTimeoutException
-    {
         int cmdCount = commands.size();
 
         AbstractReadExecutor[] reads = new AbstractReadExecutor[cmdCount];
