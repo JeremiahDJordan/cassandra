@@ -162,6 +162,9 @@ public class AccordDebugKeyspaceTest extends CQLTester
     private static final String QUERY_TXNS_SEARCH_REMOTE =
         String.format("SELECT save_status FROM %s.%s WHERE node_id = ? AND command_store_id = ? AND txn_id > ? LIMIT 5", SchemaConstants.VIRTUAL_ACCORD_DEBUG_REMOTE, AccordDebugKeyspace.TXN);
 
+    private static final String QUERY_MIGRATION_STATE =
+        String.format("SELECT table_name, transactional_mode, transactional_migration_from FROM %s.%s WHERE keyspace_name = ?", SchemaConstants.VIRTUAL_ACCORD_DEBUG, AccordDebugKeyspace.MIGRATION_STATE);
+
     private static final String QUERY_JOURNAL =
         String.format("SELECT txn_id, save_status FROM %s.%s WHERE txn_id=?", SchemaConstants.VIRTUAL_ACCORD_DEBUG, AccordDebugKeyspace.JOURNAL);
 
@@ -284,6 +287,15 @@ public class AccordDebugKeyspaceTest extends CQLTester
         assertRows(execute(QUERY_TXN_BLOCKED_BY, TxnId.NONE.toString()));
         assertRows(execute(QUERY_TXN, TxnId.NONE.toString()));
         assertRows(execute(QUERY_JOURNAL, TxnId.NONE.toString()));
+    }
+
+    @Test
+    public void migrationStateOfKeyspaceWithOtherTables()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY)");
+        String migrating = createTable("CREATE TABLE %s (k int PRIMARY KEY)");
+        alterTable("ALTER TABLE %s WITH transactional_mode = 'full'");
+        assertRows(execute(QUERY_MIGRATION_STATE, KEYSPACE), row(migrating, "full", "off"));
     }
 
     @Test
