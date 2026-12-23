@@ -1759,6 +1759,8 @@ Upgrading
       node that coordinated one, of all ranges that they covered. Do it before the tombstones in them reach
       gc_grace_seconds if possible, as deleted data can come back otherwise. Until all nodes are upgraded, use --push
       only with -full.
+    - Automatic snapshots are also taken on a node that joins with nodetool join. Before, a TRUNCATE failed while such
+      a node was joining.
 
 Deprecation
 -----------

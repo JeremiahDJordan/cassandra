@@ -48,6 +48,7 @@ import org.apache.cassandra.notifications.INotificationConsumer;
 import org.apache.cassandra.notifications.TableDroppedNotification;
 import org.apache.cassandra.notifications.TablePreScrubNotification;
 import org.apache.cassandra.notifications.TruncationNotification;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
@@ -429,7 +430,15 @@ public class SnapshotManager implements SnapshotManagerMBean, INotificationConsu
     @Override
     public void takeSnapshot(String tag, String... entities)
     {
-        takeSnapshot(SnapshotOptions.userSnapshot(tag, Map.of(), entities));
+        takeUserSnapshot(tag, Map.of(), entities);
+    }
+
+    private void takeUserSnapshot(String tag, Map<String, String> options, String... entities)
+    {
+        if (StorageService.instance.operationMode() == StorageService.Mode.JOINING)
+            throw new RuntimeException("Cannot snapshot until bootstrap completes");
+
+        takeSnapshot(SnapshotOptions.userSnapshot(tag, options, entities));
     }
 
     @Override
@@ -437,7 +446,7 @@ public class SnapshotManager implements SnapshotManagerMBean, INotificationConsu
     {
         try
         {
-            takeSnapshot(SnapshotOptions.userSnapshot(tag, optMap, entities));
+            takeUserSnapshot(tag, optMap, entities);
         }
         catch (Throwable ex)
         {
