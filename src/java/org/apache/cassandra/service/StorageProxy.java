@@ -155,8 +155,8 @@ import org.apache.cassandra.service.reads.AbstractReadExecutor;
 import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
+import org.apache.cassandra.service.reads.trie.AsyncTrieRead;
 import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
-import org.apache.cassandra.service.reads.trie.TrieReadEligibility;
 import org.apache.cassandra.service.reads.trie.TrieReadPlan;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
@@ -401,7 +401,7 @@ public class StorageProxy implements StorageProxyMBean
     private volatile long logBlockingReadRepairAttemptsUntilNanos = Long.MIN_VALUE;
     private static volatile QueryInfoTracker queryInfoTracker = QueryInfoTracker.NOOP;
 
-    // reads that readAsync started and that haven't completed yet
+    // reads that startAsyncRead counted and that haven't completed yet
     private static final AtomicInteger asyncReadsInFlight = new AtomicInteger();
     // writes that mutateAsync started and that haven't completed yet
     private static final AtomicInteger asyncWritesInFlight = new AtomicInteger();
@@ -2846,9 +2846,7 @@ public class StorageProxy implements StorageProxyMBean
             return false;
 
         SinglePartitionReadCommand command = group.queries.get(0);
-        if (command.metadata().isVirtual()
-            || command.indexQueryPlan() != null
-            || TrieReadEligibility.mayUseTrieReadPath(command))
+        if (command.metadata().isVirtual() || command.indexQueryPlan() != null)
             return false;
 
         AbstractReplicationStrategy replication = Keyspace.open(command.metadata().keyspace).getReplicationStrategy();
@@ -2884,14 +2882,10 @@ public class StorageProxy implements StorageProxyMBean
     }
 
     /**
-     * The reads {@link #readAsync} has started that haven't completed yet, including the work their completion does.
+     * Counts a read that is about to complete from the replica responses, until {@link #finishAsyncRead()}, or returns
+     * {@code false} above {@link DatabaseDescriptor#getNativeTransportMaxConcurrentAsyncReads()} such reads.
      */
-    public static int asyncReadsInFlight()
-    {
-        return asyncReadsInFlight.get();
-    }
-
-    private static boolean startAsyncRead()
+    public static boolean startAsyncRead()
     {
         if (asyncReadsInFlight.incrementAndGet() <= DatabaseDescriptor.getNativeTransportMaxConcurrentAsyncReads())
             return true;
@@ -2899,6 +2893,20 @@ public class StorageProxy implements StorageProxyMBean
         asyncReadsInFlight.decrementAndGet();
         StorageMetrics.asyncReadsOverLimit.inc();
         return false;
+    }
+
+    public static void finishAsyncRead()
+    {
+        asyncReadsInFlight.decrementAndGet();
+    }
+
+    /**
+     * The reads that complete from the replica responses that haven't completed yet, including the work their
+     * completion does.
+     */
+    public static int asyncReadsInFlight()
+    {
+        return asyncReadsInFlight.get();
     }
 
     private static org.apache.cassandra.utils.concurrent.Future<PartitionIterator> readRegularAsync(SinglePartitionReadCommand.Group group,
@@ -2913,70 +2921,81 @@ public class StorageProxy implements StorageProxyMBean
         RequestSensors requestSensors = registerReadSensors(group, consistencyLevel);
         checkSinglePartitionReadGates(group, consistencyLevel);
 
-        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(group.metadata().keyspace);
-        SinglePartitionReadCommand command = group.queries.get(0);
         long start = nanoTime();
-        AbstractReadExecutor read;
+        org.apache.cassandra.utils.concurrent.Future<PartitionIterator> read;
+        LongSupplier completionWaitNanos = () -> 0;
         boolean async = false;
         try
         {
-            read = AbstractReadExecutor.getReadExecutor(command, consistencyLevel, requestTime, readTracker);
-            if (read.hasLocalRead())
-                metrics.readMetrics.localRequests.mark();
+            TrieReadPlan.SinglePartitionGroupPlan triePlan = TrieReadPlan.planSinglePartitionGroup(group.queries, consistencyLevel);
+            if (triePlan != null)
+                async = AsyncTrieRead.tryStart(triePlan.plans);
+
+            if (async)
+            {
+                AsyncTrieRead<PartitionIterator> trieRead =
+                    TrieCoordinatorExecutor.executeSinglePartitionGroupAsync(triePlan,
+                                                                             requestTime,
+                                                                             readTracker,
+                                                                             partitions -> afterTrieRead(partitions, triePlan, group, consistencyLevel, requestTime, readTracker),
+                                                                             Stage.NATIVE_TRANSPORT_REQUESTS.executor());
+                read = trieRead.result();
+                completionWaitNanos = trieRead::completionWaitNanos;
+            }
+            else if (triePlan != null)
+            {
+                read = ImmediateFuture.success(readPlanned(triePlan, group, consistencyLevel, requestTime, readTracker));
+            }
             else
-                metrics.readMetrics.remoteRequests.mark();
-            async = !read.contactsOnlySelf() && startAsyncRead();
-            read.executeAsync();
+            {
+                AbstractReadExecutor executor = AbstractReadExecutor.getReadExecutor(group.queries.get(0), consistencyLevel, requestTime, readTracker);
+                ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(group.metadata().keyspace);
+                if (executor.hasLocalRead())
+                    metrics.readMetrics.localRequests.mark();
+                else
+                    metrics.readMetrics.remoteRequests.mark();
+                async = !executor.contactsOnlySelf() && startAsyncRead();
+                executor.executeAsync();
+                if (async)
+                {
+                    read = AsyncCompletion.map(executor.completeAsync(RequestContext.capture(), Stage.NATIVE_TRANSPORT_REQUESTS.executor(), instance.isLoggingReadRepairs()),
+                                               ignored -> group.postReconciliationProcessing(concatAndBlockOnRepair(List.of(executor.getResult()), List.of(executor.getReadRepair()))));
+                    completionWaitNanos = executor::completionWaitNanos;
+                }
+                else
+                {
+                    read = ImmediateFuture.success(group.postReconciliationProcessing(awaitRows(new AbstractReadExecutor[]{ executor })));
+                }
+            }
         }
         catch (Throwable t)
         {
             if (async)
-                asyncReadsInFlight.decrementAndGet();
+                finishAsyncRead();
             onReadRegularFailure(t, group, consistencyLevel, readTracker);
             recordReadRegularLatency(group, consistencyLevel, start, requestTime);
             throw t;
         }
 
-        if (!async)
-            return ImmediateFuture.success(trackRead(awaitRead(read, group, consistencyLevel, start, requestTime, readTracker), requestSensors, readTracker));
+        if (async)
+            return completeAsync(read, completionWaitNanos, group, consistencyLevel, start, requestTime, requestSensors, readTracker);
 
+        PartitionIterator partitions = read.getNow();
         try
-        {
-            return completeAsync(read, group, consistencyLevel, start, requestTime, requestSensors, readTracker);
-        }
-        catch (Throwable t)
-        {
-            asyncReadsInFlight.decrementAndGet();
-            throw t;
-        }
-    }
-
-    /**
-     * Waits for the read, whose requests have been sent, as {@link #readRegular} does.
-     */
-    private static PartitionIterator awaitRead(AbstractReadExecutor read,
-                                               SinglePartitionReadCommand.Group group,
-                                               ConsistencyLevel consistencyLevel,
-                                               long start,
-                                               Dispatcher.RequestTime requestTime,
-                                               QueryInfoTracker.ReadTracker readTracker)
-    {
-        try
-        {
-            return group.postReconciliationProcessing(awaitRows(new AbstractReadExecutor[]{ read }));
-        }
-        catch (Throwable t)
-        {
-            onReadRegularFailure(t, group, consistencyLevel, readTracker);
-            throw t;
-        }
-        finally
         {
             recordReadRegularLatency(group, consistencyLevel, start, requestTime);
+            return ImmediateFuture.success(trackRead(partitions, requestSensors, readTracker));
+        }
+        catch (Throwable t)
+        {
+            // it owns pooled responses
+            Throwables.close(t, partitions);
+            throw t;
         }
     }
 
-    private static org.apache.cassandra.utils.concurrent.Future<PartitionIterator> completeAsync(AbstractReadExecutor read,
+    private static org.apache.cassandra.utils.concurrent.Future<PartitionIterator> completeAsync(org.apache.cassandra.utils.concurrent.Future<PartitionIterator> read,
+                                                                                              LongSupplier completionWaitNanos,
                                                                                               SinglePartitionReadCommand.Group group,
                                                                                               ConsistencyLevel consistencyLevel,
                                                                                               long start,
@@ -2985,50 +3004,46 @@ public class StorageProxy implements StorageProxyMBean
                                                                                               QueryInfoTracker.ReadTracker readTracker)
     {
         AsyncPromise<PartitionIterator> result = new AsyncPromise<>();
-        read.completeAsync(RequestContext.capture(), Stage.NATIVE_TRANSPORT_REQUESTS.executor(), instance.isLoggingReadRepairs())
-            .addCallback((ignored, failure) -> {
-                // the in-flight slot covers the completion work that the result's listeners run on this thread
+        read.addCallback((partitions, failure) -> {
+            // the in-flight slot covers the completion work that the result's listeners run on this thread
+            try
+            {
                 try
                 {
-                    PartitionIterator partitions = null;
+                    // as readRegular, the latency ends before the result is wrapped for tracking
                     try
                     {
-                        // as readRegular, the latency ends before the result is wrapped for tracking
-                        try
-                        {
-                            if (failure != null)
-                                onReadRegularFailure(failure, group, consistencyLevel, readTracker);
-                            else
-                                partitions = group.postReconciliationProcessing(concatAndBlockOnRepair(List.of(read.getResult()), List.of(read.getReadRepair())));
-                        }
-                        finally
-                        {
-                            recordReadRegularLatency(group, consistencyLevel, start, nanoTime() - read.completionWaitNanos(), requestTime);
-                        }
-                        if (partitions != null)
-                            partitions = trackRead(partitions, requestSensors, readTracker);
+                        if (failure != null)
+                            onReadRegularFailure(failure, group, consistencyLevel, readTracker);
                     }
-                    catch (Throwable t)
+                    finally
                     {
-                        failure = failure == null || failure == t ? t : Throwables.merge(failure, t);
-                        if (partitions != null)
-                            failure = Throwables.close(failure, partitions);
+                        recordReadRegularLatency(group, consistencyLevel, start, nanoTime() - completionWaitNanos.getAsLong(), requestTime);
                     }
-
-                    if (failure != null)
-                        result.tryFailure(failure);
-                    else
-                        result.trySuccess(partitions);
+                    if (partitions != null)
+                        partitions = trackRead(partitions, requestSensors, readTracker);
                 }
                 catch (Throwable t)
                 {
-                    result.tryFailure(t);
+                    failure = failure == null || failure == t ? t : Throwables.merge(failure, t);
+                    if (partitions != null)
+                        failure = Throwables.close(failure, partitions);
                 }
-                finally
-                {
-                    asyncReadsInFlight.decrementAndGet();
-                }
-            });
+
+                if (failure != null)
+                    result.tryFailure(failure);
+                else
+                    result.trySuccess(partitions);
+            }
+            catch (Throwable t)
+            {
+                result.tryFailure(t);
+            }
+            finally
+            {
+                finishAsyncRead();
+            }
+        });
         return result;
     }
 
@@ -3223,33 +3238,7 @@ public class StorageProxy implements StorageProxyMBean
         {
             TrieReadPlan.SinglePartitionGroupPlan triePlan =
                 TrieReadPlan.planSinglePartitionGroup(group.queries, consistencyLevel);
-            if (triePlan != null)
-            {
-                PartitionIterator trieResult = TrieCoordinatorExecutor.executeSinglePartitionGroup(triePlan, requestTime, readTracker);
-                if (trieResult != null)
-                {
-                    if (!triePlan.isTopK && group.queries.size() > 1)
-                    {
-                        boolean enforceStrictLiveness = group.queries.get(0).metadata().enforceStrictLiveness();
-                        trieResult = group.limits().filter(trieResult, group.nowInSec(), group.selectsFullPartition(), enforceStrictLiveness);
-                    }
-                    return trieResult;
-                }
-            }
-
-            PartitionIterator result = fetchRows(group.queries, consistencyLevel, requestTime, readTracker);
-
-            // Let the indexes do any processing here, including reordering results, before applying the limits.
-            result = group.postReconciliationProcessing(result);
-
-            // Note that the only difference between the command in a group must be the partition key on which
-            // they applied.
-            boolean enforceStrictLiveness = group.queries.get(0).metadata().enforceStrictLiveness();
-            // If we have more than one command, then despite each read command honoring the limit, the total result
-            // might not honor it and so we should enforce it
-            if (group.queries.size() > 1)
-                result = group.limits().filter(result, group.nowInSec(), group.selectsFullPartition(), enforceStrictLiveness);
-            return result;
+            return readPlanned(triePlan, group, consistencyLevel, requestTime, readTracker);
         }
         catch (UnavailableException | ReadTimeoutException | ReadFailureException e)
         {
@@ -3260,6 +3249,60 @@ public class StorageProxy implements StorageProxyMBean
         {
             recordReadRegularLatency(group, consistencyLevel, start, requestTime);
         }
+    }
+
+    /**
+     * Reads on the trie read path, or on the legacy path if there is no plan for it.
+     */
+    private static PartitionIterator readPlanned(@Nullable TrieReadPlan.SinglePartitionGroupPlan triePlan,
+                                                 SinglePartitionReadCommand.Group group,
+                                                 ConsistencyLevel consistencyLevel,
+                                                 Dispatcher.RequestTime requestTime,
+                                                 QueryInfoTracker.ReadTracker readTracker)
+    {
+        return triePlan == null
+               ? readLegacy(group, consistencyLevel, requestTime, readTracker)
+               : afterTrieRead(TrieCoordinatorExecutor.executeSinglePartitionGroup(triePlan, requestTime, readTracker),
+                               triePlan, group, consistencyLevel, requestTime, readTracker);
+    }
+
+    /**
+     * Applies the limits of the group to the result of the trie read path, or reads on the legacy path if that has none.
+     */
+    private static PartitionIterator afterTrieRead(@Nullable PartitionIterator trieResult,
+                                                   TrieReadPlan.SinglePartitionGroupPlan triePlan,
+                                                   SinglePartitionReadCommand.Group group,
+                                                   ConsistencyLevel consistencyLevel,
+                                                   Dispatcher.RequestTime requestTime,
+                                                   QueryInfoTracker.ReadTracker readTracker)
+    {
+        if (trieResult == null)
+            return readLegacy(group, consistencyLevel, requestTime, readTracker);
+        if (triePlan.isTopK || group.queries.size() == 1)
+            return trieResult;
+
+        boolean enforceStrictLiveness = group.queries.get(0).metadata().enforceStrictLiveness();
+        return group.limits().filter(trieResult, group.nowInSec(), group.selectsFullPartition(), enforceStrictLiveness);
+    }
+
+    private static PartitionIterator readLegacy(SinglePartitionReadCommand.Group group,
+                                                ConsistencyLevel consistencyLevel,
+                                                Dispatcher.RequestTime requestTime,
+                                                QueryInfoTracker.ReadTracker readTracker)
+    {
+        PartitionIterator result = fetchRows(group.queries, consistencyLevel, requestTime, readTracker);
+
+        // Let the indexes do any processing here, including reordering results, before applying the limits.
+        result = group.postReconciliationProcessing(result);
+
+        // Note that the only difference between the command in a group must be the partition key on which
+        // they applied.
+        boolean enforceStrictLiveness = group.queries.get(0).metadata().enforceStrictLiveness();
+        // If we have more than one command, then despite each read command honoring the limit, the total result
+        // might not honor it and so we should enforce it
+        if (group.queries.size() > 1)
+            result = group.limits().filter(result, group.nowInSec(), group.selectsFullPartition(), enforceStrictLiveness);
+        return result;
     }
 
     private static void onReadRegularFailure(Throwable e,

@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -56,6 +57,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.util.SingleHostLoadBalancingPolicy;
 import org.apache.cassandra.metrics.ReadRepairMetrics;
@@ -77,13 +79,16 @@ import static org.awaitility.Awaitility.await;
 /**
  * Tests single-partition reads that complete from the replica responses, without a native transport request thread
  * waiting for them. Node 1 is the coordinator and has one request thread, node 3 fails the reads that scan more than
- * a few tombstones, and every node warns about them.
+ * a few tombstones, and every node warns about them. The reads select a function of a column, as the trie read path
+ * serves those of plain columns without {@code StorageProxy#readAsync}.
  */
 public class AsyncReadCompletionTest extends TestBaseImpl
 {
-    private static final int READ_TIMEOUT_SECONDS = 5;
+    static final int READ_TIMEOUT_SECONDS = 5;
 
-    private static Cluster cluster;
+    static Cluster cluster;
+    // the verb of the reads that the coordinator sends to replicas
+    static Verb readVerb;
     private static com.datastax.driver.core.Cluster driver;
     private static Session session;
     // of node 1's class loader (see testOnlyLocalContactSpeculates)
@@ -92,6 +97,12 @@ public class AsyncReadCompletionTest extends TestBaseImpl
     @BeforeClass
     public static void setupCluster() throws Throwable
     {
+        setupCluster(Verb.READ_REQ, config -> {});
+    }
+
+    static void setupCluster(Verb verb, Consumer<IInstanceConfig> configUpdater) throws Throwable
+    {
+        readVerb = verb;
         cluster = init(Cluster.build(3)
                               .withConfig(config -> {
                                   config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL)
@@ -104,6 +115,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
                                         .set("tombstone_warn_threshold", 2);
                                   if (config.num() == 3)
                                       config.set("tombstone_failure_threshold", 5);
+                                  configUpdater.accept(config);
                               })
                               .start());
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int, c int, v int, PRIMARY KEY (k, c))"));
@@ -138,15 +150,15 @@ public class AsyncReadCompletionTest extends TestBaseImpl
 
         // node 2 never gets the first read, which waits for its timeout
         CountDownLatch dropped = new CountDownLatch(1);
-        IMessageFilters.Filter drop = cluster.filters().verbs(Verb.READ_REQ.id).from(1).to(2).messagesMatching((from, to, message) -> {
+        IMessageFilters.Filter drop = cluster.filters().verbs(readVerb.id).from(1).to(2).messagesMatching((from, to, message) -> {
             dropped.countDown();
             return true;
         }).drop();
-        ResultSetFuture waiting = session.executeAsync(read("SELECT v FROM %s.t WHERE k = 0", ConsistencyLevel.ALL));
+        ResultSetFuture waiting = session.executeAsync(read("SELECT abs(v) AS v FROM %s.t WHERE k = 0", ConsistencyLevel.ALL));
         assertThat(dropped.await(30, TimeUnit.SECONDS)).isTrue();
         drop.off();
 
-        assertThat(session.execute(read("SELECT v FROM %s.t WHERE k = 1", ConsistencyLevel.ALL)).one().getInt("v")).isEqualTo(1);
+        assertThat(session.execute(read("SELECT abs(v) AS v FROM %s.t WHERE k = 1", ConsistencyLevel.ALL)).one().getInt("v")).isEqualTo(1);
         assertThat(waiting.isDone()).isFalse();
         assertThatThrownBy(() -> waiting.getUninterruptibly(1, TimeUnit.MINUTES)).isInstanceOf(ReadTimeoutException.class);
     }
@@ -159,7 +171,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
         // the read times out, and its completion waits for the only request thread, which a logged batch (always on the
         // blocking path) holds until its own timeout
         CountDownLatch dropped = new CountDownLatch(1);
-        cluster.filters().verbs(Verb.READ_REQ.id).from(1).to(2).messagesMatching((from, to, message) -> {
+        cluster.filters().verbs(readVerb.id).from(1).to(2).messagesMatching((from, to, message) -> {
             dropped.countDown();
             return true;
         }).drop();
@@ -169,7 +181,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
             return true;
         }).drop();
         long start = Clock.Global.nanoTime();
-        ResultSetFuture read = session.executeAsync(read("SELECT v FROM %s.t_latency WHERE k = 0", ConsistencyLevel.ALL));
+        ResultSetFuture read = session.executeAsync(read("SELECT abs(v) AS v FROM %s.t_latency WHERE k = 0", ConsistencyLevel.ALL));
         assertThat(dropped.await(30, TimeUnit.SECONDS)).isTrue();
         // only the read's deadline completes it, not the expiry of its request to node 2
         cluster.get(1).runOnInstance(() -> MessagingService.instance().callbacks.unsafeClear());
@@ -205,7 +217,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
             {
                 List<ResultSetFuture> reads = new ArrayList<>();
                 for (int k = 0; k < 100; k++)
-                    reads.add(session.executeAsync(read("SELECT v FROM %s.t_unchanged WHERE k = " + k, consistencyLevel)));
+                    reads.add(session.executeAsync(read("SELECT abs(v) AS v FROM %s.t_unchanged WHERE k = " + k, consistencyLevel)));
                 for (int k = 0; k < 100; k++)
                     assertThat(reads.get(k).getUninterruptibly(1, TimeUnit.MINUTES).one().getInt("v")).isEqualTo(k);
             }
@@ -221,8 +233,8 @@ public class AsyncReadCompletionTest extends TestBaseImpl
         cluster.schemaChange("CREATE KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
         cluster.schemaChange("CREATE TABLE " + keyspace + ".t (k int PRIMARY KEY, v int)");
 
-        SimpleStatement local = read("SELECT v FROM %s_rf1.t WHERE k = " + key(cluster, keyspace, true), ConsistencyLevel.ONE);
-        SimpleStatement remote = read("SELECT v FROM %s_rf1.t WHERE k = " + key(cluster, keyspace, false), ConsistencyLevel.ONE);
+        SimpleStatement local = read("SELECT abs(v) AS v FROM %s_rf1.t WHERE k = " + key(cluster, keyspace, true), ConsistencyLevel.ONE);
+        SimpleStatement remote = read("SELECT abs(v) AS v FROM %s_rf1.t WHERE k = " + key(cluster, keyspace, false), ConsistencyLevel.ONE);
         assertThat(countOverLimit(() -> session.execute(local))).isZero();
         assertThat(countOverLimit(() -> session.execute(remote))).isOne();
     }
@@ -233,15 +245,15 @@ public class AsyncReadCompletionTest extends TestBaseImpl
         insert(10, 0, 10);
         for (ConsistencyLevel consistencyLevel : List.of(ConsistencyLevel.ONE, ConsistencyLevel.LOCAL_ONE))
         {
-            SimpleStatement local = read("SELECT v FROM %s.t WHERE k = 10", consistencyLevel);
+            SimpleStatement local = read("SELECT abs(v) AS v FROM %s.t WHERE k = 10", consistencyLevel);
             assertThat(countOverLimit(() -> assertThat(session.execute(local).one().getInt("v")).isEqualTo(10))).isZero();
         }
-        SimpleStatement quorum = read("SELECT v FROM %s.t WHERE k = 10", ConsistencyLevel.QUORUM);
+        SimpleStatement quorum = read("SELECT abs(v) AS v FROM %s.t WHERE k = 10", ConsistencyLevel.QUORUM);
         assertThat(countOverLimit(() -> session.execute(quorum))).isOne();
 
         // speculates to a second replica from the start
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_always (k int PRIMARY KEY, v int) WITH speculative_retry = 'ALWAYS'"));
-        SimpleStatement always = read("SELECT v FROM %s.t_always WHERE k = 10", ConsistencyLevel.ONE);
+        SimpleStatement always = read("SELECT abs(v) AS v FROM %s.t_always WHERE k = 10", ConsistencyLevel.ONE);
         assertThat(countOverLimit(() -> session.execute(always))).isOne();
     }
 
@@ -270,7 +282,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
                 return Uninterruptibles.awaitUninterruptibly(busy, 30, TimeUnit.SECONDS);
             })).isTrue();
 
-            SimpleStatement read = read("SELECT v FROM %s.t_speculating WHERE k = 2", ConsistencyLevel.ONE);
+            SimpleStatement read = read("SELECT abs(v) AS v FROM %s.t_speculating WHERE k = 2", ConsistencyLevel.ONE);
             assertThat(countOverLimit(() -> assertThat(session.execute(read).one().getInt("v")).isEqualTo(2))).isZero();
             assertThat(speculativeRetries()).isEqualTo(retries + 1);
         }
@@ -292,7 +304,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
         long mismatches = digestMismatches();
 
         dropReadsToFirstRemoteReplica();
-        assertThat(session.execute(read("SELECT v FROM %s.t_speculating WHERE k = 0", ConsistencyLevel.QUORUM)).one().getInt("v")).isZero();
+        assertThat(session.execute(read("SELECT abs(v) AS v FROM %s.t_speculating WHERE k = 0", ConsistencyLevel.QUORUM)).one().getInt("v")).isZero();
         assertThat(speculativeRetries()).isGreaterThan(retries);
         assertThat(digestMismatches()).isEqualTo(mismatches);
     }
@@ -307,7 +319,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
         long retries = speculativeRetries();
 
         dropReadsToFirstRemoteReplica();
-        assertThat(session.execute(read("SELECT v FROM %s.t_speculating WHERE k = 1", ConsistencyLevel.QUORUM)).one().getInt("v")).isEqualTo(1);
+        assertThat(session.execute(read("SELECT abs(v) AS v FROM %s.t_speculating WHERE k = 1", ConsistencyLevel.QUORUM)).one().getInt("v")).isEqualTo(1);
         assertThat(speculativeRetries()).isGreaterThan(retries);
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT v FROM %s.t_speculating WHERE k = 1")), row(1));
     }
@@ -316,8 +328,8 @@ public class AsyncReadCompletionTest extends TestBaseImpl
     public void testTimeout()
     {
         insert(2, 0, 2);
-        cluster.filters().verbs(Verb.READ_REQ.id).from(1).to(2, 3).drop();
-        assertThatThrownBy(() -> session.execute(read("SELECT v FROM %s.t WHERE k = 2", ConsistencyLevel.QUORUM)))
+        cluster.filters().verbs(readVerb.id).from(1).to(2, 3).drop();
+        assertThatThrownBy(() -> session.execute(read("SELECT abs(v) AS v FROM %s.t WHERE k = 2", ConsistencyLevel.QUORUM)))
             .isInstanceOf(ReadTimeoutException.class);
     }
 
@@ -328,7 +340,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
             cluster.coordinator(1).execute(withKeyspace("DELETE FROM %s.t WHERE k = 3 AND c = ?"), ConsistencyLevel.ALL, c);
 
         long start = Clock.Global.nanoTime();
-        assertThatThrownBy(() -> session.execute(read("SELECT v FROM %s.t WHERE k = 3", ConsistencyLevel.ALL)))
+        assertThatThrownBy(() -> session.execute(read("SELECT abs(v) AS v FROM %s.t WHERE k = 3", ConsistencyLevel.ALL)))
             .isInstanceOf(ReadFailureException.class);
         assertThat(TimeUnit.NANOSECONDS.toMillis(Clock.Global.nanoTime() - start)).isLessThan(TimeUnit.SECONDS.toMillis(READ_TIMEOUT_SECONDS));
     }
@@ -348,7 +360,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
         try
         {
             long start = Clock.Global.nanoTime();
-            assertThatThrownBy(() -> session.execute(read("SELECT v FROM %s.t_no_retry WHERE k = 0", ConsistencyLevel.QUORUM)))
+            assertThatThrownBy(() -> session.execute(read("SELECT abs(v) AS v FROM %s.t_no_retry WHERE k = 0", ConsistencyLevel.QUORUM)))
                 .isInstanceOf(ReadFailureException.class);
             assertThat(TimeUnit.NANOSECONDS.toMillis(Clock.Global.nanoTime() - start)).isLessThan(TimeUnit.SECONDS.toMillis(READ_TIMEOUT_SECONDS));
         }
@@ -363,7 +375,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
     {
         writeMismatch(4, 2);
 
-        SimpleStatement read = read("SELECT v FROM %s.t WHERE k = 4", ConsistencyLevel.ALL);
+        SimpleStatement read = read("SELECT abs(v) AS v FROM %s.t WHERE k = 4", ConsistencyLevel.ALL);
         assertRepairsOnRequestThread(() -> assertThat(session.execute(read).one().getInt("v")).isEqualTo(1));
         for (int node = 1; node <= 3; node++)
             assertRows(cluster.get(node).executeInternal(withKeyspace("SELECT v FROM %s.t WHERE k = 4")), row(1));
@@ -374,11 +386,9 @@ public class AsyncReadCompletionTest extends TestBaseImpl
     {
         writeMismatch(5, 2, 3);
         long repairTimeouts = cluster.get(1).callOnInstance(() -> ReadRepairMetrics.timedOut.getCount());
-        // the other replicas get the read's digest request, but not the data requests of its read repair
-        AtomicInteger reads = new AtomicInteger();
-        cluster.filters().verbs(Verb.READ_REQ.id).from(1).messagesMatching((from, to, message) -> to != 1 && reads.incrementAndGet() > 1).drop();
+        dropDataReadsOfReadRepair();
 
-        assertThatThrownBy(() -> session.execute(read("SELECT v FROM %s.t WHERE k = 5", ConsistencyLevel.QUORUM)))
+        assertThatThrownBy(() -> session.execute(read("SELECT abs(v) AS v FROM %s.t WHERE k = 5", ConsistencyLevel.QUORUM)))
             .isInstanceOfSatisfying(ReadTimeoutException.class,
                                     e -> assertThat(e.getConsistencyLevel()).isEqualTo(com.datastax.driver.core.ConsistencyLevel.QUORUM));
         assertThat(cluster.get(1).callOnInstance(() -> ReadRepairMetrics.timedOut.getCount())).isEqualTo(repairTimeouts + 1);
@@ -390,7 +400,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
         writeMismatch(9, 2);
         cluster.filters().verbs(Verb.READ_REPAIR_REQ.id).from(1).drop();
 
-        assertThatThrownBy(() -> session.execute(read("SELECT v FROM %s.t WHERE k = 9", ConsistencyLevel.ALL)))
+        assertThatThrownBy(() -> session.execute(read("SELECT abs(v) AS v FROM %s.t WHERE k = 9", ConsistencyLevel.ALL)))
             .isInstanceOf(ReadTimeoutException.class);
     }
 
@@ -410,7 +420,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
 
     private static void assertPagesPrepared(Session session)
     {
-        BoundStatement statement = session.prepare(withKeyspace("SELECT c FROM %s.t WHERE k = ?")).bind(6);
+        BoundStatement statement = session.prepare(withKeyspace("SELECT abs(c) AS c FROM %s.t WHERE k = ?")).bind(6);
         statement.setConsistencyLevel(com.datastax.driver.core.ConsistencyLevel.QUORUM);
         statement.setFetchSize(3);
         int expected = 0;
@@ -425,7 +435,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
         for (int c = 0; c < 3; c++)
             cluster.coordinator(1).execute(withKeyspace("DELETE FROM %s.t WHERE k = 7 AND c = ?"), ConsistencyLevel.ALL, c);
 
-        ResultSet result = session.execute(read("SELECT v FROM %s.t WHERE k = 7", ConsistencyLevel.ALL));
+        ResultSet result = session.execute(read("SELECT abs(v) AS v FROM %s.t WHERE k = 7", ConsistencyLevel.ALL));
         assertThat(result.getExecutionInfo().getWarnings()).anyMatch(warning -> warning.contains("tombstone"));
     }
 
@@ -433,7 +443,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
     public void testCoordinatorWarnings()
     {
         insert(11, 0, 11);
-        assertWarnsOnceOfReadSize(() -> session.execute(read("SELECT v FROM %s.t WHERE k = 11", ConsistencyLevel.ALL)).getExecutionInfo().getWarnings());
+        assertWarnsOnceOfReadSize(() -> session.execute(read("SELECT abs(v) AS v FROM %s.t WHERE k = 11", ConsistencyLevel.ALL)).getExecutionInfo().getWarnings());
     }
 
     /**
@@ -464,7 +474,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
      * Runs the reads while the limit of asynchronous reads is 0, and returns how many of them exceeded it. Those that
      * keep the blocking path in any case don't.
      */
-    private static long countOverLimit(Runnable reads)
+    static long countOverLimit(Runnable reads)
     {
         long overLimit = cluster.get(1).callOnInstance(() -> StorageMetrics.asyncReadsOverLimit.getCount());
         int limit = cluster.get(1).callOnInstance(() -> DatabaseDescriptor.getNativeTransportMaxConcurrentAsyncReads());
@@ -532,23 +542,32 @@ public class AsyncReadCompletionTest extends TestBaseImpl
     /**
      * Drops the read requests from node 1 to the first other replica it sends one to.
      */
-    private static void dropReadsToFirstRemoteReplica()
+    static void dropReadsToFirstRemoteReplica()
     {
         AtomicInteger dropped = new AtomicInteger();
-        cluster.filters().verbs(Verb.READ_REQ.id).from(1).messagesMatching((from, to, message) -> to != 1 && (dropped.compareAndSet(0, to) || dropped.get() == to)).drop();
+        cluster.filters().verbs(readVerb.id).from(1).messagesMatching((from, to, message) -> to != 1 && (dropped.compareAndSet(0, to) || dropped.get() == to)).drop();
+    }
+
+    /**
+     * Lets the other replicas get the digest request of the next QUORUM read, but not the data requests of its read repair.
+     */
+    static void dropDataReadsOfReadRepair()
+    {
+        AtomicInteger reads = new AtomicInteger();
+        cluster.filters().verbs(readVerb.id).from(1).messagesMatching((from, to, message) -> to != 1 && reads.incrementAndGet() > 1).drop();
     }
 
     /**
      * Writes a row to every replica, then a newer value of it to the given nodes only.
      */
-    private static void writeMismatch(int k, int... newerNodes)
+    static void writeMismatch(int k, int... newerNodes)
     {
         cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, c, v) VALUES (?, 0, 0) USING TIMESTAMP 1"), ConsistencyLevel.ALL, k);
         for (int node : newerNodes)
             cluster.get(node).executeInternal(withKeyspace("UPDATE %s.t USING TIMESTAMP 2 SET v = 1 WHERE k = ? AND c = 0"), k);
     }
 
-    private static void insert(int k, int c, int v)
+    static void insert(int k, int c, int v)
     {
         cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, c, v) VALUES (?, ?, ?)"), ConsistencyLevel.ALL, k, c, v);
     }
@@ -558,6 +577,11 @@ public class AsyncReadCompletionTest extends TestBaseImpl
         SimpleStatement statement = new SimpleStatement(withKeyspace(query));
         statement.setConsistencyLevel(com.datastax.driver.core.ConsistencyLevel.valueOf(consistencyLevel.name()));
         return statement;
+    }
+
+    static Session session()
+    {
+        return session;
     }
 
     private static long speculativeRetries()
@@ -584,7 +608,7 @@ public class AsyncReadCompletionTest extends TestBaseImpl
         return cluster.get(1).callOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(table).metric.readRepairRequests.getCount());
     }
 
-    private static int asyncReadsInFlight()
+    static int asyncReadsInFlight()
     {
         return cluster.get(1).callOnInstance(() -> StorageMetrics.asyncReadsInFlight.getValue());
     }

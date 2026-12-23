@@ -21,6 +21,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.ExecutorService;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -99,6 +101,13 @@ public final class TrieCoordinatorExecutor
                 }
             }
             return null;
+        }
+
+        @Nullable
+        private TrieReadResult awaitResult()
+        {
+            TrieDataResolver.ResolvedRead resolved = awaitResolved(false);
+            return resolved == null ? null : TrieReadResult.single(plan.command, plan.command.metadata(), resolved.response);
         }
 
         /// Evaluates dynamic speculation before blocking on quorum completion.
@@ -204,9 +213,34 @@ public final class TrieCoordinatorExecutor
                                plan.replicaPlan.readQuorum(), plan.consistencyLevel, requestTime, deadlineNanos);
         }
         TrieReadRequest req = startSinglePartitionRequest(plan, requestTime, deadlineNanos, true);
-        AsyncSinglePartitionRead async = new AsyncSinglePartitionRead(plan, requestTime, deadlineNanos, req);
-        TrieDataResolver.ResolvedRead resolved = async.awaitResolved(false);
-        return resolved == null ? null : TrieReadResult.single(plan.command, plan.command.metadata(), resolved.response);
+        return new AsyncSinglePartitionRead(plan, requestTime, deadlineNanos, req).awaitResult();
+    }
+
+    /// Starts reads of partitions concurrently; only the last may run a local read on the calling thread.
+    private static AsyncSinglePartitionRead[] startSinglePartitions(List<TrieReadPlan.SinglePartitionPlan> plans,
+                                                                    Dispatcher.RequestTime requestTime,
+                                                                    QueryInfoTracker.ReadTracker readTracker)
+    {
+        AsyncSinglePartitionRead[] reads = new AsyncSinglePartitionRead[plans.size()];
+        try
+        {
+            for (int i = 0; i < reads.length; i++)
+                reads[i] = startSinglePartition(plans.get(i), requestTime, readTracker, i == reads.length - 1);
+            return reads;
+        }
+        catch (Throwable t)
+        {
+            cancelRemaining(reads, 0);
+            throw t;
+        }
+    }
+
+    private static TrieReadRequest[] requests(AsyncSinglePartitionRead[] reads)
+    {
+        TrieReadRequest[] requests = new TrieReadRequest[reads.length];
+        for (int i = 0; i < reads.length; i++)
+            requests[i] = reads[i].initialRequest;
+        return requests;
     }
 
     /// Convenience entrypoint that plans and executes a single-partition read if eligible.
@@ -245,17 +279,32 @@ public final class TrieCoordinatorExecutor
             return single == null ? null : single.toPartitionIterator(readTracker);
         }
 
-        AsyncSinglePartitionRead[] inFlight = new AsyncSinglePartitionRead[cmdCount];
+        AsyncSinglePartitionRead[] inFlight = startSinglePartitions(plans, requestTime, readTracker);
+        try
+        {
+            for (int i = 0; i < cmdCount; i++)
+                inFlight[i].maybeSpeculate();
+        }
+        catch (Throwable t)
+        {
+            cancelRemaining(inFlight, 0);
+            throw t;
+        }
+        return resolveGroup(plans, inFlight, readTracker);
+    }
+
+    /// Awaits and reconciles the reads of a group in partition order. The returned iterator sends the repairs of a
+    /// partition, and waits for them, when it reaches the partition.
+    @Nullable
+    private static PartitionIterator resolveGroup(List<TrieReadPlan.SinglePartitionPlan> plans,
+                                                  AsyncSinglePartitionRead[] inFlight,
+                                                  QueryInfoTracker.ReadTracker readTracker)
+    {
+        int cmdCount = inFlight.length;
         TrieReadResult[] resolvedResults = new TrieReadResult[cmdCount];
         TrieBlockingReadRepair[] deferredRepairs = new TrieBlockingReadRepair[cmdCount];
         try
         {
-            for (int i = 0; i < cmdCount; i++)
-                inFlight[i] = startSinglePartition(plans.get(i), requestTime, readTracker, i == cmdCount - 1);
-
-            for (int i = 0; i < cmdCount; i++)
-                inFlight[i].maybeSpeculate();
-
             for (int i = 0; i < cmdCount; i++)
             {
                 TrieDataResolver.ResolvedRead resolved = inFlight[i].awaitResolved(true);
@@ -326,6 +375,23 @@ public final class TrieCoordinatorExecutor
                 nextIndex = cmdCount;
             }
         };
+    }
+
+    /// As [#executeSinglePartitionGroup], but without waiting for the replicas. `afterRead` makes the result of the read
+    /// from what that method returns; if that is `null`, it runs on `executor` and may block.
+    public static AsyncTrieRead<PartitionIterator> executeSinglePartitionGroupAsync(TrieReadPlan.SinglePartitionGroupPlan groupPlan,
+                                                                                    Dispatcher.RequestTime requestTime,
+                                                                                    QueryInfoTracker.ReadTracker readTracker,
+                                                                                    UnaryOperator<PartitionIterator> afterRead,
+                                                                                    ExecutorService executor)
+    {
+        AsyncSinglePartitionRead[] reads = startSinglePartitions(groupPlan.plans, requestTime, readTracker);
+        return AsyncTrieRead.of(requests(reads), reads[0].deadlineNanos, () -> {
+            if (reads.length > 1)
+                return afterRead.apply(resolveGroup(groupPlan.plans, reads, readTracker));
+            TrieReadResult single = reads[0].awaitResult();
+            return afterRead.apply(single == null ? null : single.toPartitionIterator(readTracker));
+        }, executor);
     }
 
     /// Starts a pre-planned sub-range read asynchronously so callers can execute multiple sub-ranges concurrently.

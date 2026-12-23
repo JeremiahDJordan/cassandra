@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.service.reads.trie;
 
+import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -25,8 +26,10 @@ import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.service.AsyncCompletion;
 import org.apache.cassandra.service.RequestContext;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 
@@ -70,6 +73,25 @@ public final class AsyncTrieRead<T>
         this.resolver = resolver;
         this.executor = executor;
         this.undecided = new AtomicInteger(requests.length);
+    }
+
+    /// Whether to start an asynchronous read of the given partitions; it then counts as in flight until
+    /// [StorageProxy#finishAsyncRead()]. The calling thread waits instead for a read above the limit of such reads, and for
+    /// one that contacts only this node, which has no other node to wait for.
+    public static boolean tryStart(List<TrieReadPlan.SinglePartitionPlan> plans)
+    {
+        return !contactsOnlySelf(plans) && StorageProxy.startAsyncRead();
+    }
+
+    private static boolean contactsOnlySelf(List<TrieReadPlan.SinglePartitionPlan> plans)
+    {
+        for (int i = 0; i < plans.size(); i++)
+        {
+            EndpointsForToken contacts = plans.get(i).replicaPlan.contacts();
+            if (contacts.size() != 1 || !contacts.get(0).isSelf())
+                return false;
+        }
+        return true;
     }
 
     /// Completes a read from the given requests, which have been started and have the same deadline.

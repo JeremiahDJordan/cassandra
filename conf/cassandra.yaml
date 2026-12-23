@@ -1163,7 +1163,6 @@ native_transport_allow_older_protocols: true
 # once and wait in the replicas' read stages instead of for a request thread, which raises the coordinator read
 # latency the speculative retry threshold follows for minutes after. It defaults to 128 per available processor, above
 # the reads a node keeps in flight under load.
-# Reads that the trie read path may take (see trie_read_path_enabled) always wait on a request thread.
 # native_transport_async_read_completion_enabled: false
 # native_transport_max_concurrent_async_reads:
 
