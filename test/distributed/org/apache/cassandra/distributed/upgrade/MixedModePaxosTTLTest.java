@@ -24,7 +24,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
-import org.apache.cassandra.distributed.upgrade.MixedModePaxosTestBase.FakePaxosHelper;
+import org.apache.cassandra.distributed.upgrade.MixedModePaxosTest.FakePaxosHelper;
 
 import static java.lang.String.format;
 
