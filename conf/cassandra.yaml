@@ -1158,6 +1158,8 @@ native_transport_allow_older_protocols: true
 # requests, all requests while audit or full query logging is on, and reads of a custom query handler that doesn't
 # implement the asynchronous methods. The setting has no effect with -Dcassandra.transport.async.read_write=true, nor
 # does the one for writes below.
+# A SELECT of several partitions with IN is affected too, and counts as one read, if it reads all of them at once on
+# the trie read path (see trie_read_path_enabled), which a page size or LIMIT can prevent.
 # native_transport_max_concurrent_async_reads bounds such reads; reads above it, or all of them if it is 0, wait on a
 # request thread, as all reads do with this off. Without the bound, a burst of requests would start all its reads at
 # once and wait in the replicas' read stages instead of for a request thread, which raises the coordinator read

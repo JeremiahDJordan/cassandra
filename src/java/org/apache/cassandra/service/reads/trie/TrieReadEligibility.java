@@ -92,6 +92,17 @@ public final class TrieReadEligibility
         return isTableEligible(command.metadata());
     }
 
+    /// Whether the trie read path would take `group`, whose commands differ only in their partition, if the replicas of
+    /// the partitions support it.
+    public static boolean mayUseTrieReadPath(List<SinglePartitionReadCommand> group)
+    {
+        SinglePartitionReadCommand command = group.get(0);
+        return DatabaseDescriptor.isTrieReadPathEnabled()
+               && isGroupEligible(group)
+               && isCommandEligible(command)
+               && isTableEligible(command.metadata());
+    }
+
     public static boolean isCommandEligible(ReadCommand command)
     {
         TableMetadata meta = command.metadata();

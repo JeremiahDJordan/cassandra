@@ -23,6 +23,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -45,10 +47,14 @@ import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.IMessage;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.impl.DistributedTestSnitch;
+import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
@@ -64,6 +70,7 @@ import org.apache.cassandra.service.QueryInfoTrackerTest.TestQueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.reads.trie.RefCountedTrieBuffer;
+import org.apache.cassandra.service.reads.trie.TrieReadCommand;
 import org.apache.cassandra.transport.Message;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.ServerError;
@@ -72,6 +79,7 @@ import org.apache.cassandra.transport.messages.ErrorMessage;
 import org.apache.cassandra.transport.messages.ExecuteMessage;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.transport.messages.StartupMessage;
+import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SENSORS_FACTORY;
@@ -156,6 +164,7 @@ public class AsyncTrieReadCompletionTest extends AsyncReadCompletionTest
     public void testTakesTriePath()
     {
         insert(20, 0, 20);
+        insert(29, 0, 29);
 
         for (String selection : List.of("v", "abs(v) AS v"))
         {
@@ -164,6 +173,11 @@ public class AsyncTrieReadCompletionTest extends AsyncReadCompletionTest
             assertThat(countOverLimit(() -> session().execute(statement))).isOne();
         }
         assertTakesTriePath(() -> assertThat(select(client, "SELECT v FROM %s.t WHERE k = ?", 20)).isInstanceOf(ResultMessage.TrieRows.class));
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            ResultMessage.Prepared in = reader.prepare(withKeyspace("SELECT v FROM %s.t WHERE k IN (20, 29)"));
+            assertTakesTriePath(() -> assertThat(rows(execute(reader, in, org.apache.cassandra.db.ConsistencyLevel.QUORUM, null, PageSize.NONE, null))).isEqualTo(2));
+        }
     }
 
     private static void assertTakesTriePath(Runnable read)
@@ -439,6 +453,7 @@ public class AsyncTrieReadCompletionTest extends AsyncReadCompletionTest
             for (SimpleClient reader : List.of(client, rowsClient))
             {
                 assertTracksRowsAndSensors(reader, "k = 34", 2);
+                assertTracksRowsAndSensors(reader, "k IN (34, 35)", 4);
             }
         }
         finally
@@ -492,6 +507,296 @@ public class AsyncTrieReadCompletionTest extends AsyncReadCompletionTest
             cluster.filters().reset();
             cluster.schemaChange("DROP KEYSPACE " + keyspace);
         }
+    }
+
+    @Test
+    public void testReadsThatContactOnlyCoordinatorKeepBlockingPath()
+    {
+        for (int k = 80; k < 82; k++)
+            insert(k, 0, k);
+        String keyspace = KEYSPACE + "_in_rf1";
+        cluster.schemaChange("CREATE KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        cluster.schemaChange("CREATE TABLE " + keyspace + ".t (k int PRIMARY KEY, v int)");
+        int local = key(cluster, keyspace, true);
+        int remote = key(cluster, keyspace, false);
+
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            for (String restriction : List.of("k = 80", "k IN (80, 81)"))
+            {
+                ResultMessage.Prepared select = prepareSelect(reader, withKeyspace("%s.t WHERE " + restriction));
+                assertThat(overLimit(reader, select, org.apache.cassandra.db.ConsistencyLevel.ONE)).isZero();
+                assertThat(overLimit(reader, select, org.apache.cassandra.db.ConsistencyLevel.LOCAL_ONE)).isZero();
+                assertThat(overLimit(reader, select, org.apache.cassandra.db.ConsistencyLevel.QUORUM)).isOne();
+            }
+            // one partition on another node is enough
+            ResultMessage.Prepared select = prepareSelect(reader, String.format("%s.t WHERE k IN (%d, %d)", keyspace, local, remote));
+            assertThat(overLimit(reader, select, org.apache.cassandra.db.ConsistencyLevel.ONE)).isOne();
+        }
+    }
+
+    private static long overLimit(SimpleClient reader, ResultMessage.Prepared select, org.apache.cassandra.db.ConsistencyLevel consistencyLevel)
+    {
+        return countOverLimit(() -> assertThat(execute(reader, select, consistencyLevel, null, PageSize.NONE, null)).isInstanceOf(ResultMessage.class));
+    }
+
+    @Test
+    public void testInDoesNotHoldRequestThread() throws Throwable
+    {
+        for (int k = 40; k < 44; k++)
+            insert(k, 0, k);
+        insert(44, 0, 44);
+
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            // node 2 never gets the request for one of the partitions
+            CountDownLatch dropped = new CountDownLatch(1);
+            IMessageFilters.Filter drop = cluster.filters().verbs(readVerb.id).from(1).to(2).messagesMatching((from, to, message) -> {
+                boolean first = dropped.getCount() > 0;
+                dropped.countDown();
+                return first;
+            }).drop();
+            ResultMessage.Prepared in = prepareSelect(reader, withKeyspace("%s.t WHERE k IN (40, 41, 42, 43)"));
+            Future<Message.Response> waiting = clientExecutor.submit(() -> execute(reader, in, org.apache.cassandra.db.ConsistencyLevel.ALL, null, PageSize.NONE, null));
+            assertThat(dropped.await(30, TimeUnit.SECONDS)).isTrue();
+
+            assertThat(session().execute(read("SELECT v FROM %s.t WHERE k = 44", ConsistencyLevel.ALL)).one().getInt("v")).isEqualTo(44);
+            assertThat(waiting.isDone()).isFalse();
+            assertError(waiting.get(30, TimeUnit.SECONDS), org.apache.cassandra.exceptions.ReadTimeoutException.class);
+            drop.off();
+            assertThat(rows(execute(reader, in, org.apache.cassandra.db.ConsistencyLevel.ALL, null, PageSize.NONE, null))).isEqualTo(4);
+        }
+    }
+
+    @Test
+    public void testInDigestMismatches()
+    {
+        int k = 50;
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            int first = k;
+            insert(first, 0, 1);
+            writeMismatch(first + 1, 2);
+            insert(first + 2, 0, 1);
+            writeMismatch(first + 3, 3);
+
+            ResultMessage.Prepared in = prepareSelect(reader, withKeyspace(String.format("%%s.t WHERE k IN (%d, %d, %d, %d)", first, first + 1, first + 2, first + 3)));
+            assertRepairsOnRequestThread(() -> assertThat(rows(execute(reader, in, org.apache.cassandra.db.ConsistencyLevel.ALL, null, PageSize.NONE, null))).isEqualTo(4));
+            for (int partition = first; partition < first + 4; partition++)
+            {
+                for (int node = 1; node <= 3; node++)
+                    assertRows(cluster.get(node).executeInternal(withKeyspace("SELECT v FROM %s.t WHERE k = ?"), partition), row(1));
+            }
+            k += 4;
+        }
+    }
+
+    @Test
+    public void testInReadRepairWriteTimeout()
+    {
+        writeMismatch(96, 2);
+        writeMismatch(97, 2);
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            ResultMessage.Prepared in = prepareSelect(reader, withKeyspace("%s.t WHERE k IN (96, 97)"));
+            assertRepairWriteTimesOut(() -> execute(reader, in, org.apache.cassandra.db.ConsistencyLevel.ALL, null, PageSize.NONE, null));
+        }
+    }
+
+    @Test
+    public void testInReplicaFailure()
+    {
+        for (int k = 60; k < 63; k++)
+            insert(k, 0, k);
+        for (int c = 0; c < 10; c++)
+            cluster.coordinator(1).execute(withKeyspace("DELETE FROM %s.t WHERE k = 61 AND c = ?"), ConsistencyLevel.ALL, c);
+
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            ResultMessage.Prepared in = prepareSelect(reader, withKeyspace("%s.t WHERE k IN (60, 61, 62)"));
+            long failures = readFailures();
+            assertError(execute(reader, in, org.apache.cassandra.db.ConsistencyLevel.ALL, null, PageSize.NONE, null), org.apache.cassandra.exceptions.ReadFailureException.class);
+            assertThat(readFailures()).isEqualTo(failures + 1);
+        }
+    }
+
+    @Test
+    public void testInLimit()
+    {
+        for (int k = 70; k < 73; k++)
+        {
+            for (int c = 0; c < 3; c++)
+                insert(k, c, c);
+        }
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            ResultMessage.Prepared in = prepareSelect(reader, withKeyspace("%s.t WHERE k IN (70, 71, 72) LIMIT 5"));
+            Runnable read = () -> assertThat(rows(execute(reader, in, org.apache.cassandra.db.ConsistencyLevel.QUORUM, null, PageSize.NONE, null))).isEqualTo(5);
+            read.run();
+            // TrieNativeReadExecutor reads the partitions one after the other
+            assertThat(countOverLimit(read)).isEqualTo(reader == client ? 0 : 1);
+        }
+    }
+
+    @Test
+    public void testInWithPageSize()
+    {
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_unclustered (k int PRIMARY KEY, v int)"));
+        for (int k = 0; k < 4; k++)
+        {
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_unclustered (k, v) VALUES (?, ?)"), ConsistencyLevel.ALL, k, k);
+            insert(98 + k, 0, 0);
+        }
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            ResultMessage.Prepared in = reader.prepare(withKeyspace("SELECT k, v FROM %s.t_unclustered WHERE k IN (0, 1, 2, 3)"));
+            for (int pageSize = 4; pageSize <= 5; pageSize++)
+            {
+                PageSize size = PageSize.inRows(pageSize);
+                assertThat(countOverLimit(() -> assertThat(keys(reader, executeAtQuorum(reader, in, size, null))).containsExactly(0, 1, 2, 3))).isOne();
+                Message.Response response = executeAtQuorum(reader, in, size, null);
+                assertThat(keys(reader, response)).containsExactly(0, 1, 2, 3);
+                if (reader == rowsClient)
+                    assertThat(column(response, 1)).containsExactly(0, 1, 2, 3);
+            }
+
+            // each partition may fill the page
+            ResultMessage.Prepared clustered = reader.prepare(withKeyspace("SELECT k, c FROM %s.t WHERE k IN (98, 99, 100, 101)"));
+            assertThat(countOverLimit(() -> assertThat(keys(reader, executeAtQuorum(reader, clustered, PageSize.inRows(5), null))).containsExactly(98, 99, 100, 101))).isZero();
+        }
+    }
+
+    @Test
+    public void testInWithPerPartitionLimitResumed()
+    {
+        for (int k = 90; k < 93; k++)
+        {
+            for (int c = 0; c < 4; c++)
+                insert(k, c, c);
+        }
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            ResultMessage.Prepared in = reader.prepare(withKeyspace("SELECT k, c FROM %s.t WHERE k IN (90, 91, 92) PER PARTITION LIMIT 3"));
+
+            // ends after the first row of the second partition
+            Message.Response first = executeAtQuorum(reader, in, PageSize.inRows(4), null);
+            assertThat(keys(reader, first)).containsExactly(90, 90, 90, 91);
+            PagingState pagingState = pagingState(first);
+            assertThat(pagingState).isNotNull();
+
+            // has room for the rows of both partitions left: two and three
+            Runnable second = () -> {
+                Message.Response page = executeAtQuorum(reader, in, PageSize.inRows(6), pagingState);
+                assertThat(keys(reader, page)).containsExactly(91, 91, 92, 92, 92);
+                if (reader == rowsClient)
+                    assertThat(column(page, 1)).containsExactly(1, 2, 0, 1, 2);
+            };
+            second.run();
+            assertThat(countOverLimit(second)).isOne();
+        }
+    }
+
+    @Test
+    public void testInSpeculativeRetry()
+    {
+        for (int k = 10; k < 14; k++)
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_speculating (k, v) VALUES (?, ?)"), ConsistencyLevel.ALL, k, k);
+        updateSpeculationThreshold("t_speculating");
+
+        dropReadsToFirstRemoteReplica();
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            ResultMessage.Prepared in = prepareSelect(reader, withKeyspace("%s.t_speculating WHERE k IN (10, 11, 12, 13)"));
+            long retries = speculativeRetries("t_speculating");
+            long start = Clock.Global.nanoTime();
+            assertThat(rows(execute(reader, in, org.apache.cassandra.db.ConsistencyLevel.QUORUM, null, PageSize.NONE, null))).isEqualTo(4);
+            assertThat(TimeUnit.NANOSECONDS.toSeconds(Clock.Global.nanoTime() - start)).isLessThan(READ_TIMEOUT_SECONDS);
+            assertThat(speculativeRetries("t_speculating")).isGreaterThan(retries);
+        }
+    }
+
+    @Test
+    public void testInDigestMismatchDoesNotWaitForSlowPartition() throws Throwable
+    {
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_slow (k int PRIMARY KEY, v int) WITH speculative_retry = 'NEVER'"));
+        int k = 0;
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            int mismatching = k++;
+            int slow = k++;
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_slow (k, v) VALUES (?, 0) USING TIMESTAMP 1"), ConsistencyLevel.ALL, mismatching);
+            cluster.get(1).executeInternal(withKeyspace("UPDATE %s.t_slow USING TIMESTAMP 2 SET v = 1 WHERE k = ?"), mismatching);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_slow (k, v) VALUES (?, 1)"), ConsistencyLevel.ALL, slow);
+
+            // the response for the slow partition is held until the coordinator has read the other one again
+            Set<Integer> slowReads = ConcurrentHashMap.newKeySet();
+            CountDownLatch mismatchingReads = new CountDownLatch(2);
+            cluster.filters().outbound().verbs(readVerb.id).from(1).messagesMatching((from, to, message) -> {
+                if (readsPartition(message, slow))
+                    slowReads.add(message.id());
+                else
+                    mismatchingReads.countDown();
+                return false;
+            }).drop();
+            CountDownLatch release = new CountDownLatch(1);
+            cluster.filters().outbound().verbs(Verb.TRIE_READ_RSP.id).to(1).messagesMatching((from, to, message) -> {
+                if (slowReads.contains(message.id()))
+                    Uninterruptibles.awaitUninterruptibly(release, READ_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                return false;
+            }).drop();
+
+            ResultMessage.Prepared in = prepareSelect(reader, withKeyspace(String.format("%%s.t_slow WHERE k IN (%d, %d)", mismatching, slow)));
+            Future<Message.Response> response = clientExecutor.submit(() -> executeAtQuorum(reader, in, PageSize.NONE, null));
+            try
+            {
+                assertThat(mismatchingReads.await(READ_TIMEOUT_SECONDS - 1, TimeUnit.SECONDS)).isTrue();
+                assertThat(response.isDone()).isFalse();
+            }
+            finally
+            {
+                release.countDown();
+            }
+            assertThat(rows(response.get(30, TimeUnit.SECONDS))).isEqualTo(2);
+            cluster.filters().reset();
+        }
+    }
+
+    @Test
+    public void testInFailureDoesNotWaitForSlowPartition()
+    {
+        for (int c = 0; c < 10; c++)
+            cluster.coordinator(1).execute(withKeyspace("DELETE FROM %s.t WHERE k = 94 AND c = ?"), ConsistencyLevel.ALL, c);
+        insert(95, 0, 95);
+
+        cluster.filters().outbound().verbs(readVerb.id).from(1).to(2).messagesMatching((from, to, message) -> readsPartition(message, 95)).drop();
+        for (SimpleClient reader : List.of(client, rowsClient))
+        {
+            ResultMessage.Prepared in = prepareSelect(reader, withKeyspace("%s.t WHERE k IN (94, 95)"));
+            long start = Clock.Global.nanoTime();
+            assertError(execute(reader, in, org.apache.cassandra.db.ConsistencyLevel.ALL, null, PageSize.NONE, null), org.apache.cassandra.exceptions.ReadFailureException.class);
+            assertThat(TimeUnit.NANOSECONDS.toSeconds(Clock.Global.nanoTime() - start)).isLessThan(READ_TIMEOUT_SECONDS);
+        }
+    }
+
+    /**
+     * Whether the given request of node 1 reads the given partition of a table with an int key.
+     */
+    private static boolean readsPartition(IMessage message, int k)
+    {
+        return cluster.get(1).callOnInstance(() -> {
+            SinglePartitionReadCommand command = (SinglePartitionReadCommand) ((TrieReadCommand) Instance.deserializeMessage(message).payload).command;
+            return Int32Type.instance.compose(command.partitionKey().getKey()) == k;
+        });
+    }
+
+    private static long speculativeRetries(String table)
+    {
+        return cluster.get(1).callOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(table).metric.speculativeRetries.getCount());
+    }
+
+    private static void updateSpeculationThreshold(String table)
+    {
+        cluster.get(1).runOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(table).updateSpeculationThreshold());
     }
 
     /**
@@ -561,6 +866,11 @@ public class AsyncTrieReadCompletionTest extends AsyncReadCompletionTest
         return client.execute(new ExecuteMessage(prepared.statementId, prepared.resultMetadataId, options), false);
     }
 
+    private static Message.Response executeAtQuorum(SimpleClient client, ResultMessage.Prepared prepared, PageSize pageSize, PagingState pagingState)
+    {
+        return execute(client, prepared, org.apache.cassandra.db.ConsistencyLevel.QUORUM, null, pageSize, pagingState);
+    }
+
     private static PagingState pagingState(Message.Response response)
     {
         return response instanceof ResultMessage.Rows
@@ -609,6 +919,11 @@ public class AsyncTrieReadCompletionTest extends AsyncReadCompletionTest
     private static ByteBuffer bytes(int value)
     {
         return Int32Type.instance.decompose(value);
+    }
+
+    private static long readFailures()
+    {
+        return cluster.get(1).callOnInstance(() -> ClientRequestsMetricsProvider.instance.metrics(KEYSPACE).readMetrics.failures.getCount());
     }
 
     private static long readTimeouts()

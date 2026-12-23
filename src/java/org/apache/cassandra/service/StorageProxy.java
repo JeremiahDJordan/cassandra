@@ -157,6 +157,7 @@ import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.service.reads.trie.AsyncTrieRead;
 import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
+import org.apache.cassandra.service.reads.trie.TrieReadEligibility;
 import org.apache.cassandra.service.reads.trie.TrieReadPlan;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
@@ -2842,7 +2843,9 @@ public class StorageProxy implements StorageProxyMBean
     {
         if (!DatabaseDescriptor.getNativeTransportAsyncReadCompletionEnabled()
             || consistencyLevel.isSerialConsistency()
-            || group.queries.size() != 1)
+            || group.queries.isEmpty()
+            // only the trie read path reads several partitions at once
+            || (group.queries.size() > 1 && !TrieReadEligibility.mayUseTrieReadPath(group.queries)))
             return false;
 
         SinglePartitionReadCommand command = group.queries.get(0);
@@ -2852,6 +2855,9 @@ public class StorageProxy implements StorageProxyMBean
         AbstractReplicationStrategy replication = Keyspace.open(command.metadata().keyspace).getReplicationStrategy();
         if (replication.hasTransientReplicas())
             return false;
+
+        if (group.queries.size() > 1)
+            return true;
 
         // a read whose only replica is this node waits for no other node
         EndpointsForRange replicas = replication.getNaturalReplicas(command.partitionKey());
@@ -2942,7 +2948,7 @@ public class StorageProxy implements StorageProxyMBean
                 read = trieRead.result();
                 completionWaitNanos = trieRead::completionWaitNanos;
             }
-            else if (triePlan != null)
+            else if (triePlan != null || group.queries.size() > 1)
             {
                 read = ImmediateFuture.success(readPlanned(triePlan, group, consistencyLevel, requestTime, readTracker));
             }

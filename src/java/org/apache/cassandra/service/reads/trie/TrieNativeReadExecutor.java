@@ -142,9 +142,21 @@ public final class TrieNativeReadExecutor
     public static boolean startAsyncRead(TrieReadPlan.NativePlan plan)
     {
         return plan.mode == TrieReadPlan.NativeMode.SINGLE_PARTITION_GROUP
-               && plan.singlePartitionPlans.size() == 1
+               && readsPartitionsAtOnce(plan)
                && StorageProxy.canCompleteAsync((SinglePartitionReadCommand.Group) plan.query, plan.consistencyLevel)
                && AsyncTrieRead.tryStart(plan.singlePartitionPlans);
+    }
+
+    /// Whether the limits let a read of several partitions start with all of them, as they do without a row limit or page
+    /// size, or if the partitions can't have more rows than it.
+    private static boolean readsPartitionsAtOnce(TrieReadPlan.NativePlan plan)
+    {
+        int partitions = plan.singlePartitionPlans.size();
+        return partitions > 0
+               && computeConcurrentPartitionBatchSize(partitions,
+                                                      plan.effectiveLimits.count(),
+                                                      plan.table.comparator.size() == 0,
+                                                      plan.userPerPartitionLimit) == partitions;
     }
 
     /// As [#execute], for a plan that [#startAsyncRead] allows, but without waiting for the replicas. The returned future
