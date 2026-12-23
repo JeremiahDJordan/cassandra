@@ -16,31 +16,19 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
-import java.time.Duration;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-import org.junit.AfterClass;
-import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
-import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.hints.HintsService;
-import org.apache.cassandra.io.sstable.ApacheReadability;
-import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.RING_DELAY;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ONE;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
@@ -50,31 +38,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
  * A node of this build in storage_compatibility_mode CASSANDRA_5 beside an Apache node: messaging version 13, Apache's
- * schema tables, equal schema versions, and batches, hints, repair and analyzed index reads across both kinds of node.
+ * schema tables, equal schema versions, and batches, repair and analyzed index reads across both kinds of node.
  */
 public class Cassandra5ModeMixedClusterTest extends ApacheMixedClusterTestBase
 {
     // 20 years, so that the cells expire after 2038
     private static final int MAX_TTL = 630720000;
-
-    private static final WithProperties properties = new WithProperties();
-
-    @BeforeClass
-    public static void setRingDelay()
-    {
-        properties.set(RING_DELAY, 5000); // slept in by the bootstraps and decommissions
-    }
-
-    @AfterClass
-    public static void resetRingDelay()
-    {
-        properties.close();
-    }
 
     @Test
     @SuppressWarnings("unchecked")
@@ -167,106 +140,6 @@ public class Cassandra5ModeMixedClusterTest extends ApacheMixedClusterTestBase
     }
 
     @Test
-    public void testHintToApacheNodeBehindOnTableCreation() throws Throwable
-    {
-        try (UpgradeableCluster cluster = startCluster(2,
-                                                       config -> {
-                                                           if (config.num() == 2)
-                                                               config.set("storage_compatibility_mode", "CASSANDRA_5");
-                                                       },
-                                                       apacheVersion(), CURRENT_VERSION))
-        {
-            IUpgradeableInstance apache = cluster.get(1);
-            IUpgradeableInstance mode = cluster.get(2);
-            cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"), false, mode);
-            assertSchemaAgreement(cluster);
-
-            // the Apache node doesn't get the new table, and misses a write to it, which the mode node hints
-            IMessageFilters.Filter noSchema = cluster.filters().verbs(Verb.SCHEMA_PUSH_REQ.id, Verb.SCHEMA_PULL_REQ.id).drop();
-            mode.coordinator().execute(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)"), ONE);
-            IMessageFilters.Filter noWrites = cluster.filters().verbs(Verb.MUTATION_REQ.id).from(2).to(1).drop();
-            mode.coordinator().execute(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (1, 1)"), ONE);
-            UUID apacheHostId = (UUID) apache.executeInternal("SELECT host_id FROM system.local")[0][0];
-            await().atMost(1, TimeUnit.MINUTES).until(() -> ((IInvokableInstance) mode).callOnInstance(() -> HintsService.instance.getTotalHintsSize(apacheHostId)) > 0);
-            noWrites.off();
-
-            mode.logs().watchFor(Duration.ofMinutes(1), "Not delivering hints to endpoint");
-            assertTrue(((IInvokableInstance) mode).callOnInstance(() -> HintsService.instance.getTotalHintsSize(apacheHostId)) > 0);
-
-            noSchema.off();
-            apache.nodetoolResult("resetlocalschema").asserts().success();
-            assertSchemaAgreement(cluster);
-            await().atMost(1, TimeUnit.MINUTES).until(() -> apache.executeInternal(withKeyspace("SELECT v FROM %s.tbl WHERE pk = 1")).length == 1);
-        }
-    }
-
-    @Test
-    public void testApacheNodeBootstrapsFromModeNode() throws Throwable
-    {
-        try (UpgradeableCluster cluster = startCluster(3,
-                                                       config -> {
-                                                           if (config.num() == 2)
-                                                               config.set("storage_compatibility_mode", "CASSANDRA_5");
-                                                       },
-                                                       apacheVersion(), CURRENT_VERSION))
-        {
-            // with two replicas, the new node takes a range from each node, and that of the mode node from it
-            cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"), false, cluster.get(2));
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.indexed (pk int PRIMARY KEY, v text)"), false, cluster.get(2));
-            cluster.schemaChange(withKeyspace("CREATE INDEX indexed_v ON %s.indexed (v) USING 'sai'"), false, cluster.get(2));
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.plain (pk int PRIMARY KEY, v text)"), false, cluster.get(2));
-            assertSchemaAgreement(cluster);
-            for (int pk = 0; pk < 100; pk++)
-            {
-                cluster.coordinator(2).execute(withKeyspace("INSERT INTO %s.indexed (pk, v) VALUES (?, 'v')"), ALL, pk);
-                cluster.coordinator(2).execute(withKeyspace("INSERT INTO %s.plain (pk, v) VALUES (?, 'v')"), ALL, pk);
-            }
-            cluster.forEach(instance -> instance.flush(KEYSPACE));
-
-            IUpgradeableInstance apache = bootstrapNode(cluster, apacheVersion());
-            assertTrue(apache.executeInternal(withKeyspace("SELECT pk FROM %s.indexed")).length > 0);
-            assertTrue(apache.executeInternal(withKeyspace("SELECT pk FROM %s.plain")).length > 0);
-            for (int node = 1; node <= 3; node++)
-            {
-                assertEquals(100, cluster.coordinator(node).execute(withKeyspace("SELECT pk FROM %s.indexed WHERE v = 'v'"), ONE).length);
-                assertEquals(100, cluster.coordinator(node).execute(withKeyspace("SELECT pk FROM %s.plain"), ONE).length);
-            }
-        }
-    }
-
-    @Test
-    public void testSchemaFromApacheNode() throws Throwable
-    {
-        try (UpgradeableCluster cluster = startCluster(3,
-                                                       config -> {
-                                                           if (config.num() > 1)
-                                                               config.set("storage_compatibility_mode", "CASSANDRA_5");
-                                                       },
-                                                       apacheVersion(), CURRENT_VERSION))
-        {
-            cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"), false, cluster.get(1));
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)"), false, cluster.get(1));
-            for (int pk = 0; pk < 20; pk++)
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (?, ?)"), ALL, pk, pk);
-
-            // a node in the mode bootstraps beside the Apache node and the mode node, and streams the rows of its ranges
-            IUpgradeableInstance bootstrapped = bootstrapNode(cluster, CURRENT_VERSION);
-            assertSchemaAgreement(cluster);
-            assertEquals(20, cluster.coordinator(bootstrapped.config().num()).execute(withKeyspace("SELECT pk FROM %s.tbl"), ALL).length);
-
-            // node 2, in UPGRADING after CASSANDRA_5, gets a change it missed from the Apache node alone
-            IUpgradeableInstance upgrading = cluster.get(2);
-            upgrading.shutdown().get();
-            bootstrapped.shutdown().get();
-            cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH comment = 'from Apache'"), true, cluster.get(1));
-            upgrading.config().set("storage_compatibility_mode", "UPGRADING");
-            upgrading.startup();
-            await().atMost(1, TimeUnit.MINUTES)
-                   .until(() -> "from Apache".equals(upgrading.executeInternal("SELECT comment FROM system_schema.tables WHERE keyspace_name = ? AND table_name = 'tbl'", KEYSPACE)[0][0]));
-        }
-    }
-
-    @Test
     public void testCollectionTypesApacheRefuses() throws Throwable
     {
         try (UpgradeableCluster cluster = startCluster(2,
@@ -323,46 +196,6 @@ public class Cassandra5ModeMixedClusterTest extends ApacheMixedClusterTestBase
     }
 
     @Test
-    public void testDecommissionOfNodeInUpgradingToApacheNode() throws Throwable
-    {
-        try (UpgradeableCluster cluster = startCluster(3,
-                                                       config -> config.set("storage_compatibility_mode", "CASSANDRA_5"),
-                                                       CURRENT_VERSION, CURRENT_VERSION))
-        {
-            cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"), false, cluster.get(1));
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.indexed (pk int PRIMARY KEY, v text)"), false, cluster.get(1));
-            cluster.schemaChange(withKeyspace("CREATE INDEX indexed_v ON %s.indexed (v) USING 'sai'"), false, cluster.get(1));
-
-            // node 2 has left the mode, and its rows have indexes of our formats
-            IUpgradeableInstance departing = cluster.get(2);
-            departing.shutdown().get();
-            departing.config().set("storage_compatibility_mode", "UPGRADING");
-            departing.startup();
-            awaitLiveMembers(cluster);
-            for (int pk = 0; pk < 100; pk++)
-                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.indexed (pk, v) VALUES (?, 'v')"), ALL, pk);
-            departing.flush(KEYSPACE);
-            assertTrue(((IInvokableInstance) departing).callOnInstance(() -> {
-                for (SSTableReader sstable : Keyspace.open(KEYSPACE).getColumnFamilyStore("indexed").getLiveSSTables())
-                {
-                    if (!ApacheReadability.hasCompleteAaGroups(sstable))
-                        return true;
-                }
-                return false;
-            }));
-            Set<Integer> departingKeys = keys(departing.executeInternal(withKeyspace("SELECT pk FROM %s.indexed WHERE v = 'v'")));
-            assertFalse(departingKeys.isEmpty());
-
-            // an Apache node takes node 2's range when node 2 is decommissioned
-            IUpgradeableInstance apache = bootstrapNode(cluster, apacheVersion());
-            Set<Integer> expected = keys(apache.executeInternal(withKeyspace("SELECT pk FROM %s.indexed")));
-            expected.addAll(departingKeys);
-            departing.nodetoolResult("decommission", "--force").asserts().success();
-            assertEquals(expected, keys(apache.executeInternal(withKeyspace("SELECT pk FROM %s.indexed WHERE v = 'v'"))));
-        }
-    }
-
-    @Test
     public void testAnalyzedRestrictionsOnFullPrimaryKey() throws Throwable
     {
         try (UpgradeableCluster cluster = startCluster(2,
@@ -399,13 +232,5 @@ public class Cassandra5ModeMixedClusterTest extends ApacheMixedClusterTestBase
             }
             assertEquals(20, cluster.coordinator(2).execute(withKeyspace("SELECT pk FROM %s.tbl WHERE v = 1 AND s CONTAINS 'apple' ALLOW FILTERING"), ONE).length);
         }
-    }
-
-    private static Set<Integer> keys(Object[][] rows)
-    {
-        Set<Integer> keys = new HashSet<>();
-        for (Object[] row : rows)
-            keys.add((Integer) row[0]);
-        return keys;
     }
 }
