@@ -37,7 +37,9 @@
         </condition>
     </target>
 
-    <target name="rat-check" depends="_build_ratinclude" unless="rat.skip" description="License checks on source" >
+    <target name="rat-check" depends="_build_ratinclude,_rat-check" description="License checks on source"/>
+
+    <target name="_rat-check" unless="rat.skip">
         <rat:report reportFile="${build.dir}/rat.txt">
             <fileset dir="." includesfile="${build.dir}/.ratinclude">
                  <!-- Config files with not much creativity -->
