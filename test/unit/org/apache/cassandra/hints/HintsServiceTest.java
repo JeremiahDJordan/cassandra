@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.hints;
 
+import java.util.Collections;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -42,6 +43,7 @@ import accord.primitives.Keys;
 import accord.primitives.TxnId;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -72,6 +74,7 @@ import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.Util.spinAssertEquals;
 import static org.apache.cassandra.config.CassandraRelevantProperties.HINT_DISPATCH_INTERVAL_MS;
+import static org.apache.cassandra.hints.HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID;
 import static org.apache.cassandra.hints.HintsTestUtil.sendHintsAndResponses;
 import static org.apache.cassandra.hints.HintsTestUtil.sendHintsWithRetryDifferentSystemUUID;
 import static org.junit.Assert.assertEquals;
@@ -233,6 +236,32 @@ public class HintsServiceTest
         }
     }
 
+    @Test
+    public void testHintsNeedingRehintingAfterTruncate() throws Throwable
+    {
+        HintsService.instance.pauseDispatch();
+        sendHintsWithRetryDifferentSystemUUID(metadata);
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(RETRY_ON_DIFFERENT_SYSTEM_UUID));
+        assertEquals(1, countHintsFilesForDifferentSystem());
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(metadata.id);
+        Thread.sleep(1); // the truncation is later than the hints
+        cfs.truncateBlocking();
+
+        long mutationTasks = Stage.MUTATION.executor().getCompletedTaskCount();
+        HintsService.instance.resumeDispatch();
+        spinAssertEquals(0, HintsServiceTest::countHintsFilesForDifferentSystem);
+        // the three hints are applied there
+        spinAssertEquals(true, () -> Stage.MUTATION.executor().getCompletedTaskCount() >= mutationTasks + 3);
+        assertTrue(cfs.isEmpty());
+    }
+
+    private static int countHintsFilesForDifferentSystem()
+    {
+        return DatabaseDescriptor.getHintsDirectory()
+                                 .tryList((dir, name) -> name.startsWith(RETRY_ON_DIFFERENT_SYSTEM_UUID.toString()) && name.endsWith(".hints"))
+                                 .length;
+    }
+
     /*
      * Make sure that if hints from the batchlog end up needing to be executed without Accord
      * that they are turned into
@@ -242,6 +271,7 @@ public class HintsServiceTest
     {
         ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(metadata.id);
         long startWrites =  cfs.metric.writeLatency.latency.getCount();
+        long startDelays = HintsServiceMetrics.getDelayCount(HintsServiceMetrics.ACCORD_HINT_ENDPOINT);
         HintsService.instance = spy(HintsService.instance);
         AtomicInteger accordTxnCount = new AtomicInteger();
         ConsensusMigrationMutationHelper.replaceInstanceForTest(
@@ -284,6 +314,6 @@ public class HintsServiceTest
         spinAssertEquals(startWrites + 1L, cfs.metric.writeLatency.latency::getCount, 10);
 
         // Hints that are rehinted are treated as succeeding immediately for the ACCORD_HINT_ENDPOINT
-        assertEquals(3, HintsServiceMetrics.getDelayCount(HintsServiceMetrics.ACCORD_HINT_ENDPOINT));
+        assertEquals(startDelays + 3, HintsServiceMetrics.getDelayCount(HintsServiceMetrics.ACCORD_HINT_ENDPOINT));
     }
 }
