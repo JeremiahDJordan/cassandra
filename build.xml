@@ -942,6 +942,8 @@
             tofile="${build.classes.main}/META-INF/NOTICE.txt"/>
 
       <!-- Main Jar -->
+      <!-- its version.properties: git.sha is only set in the antcall that wrote it -->
+      <property file="${build.classes.main}/org/apache/cassandra/config/version.properties" prefix="built"/>
       <jar jarfile="${build.dir}/${final.name}.jar">
         <fileset dir="${build.classes.main}">
         </fileset>
@@ -951,7 +953,7 @@
           <attribute name="Implementation-Title" value="DSE DB"/>
           <attribute name="Implementation-Version" value="${version}"/>
           <attribute name="Implementation-Vendor" value="DataStax"/>
-          <attribute name="Implementation-Git-SHA" value="${git.sha}"/>
+          <attribute name="Implementation-Git-SHA" value="${built.GitSHA}"/>
         <!-- </section> -->
         </manifest>
       </jar>
