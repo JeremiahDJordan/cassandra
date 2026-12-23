@@ -109,6 +109,7 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.service.paxos.BallotGenerator;
 import org.apache.cassandra.service.paxos.Commit;
@@ -1573,7 +1574,8 @@ public class V11SerializationAuditTest extends CQLTester
             long nowInSec = FBUtilities.nowInSeconds();
             PartitionUpdate update = deletionInOneOfTwoLists(metadata, nowInSec).getPartitionUpdate(metadata);
             List<Integer> expected = Arrays.asList((int) nowInSec, Integer.MAX_VALUE);
-            Ballot ballot = Ballot.atUnixMicrosWithLsb(FBUtilities.timestampMicros(), 0, Ballot.Flag.GLOBAL);
+            // later than the deletion of the row of the mode before, which can be in the same millisecond
+            Ballot ballot = Ballot.atUnixMicrosWithLsb(ClientState.getTimestamp(), 0, Ballot.Flag.GLOBAL);
             SystemKeyspace.savePaxosProposal(new Commit.Proposal(ballot, update));
             assertPaxosColumn(mode, metadata, update, "proposal", storage, expected);
             SystemKeyspace.savePaxosCommit(new Commit.Committed(ballot, update));
