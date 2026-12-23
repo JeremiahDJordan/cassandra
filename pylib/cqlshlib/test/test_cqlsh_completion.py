@@ -23,18 +23,16 @@ import os
 import re
 from .basecase import BaseTestCase
 from .cassconnect import create_db, remove_db, testrun_cqlsh
-from .run_cqlsh import TimeoutError
 from cqlshlib.cql3handling import CqlRuleSet
 
 BEL = '\x07'  # the terminal-bell character
-CTRL_C = '\x03'
+CTRL_U = '\x15'
 TAB = '\t'
+DEL = '\x7f'
 
-# completions not printed out in this many seconds may not be acceptable.
-# tune if needed for a slow system, etc, but be aware that the test will
-# need to wait this long for each completion test, to make sure more info
-# isn't coming
-COMPLETION_RESPONSE_TIME = 0.5
+# typed after a TAB: readline echoes it once it has printed all of the completion's output.
+# It must not appear in any input or completion.
+END_OF_COMPLETION = '#'
 
 completion_separation_re = re.compile(r'\s+')
 
@@ -60,6 +58,13 @@ class CqlshCompletionCase(BaseTestCase):
     def tearDown(self):
         self.cqlsh_runner.__exit__(None, None, None)
 
+    def _read_completion_output(self, tabs):
+        self.cqlsh.send(tabs + END_OF_COMPLETION)
+        output = self.cqlsh.read_until(re.escape(END_OF_COMPLETION), timeout=10.0)
+        # readline trying to be friendly- remove these artifacts
+        output = output.replace(' \r', '').replace('\r', '')
+        return output[:-len(END_OF_COMPLETION)]
+
     def _get_completions(self, inputstring, split_completed_lines=True):
         """
         Get results of tab completion in cqlsh. Returns a bare string if a
@@ -69,8 +74,7 @@ class CqlshCompletionCase(BaseTestCase):
         False.
         """
         self.cqlsh.send(inputstring)
-        self.cqlsh.send(TAB)
-        immediate = self.cqlsh.read_up_to_timeout(COMPLETION_RESPONSE_TIME)
+        immediate = self._read_completion_output(TAB)
         immediate = immediate.replace(' \b', '')
         self.assertEqual(immediate[:len(inputstring)], inputstring)
         immediate = immediate[len(inputstring):]
@@ -79,13 +83,11 @@ class CqlshCompletionCase(BaseTestCase):
         if immediate:
             return immediate
 
-        self.cqlsh.send(TAB)
-        choice_output = self.cqlsh.read_up_to_timeout(COMPLETION_RESPONSE_TIME)
-        if choice_output == BEL:
-            choice_output = ''
-
-        self.cqlsh.send(CTRL_C)  # cancel any current line
-        self.cqlsh.read_to_next_prompt()
+        # readline lists the choices on the second of two consecutive TABs
+        self.cqlsh.send(DEL)
+        choice_output = self._read_completion_output(TAB + TAB)
+        # drop what erased the marker, and the bells
+        choice_output = re.sub(r'^(\x08 \x08|\x08\x1b\[K)\x07*', '', choice_output)
 
         choice_lines = choice_output.splitlines()
         if choice_lines:
@@ -144,13 +146,9 @@ class CqlshCompletionCase(BaseTestCase):
                                        other_choices_ok=other_choices_ok,
                                        split_completed_lines=split_completed_lines)
         finally:
-            try:
-                self.cqlsh.send(CTRL_C)  # cancel any current line
-                self.cqlsh.read_to_next_prompt(timeout=1.0)
-            except TimeoutError:
-                # retry once
-                self.cqlsh.send(CTRL_C)
-                self.cqlsh.read_to_next_prompt(timeout=10.0)
+            # delete the current line and enter an empty one: readline can miss the signal of a Ctrl-C
+            self.cqlsh.send(CTRL_U + '\n')
+            self.cqlsh.read_to_next_prompt()
 
     def strategies(self):
         return CqlRuleSet.replication_strategies
