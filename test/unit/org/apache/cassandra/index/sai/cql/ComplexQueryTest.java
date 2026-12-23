@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -29,11 +30,14 @@ import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
 
+import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 
@@ -437,6 +441,9 @@ public class ComplexQueryTest extends SAITester
     @Test
     public void testInWithNullElements() throws Throwable
     {
+        // a literal can't hold the serialized list
+        forcePreparedValues();
+
         for (String schema : new String[]{ "CREATE TABLE %s (pk int, ck int, v int, u int, PRIMARY KEY (pk, ck))",
                                            "CREATE TABLE %s (pk int, ck int, v int static, u int static, PRIMARY KEY (pk, ck))" })
         {
@@ -455,7 +462,7 @@ public class ComplexQueryTest extends SAITester
                     assertRows(execute(select + " IN (?, ?)" + filtering, 1, null), row(1));
                     assertRows(execute(select + " IN (?, ?)" + filtering, null, null));
                     assertRows(execute(select + " IN (1, null)" + filtering), row(1));
-                    assertRows(execute(select + " IN ?" + filtering, list(1, null)), row(1));
+                    assertRows(execute(select + " IN ?" + filtering, ListType.getInstance(Int32Type.instance, false).pack(Arrays.asList(bytes(1), null))), row(1));
                     assertRows(execute(select + " IN (?, ?) AND pk = 1" + filtering, 1, null), row(1));
                     assertRows(execute(select + " IN (?, ?) AND pk = 2" + filtering, 1, null));
                     assertRowsIgnoringOrder(execute(select + " IN (?, ?, ?) OR " + column + " = 2" + filtering, null, 0, null), row(0), row(2));
