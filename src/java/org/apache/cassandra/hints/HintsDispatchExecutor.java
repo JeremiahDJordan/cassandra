@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.hints;
 
+import java.nio.channels.ClosedByInterruptException;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -390,6 +391,14 @@ final class HintsDispatchExecutor
                 }
                 catch (FSReadError e)
                 {
+                    // the read was interrupted, the file isn't corrupt
+                    if (e.getCause() instanceof ClosedByInterruptException)
+                    {
+                        logger.info("Dispatch of hints file {} was interrupted", descriptor.fileName());
+                        store.offerFirst(descriptor);
+                        return false;
+                    }
+
                     // DSE's file (version -1, loaded only in the DSE 6 mode) stays as written, read again at the next
                     // start, never sent to the disk failure policy
                     if (descriptor.version == HintsDescriptor.VERSION_DSE_6)

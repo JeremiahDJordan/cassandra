@@ -830,6 +830,31 @@ public class HintsServiceTest
         HintsService.instance.deleteAllHints(); // not done for a service that is shut down
     }
 
+    @Test
+    public void testHintsFileIsNotCorruptWhenReadIsInterrupted() throws InterruptedException, ExecutionException
+    {
+        HintsService.instance.pauseDispatch();
+        sendHintsAndResponses(metadata, 1, -1);
+        HintsService.instance.shutdownBlocking(); // closes the file
+
+        HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
+        // the dispatch checks that the host is alive between two reads of the file
+        HintsDispatchExecutor executor = new HintsDispatchExecutor(DatabaseDescriptor.getHintsDirectory(), 1, new AtomicBoolean(), host -> {
+            Thread.currentThread().interrupt();
+            return true;
+        });
+        try
+        {
+            executor.dispatch(store).get();
+            assertTrue(store.hasFiles());
+        }
+        finally
+        {
+            executor.shutdownBlocking();
+            HintsService.instance.deleteAllHints();
+        }
+    }
+
     private MockMessagingSpy sendHintsAndResponses(TableMetadata ignored, int noOfHints, int noOfResponses)
     {
         return sendHintsAndResponses(noOfHints, noOfResponses);
