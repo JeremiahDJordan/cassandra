@@ -44,6 +44,7 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataValue;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
@@ -295,6 +296,10 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
             {
                 assert keyspace != null : String.format("Keyspace %s is not initialized. Initialized keyspaces: %s.", delta.before.name, keyspaceInstances.keySet());
                 assert delta.before.name.equals(delta.after.name);
+
+                delta.tables.altered.forEach(diff -> maybeInvalidateRowCache(diff.before, diff.after));
+                delta.views.altered.forEach(diff -> maybeInvalidateRowCache(diff.before.metadata, diff.after.metadata));
+
                 schemaChangeNotifier.notifyKeyspaceAltered(delta, loadSSTables);
 
                 // drop tables and views
@@ -318,6 +323,16 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
             }
             SchemaDiagnostics.keyspaceAltered(Schema.instance, delta);
         });
+    }
+
+    /**
+     * Writes don't invalidate cached partitions while the table caches no rows, and a partition isn't cached again with
+     * more rows while it is in the cache.
+     */
+    private static void maybeInvalidateRowCache(TableMetadata before, TableMetadata after)
+    {
+        if (before.params.caching.rowsPerPartitionToCache() != after.params.caching.rowsPerPartitionToCache())
+            CacheService.instance.invalidateRowCacheForCf(after);
     }
 
     public static void maybeRebuildViews(DistributedSchema prev, DistributedSchema current)
