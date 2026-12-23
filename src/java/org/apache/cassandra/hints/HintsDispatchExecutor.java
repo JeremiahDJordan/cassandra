@@ -335,12 +335,21 @@ final class HintsDispatchExecutor
         private boolean transfer(UUID hostId)
         {
             // dispatchAllForTransfer(), not run(): these tasks are not scheduled, and run() would remove the
-            // scheduled dispatch of the transfer target's own hints, were there one. allMatch stops at the
-            // first store that could not be delivered, as intended: the retry, with another target, starts
-            // over from every store.
-            return catalog.stores()
-                          .map(store -> new DispatchHintsTask(store, hostId, true))
-                          .allMatch(DispatchHintsTask::dispatchAllForTransfer);
+            // scheduled dispatch of the transfer target's own hints, were there one. It stops at the first store
+            // that could not be delivered, as intended: the retry, with another target, starts over from every store.
+            boolean transferred = true;
+            for (HintsStore store : catalog.storesCollection())
+            {
+                if (store.hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID))
+                    continue;
+                transferred = new DispatchHintsTask(store, hostId, true).dispatchAllForTransfer();
+                if (!transferred)
+                    break;
+            }
+
+            // The hints for no host have no receiver, so this node delivers them itself, whatever became of the others
+            HintsStore store = catalog.getNullable(RETRY_ON_DIFFERENT_SYSTEM_UUID);
+            return (store == null || new DispatchHintsTask(store, store.hostId, true).dispatchAllForTransfer()) && transferred;
         }
     }
 
@@ -469,7 +478,7 @@ final class HintsDispatchExecutor
             // Hints for a host that left the cluster are not transferred: the target would keep them as orphan
             // files, since it never dispatches to a host it cannot resolve. Give them a new home here instead,
             // as their own dispatch would.
-            if (isTransfer && HintsEndpointProvider.instance.endpointForHost(descriptor.hostId) == null)
+            if (isTransfer && address != null && HintsEndpointProvider.instance.endpointForHost(descriptor.hostId) == null)
             {
                 dropOrConvert(descriptor);
                 return true;

@@ -34,6 +34,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
@@ -127,6 +128,7 @@ import static org.apache.cassandra.net.MockMessagingService.verb;
 import static org.apache.cassandra.net.Verb.HINT_REQ;
 import static org.apache.cassandra.net.Verb.HINT_RSP;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -663,6 +665,80 @@ public class HintsServiceTest
     }
 
     @Test
+    public void testTransferDeliversOtherHintsWhenAccordFails() throws Exception
+    {
+        UUID target = StorageService.instance.getLocalHostUUID();
+        replaceServiceWithoutDispatch(target);
+        mutateThroughAccord(new RuntimeException("Accord fails"));
+
+        AtomicInteger delivered = new AtomicInteger();
+        MockMessagingService.when(verb(HINT_REQ)).respond((message, to) -> {
+            delivered.incrementAndGet();
+            return Message.internalResponse(HINT_RSP, NoPayload.noPayload);
+        });
+        // several hosts, as the order of the stores depends on their ids
+        for (int i = 2; i < 10; i++)
+            writeAndFlushHints(addMember("127.0.0." + i), 1);
+        HintsStore accordStore = writeAndFlushHints(HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID, 1);
+
+        Future transfer = HintsService.instance.transferHints(() -> target);
+        assertThatThrownBy(() -> transfer.get(60, TimeUnit.SECONDS)).hasMessageContaining("Failed to transfer all hints");
+
+        assertEquals(8, delivered.get());
+        assertTrue(accordStore.hasFiles());
+    }
+
+    @Test
+    public void testTransferDeliversAccordHintsWhenTargetLeft() throws Exception
+    {
+        UUID leftTarget = UUID.randomUUID();
+        replaceServiceWithoutDispatch(leftTarget);
+        AtomicInteger accordTxns = mutateThroughAccord(null);
+
+        HintsStore downStore = writeAndFlushHints(addMember("127.0.0.2"), 1);
+        HintsStore accordStore = writeAndFlushHints(HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID, 1);
+
+        Future transfer = HintsService.instance.transferHints(() -> leftTarget);
+        assertThatThrownBy(() -> transfer.get(60, TimeUnit.SECONDS)).hasMessageContaining("Failed to transfer all hints");
+
+        assertEquals(1, accordTxns.get());
+        assertFalse(accordStore.hasFiles());
+        assertTrue(downStore.hasFiles());
+    }
+
+    /** Has every mutation go through Accord, with the given failure or null for success; returns the number of them. */
+    private static AtomicInteger mutateThroughAccord(@Nullable Throwable failure)
+    {
+        AtomicInteger txns = new AtomicInteger();
+        ConsensusMigrationMutationHelper.replaceInstanceForTest(new ConsensusMigrationMutationHelper()
+        {
+            @Override
+            public <T extends IMutation> SplitMutation<T> splitMutationIntoAccordAndNormal(T mutation, ClusterMetadata cm)
+            {
+                return new SplitMutation<>(mutation, null);
+            }
+
+            @Override
+            public IAccordResult<TxnResult> mutateWithAccordAsync(ClusterMetadata cm, Mutation mutation, @Nullable ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime, AccordTimestamps accordTimestamps)
+            {
+                txns.incrementAndGet();
+                return new IAccordResult<>()
+                {
+                    public TxnResult success() { return null; }
+                    public Throwable fail() { return failure; }
+                    public TxnResult awaitAndGet() { throw new UnsupportedOperationException(); }
+                    public IAccordResult<TxnResult> addCallback(BiConsumer<? super TxnResult, Throwable> callback)
+                    {
+                        callback.accept(failure == null ? new TxnDataResult(0) : null, failure);
+                        return this;
+                    }
+                };
+            }
+        });
+        return txns;
+    }
+
+    @Test
     public void testTransferWithNoHints() throws Exception
     {
         UUID target = StorageService.instance.getLocalHostUUID();
@@ -687,10 +763,16 @@ public class HintsServiceTest
 
     private void restartWithLiveHosts(UUID... liveHosts) throws Exception
     {
+        replaceServiceWithoutDispatch(liveHosts);
+        HintsService.instance.startDispatch();
+    }
+
+    /** Only a transfer, or a dispatch the test starts, takes the hints files. */
+    private void replaceServiceWithoutDispatch(UUID... liveHosts) throws Exception
+    {
         Set<UUID> live = ImmutableSet.copyOf(liveHosts);
         HintsService.instance.shutdownBlocking();
         HintsService.instance = new HintsService(live::contains);
-        HintsService.instance.startDispatch();
     }
 
     private static UUID hostIdOf(Message<?> message)
@@ -788,6 +870,7 @@ public class HintsServiceTest
     {
         ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(metadata.id);
         long startWrites =  cfs.metric.writeLatency.tableOrKeyspaceMetric().latency.getCount();
+        long startDelays = HintsServiceMetrics.getDelayCount(HintsServiceMetrics.ACCORD_HINT_ENDPOINT);
         HintsService.instance = spy(HintsService.instance);
         AtomicInteger accordTxnCount = new AtomicInteger();
         ConsensusMigrationMutationHelper.replaceInstanceForTest(
@@ -830,7 +913,7 @@ public class HintsServiceTest
         spinAssertEquals(startWrites + 1L, cfs.metric.writeLatency.tableOrKeyspaceMetric().latency::getCount, 10);
 
         // Hints that are rehinted are treated as succeeding immediately for the ACCORD_HINT_ENDPOINT
-        assertEquals(3, HintsServiceMetrics.getDelayCount(HintsServiceMetrics.ACCORD_HINT_ENDPOINT));
+        assertEquals(startDelays + 3, HintsServiceMetrics.getDelayCount(HintsServiceMetrics.ACCORD_HINT_ENDPOINT));
     }
 
     @Test
