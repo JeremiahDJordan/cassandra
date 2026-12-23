@@ -77,7 +77,8 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 /// Stateful coordinator request tracker for one parallel trie read RPC wave.
 ///
 /// Supports separate asynchronous [#start(boolean)] and blocking [#await()] phases so single-partition `IN`
-/// groups and multi-range queries can dispatch multiple requests concurrently, handles local and remote callbacks,
+/// groups and multi-range queries can dispatch multiple requests concurrently, or a task that runs once the responses
+/// decide the request ([#whenDecided(Runnable)]), handles local and remote callbacks,
 /// speculative read retries, coordinator warning aggregation, and clean release of pooled off-heap responses.
 final class TrieReadRequest
 {
@@ -87,6 +88,8 @@ final class TrieReadRequest
         Collections.singletonList(MessageFlag.CALL_BACK_ON_FAILURE);
     private static final List<MessageFlag> READ_FLAGS_WITH_WARNINGS =
         Collections.unmodifiableList(Arrays.asList(MessageFlag.CALL_BACK_ON_FAILURE, MessageFlag.TRACK_WARNINGS));
+
+    static final long NO_SPECULATION = Long.MAX_VALUE;
 
     /// What the responses are used for.
     enum ResponseUse
@@ -170,6 +173,9 @@ final class TrieReadRequest
     private int dataReceived;
     private int dispatched;
     private boolean finished;
+    @Nullable
+    private Runnable onDecided;
+    private boolean speculationPending;
     @Nullable
     private Throwable localError;
     @Nullable
@@ -267,15 +273,14 @@ final class TrieReadRequest
         }
     }
 
-    /// Cancels this request and releases any pooled responses already received.
+    /// Cancels this request and releases the pooled responses it still holds.
     void cancelAndRelease()
     {
         TrieReadResponse[] toRelease;
         synchronized (this)
         {
-            if (finished)
-                return;
             finished = true;
+            onDecided = null;
             toRelease = Arrays.copyOf(results, results.length);
             Arrays.fill(results, null);
             notifyAll();
@@ -283,20 +288,110 @@ final class TrieReadRequest
         releaseArray(toRelease);
     }
 
+    /// Leaves speculation to a caller that waits with [#whenDecided(Runnable)]: [#await()] doesn't speculate, and if
+    /// `speculates`, failures that a speculative retry can make up for don't decide the request before [#speculate()].
+    synchronized void leaveSpeculationToCaller(boolean speculates)
+    {
+        speculationChecked = true;
+        speculationPending = speculates && speculationMode == SpeculationMode.DYNAMIC;
+    }
+
+    /// Runs `task` once the request is decided: satisfied, failed or ended by [#expire()]. It runs on the thread that
+    /// decides the request, without holding the monitor; if the request is decided already, on the next to call
+    /// [#checkDecided()]. Responses that arrive later are not kept, and [#await()] returns the result without waiting.
+    /// Another thread may wait in `await()` before the request is decided. Once that has returned, or the request is
+    /// cancelled, there is nothing left to run.
+    synchronized void whenDecided(Runnable task)
+    {
+        if (!finished)
+            onDecided = task;
+    }
+
+    /// Runs the task of [#whenDecided(Runnable)] if the request is decided.
+    void checkDecided()
+    {
+        runIfDecided(false);
+    }
+
+    /// Decides a request that [#whenDecided(Runnable)] waits for at the deadline.
+    void expire()
+    {
+        runIfDecided(true);
+    }
+
+    private void runIfDecided(boolean expired)
+    {
+        Runnable task;
+        synchronized (this)
+        {
+            if (onDecided == null || !(expired || isDecidedLocked()))
+                return;
+            finished = true;
+            task = onDecided;
+            onDecided = null;
+            notifyAll();
+        }
+        task.run();
+    }
+
+    private boolean isDecidedLocked()
+    {
+        return isSatisfiedLocked() || (dispatched + (speculationPending ? 1 : 0) - failed) < required;
+    }
+
+    synchronized boolean isSatisfied()
+    {
+        return isSatisfiedLocked();
+    }
+
+    /// Whether the digests of the responses have to be compared to resolve them (see [#needsFurtherRead]).
+    boolean comparesDigests()
+    {
+        return blockFor != 1 && isSatisfied();
+    }
+
+    /// Whether the responses of a decided request can't be used as they are, so that resolving them may read from the
+    /// replicas again. Another thread may take and release the responses meanwhile.
+    boolean needsFurtherRead()
+    {
+        List<TrieReadResponse> responses = new ArrayList<>();
+        synchronized (this)
+        {
+            if (!isSatisfiedLocked())
+                return false;
+            for (TrieReadResponse response : results)
+            {
+                if (response != null)
+                {
+                    response.retain();
+                    responses.add(response);
+                }
+            }
+        }
+        try
+        {
+            return !responses.isEmpty() && !TrieCoordinatorExecutor.areUsable(responses, isProjected(), blockFor, baseCommand);
+        }
+        finally
+        {
+            for (int i = 0; i < responses.size(); i++)
+                responses.get(i).release();
+        }
+    }
+
     /// Evaluates dynamic speculation before blocking for full quorum completion, so a batch of
     /// concurrent partition requests can fire speculative retries together after one delay.
     void maybeSpeculateBeforeAwait()
     {
-        if (speculationChecked)
-            return;
-        speculationChecked = true;
         boolean alreadySatisfied;
         synchronized (this)
         {
+            if (speculationChecked)
+                return;
+            speculationChecked = true;
             alreadySatisfied = isSatisfiedLocked();
         }
-        if (!alreadySatisfied && cfs != null
-            && (speculationMode == SpeculationMode.DYNAMIC || speculationMode == SpeculationMode.LOG_INSUFFICIENT))
+        if (!alreadySatisfied && waitsToSpeculate())
         {
             try
             {
@@ -310,6 +405,12 @@ final class TrieReadRequest
         }
     }
 
+    private boolean waitsToSpeculate()
+    {
+        return cfs != null
+               && (speculationMode == SpeculationMode.DYNAMIC || speculationMode == SpeculationMode.LOG_INSUFFICIENT);
+    }
+
     /// Waits for quorum completion (running dynamic speculation if configured), updates coordinator warnings,
     /// and returns the owned responses or throws [ReadTimeoutException] / [ReadFailureException].
     ParallelReadResult await()
@@ -318,12 +419,12 @@ final class TrieReadRequest
         {
             maybeSpeculateBeforeAwait();
 
-            boolean alreadySatisfied;
+            boolean alreadyDecided;
             synchronized (this)
             {
-                alreadySatisfied = isSatisfiedLocked();
+                alreadyDecided = finished || isSatisfiedLocked();
             }
-            if (!alreadySatisfied)
+            if (!alreadyDecided)
                 awaitUntil(deadlineNanos, false);
         }
         catch (Throwable t)
@@ -334,6 +435,7 @@ final class TrieReadRequest
 
         int finalReceived;
         boolean hasData;
+        boolean hasSpeculated;
         Map<InetAddressAndPort, RequestFailureReason> failureSnapshot;
         Throwable unexpectedLocalErr;
         WarningContext warnings;
@@ -343,6 +445,7 @@ final class TrieReadRequest
             finished = true;
             finalReceived = received;
             hasData = dataReceived > 0;
+            hasSpeculated = speculated;
             failureSnapshot = new HashMap<>(failures);
             unexpectedLocalErr = localError;
             warnings = warningContext;
@@ -376,7 +479,7 @@ final class TrieReadRequest
             if (!timedOut)
                 throw new ReadFailureException(cl, finalReceived, blockFor, hasData, failureSnapshot);
 
-            if (speculated && cfs != null)
+            if (hasSpeculated && cfs != null)
                 cfs.metric.speculativeFailedRetries.inc();
             throw new ReadTimeoutException(cl, finalReceived, blockFor, hasData);
         }
@@ -386,24 +489,60 @@ final class TrieReadRequest
 
     private void maybeSpeculate()
     {
+        long specDeadline = speculationTime();
+        if (specDeadline == NO_SPECULATION)
+            return;
+
+        awaitUntil(Math.min(specDeadline, deadlineNanos), speculationMode == SpeculationMode.DYNAMIC);
+        speculateIfNeeded();
+    }
+
+    /// Returns when to speculate if the request isn't satisfied, or [#NO_SPECULATION].
+    long speculationTime()
+    {
+        if (!waitsToSpeculate())
+            return NO_SPECULATION;
+
         long sampleLatencyNanos = MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros);
         long nowPrecise = MonotonicClock.Global.preciseTime.now();
         if (sampleLatencyNanos > baseCommand.getTimeout(NANOSECONDS)
             || nowPrecise + sampleLatencyNanos > requestTime.clientDeadline())
         {
-            return;
+            return NO_SPECULATION;
         }
 
-        long specDeadline = requestTime.startedAtNanos() + sampleLatencyNanos;
-        boolean dynamic = speculationMode == SpeculationMode.DYNAMIC;
-        awaitUntil(Math.min(specDeadline, deadlineNanos), dynamic);
+        return requestTime.startedAtNanos() + sampleLatencyNanos;
+    }
 
+    /// Speculates for a request that isn't decided yet (see [#leaveSpeculationToCaller]). Does nothing for a request that
+    /// doesn't wait to speculate, as others of the same read may. The caller calls [#checkDecided()] afterwards, as a
+    /// failure can now be final.
+    void speculate()
+    {
+        try
+        {
+            if (waitsToSpeculate())
+                speculateIfNeeded();
+        }
+        finally
+        {
+            synchronized (this)
+            {
+                speculationPending = false;
+                notifyAll();
+            }
+        }
+    }
+
+    private void speculateIfNeeded()
+    {
+        boolean dynamic = speculationMode == SpeculationMode.DYNAMIC;
         boolean needMore;
         boolean haveData;
         boolean stillPossibleWithExtra;
         synchronized (this)
         {
-            needMore = !isSatisfiedLocked();
+            needMore = !finished && !isSatisfiedLocked();
             haveData = dataReceived > 0;
             stillPossibleWithExtra = (dispatched + (dynamic ? 1 : 0) - failed) >= required;
         }
@@ -429,17 +568,19 @@ final class TrieReadRequest
             return;
         }
 
-        cfs.metric.speculativeRetries.inc();
-        speculated = true;
         ReadCommand retryCmd = haveData
                                ? (extra.isTransient() ? baseCommand.copyAsTransientQuery(extra) : baseCommand.copyAsDigestQuery(extra))
                                : baseCommand;
         int extraSlot;
         synchronized (this)
         {
+            if (finished)
+                return;
             extraSlot = replicas.size();
             replicas.add(extra);
+            speculated = true;
         }
+        cfs.metric.speculativeRetries.inc();
         dispatchSlot(extraSlot, extra, retryCmd, false);
     }
 
@@ -454,9 +595,9 @@ final class TrieReadRequest
         {
             while (true)
             {
-                if (isSatisfiedLocked())
+                if (finished || isSatisfiedLocked())
                     return;
-                if ((dispatched + (allowPendingSpeculation ? 1 : 0) - failed) < required)
+                if ((dispatched + (allowPendingSpeculation || speculationPending ? 1 : 0) - failed) < required)
                     return;
                 long remaining = targetDeadlineNanos - Clock.Global.nanoTime();
                 if (remaining <= 0L)
@@ -485,7 +626,16 @@ final class TrieReadRequest
 
         if (replica.isSelf())
         {
-            Runnable task = () -> executeLocalSlot(slot, cmd);
+            Runnable task = () -> {
+                try
+                {
+                    executeLocalSlot(slot, cmd);
+                }
+                finally
+                {
+                    checkDecided();
+                }
+            };
             if (allowInlineLocal && verb == Verb.TRIE_READ_REQ)
                 Stage.READ.maybeExecuteImmediately(task);
             else
@@ -505,12 +655,14 @@ final class TrieReadRequest
             public void onResponse(Message<TrieReadResponse> response)
             {
                 recordSuccess(slot, response.from(), response.payload, response.header.params(), true);
+                checkDecided();
             }
 
             @Override
             public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
             {
                 recordFailure(from, failureReason, null);
+                checkDecided();
             }
 
             @Override

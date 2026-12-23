@@ -579,29 +579,50 @@ public final class TrieCoordinatorExecutor
     {
         try
         {
-            if (request.isProjected() && data.summaryMode() == TrieSummaryMode.SUMMARIZED)
-                return false;
-            for (int i = 0; i < responses.size(); i++)
-            {
-                if (!responses.get(i).isDigestResponse() && !hasSchemaOf(command, (TrieReadResponse.TrieDataResponse) responses.get(i)))
-                    return false;
-            }
-            ByteBuffer expectedDigest = data.withMetadata(command.metadata()).digest();
-            for (int i = 0; i < responses.size(); i++)
-            {
-                TrieReadResponse response = responses.get(i);
-                if (!response.isDigestResponse())
-                    ((TrieReadResponse.TrieDataResponse) response).withMetadata(command.metadata());
-                if (!expectedDigest.equals(response.digest()))
-                    return false;
-            }
-            return true;
+            return haveDigestOf(data, responses, request.isProjected(), command);
         }
         catch (Throwable t)
         {
             releaseAllBut(null, responses);
             throw t;
         }
+    }
+
+    private static boolean haveDigestOf(TrieReadResponse.TrieDataResponse data, List<TrieReadResponse> responses, boolean areProjected, ReadCommand command)
+    {
+        if (areProjected && data.summaryMode() == TrieSummaryMode.SUMMARIZED)
+            return false;
+        for (int i = 0; i < responses.size(); i++)
+        {
+            if (!responses.get(i).isDigestResponse() && !hasSchemaOf(command, (TrieReadResponse.TrieDataResponse) responses.get(i)))
+                return false;
+        }
+        ByteBuffer expectedDigest = data.withMetadata(command.metadata()).digest();
+        for (int i = 0; i < responses.size(); i++)
+        {
+            TrieReadResponse response = responses.get(i);
+            if (!response.isDigestResponse())
+                ((TrieReadResponse.TrieDataResponse) response).withMetadata(command.metadata());
+            if (!expectedDigest.equals(response.digest()))
+                return false;
+        }
+        return true;
+    }
+
+    /// Whether [#resolveSinglePartitionRequest] can use the responses that satisfy a read of one partition as they are.
+    /// Otherwise it may read from the replicas again and wait for them.
+    static boolean areUsable(List<TrieReadResponse> responses, boolean areProjected, int blockFor, ReadCommand command)
+    {
+        TrieReadResponse.TrieDataResponse data = null;
+        for (int i = 0; i < responses.size() && data == null; i++)
+        {
+            if (!responses.get(i).isDigestResponse())
+                data = (TrieReadResponse.TrieDataResponse) responses.get(i);
+        }
+        assert data != null : "A read of one partition was satisfied without a data response";
+        return responses.size() == 1 || blockFor == 1
+               ? hasSchemaOf(command, data)
+               : haveDigestOf(data, responses, areProjected, command);
     }
 
     private static void releaseAllBut(@Nullable TrieReadResponse used, List<TrieReadResponse> responses)

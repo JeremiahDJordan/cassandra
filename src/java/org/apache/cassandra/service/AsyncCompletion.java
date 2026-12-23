@@ -58,10 +58,18 @@ public final class AsyncCompletion
      */
     public static void complete(Runnable completion, ExecutorService executor, RequestContext context, AsyncPromise<?> done, LongConsumer waited)
     {
-        if (Thread.currentThread() == timerThread || ThreadExecutorMap.currentExecutor() != null)
+        if (onlySignalsRequests())
             execute(executor, completion, context, done, waited);
         else
             completion.run();
+    }
+
+    /**
+     * Whether this is the timer thread or a netty event loop, which leave the work of a completion to an executor.
+     */
+    public static boolean onlySignalsRequests()
+    {
+        return Thread.currentThread() == timerThread || ThreadExecutorMap.currentExecutor() != null;
     }
 
     /**
