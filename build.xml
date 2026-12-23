@@ -1390,8 +1390,8 @@
   </target>
 
     <macrodef name="check-test-names">
-        <attribute name="annotationName"/>
-        <attribute name="regex"/>
+        <!-- pairs of an annotation and the regular expression its classes match -->
+        <element name="checks"/>
         <attribute name="scanClassPath" default="${test.classes}:${fqltool.test.classes}:${stress.test.classes}"/>
         <attribute name="packageName" default="org.apache.cassandra"/>
         <attribute name="expand" default="true"/>
@@ -1412,18 +1412,26 @@
                 <jvmarg line="${java-jvmargs}"/>
                 <jvmarg value="-DscanClassPath=@{scanClassPath}"/>
                 <jvmarg value="-DpackageName=@{packageName}"/>
-                <jvmarg value="-DannotationName=@{annotationName}"/>
                 <jvmarg value="-Dexpand=@{expand}"/>
                 <jvmarg value="-Dnormalize=@{normalize}"/>
                 <jvmarg value="-Dverbose=@{verbose}"/>
-                <jvmarg value="-Dregex=@{regex}"/>
+                <!-- the check is over before C2 code pays off -->
+                <jvmarg value="-XX:TieredStopAtLevel=1"/>
+                <checks/>
             </java>
         </sequential>
     </macrodef>
 
-  <target name="_check-test-names">
-      <check-test-names annotationName="org.junit.Test" regex=".*Test$"/>
-      <check-test-names annotationName="org.openjdk.jmh.annotations.Benchmark" regex=".*(Bench|_jmhType.*)$"/>
+  <!-- -Dno-check-test-names=true leaves the check to another build of the same tree, such as the one of "ant check" -->
+  <target name="_check-test-names" unless="no-check-test-names">
+      <check-test-names>
+          <checks>
+              <arg value="org.junit.Test"/>
+              <arg value=".*Test$"/>
+              <arg value="org.openjdk.jmh.annotations.Benchmark"/>
+              <arg value=".*(Bench|_jmhType.*)$"/>
+          </checks>
+      </check-test-names>
   </target>
 
   <!-- Run tests separately and report errors after and generate a junit report -->
