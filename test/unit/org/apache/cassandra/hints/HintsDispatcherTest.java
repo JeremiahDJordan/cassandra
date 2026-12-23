@@ -28,9 +28,11 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -105,6 +107,7 @@ import static org.junit.Assert.assertTrue;
 public class HintsDispatcherTest
 {
     private static final String KEYSPACE = "hints_dispatcher_test";
+    private static final String DROPPED_KEYSPACE = "hints_dispatcher_test_dropped";
     private static final String MATCHING_VERSION_TABLE = "matching_version";
     private static final String DIFFERENT_VERSION_TABLE = "different_version";
     private static final String STORED_VERSION_TABLE = "stored_version";
@@ -114,6 +117,7 @@ public class HintsDispatcherTest
     private static final String RETRY_TRUNCATED_TABLE = "retry_truncated";
     private static final String TRUNCATED_TABLE = "truncated";
     private static final String REHINT_TRUNCATED_TABLE = "rehint_truncated";
+    private static final String ROUTE_DROPPED_TABLE = "route_dropped";
     private static final UUID HOST_ID = UUID.randomUUID();
     private static InetAddressAndPort address;
 
@@ -132,7 +136,9 @@ public class HintsDispatcherTest
                                     SchemaLoader.standardCFMD(KEYSPACE, RETRY_UNKNOWN_TABLE),
                                     SchemaLoader.standardCFMD(KEYSPACE, RETRY_TRUNCATED_TABLE),
                                     SchemaLoader.standardCFMD(KEYSPACE, TRUNCATED_TABLE),
-                                    SchemaLoader.standardCFMD(KEYSPACE, REHINT_TRUNCATED_TABLE));
+                                    SchemaLoader.standardCFMD(KEYSPACE, REHINT_TRUNCATED_TABLE),
+                                    SchemaLoader.standardCFMD(KEYSPACE, ROUTE_DROPPED_TABLE));
+        SchemaLoader.createKeyspace(DROPPED_KEYSPACE, KeyspaceParams.simple(1), SchemaLoader.standardCFMD(DROPPED_KEYSPACE, LIVE_TABLE));
     }
 
     @After
@@ -624,12 +630,7 @@ public class HintsDispatcherTest
                 }
             });
 
-            try (HintsDispatcher dispatcher = HintsDispatcher.create(file,
-                                                                     RateLimiter.create(1_000_000_000),
-                                                                     null,
-                                                                     HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID,
-                                                                     MessagingService.current_version,
-                                                                     () -> false))
+            try (HintsDispatcher dispatcher = batchlogDispatcher(file, () -> false))
             {
                 assertTrue(dispatcher.dispatch());
             }
@@ -637,6 +638,102 @@ public class HintsDispatcherTest
             // the local apply of the rehinted hint runs on the mutation stage
             Util.spinUntilTrue(() -> Stage.MUTATION.getPendingTaskCount() == 0 && Stage.MUTATION.getActiveTaskCount() == 0);
             Util.assertEmpty(Util.cmd(truncated).build());
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void keepsThePageWhenATableIsDroppedBeforeItsHintIsRouted() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            long now = System.currentTimeMillis();
+            File file = writeHints(directory, HintsDescriptor.VERSION_DS_30,
+                                   hint(ROUTE_DROPPED_TABLE, "a", now, 3600),
+                                   hint(LIVE_TABLE, "b", now, 3600));
+            TableId accordTable = Schema.instance.getTableMetadata(KEYSPACE, LIVE_TABLE).id;
+            List<Mutation> accordMutations = new CopyOnWriteArrayList<>();
+            ConsensusMigrationMutationHelper.replaceInstanceForTest(new ConsensusMigrationMutationHelper()
+            {
+                @Override
+                public <T extends IMutation> SplitMutation<T> splitMutationIntoAccordAndNormal(T mutation, ClusterMetadata cm)
+                {
+                    return mutation.getTableIds().contains(accordTable) ? new SplitMutation<>(mutation, null) : super.splitMutationIntoAccordAndNormal(mutation, cm);
+                }
+
+                @Override
+                public IAccordResult<TxnResult> mutateWithAccordAsync(ClusterMetadata cm, Mutation mutation, @Nullable ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime, AccordTimestamps accordTimestamps)
+                {
+                    accordMutations.add(mutation);
+                    return succeeded();
+                }
+            });
+
+            // whether to abort is asked first once a hint has been read
+            AtomicBoolean dropped = new AtomicBoolean();
+            BooleanSupplier dropTable = () -> {
+                if (dropped.compareAndSet(false, true))
+                    SchemaTestUtil.announceTableDrop(KEYSPACE, ROUTE_DROPPED_TABLE);
+                return false;
+            };
+            try (HintsDispatcher dispatcher = batchlogDispatcher(file, dropTable))
+            {
+                assertFalse(dispatcher.dispatch());
+                assertEquals(0, dispatcher.dispatchPosition().subtract(firstPagePosition(file)));
+            }
+
+            accordMutations.clear();
+            try (HintsDispatcher dispatcher = batchlogDispatcher(file, () -> false))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+            assertEquals(1, accordMutations.size());
+            assertTrue(accordMutations.get(0).getTableIds().contains(accordTable));
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void skipsTheRehintOfAKeyspaceDroppedDuringThePage() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            long now = System.currentTimeMillis();
+            File file = writeHints(directory, HintsDescriptor.VERSION_DS_30,
+                                   hint(DROPPED_KEYSPACE, LIVE_TABLE, "a", now, 3600),
+                                   hint(LIVE_TABLE, "b", now, 3600));
+            // the first hint is rehinted after the page, and its keyspace is dropped while the second hint goes through Accord
+            List<Mutation> accordMutations = new CopyOnWriteArrayList<>();
+            ConsensusMigrationMutationHelper.replaceInstanceForTest(new ConsensusMigrationMutationHelper()
+            {
+                @Override
+                public <T extends IMutation> SplitMutation<T> splitMutationIntoAccordAndNormal(T mutation, ClusterMetadata cm)
+                {
+                    return mutation.getKeyspaceName().equals(KEYSPACE) ? new SplitMutation<>(mutation, null) : new SplitMutation<>(null, mutation);
+                }
+
+                @Override
+                public IAccordResult<TxnResult> mutateWithAccordAsync(ClusterMetadata cm, Mutation mutation, @Nullable ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime, AccordTimestamps accordTimestamps)
+                {
+                    accordMutations.add(mutation);
+                    SchemaTestUtil.dropKeyspaceIfExist(DROPPED_KEYSPACE, true);
+                    return succeeded();
+                }
+            });
+
+            try (HintsDispatcher dispatcher = batchlogDispatcher(file, () -> false))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+            assertEquals(1, accordMutations.size());
         }
         finally
         {
@@ -694,7 +791,12 @@ public class HintsDispatcherTest
 
     private static Hint hint(String tableName, String key, long creationTime, int gcgs)
     {
-        TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE, tableName);
+        return hint(KEYSPACE, tableName, key, creationTime, gcgs);
+    }
+
+    private static Hint hint(String keyspace, String tableName, String key, long creationTime, int gcgs)
+    {
+        TableMetadata table = Schema.instance.getTableMetadata(keyspace, tableName);
         Mutation mutation = new RowUpdateBuilder(table, TimeUnit.MILLISECONDS.toMicros(creationTime), bytes(key))
                             .clustering("column")
                             .add("val", "value")
@@ -827,6 +929,17 @@ public class HintsDispatcherTest
                                       HOST_ID,
                                       messagingVersion,
                                       () -> false);
+    }
+
+    /** The dispatcher of the hints for no host in particular, routed hint by hint. */
+    private static HintsDispatcher batchlogDispatcher(File file, BooleanSupplier abortRequested)
+    {
+        return HintsDispatcher.create(file,
+                                      RateLimiter.create(1_000_000_000),
+                                      null,
+                                      HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID,
+                                      MessagingService.current_version,
+                                      abortRequested);
     }
 
     private static MockMessagingSpy respondingSpy()

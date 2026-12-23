@@ -48,6 +48,7 @@ import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.exceptions.CoordinatorBehindException;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
@@ -210,6 +211,12 @@ final class HintsDispatcher implements AutoCloseable
         {
             return doSendHintsAndAwait(page, null);
         }
+        catch (InvalidRequestException e)
+        {
+            // the table of a hint was dropped after the hint was read; the page is read again without it
+            logger.info("Could not route the hints of file {} to {}: {}", reader.descriptor().fileName(), destination(), e.getMessage());
+            return Action.ABORT;
+        }
         finally
         {
             hintsNeedingRehinting.clear();
@@ -346,6 +353,10 @@ final class HintsDispatcher implements AutoCloseable
         Hint hint;
         while ((hint = hintsNeedingRehinting.poll()) != null)
         {
+            // dropped after the hint was read
+            if (cm.schema.maybeGetKeyspaceMetadata(hint.mutation.getKeyspaceName()).isEmpty())
+                continue;
+
             HintsService.instance.writeForAllReplicas(hint);
             Hint rehinted = hint;
             Mutation mutation = hint.mutation;
