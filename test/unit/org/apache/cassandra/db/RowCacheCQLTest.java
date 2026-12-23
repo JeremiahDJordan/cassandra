@@ -18,15 +18,37 @@
 
 package org.apache.cassandra.db;
 
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.datastax.driver.core.PreparedStatement;
+
+import org.jboss.byteman.contrib.bmunit.BMRule;
+import org.jboss.byteman.contrib.bmunit.BMRules;
+import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.junit.Test;
+import org.junit.runner.RunWith;
 
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.service.CacheService;
-import static org.junit.Assert.assertEquals;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+
+@RunWith(BMUnitRunner.class)
 public class RowCacheCQLTest extends CQLTester
 {
+    private static volatile Runnable onRule;
+
+    public static void runOnRule()
+    {
+        Runnable runnable = onRule;
+        onRule = null;
+        if (runnable != null)
+            runnable.run();
+    }
+
     @Test
     public void test7636() throws Throwable
     {
@@ -107,5 +129,113 @@ public class RowCacheCQLTest extends CQLTester
                    row(2, 1, 2, 1),
                    row(2, 2, 2, 2),
                    row(2, 3, 2, 3));
+    }
+
+    @Test
+    public void testStatementPreparedBeforeCachingWasEnabled() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'NONE' }");
+        executeNet("INSERT INTO %s (pk, ck, s, v) VALUES (1, 1, 1, 1)");
+        PreparedStatement prepared = sessionNet().prepare(formatQuery("SELECT ck, v FROM %s WHERE pk = 1"));
+
+        alterTable("ALTER TABLE %s WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        assertRowsNet(sessionNet().execute(prepared.bind()), row(1, 1));
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1));
+    }
+
+    @Test
+    public void testCachingMoreRowsPerPartition() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': '1' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 2)");
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1), row(2, 2));
+
+        alterTable("ALTER TABLE %s WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1), row(2, 2));
+    }
+
+    @Test
+    @BMRule(name = "Run onRule when a partition was found in the row cache",
+            targetClass = "org.apache.cassandra.db.ColumnFamilyStore",
+            targetMethod = "isFilterFullyCoveredBy",
+            targetLocation = "AT ENTRY",
+            action = "org.apache.cassandra.db.RowCacheCQLTest.runOnRule()")
+    public void testCachingMoreRowsPerPartitionDuringCacheHit() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': '1' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 2)");
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1), row(2, 2));
+
+        onRule = () -> alterTable("ALTER TABLE %s WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1), row(2, 2));
+        assertNull(onRule);
+    }
+
+    @Test
+    public void testWriteWhileCachingIsDisabled() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1));
+
+        alterTable("ALTER TABLE %s WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'NONE' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 2)");
+        alterTable("ALTER TABLE %s WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 2));
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Run onRule before a read adds its sentinel to the row cache",
+                               targetClass = "org.apache.cassandra.cache.RowCacheSentinel",
+                               targetMethod = "<init>()",
+                               targetLocation = "AT EXIT",
+                               action = "org.apache.cassandra.db.RowCacheCQLTest.runOnRule()"),
+                       @BMRule(name = "Run onRule before a change of the caching options invalidates the row cache",
+                               targetClass = "org.apache.cassandra.schema.Schema",
+                               targetMethod = "maybeInvalidateRowCache",
+                               targetLocation = "AT ENTRY",
+                               action = "org.apache.cassandra.db.RowCacheCQLTest.runOnRule()") })
+    public void testDisablingCachingDuringCacheMiss() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+
+        onRule = () -> alterTable("ALTER TABLE %s WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'NONE' }");
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1));
+        assertNull(onRule);
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 2)");
+
+        AtomicReference<UntypedResultSet> result = new AtomicReference<>();
+        String select = formatQuery("SELECT ck, v FROM %s WHERE pk = 1");
+        onRule = () -> result.set(QueryProcessor.executeInternal(select));
+        alterTable("ALTER TABLE %s WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        assertRows(result.get(), row(1, 2));
+    }
+
+    @Test
+    public void testWriteWhileCapacityIsZero() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1));
+
+        CacheService.instance.setRowCacheCapacityInMB(0);
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 2)");
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 2));
     }
 }
