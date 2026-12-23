@@ -27,6 +27,7 @@ public class MicrometerBufferPoolMetrics extends MicrometerMetrics implements Bu
 {
     private static final String METRICS_PREFIX = "buffer_pool";
 
+    public static final String CAPACITY_BYTES = METRICS_PREFIX + "_capacity_bytes";
     public static final String TOTAL_SIZE_BYTES = METRICS_PREFIX + "_total_size_bytes";
     public static final String USED_SIZE_BYTES = METRICS_PREFIX + "_used_size_bytes";
     public static final String OVERFLOW_SIZE_BYTES = METRICS_PREFIX + "_overflow_size_bytes";
@@ -58,6 +59,7 @@ public class MicrometerBufferPoolMetrics extends MicrometerMetrics implements Bu
     {
         super.register(newRegistry, newTags.and(NAME_TAG, scope));
 
+        gauge(CAPACITY_BYTES, bufferPool, BufferPool::memoryUsageThreshold);
         gauge(TOTAL_SIZE_BYTES, bufferPool, BufferPool::sizeInBytes);
         gauge(USED_SIZE_BYTES, bufferPool, BufferPool::usedSizeInBytes);
         gauge(OVERFLOW_SIZE_BYTES, bufferPool, BufferPool::overflowMemoryInBytes);
@@ -86,6 +88,12 @@ public class MicrometerBufferPoolMetrics extends MicrometerMetrics implements Bu
     public long misses()
     {
         return misses.getCount();
+    }
+
+    @Override
+    public long capacity()
+    {
+        return bufferPool.memoryUsageThreshold();
     }
 
     @Override
