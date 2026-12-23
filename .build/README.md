@@ -130,7 +130,7 @@ Running other types of tests with docker:
     .build/docker/run-tests.sh -a microbench
     .build/docker/run-tests.sh -a test-cdc
     .build/docker/run-tests.sh -a test-compression
-    .build/docker/run-tests.sh -a test-oa
+    .build/docker/run-tests.sh -a test-scm-none
     .build/docker/run-tests.sh -a test-system-keyspace-directory
     .build/docker/run-tests.sh -a test-tries
     .build/docker/run-tests.sh -a test-burn

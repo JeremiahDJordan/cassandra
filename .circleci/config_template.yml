@@ -135,7 +135,7 @@ default_env_vars: &default_env_vars
     # REPEATED_ANT_TEST_TARGET: test-cdc
     # REPEATED_ANT_TEST_TARGET: test-compression
     # REPEATED_ANT_TEST_TARGET: test-latest
-    # REPEATED_ANT_TEST_TARGET: test-oa
+    # REPEATED_ANT_TEST_TARGET: test-scm-none
     # REPEATED_ANT_TEST_TARGET: test-system-keyspace-directory
     REPEATED_ANT_TEST_TARGET: testsome
     # The name of JUnit class to be run multiple times, for example:
@@ -369,29 +369,29 @@ j11_separate_jobs: &j11_separate_jobs
           - start_j17_unit_tests_repeat
           - j11_build
     # specialized unit tests (all run on request)
-    - start_j11_utests_oa:
+    - start_j11_utests_scm_none:
         type: approval
-    - j11_utests_oa:
+    - j11_utests_scm_none:
         requires:
-          - start_j11_utests_oa
+          - start_j11_utests_scm_none
           - j11_build
-    - start_j11_utests_oa_repeat:
+    - start_j11_utests_scm_none_repeat:
         type: approval
-    - j11_utests_oa_repeat:
+    - j11_utests_scm_none_repeat:
         requires:
-          - start_j11_utests_oa_repeat
+          - start_j11_utests_scm_none_repeat
           - j11_build
-    - start_j17_utests_oa:
+    - start_j17_utests_scm_none:
         type: approval
-    - j17_utests_oa:
+    - j17_utests_scm_none:
         requires:
-          - start_j17_utests_oa
+          - start_j17_utests_scm_none
           - j11_build
-    - start_j17_utests_oa_repeat:
+    - start_j17_utests_scm_none_repeat:
         type: approval
-    - j17_utests_oa_repeat:
+    - j17_utests_scm_none_repeat:
         requires:
-          - start_j17_utests_oa_repeat
+          - start_j17_utests_scm_none_repeat
           - j11_build
     - start_j11_utests_long:
         type: approval
@@ -807,13 +807,13 @@ j11_pre-commit_jobs: &j11_pre-commit_jobs
     - j11_unit_tests:
         requires:
           - j11_build
-    - j11_utests_oa:
+    - j11_utests_scm_none:
         requires:
           - j11_build
-    - j11_utests_oa_repeat:
+    - j11_utests_scm_none_repeat:
         requires:
           - j11_build
-    - j17_utests_oa_repeat:
+    - j17_utests_scm_none_repeat:
         requires:
           - j11_build
     - j11_unit_tests_repeat:
@@ -871,7 +871,7 @@ j11_pre-commit_jobs: &j11_pre-commit_jobs
     - j17_unit_tests:
         requires:
           - j11_build
-    - j17_utests_oa:
+    - j17_utests_scm_none:
         requires:
           - j11_build
     - j17_unit_tests_repeat:
@@ -1272,17 +1272,17 @@ j17_separate_jobs: &j17_separate_jobs
           - start_j17_cqlsh-dtests-latest
           - j17_build
     # specialized unit tests (all run on request)
-    - start_j17_utests_oa:
+    - start_j17_utests_scm_none:
         type: approval
-    - j17_utests_oa:
+    - j17_utests_scm_none:
         requires:
-          - start_j17_utests_oa
+          - start_j17_utests_scm_none
           - j17_build
-    - start_j17_utests_oa_repeat:
+    - start_j17_utests_scm_none_repeat:
         type: approval
-    - j17_utests_oa_repeat:
+    - j17_utests_scm_none_repeat:
         requires:
-          - start_j17_utests_oa_repeat
+          - start_j17_utests_scm_none_repeat
           - j17_build
     - start_j17_utests_long:
         type: approval
@@ -1399,10 +1399,10 @@ j17_pre-commit_jobs: &j17_pre-commit_jobs
     - j17_unit_tests:
         requires:
           - j17_build
-    - j17_utests_oa:
+    - j17_utests_scm_none:
         requires:
           - j17_build
-    - j17_utests_oa_repeat:
+    - j17_utests_scm_none_repeat:
         requires:
           - j17_build
     - j17_unit_tests_repeat:
@@ -1642,7 +1642,7 @@ jobs:
       - log_environment
       - run_parallel_junit_tests
 
-  j11_utests_oa:
+  j11_utests_scm_none:
     <<: *j11_par_executor
     steps:
       - attach_workspace:
@@ -1650,7 +1650,7 @@ jobs:
       - create_junit_containers
       - log_environment
       - run_parallel_junit_tests:
-          target: "testclasslist-oa"
+          target: "testclasslist-scm-none"
 
   j11_simulator_dtests:
     <<: *j11_small_executor
@@ -1737,7 +1737,7 @@ jobs:
       - log_environment
       - run_parallel_junit_tests
 
-  j17_utests_oa:
+  j17_utests_scm_none:
     <<: *j17_par_executor
     steps:
       - attach_workspace:
@@ -1745,7 +1745,7 @@ jobs:
       - create_junit_containers
       - log_environment
       - run_parallel_junit_tests:
-          target: "testclasslist-oa"
+          target: "testclasslist-scm-none"
 
   j11_cqlshlib_tests:
     <<: *j11_small_executor
@@ -2340,21 +2340,21 @@ jobs:
       - log_environment
       - run_utests_latest_repeat
 
-  j11_utests_oa_repeat:
+  j11_utests_scm_none_repeat:
     <<: *j11_repeated_utest_executor
     steps:
       - attach_workspace:
           at: /home/cassandra
       - log_environment
-      - run_utests_oa_repeat
+      - run_utests_scm_none_repeat
 
-  j17_utests_oa_repeat:
+  j17_utests_scm_none_repeat:
     <<: *j17_repeated_utest_executor
     steps:
       - attach_workspace:
           at: /home/cassandra
       - log_environment
-      - run_utests_oa_repeat
+      - run_utests_scm_none_repeat
 
   j11_utests_system_keyspace_directory_repeat:
     <<: *j11_repeated_utest_executor
@@ -3090,10 +3090,10 @@ commands:
           count: ${REPEATED_UTESTS_COUNT}
           stop_on_failure: ${REPEATED_TESTS_STOP_ON_FAILURE}
 
-  run_utests_oa_repeat:
+  run_utests_scm_none_repeat:
     steps:
       - run_repeated_utests:
-          target: test-oa
+          target: test-scm-none
           tests: ${REPEATED_UTESTS}
           count: ${REPEATED_UTESTS_COUNT}
           stop_on_failure: ${REPEATED_TESTS_STOP_ON_FAILURE}
@@ -3219,8 +3219,8 @@ commands:
               testtag="system_keyspace_directory"
             elif [[ $target == "test-latest" ]]; then
               testtag="latest"
-            elif [[ $target == "test-oa" ]]; then
-              testtag="oa"
+            elif [[ $target == "test-scm-none" ]]; then
+              testtag="scm_none"
             fi
 
             # Run each test class as many times as requested.
@@ -3242,7 +3242,7 @@ commands:
                       $target == "test-cdc" || \
                       $target == "test-compression" || \
                       $target == "test-latest" || \
-                      $target == "test-oa" || \
+                      $target == "test-scm-none" || \
                       $target == "test-system-keyspace-directory" || \
                       $target == "fqltool-test" || \
                       $target == "long-test" || \
@@ -3370,7 +3370,7 @@ commands:
                       $target == "test-cdc" || \
                       $target == "test-compression" || \
                       $target == "test-latest" || \
-                      $target == "test-oa" || \
+                      $target == "test-scm-none" || \
                       $target == "test-system-keyspace-directory" || \
                       $target == "fqltool-test" || \
                       $target == "long-test" || \
