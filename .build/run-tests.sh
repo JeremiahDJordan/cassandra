@@ -538,7 +538,8 @@ _main() {
 
   # cheap trick to ensure dependency libraries are in place. allows us to stash only project specific build artifacts.
   #  also recreate some of the non-build files we need
-  ant -quiet -silent resolver-dist-lib _createVersionPropFile
+  . .build/sh/_libs-resolved.sh
+  libs_resolved || ant -quiet -silent resolver-dist-lib _createVersionPropFile
 
   local test_status=0
   case ${target} in
