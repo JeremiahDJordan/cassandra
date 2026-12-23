@@ -42,14 +42,11 @@ public class SemaphoreTest
         Semaphore s = Semaphore.newSemaphore(2);
         List<Future<Boolean>> fs = start(s);
         s.release(1);
-        while (s.permits() == 1) Thread.yield();
-        Assert.assertEquals(1, fs.stream().filter(Future::isDone).count());
+        assertAcquired(1, s, fs);
         s.release(1);
-        while (s.permits() == 1) Thread.yield();
-        Assert.assertEquals(2, fs.stream().filter(Future::isDone).count());
+        assertAcquired(2, s, fs);
         s.release(1);
-        while (s.permits() == 1) Thread.yield();
-        Assert.assertEquals(3, fs.stream().filter(Future::isDone).count());
+        assertAcquired(3, s, fs);
         s.release(1);
         Assert.assertEquals(1, s.permits());
     }
@@ -67,6 +64,13 @@ public class SemaphoreTest
         fs.get(2).get(1L, MINUTES);
         s.release(1);
         Assert.assertEquals(1, s.permits());
+    }
+
+    private static void assertAcquired(int count, Semaphore s, List<Future<Boolean>> fs)
+    {
+        // a thread takes the permit before its future is done
+        while (s.permits() == 1 || fs.stream().filter(Future::isDone).count() < count) Thread.yield();
+        Assert.assertEquals(count, fs.stream().filter(Future::isDone).count());
     }
 
     private List<java.util.concurrent.Future<Boolean>> start(Semaphore s) throws InterruptedException
