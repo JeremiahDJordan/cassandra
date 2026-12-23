@@ -46,6 +46,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.CachingParams;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -510,11 +511,14 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         cfs.metric.rowCacheMiss.inc();
         Tracing.trace("Row cache miss");
 
+        // The metadata of this command can be older than the last change of the caching options
+        CachingParams caching = cfs.metadata().params.caching;
+
         // Note that on tables with no clustering keys, any positive value of
         // rowsToCache implies caching the full partition
         boolean cacheFullPartitions = metadata().clusteringColumns().size() > 0 ?
-                                      metadata().params.caching.cacheAllRows() :
-                                      metadata().params.caching.cacheRows();
+                                      caching.cacheAllRows() :
+                                      caching.cacheRows();
 
         // To be able to cache what we read, what we read must at least covers what the cache holds, that
         // is the 'rowsToCache' first rows of the partition. We could read those 'rowsToCache' first rows
@@ -523,7 +527,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         // we settle for caching what we read only if the user query does query the head of the partition since
         // that's the common case of when we'll be able to use the cache anyway. One exception is if we cache
         // full partitions, in which case we just always read it all and cache.
-        if (cacheFullPartitions || clusteringIndexFilter().isHeadFilter())
+        if (caching.cacheRows() && (cacheFullPartitions || clusteringIndexFilter().isHeadFilter()))
         {
             RowCacheSentinel sentinel = new RowCacheSentinel();
             boolean sentinelSuccess = CacheService.instance.rowCache.putIfAbsent(key, sentinel);
@@ -531,7 +535,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
             try
             {
-                final int rowsToCache = metadata().params.caching.rowsPerPartitionToCache();
+                final int rowsToCache = caching.rowsPerPartitionToCache();
                 final boolean enforceStrictLiveness = metadata().enforceStrictLiveness();
 
                 @SuppressWarnings("resource") // we close on exception or upon closing the result of this method
@@ -564,7 +568,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                     };
 
                     // We want to cache only rowsToCache rows
-                    CachedPartition toCache = CachedBTreePartition.create(toCacheIterator, nowInSec());
+                    CachedPartition toCache = CachedBTreePartition.create(toCacheIterator, rowsToCache, nowInSec());
                     if (sentinelSuccess && !toCache.isEmpty())
                     {
                         Tracing.trace("Caching {} rows", toCache.rowCount());
