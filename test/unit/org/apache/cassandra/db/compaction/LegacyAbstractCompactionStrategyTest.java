@@ -20,11 +20,16 @@ package org.apache.cassandra.db.compaction;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.function.Function;
+
+import com.google.common.collect.ImmutableList;
 
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.AdditionalAnswers;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
@@ -36,6 +41,8 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.utils.FBUtilities;
+
+import static org.mockito.ArgumentMatchers.any;
 
 public class LegacyAbstractCompactionStrategyTest
 {
@@ -116,6 +123,42 @@ public class LegacyAbstractCompactionStrategyTest
 
         // verify the compaction strategy will return null
         Assert.assertTrue(strategy.getNextBackgroundTasks(FBUtilities.nowInSeconds()).isEmpty());
+    }
+
+    @Test(timeout=30000)
+    public void testGetNextBackgroundTaskWithoutTransactionLCS()
+    {
+        testGetNextBackgroundTaskWithoutTransaction(LCS_TABLE, factory -> new LeveledCompactionStrategy(factory, Collections.emptyMap()));
+    }
+
+    @Test(timeout=30000)
+    public void testGetNextBackgroundTaskWithoutTransactionSTCS()
+    {
+        testGetNextBackgroundTaskWithoutTransaction(STCS_TABLE, factory -> new SizeTieredCompactionStrategy(factory, Collections.emptyMap()));
+    }
+
+    @Test(timeout=30000)
+    public void testGetNextBackgroundTaskWithoutTransactionTWCS()
+    {
+        testGetNextBackgroundTaskWithoutTransaction(TWCS_TABLE, factory -> new TimeWindowCompactionStrategy(factory, Collections.emptyMap()));
+    }
+
+    /**
+     * The strategy can never acquire the sstables that it picks.
+     */
+    private void testGetNextBackgroundTaskWithoutTransaction(String table, Function<CompactionStrategyFactory, LegacyAbstractCompactionStrategy> create)
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(table);
+        for (int i = 1; i <= 4; i++)
+            insertKeyAndFlush(table, i);
+
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class, AdditionalAnswers.delegatesTo(cfs));
+        Mockito.doReturn(null).when(realm).tryModify(any(), any(), any());
+        LegacyAbstractCompactionStrategy strategy = create.apply(new CompactionStrategyFactory(realm));
+        strategy.addSSTables(ImmutableList.copyOf(cfs.getLiveSSTables()));
+
+        Assert.assertTrue(strategy.getNextBackgroundTasks(FBUtilities.nowInSeconds()).isEmpty());
+        Mockito.verify(realm, Mockito.atLeastOnce()).tryModify(any(), any(), any());
     }
 
 
