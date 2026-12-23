@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.repair;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -178,12 +179,32 @@ public class CassandraValidationIterator extends ValidationPartitionIterator
             snapshotName = sessionID.toString();
         isSnapshotValidation = SnapshotManager.instance.exists(cfs.getKeyspaceName(), cfs.getTableName(), snapshotName);
 
+        ActiveRepairService.ParentRepairSession prs = ctx.repair().getParentRepairSession(parentId);
         if (isSnapshotValidation)
         {
             // If there is a snapshot created for the session then read from there.
             // note that we populate the parent repair session when creating the snapshot, meaning the sstables in the snapshot are the ones we
             // are supposed to validate.
             sstables = TableSnapshot.getSnapshotSSTableReaders(cfs, snapshotName);
+            // the snapshot holds every sstable of the ranges, a preview only validates the ones of its kind
+            if (prs.isPreview())
+            {
+                List<SSTableReader> excluded = new ArrayList<>();
+                try
+                {
+                    for (SSTableReader sstable : sstables)
+                    {
+                        if (!prs.previewKind.predicate().apply(sstable))
+                            excluded.add(sstable);
+                    }
+                }
+                catch (Throwable t)
+                {
+                    sstables.release();
+                    throw t;
+                }
+                sstables.release(excluded);
+            }
         }
         else
         {
@@ -203,7 +224,6 @@ public class CassandraValidationIterator extends ValidationPartitionIterator
 
         Preconditions.checkArgument(sstables != null);
 
-        ActiveRepairService.ParentRepairSession prs = ctx.repair().getParentRepairSession(parentId);
         logger.info("{}, parentSessionId={}: Performing validation compaction on {} sstables in {}.{}",
                     prs.previewKind.logPrefix(sessionID),
                     parentId,
