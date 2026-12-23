@@ -24,6 +24,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.db.Keyspace;
@@ -31,12 +33,14 @@ import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.RING_DELAY;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ONE;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
@@ -57,6 +61,20 @@ public class Cassandra5ModeMixedClusterTest extends ApacheMixedClusterTestBase
 {
     // 20 years, so that the cells expire after 2038
     private static final int MAX_TTL = 630720000;
+
+    private static final WithProperties properties = new WithProperties();
+
+    @BeforeClass
+    public static void setRingDelay()
+    {
+        properties.set(RING_DELAY, 5000); // slept in by the bootstraps and decommissions
+    }
+
+    @AfterClass
+    public static void resetRingDelay()
+    {
+        properties.close();
+    }
 
     @Test
     @SuppressWarnings("unchecked")
