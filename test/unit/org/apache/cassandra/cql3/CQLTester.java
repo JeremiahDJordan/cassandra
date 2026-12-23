@@ -204,6 +204,7 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TimeUUID;
 import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
+import org.awaitility.core.ThrowingRunnable;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_JMX_LOCAL_PORT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DRIVER_CONNECTION_TIMEOUT_MS;
@@ -1460,7 +1461,8 @@ public abstract class CQLTester
     }
 
     /**
-     * Index creation is asynchronous. This method waits until all the indexes in the specified table are queryable.
+     * Index creation is asynchronous. This method waits until all the indexes in the specified table are queryable and
+     * none of them has a build running.
      *
      * @param keyspace the table keyspace name
      * @param table the table name
@@ -1468,7 +1470,10 @@ public abstract class CQLTester
      */
     public void waitForTableIndexesQueryable(String keyspace, String table, int seconds)
     {
-        waitForAssert(() -> Assertions.assertThat(getNotQueryableIndexes(keyspace, table)).isEmpty(), seconds, TimeUnit.SECONDS);
+        waitForIndexes(() -> {
+            Assertions.assertThat(getBuildingIndexes(keyspace, table)).isEmpty();
+            Assertions.assertThat(getNotQueryableIndexes(keyspace, table)).isEmpty();
+        }, seconds, TimeUnit.SECONDS);
     }
 
     public void waitForIndexQueryable(String index)
@@ -1477,7 +1482,7 @@ public abstract class CQLTester
     }
 
     /**
-     * Index creation is asynchronous. This method waits until the specified index is queryable.
+     * Index creation is asynchronous. This method waits until the specified index is queryable and has no build running.
      *
      * @param keyspace the index keyspace name
      * @param index the index name
@@ -1493,7 +1498,7 @@ public abstract class CQLTester
     }
 
     /**
-     * Index creation is asynchronous. This method waits until the specified index is queryable.
+     * Index creation is asynchronous. This method waits until the specified index is queryable and has no build running.
      *
      * @param keyspace the index keyspace name
      * @param index the index name
@@ -1502,7 +1507,24 @@ public abstract class CQLTester
      */
     public void waitForIndexQueryable(String keyspace, String index, long timeout, TimeUnit unit)
     {
-        waitForAssert(() -> assertTrue(isIndexQueryable(keyspace, index)), timeout, unit);
+        waitForIndexes(() -> {
+            assertFalse(isIndexBuilding(keyspace, index));
+            assertTrue(isIndexQueryable(keyspace, index));
+        }, timeout, unit);
+    }
+
+    /**
+     * Waits for a state of the indexes. Most builds are over within a few milliseconds, so it's checked right away and
+     * often, unlike in {@link #waitForAssert(Runnable, long, TimeUnit)}.
+     */
+    private static void waitForIndexes(ThrowingRunnable assertion, long timeout, TimeUnit unit)
+    {
+        Awaitility.await()
+                  .dontCatchUncaughtExceptions()
+                  .pollDelay(0, TimeUnit.MILLISECONDS)
+                  .pollInterval(10, TimeUnit.MILLISECONDS)
+                  .atMost(timeout, unit)
+                  .untilAsserted(assertion);
     }
 
     protected void waitForIndexBuilds(String index)
@@ -1544,6 +1566,16 @@ public abstract class CQLTester
                   .stream()
                   .filter(index -> !sim.isIndexQueryable(index))
                   .map(index -> index.getIndexMetadata().name)
+                  .collect(Collectors.toSet());
+    }
+
+    private Set<String> getBuildingIndexes(String keyspace, String table)
+    {
+        SecondaryIndexManager sim = Keyspace.open(keyspace).getColumnFamilyStore(table).indexManager;
+        return sim.listIndexes()
+                  .stream()
+                  .map(index -> index.getIndexMetadata().name)
+                  .filter(sim::isIndexBuilding)
                   .collect(Collectors.toSet());
     }
 
