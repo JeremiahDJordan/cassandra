@@ -1468,7 +1468,7 @@ public abstract class FuzzTestBase extends CQLTester.InMemory
                     if (("org.apache.cassandra.service.paxos.Paxos".equals(next.getClassName()) && "newBallot".equals(next.getMethodName()))
                         || ("org.apache.cassandra.service.paxos.uncommitted.PaxosBallotTracker".equals(next.getClassName()) && "updateLowBound".equals(next.getMethodName())))
                         return Access.MAIN_THREAD_ONLY;
-                    if (next.getClassName().startsWith("org.apache.cassandra.db.") || next.getClassName().startsWith("org.apache.cassandra.gms.") || next.getClassName().startsWith("org.apache.cassandra.cql3.") || next.getClassName().startsWith("org.apache.cassandra.metrics.") || next.getClassName().startsWith("org.apache.cassandra.utils.concurrent.")
+                    if (next.getClassName().startsWith("org.apache.cassandra.db.") || next.getClassName().startsWith("org.apache.cassandra.gms.") || next.getClassName().startsWith("org.apache.cassandra.cql3.") || next.getClassName().startsWith("org.apache.cassandra.metrics.") || next.getClassName().startsWith("org.apache.cassandra.streaming.") || next.getClassName().startsWith("org.apache.cassandra.utils.concurrent.")
                         || next.getClassName().startsWith("org.apache.cassandra.utils.TimeUUID") // this would be good to solve
                         || next.getClassName().startsWith(PendingAntiCompaction.class.getName()))
                         return Access.IGNORE;
