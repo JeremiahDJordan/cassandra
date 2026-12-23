@@ -253,6 +253,13 @@ Upgrading
         partition instead of the row an index identified; the query now reads the row the index identified.
       - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
         or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
+    - A full repair with --sequential or --dc-parallel that is limited with -local, -dc or -hosts could leave out part
+      of the data and still report success. Run such repairs again once all nodes are upgraded, if possible within
+      gc_grace_seconds, as deleted data can come back otherwise. Until then, use the default parallel repair of
+      nodetool for them. This includes full repairs that a tool starts through JMX with dataCenters or hosts, unless it
+      sets parallelism to parallel: sequential is the default there. Let such tools set it until all nodes are
+      upgraded. A sequential or DC-parallel full repair of several tables now takes a snapshot of each table; before,
+      only of the first one.
 
 5.0.7
 ======
