@@ -815,6 +815,21 @@ public class HintsServiceTest
         }
     }
 
+    @Test
+    public void testHintsKeptWhenShutdownInterruptsDispatch() throws InterruptedException, ExecutionException
+    {
+        // no response to the only hint, which the dispatcher waits for
+        MockMessagingSpy spy = sendHintsAndResponses(metadata, 1, 0);
+        spy.interceptMessageOut(1).get();
+        spy.interceptNoMsg(200, TimeUnit.MILLISECONDS).get();
+
+        HintsService.instance.shutdownBlocking();
+
+        HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
+        assertTrue(store.hasFiles());
+        HintsService.instance.deleteAllHints(); // not done for a service that is shut down
+    }
+
     private MockMessagingSpy sendHintsAndResponses(TableMetadata ignored, int noOfHints, int noOfResponses)
     {
         return sendHintsAndResponses(noOfHints, noOfResponses);
