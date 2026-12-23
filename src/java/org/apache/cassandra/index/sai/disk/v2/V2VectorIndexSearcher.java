@@ -557,12 +557,12 @@ public class V2VectorIndexSearcher extends IndexSearcher
                     // we find one at least as large as the ceiling key
                     if (preferSeqScanToBsearch)
                     {
-                        int keysToSkip = 1; // We already know that the PK at index i is not equal to the ceiling PK.
+                        int keysToSkip = 1; // The PK at index i isn't in this sstable, so it isn't the ceiling row.
                         int cmp = 1; // Need to initialize. The value is irrelevant.
                         for ( ; i + keysToSkip < keysInRange.size(); keysToSkip++)
                         {
                             var nextPrimaryKey = keysInRange.get(i + keysToSkip);
-                            cmp = nextPrimaryKey.compareTo(ceilingPrimaryKey);
+                            cmp = PrimaryKey.STATIC_BEFORE_ROWS.compare(nextPrimaryKey, ceilingPrimaryKey);
                             if (cmp >= 0)
                                 break;
                         }
@@ -573,16 +573,17 @@ public class V2VectorIndexSearcher extends IndexSearcher
                     else
                     {
                         // Use a sublist to only search the remaining primary keys in range.
-                        var keysRemaining = keysInRange.subList(i, keysInRange.size());
-                        int nextIndexForCeiling = Collections.binarySearch(keysRemaining, ceilingPrimaryKey);
+                        // The PK at index i isn't in this sstable, so start after it.
+                        var keysRemaining = keysInRange.subList(i + 1, keysInRange.size());
+                        int nextIndexForCeiling = Collections.binarySearch(keysRemaining, ceilingPrimaryKey, PrimaryKey.STATIC_BEFORE_ROWS);
                         if (nextIndexForCeiling < 0)
                             // We got the inversion of the insertion point. Invert it to get the insertion point.
                             nextIndexForCeiling = ~nextIndexForCeiling;
                         else
                             ceilingPrimaryKeyMatchesKeyInRange = true;
 
-                        comparisonsSavedByBsearch.update(nextIndexForCeiling - (int) ceil(logBase2(keysRemaining.size())));
-                        i += nextIndexForCeiling;
+                        comparisonsSavedByBsearch.update(nextIndexForCeiling + 1 - (int) ceil(logBase2(keysRemaining.size() + 1)));
+                        i += nextIndexForCeiling + 1;
                     }
 
                     // update our estimate
@@ -591,7 +592,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
                     if (ceilingPrimaryKeyMatchesKeyInRange)
                         sstableRowId = ceilingRowId;
                     else
-                        continue; // without incrementing i further. ceilingPrimaryKey is less than the PK at index i.
+                        continue; // without incrementing i further. ceilingPrimaryKey isn't the row of the PK at index i
                 }
                 // Increment here to simplify the sstableRowId < 0 logic.
                 i++;
