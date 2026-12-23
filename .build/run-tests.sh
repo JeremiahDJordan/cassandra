@@ -656,7 +656,7 @@ _main() {
       [ "jvm-dtest-apache-latest" != "${target}" ] || apache_tag="$(_latest_apache_50_tag)"
       [ -n "${apache_tag}" ] || error 1 "No Apache Cassandra 5.0 release tag found"
       apache_dir="$(_build_apache_dtest_jar "${apache_tag}")" || error 1 "Could not build the dtest jar of ${apache_tag}"
-      testlist=$( grep -rl 'extends ApacheMixedClusterTestBase' test/distributed | sed "s;^test/distributed/;;" | sort )
+      testlist=$( grep -rlE --include='*Test.java' 'extends Apache(MixedCluster|IndexFormat)TestBase' test/distributed | sed "s;^test/distributed/;;" | sort )
       [ -z "${test_name_regexp}" ] || testlist=$( echo "${testlist}" | _split_tests "${test_name_regexp}" || true )
       [ -n "${testlist}" ] || error 1 "No tests found for ${target} ${test_name_regexp}"
       set +o errexit
