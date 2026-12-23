@@ -119,9 +119,19 @@ public final class Hint
     /**
      * @return whether the hint was created after the last truncation of the table on this node
      */
-    boolean isAfterTruncation(TableId tableId)
+    private boolean isAfterTruncation(TableId tableId)
     {
         return creationTime > SystemKeyspace.getTruncatedAt(tableId);
+    }
+
+    /**
+     * @return the given part of the mutation without the updates for tables truncated since the hint's creation, or null
+     * if there are no others or the hint is expired
+     */
+    @Nullable
+    Mutation filterOutdated(Mutation part)
+    {
+        return isLive() ? part.filter(this::isAfterTruncation) : null;
     }
 
     void apply()

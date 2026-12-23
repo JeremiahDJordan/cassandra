@@ -377,9 +377,8 @@ final class HintsDispatcher implements AutoCloseable
                     public void run()
                     {
                         approxStartTimeNanos = MonotonicClock.Global.approxTime.now();
-                        // the local replica drops the updates of the tables truncated since the hint's creation, as
-                        // the other replicas do when they receive the rehinted hint
-                        Mutation filtered = mutation.filter(rehinted::isAfterTruncation);
+                        // as the other replicas do when they receive the rehinted hint
+                        Mutation filtered = rehinted.filterOutdated(mutation);
                         if (filtered != null)
                             filtered.apply();
                     }
@@ -583,9 +582,8 @@ final class HintsDispatcher implements AutoCloseable
         SplitMutation<Mutation> splitMutation = ConsensusMigrationMutationHelper.instance().splitMutationIntoAccordAndNormal(hint.mutation, cm);
         if (splitMutation.accordMutation == null)
             return new SplitHint(null, hint);
-        // The receiver of a hint drops the updates of the tables truncated since the hint's creation, but the updates
-        // applied through Accord don't reach it.
-        Mutation accordMutation = splitMutation.accordMutation.filter(hint::isAfterTruncation);
+        // unlike the normal part, it isn't filtered by the replicas
+        Mutation accordMutation = hint.filterOutdated(splitMutation.accordMutation);
         if (splitMutation.normalMutation == null)
             return new SplitHint(accordMutation, null);
         Hint normalHint = Hint.create(splitMutation.normalMutation, hint.creationTime, splitMutation.normalMutation.smallestGCGS());
