@@ -71,13 +71,13 @@ These unit test targets take a simple class name, e.g. `ant test-latest -Dtest.n
 | Target | Configuration |
 | :--- | :--- |
 | `test-latest` | mode `NONE`, BTI sstables, trie memtables, UCS, SAI as the default index |
-| `test-oa` | mode `NONE` |
+| `test-scm-none` | mode `NONE` |
 | `test-compression`, `test-cdc` | sstable compression, CDC |
 
 - Always pass the name: the default is the whole suite. It selects every file with that name, for `test-compression` also in
   `test/distributed`. A name that matches no file, such as a fully qualified one, runs nothing and still prints `BUILD SUCCESSFUL`.
 - For a list of classes, `ant testclasslist -Dtest.classlistfile=<file>`, with one per line, e.g.
-  `org/apache/cassandra/cql3/ListsTest.java`. Append `-latest`, `-oa`, `-compression` or `-cdc` to the target for the others.
+  `org/apache/cassandra/cql3/ListsTest.java`. Append `-latest`, `-scm-none`, `-compression` or `-cdc` to the target for the others.
 - A unit test class times out after 8 minutes by default (`test.timeout`, in ms).
 
 ### Results
