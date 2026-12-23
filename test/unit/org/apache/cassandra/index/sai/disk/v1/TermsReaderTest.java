@@ -459,7 +459,7 @@ public class TermsReaderTest extends SaiRandomizedTest
         return docLengths;
     }
 
-    /** @return the rows from {@code firstRow} to {@code lastRow} of a segment whose last row is {@code lastRow} */
+    /** @return the rows from {@code firstRow} to {@code lastRow} */
     static LazyMergePostingList.Rows rows(int firstRow, int lastRow)
     {
         return new LazyMergePostingList.Rows()
@@ -472,12 +472,6 @@ public class TermsReaderTest extends SaiRandomizedTest
 
             @Override
             public int lastRow()
-            {
-                return lastRow;
-            }
-
-            @Override
-            public int lastSegmentRow()
             {
                 return lastRow;
             }

@@ -48,7 +48,7 @@ public class MergePostingList extends IntMerger<PostingList> implements PostingL
         this.size = (int) Math.min(totalPostings, Integer.MAX_VALUE);
     }
 
-    public static PostingList merge(List<PostingList> postings)
+    public static PostingList merge(List<? extends PostingList> postings)
     {
         if (postings.isEmpty())
             return PostingList.EMPTY;

@@ -414,18 +414,23 @@ public class TermsReader implements Closeable
             this.rows = rows;
         }
 
-        public PostingList execute()
+        private TrieTermsDictionaryReader openTermsReader()
         {
             // The start is always included: the callers encode an exclusive lower bound in the bound itself, with
             // a terminator or as the term that follows it.
-            TrieTermsDictionaryReader reader = new TrieTermsDictionaryReader(termDictionaryFile.instantiateRebufferer(null, ReadPattern.SEQUENTIAL),
-                                                                             termDictionaryRoot,
-                                                                             lower,
-                                                                             upper,
-                                                                             true,
-                                                                             upperInclusive,
-                                                                             termFilter != null,
-                                                                             termDictionaryFileEncodingVersion);
+            return new TrieTermsDictionaryReader(termDictionaryFile.instantiateRebufferer(null, ReadPattern.SEQUENTIAL),
+                                                 termDictionaryRoot,
+                                                 lower,
+                                                 upper,
+                                                 true,
+                                                 upperInclusive,
+                                                 termFilter != null,
+                                                 termDictionaryFileEncodingVersion);
+        }
+
+        public PostingList execute()
+        {
+            TrieTermsDictionaryReader reader = openTermsReader();
             PostingList postings = null;
             try
             {
@@ -458,8 +463,7 @@ public class TermsReader implements Closeable
          * Merges the posting lists of the terms of the range accepted by the term filter, if any, into a single
          * posting list. It assumes that the posting list for each term is sorted.
          * <p>
-         * At most {@code max_lazy_posting_lists} of them are open at a time, plus the one being opened, see
-         * {@link LazyMergePostingList}.
+         * At most {@code max_lazy_posting_lists} of them are open at a time, see {@link LazyMergePostingList}.
          *
          * @param reader the terms of the range, which the returned posting list closes
          * @return the posting lists for the terms matching the query.
@@ -489,7 +493,7 @@ public class TermsReader implements Closeable
          */
         private class RangePostingLists implements LazyMergePostingList.Source
         {
-            private final TrieTermsDictionaryReader reader;
+            private TrieTermsDictionaryReader reader;
             private final IndexInput postingsInput;
             private final IndexInput postingsSummaryInput;
             private int steps = 0;
@@ -521,6 +525,13 @@ public class TermsReader implements Closeable
             }
 
             @Override
+            public void resetWalk()
+            {
+                reader.close();
+                reader = openTermsReader();
+            }
+
+            @Override
             public int firstRow()
             {
                 return rows.firstRow();
@@ -533,19 +544,13 @@ public class TermsReader implements Closeable
             }
 
             @Override
-            public int lastSegmentRow()
-            {
-                return rows.lastSegmentRow();
-            }
-
-            @Override
             public void checkpoint()
             {
                 context.checkpointPeriodically(++steps);
             }
 
             @Override
-            public PostingList open(long postingsOffset) throws IOException
+            public PostingsReader open(long postingsOffset) throws IOException
             {
                 opened++;
                 // All the users of the summary input seek before they read, so the readers can share it.

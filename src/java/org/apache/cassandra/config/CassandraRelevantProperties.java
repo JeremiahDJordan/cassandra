@@ -974,9 +974,8 @@ public enum CassandraRelevantProperties
 
     /**
      * The largest number of posting lists that a range, prefix or pattern query on a literal index keeps open in a
-     * segment, plus the one it is opening. Over more terms, the query records the next row of at most 16 times as
-     * many other lists, reopens them as its read reaches them, or reads all the lists into a set of the rows of its key
-     * range.
+     * segment. Over more terms, the query closes each list after it reads a window of rows from it, and opens it again
+     * when it needs more rows.
      */
     SAI_RANGE_QUERY_MAX_LAZY_POSTING_LISTS("cassandra.sai.range_query.max_lazy_posting_lists", "8192"),
 
