@@ -201,7 +201,7 @@ public class TrieTableScrubber implements IScrubber
                             if (sstable.filterFirst() && key.compareTo(sstable.getFirst()) < 0)
                                 continue;
                             DeletionAwareTrie<Object, TrieTombstoneMarker> trie = sstable.partitionTrieAt(frame.root);
-                            partition = sstable.wrapPartitionTrie(key, trie.get(ByteComparable.EMPTY), trie, metadata, false);
+                            partition = sstable.wrapPartitionTrie(key, trie.get(ByteComparable.EMPTY), trie, metadata);
                             readFully(partition, metadata);
                             lastKey = key;
                         }

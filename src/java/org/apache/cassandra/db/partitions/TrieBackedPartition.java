@@ -262,10 +262,10 @@ public class TrieBackedPartition implements Partition
                                              int rowCountIncludingStatic,
                                              int tombstoneCount,
                                              DeletionTime partitionLevelDeletion,
+                                             boolean hasDeletions,
                                              boolean hasStaticRow,
                                              DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
-                                             TableMetadata metadata,
-                                             boolean materializeRows)
+                                             TableMetadata metadata)
     {
         return new TrieBackedPartition(partitionKey, metadata.regularAndStaticColumns(), encodingStats, rowCountIncludingStatic, tombstoneCount,
                                        partitionLevelDeletion, hasStaticRow, trie, metadata)
@@ -273,7 +273,13 @@ public class TrieBackedPartition implements Partition
             @Override
             boolean materializeRows()
             {
-                return materializeRows;
+                return true;
+            }
+
+            @Override
+            boolean buildsRowsInOneWalk()
+            {
+                return !hasDeletions;
             }
         };
     }
@@ -410,6 +416,12 @@ public class TrieBackedPartition implements Partition
     /// Whether rows are presented as [BTreeRow]s rather than views of the trie. A consumer that walks a row more than
     /// once (e.g. a flush, which collects statistics and serializes) then walks the trie only once.
     boolean materializeRows()
+    {
+        return false;
+    }
+
+    /// Whether iterators can build the rows in one walk of the trie, which has no deletions then.
+    boolean buildsRowsInOneWalk()
     {
         return false;
     }
@@ -743,6 +755,15 @@ public class TrieBackedPartition implements Partition
         return row == null ? Rows.EMPTY_STATIC_ROW : row;
     }
 
+    /// Whether rows can have columns that are not selected or were dropped.
+    static boolean mayFilterColumns(ColumnFilter selection, TableMetadata droppedColumnsSource)
+    {
+        return !droppedColumnsSource.droppedColumns.isEmpty() ||
+               selection != null && (!selection.fetchesAllColumns(false) ||
+                                     !selection.fetchesAllColumns(true) ||
+                                     !selection.allFetchedColumnsAreQueried());
+    }
+
     /// Implementation of [UnfilteredRowIterator] for this partition.
     ///
     /// Looks for row and tombstone markers in the trie and presents each branch as a [TrieBackedRow] or
@@ -765,10 +786,7 @@ public class TrieBackedPartition implements Partition
             this.selection = selection;
             this.staticRow = staticRow;
             this.reversed = reversed;
-            this.mayFilterColumns = !droppedColumnsSource().droppedColumns.isEmpty() ||
-                                    selection != null && (!selection.fetchesAllColumns(false) ||
-                                                          !selection.fetchesAllColumns(true) ||
-                                                          !selection.allFetchedColumnsAreQueried());
+            this.mayFilterColumns = mayFilterColumns(selection, droppedColumnsSource());
         }
 
         Row filter(Row row)
@@ -854,14 +872,21 @@ public class TrieBackedPartition implements Partition
         if (bounds.length == 0)
             return UnfilteredRowIterators.noRowsIterator(metadata(), partitionKey, staticRow, partitionLevelDeletion(), reversed);
 
-        DeletionAwareTrie<Object, TrieTombstoneMarker> slicedTrie =
-            trie.intersect(TrieSet.ranges(BYTE_COMPARABLE_VERSION, bounds));
-        return new UnfilteredIterator(selection, slicedTrie, staticRow, reversed);
+        return unfilteredIterator(selection, trie.intersect(TrieSet.ranges(BYTE_COMPARABLE_VERSION, bounds)), staticRow, reversed);
+    }
+
+    private UnfilteredRowIterator unfilteredIterator(ColumnFilter selection, DeletionAwareTrie<Object, TrieTombstoneMarker> slicedTrie, Row staticRow, boolean reversed)
+    {
+        return buildsRowsInOneWalk()
+               ? new LiveRowIterator(metadata, partitionKey, selection, staticRow, stats, slicedTrie.cursor(Direction.fromBoolean(reversed)))
+               : new UnfilteredIterator(selection, slicedTrie, staticRow, reversed);
     }
 
     @Override
     public UnfilteredRowIterator unfilteredIterator(ColumnFilter selection, Slices slices, boolean reversed)
     {
+        if (slices == Slices.ALL && buildsRowsInOneWalk())
+            return unfilteredIterator(selection, trie, staticRow(selection), reversed);
         ByteComparable[] bounds = new ByteComparable[slices.size() * 2];
         int index = 0;
         for (Slice slice : slices)

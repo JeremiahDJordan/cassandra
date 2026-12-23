@@ -677,13 +677,10 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return openReason == OpenReason.MOVED_START;
     }
 
-    /// If `materializeRows` is set, the trie of each row is only walked once, however often the row is used. A writer can
-    /// copy rows that are not materialized.
     TrieBackedPartition wrapPartitionTrie(DecoratedKey key,
                                           @Nullable Object rootContent,
                                           DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie,
-                                          TableMetadata targetMetadata,
-                                          boolean materializeRows)
+                                          TableMetadata targetMetadata)
     {
         DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = normalizePartitionTrie(tailTrie, targetMetadata);
         Object normalizedRoot = normalized == tailTrie ? rootContent : normalized.get(ByteComparable.EMPTY);
@@ -695,10 +692,10 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                           partition.rowCountIncludingStatic,
                                           partition.tombstoneCount,
                                           partition.hasDeletionBranch() ? TrieTombstoneMarker.applicableDeletionOrLiveAtRoot(normalized) : DeletionTime.LIVE,
+                                          partition.hasDeletionBranch(),
                                           !header.columns().statics.isEmpty(),
                                           normalized,
-                                          targetMetadata,
-                                          materializeRows);
+                                          targetMetadata);
     }
 
     public final Builder unbuildTo(Builder builder, boolean sharedCopy)
@@ -1016,7 +1013,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             }
             found.close();
             notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, Operator.EQ, true, new TrieRowIndexEntry(OnDiskDeletionAwareTrie.rootOfTail(found.tailTrie)));
-            TrieBackedPartition partition = wrapPartitionTrie(key, found.rootContent, found.tailTrie, metadata(), true);
+            TrieBackedPartition partition = wrapPartitionTrie(key, found.rootContent, found.tailTrie, metadata());
             UnfilteredRowIterator delegate = partition.unfilteredIterator(selectedColumns, slices, reversed);
             return new RefHoldingRowIterator(this, delegate, ref);
         }

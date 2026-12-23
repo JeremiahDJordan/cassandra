@@ -865,6 +865,50 @@ public class TrieTableFormatTest extends CQLTester
         }
     }
 
+    /// Reads that don't take the trie read path return the same from an sstable as from the memtable.
+    @Test
+    public void testReadsOfAllKindsOfColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, c1 int, c2 text, s text static, sm map<int, text> static, a text, l list<int>, m map<text, int>, f frozen<set<int>>, "
+                    + "PRIMARY KEY (pk, c1, c2)) WITH memtable = 'trie'");
+        disableCompaction();
+        for (int pk = 1; pk <= 2; pk++)
+        {
+            execute("INSERT INTO %s (pk, s, sm) VALUES (?, 's', {1: 'one', 2: 'two'})", pk);
+            for (int c1 = 0; c1 < 5; c1++)
+                execute("INSERT INTO %s (pk, c1, c2, a, l, m, f) VALUES (?, ?, 'a', ?, [1, 2], {'x': 1, 'y': 2}, {3, 4})", pk, c1, "a" + c1);
+            execute("INSERT INTO %s (pk, c1, c2) VALUES (?, 1, 'ab')", pk);
+            execute("UPDATE %s SET a = 'only a cell', m['z'] = 3 WHERE pk = ? AND c1 = 1 AND c2 = 'b'", pk);
+            execute("UPDATE %s SET a = null WHERE pk = ? AND c1 = 3 AND c2 = 'a'", pk);
+        }
+        execute("DELETE m, l[0] FROM %s WHERE pk = 2 AND c1 = 0 AND c2 = 'a'");
+        execute("DELETE FROM %s WHERE pk = 2 AND c1 = 1 AND c2 = 'a'");
+        execute("DELETE FROM %s WHERE pk = 2 AND c1 > 3");
+        execute("INSERT INTO %s (pk, s) VALUES (3, 'only a static row')");
+
+        List<String> queries = new ArrayList<>(List.of("SELECT * FROM %s", "SELECT a FROM %s LIMIT 7", "SELECT DISTINCT pk, s FROM %s"));
+        for (String selection : List.of("*", "a", "m", "s, l", "c1", "m['x'], f"))
+            for (String restriction : List.of("", " AND c1 >= 1", " AND c1 = 1", " AND c1 = 1 AND c2 = 'a'", " AND c1 = 1 AND c2 = 'b'", " AND c1 = 1 AND c2 = 'c'",
+                                              " AND c1 IN (0, 3)", " LIMIT 3", " ORDER BY c1 DESC", " AND c1 < 3 ORDER BY c1 DESC"))
+                for (int pk = 1; pk <= 3; pk++)
+                    queries.add("SELECT " + selection + " FROM %s WHERE pk = " + pk + restriction);
+        List<Object[][]> expected = new ArrayList<>();
+        for (String query : queries)
+            expected.add(getRows(execute(query)));
+        SSTableFormat<?, ?> prev = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+        try
+        {
+            flush();
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(prev);
+        }
+        for (int i = 0; i < queries.size(); i++)
+            assertRows(execute(queries.get(i)), expected.get(i));
+    }
+
     @Test
     public void testOverlappingComplexSliceFilter() throws Throwable
     {

@@ -174,7 +174,7 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
             {
                 if (currentPartitions != null && currentPartitions.advance())
                 {
-                    nextPartition = sstable.wrapPartitionTrie(currentPartitions.key(), currentPartitions.partitionData(), currentPartitions.trie(), metadata, false);
+                    nextPartition = sstable.wrapPartitionTrie(currentPartitions.key(), currentPartitions.partitionData(), currentPartitions.trie(), metadata);
                     return true;
                 }
                 if (currentPartitions != null)
