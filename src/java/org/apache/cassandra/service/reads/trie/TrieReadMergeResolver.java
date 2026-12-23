@@ -25,6 +25,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 
 import com.dynatrace.hash4j.hashing.ByteAccess;
@@ -285,7 +286,10 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
             {
                 DroppedColumn dc = dropped.get(i);
                 updateBytes(h, dc.column.name.bytes);
-                h.putLong(dc.droppedTime);
+                // The schema tables have it in milliseconds, but the node that dropped the column can have it in microseconds
+                // until it restarts. If the column was added again, that decides which of its cells are returned.
+                boolean isAddedAgain = metadata.getColumn(dc.column.name) != null;
+                h.putLong(isAddedAgain ? dc.droppedTime : TimeUnit.MICROSECONDS.toMillis(dc.droppedTime));
             }
         }
         HashValue128 digest = h.get();
