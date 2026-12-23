@@ -197,29 +197,22 @@ if [[ ! -s "${DIST_DIR}/test_list.txt" ]] ; then
 fi
 
 if [[ "${DTEST_SPLIT_CHUNK}" =~ ^[0-9]+/[0-9]+$ ]]; then
-    split_cmd=split
-    ( split --help 2>&1 ) | grep -q "r/K/N" || split_cmd=gsplit
-    command -v ${split_cmd} >/dev/null 2>&1 || { echo >&2 "${split_cmd} needs to be installed"; exit 1; }
-    if [[ "${version}" =~ ^5\.0\.[0-9]+\.[0-9]+$ && "${DTEST_TARGET}" =~ ^dtest-upgrade(-novnode)?$ ]]; then
-        # CCM builds a git revision once per split. Share the splits equally among the upgrade sources
-        # when each source can fill its share. Leave other tests in their round-robin slots.
-        SPLIT_TESTS=$(awk -F '_Upgrade_|_To_indev_cc5::' -v part="${DTEST_SPLIT_CHUNK%/*}" -v total="${DTEST_SPLIT_CHUNK#*/}" '
-            NR == FNR {
-                if (NF == 3 && $2 !~ /_dse_/ && ++count[$2] == 1) group[$2] = groups++
-                next
-            }
-            FNR == 1 {
-                width = groups > 1 && total % groups == 0 ? total / groups : 0
-                for (source in count) if (count[source] < width) width = 0
-            }
-            {
-                slot = (FNR - 1) % total
-                if (width && NF == 3 && $2 in group) slot = group[$2] * width + used[$2]++ % width
-                if (slot == part - 1) print
-            }' "${DIST_DIR}/test_list.txt" "${DIST_DIR}/test_list.txt") || exit 1
-    else
-        SPLIT_TESTS=$(${split_cmd} -n r/${DTEST_SPLIT_CHUNK} ${DIST_DIR}/test_list.txt)
-    fi
+    # With upgrade_tests/shared_cluster.py, the generated upgrade tests of an upgrade path and number of nodes share a
+    # cluster, so each group of them runs in one split. The other tests are dealt out one by one to the splits after those
+    # of the groups, or to all of them if there are no more splits than groups.
+    [ -f upgrade_tests/shared_cluster.py ] && shared_clusters=1 || shared_clusters=0
+    SPLIT_TESTS=$(awk -v shared="${shared_clusters}" -v part="${DTEST_SPLIT_CHUNK%/*}" -v total="${DTEST_SPLIT_CHUNK#*/}" '
+        { group = shared && match($0, /Nodes[0-9]+RF[0-9]+_Upgrade_[^:]*::/) ? substr($0, RSTART, RLENGTH) : "" }
+        NR == FNR {
+            if (group && !(group in index_of)) index_of[group] = groups++
+            next
+        }
+        {
+            if (group) slot = index_of[group] % total
+            else if (total > groups) slot = groups + others++ % (total - groups)
+            else slot = others++ % total
+            if (slot == part - 1) print
+        }' "${DIST_DIR}/test_list.txt" "${DIST_DIR}/test_list.txt") || exit 1
     if [[ -z "${SPLIT_TESTS}" ]]; then
       # something has to run in the split to generate a nosetest xml result (and to not rerun all tests)
       echo "Hacking ${DTEST_TARGET} to run only first test found as no tests in split ${DTEST_SPLIT_CHUNK} were found: "
