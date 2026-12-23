@@ -21,9 +21,6 @@ import java.util.Arrays;
 import java.util.List;
 import javax.annotation.Nullable;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Clustering;
@@ -55,7 +52,6 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 /// Tracks row, per-partition, logical-byte, local-read-size, and scanned-tombstone limits for a local trie read.
 final class TrieReadLimitTracker
 {
-    private static final Logger logger = LoggerFactory.getLogger(TrieReadLimitTracker.class);
 
     final ReadCommand command;
     final ColumnFamilyStore cfs;
@@ -266,14 +262,7 @@ final class TrieReadLimitTracker
         RequestSensors sensors = RequestTracker.instance.get();
         if (sensors != null)
             sensors.incrementSensor(Context.from(command), Type.READ_BYTES, logicalLiveDataSize);
-        boolean isTombstoneWarningTriggered = tombstoneCounter.checkAndTriggerWarning();
         cfs.metric.incLiveRows(rowCount);
-        cfs.metric.incTombstones(visitedTombstones, isTombstoneWarningTriggered);
-        if (isTombstoneWarningTriggered)
-        {
-            MessageParams.add(ParamType.TOMBSTONE_WARNING, visitedTombstones);
-            logger.warn("Read {} live rows and {} tombstone cells for query {}",
-                        rowCount, visitedTombstones, command.toCQLString(Redaction.REDACT));
-        }
+        cfs.metric.incTombstones(visitedTombstones, tombstoneCounter.checkAndTriggerWarning());
     }
 }

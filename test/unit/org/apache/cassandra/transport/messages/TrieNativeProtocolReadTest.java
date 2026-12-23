@@ -56,10 +56,12 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.QueryInfoTrackerTest;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.transport.Connection;
@@ -704,6 +706,32 @@ public class TrieNativeProtocolReadTest extends CQLTester
         assertTrue(query, tracker.replicaPlans.get() > 0);
         return tracker.readPartitions + " partitions, " + tracker.readRows + " rows, "
                + tracker.readFilteredPartitions + " filtered partitions, " + tracker.readFilteredRows + " filtered rows";
+    }
+
+    @Test
+    public void testOneWarningOfScannedTombstones() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        for (int ck = 0; ck < 5; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, null)", ck);
+
+        int threshold = StorageService.instance.getTombstoneWarnThreshold();
+        StorageService.instance.setTombstoneWarnThreshold(3);
+        try
+        {
+            for (boolean usesTriePath : new boolean[]{ false, true })
+            {
+                DatabaseDescriptor.setTrieReadPathEnabled(usesTriePath);
+                ClientWarn.instance.captureWarnings();
+                executeCql(legacyQueryState(), formatQuery("SELECT * FROM %s WHERE pk = 0"), PageSize.NONE, null);
+                assertEquals(1, ClientWarn.instance.getWarnings().size());
+            }
+        }
+        finally
+        {
+            ClientWarn.instance.resetWarnings();
+            StorageService.instance.setTombstoneWarnThreshold(threshold);
+        }
     }
 
     /// Queries with an offset return all their rows at once.
