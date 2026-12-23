@@ -563,12 +563,14 @@ final class TrieSaiLocalReadExecutor
 
             TrieLocalReadExecutor.ExecutionContext ctx = session.ctx;
             TrieReadLimitTracker lt = ctx.limitTracker;
+            ctx.maybeDelayForTesting();
             lt.currentPartitionKey = key;
             if (lt.trackLocalReadSize)
                 lt.addLocalReadSize(ObjectSizes.sizeOnHeapOf(key.getKey()));
             int perPartitionAllowed = lt.limits.perPartitionRemainingFor(key);
             if (perPartitionAllowed <= 0 || !lt.admitsRow(key, 0, perPartitionAllowed, false))
                 return 0;
+            ctx.maybeDelayForTesting();
 
             ctx.sink.put(null, pkPrefix, pkPrefix.length, TrieBackedPartition.PARTITION_MARKER, false);
             byte[] rowFullPrefix = ctx.singlePartition ? row.rowPath : TrieReadMergeResolver.concat(pkPrefix, row.rowPath);

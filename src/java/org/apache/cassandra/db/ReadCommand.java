@@ -1235,10 +1235,28 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     private UnfilteredPartitionIterator maybeSlowDownForTesting(UnfilteredPartitionIterator iter)
     {
-        if (TEST_ITERATION_DELAY_MILLIS > 0 && !SchemaConstants.isSystemKeyspace(metadata().keyspace))
+        if (isSlowedDownForTesting())
             return Transformation.apply(iter, new DelayInjector());
         else
             return iter;
+    }
+
+    public boolean isSlowedDownForTesting()
+    {
+        return TEST_ITERATION_DELAY_MILLIS > 0 && !SchemaConstants.isSystemKeyspace(metadata().keyspace);
+    }
+
+    /**
+     * Waits like {@link DelayInjector} does for each partition and row, for reads that don't iterate over those.
+     *
+     * @return whether there was a delay
+     */
+    public boolean maybeDelayForTesting()
+    {
+        if (!isSlowedDownForTesting())
+            return false;
+        FBUtilities.sleepQuietly(TEST_ITERATION_DELAY_MILLIS);
+        return true;
     }
 
     /**

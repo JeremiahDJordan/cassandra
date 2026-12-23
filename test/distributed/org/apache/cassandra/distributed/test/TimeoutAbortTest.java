@@ -63,9 +63,20 @@ public class TimeoutAbortTest extends TestBaseImpl
     @Test
     public void timeoutTest() throws IOException, InterruptedException
     {
+        timeoutTest(false);
+    }
+
+    @Test
+    public void trieReadTimeoutTest() throws IOException, InterruptedException
+    {
+        timeoutTest(true);
+    }
+
+    private static void timeoutTest(boolean trieReadPath) throws IOException, InterruptedException
+    {
         try (WithProperties properties = new WithProperties().set(TEST_READ_ITERATION_DELAY_MS, 5000))
         {
-            timeoutTestWithAssertionConsumer(1000, errors -> assertFalse(errors.toString(), errors.stream().anyMatch(s -> s.contains("open RT bound"))));
+            timeoutTestWithAssertionConsumer(trieReadPath, 1000, errors -> assertFalse(errors.toString(), errors.stream().anyMatch(s -> s.contains("open RT bound"))));
         }
     }
 
@@ -74,7 +85,7 @@ public class TimeoutAbortTest extends TestBaseImpl
     {
         try (WithProperties properties = new WithProperties().set(TEST_READ_ITERATION_DELAY_MS, 1000))
         {
-            timeoutTestWithAssertionConsumer(0, errors -> {
+            timeoutTestWithAssertionConsumer(false, 0, errors -> {
                 for (String unexpectedError : UNEXPECTED_RT_BOUND_ERRORS)
                     assertFalse("a truncated range tombstone was reported as an error: " + errors,
                                 errors.stream().anyMatch(s -> s.contains(unexpectedError) && s.contains("ERROR")));
@@ -82,9 +93,11 @@ public class TimeoutAbortTest extends TestBaseImpl
         }
     }
 
-    private static void timeoutTestWithAssertionConsumer(long sleepMillis, Consumer<List<String>> assertionConsumer) throws IOException, InterruptedException
+    private static void timeoutTestWithAssertionConsumer(boolean trieReadPath, long sleepMillis, Consumer<List<String>> assertionConsumer) throws IOException, InterruptedException
     {
-        try (Cluster cluster = init(Cluster.build(1).start()))
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(config -> config.set("trie_read_path_enabled", trieReadPath))
+                                           .start()))
         {
             cluster.schemaChange(withKeyspace("create table %s.tbl (id int, ck1 int, ck2 int, d int, primary key (id, ck1, ck2))"));
             cluster.coordinator(1).execute(withKeyspace("delete from %s.tbl using timestamp 5 where id = 1 and ck1 = 77 "), ConsistencyLevel.ALL);

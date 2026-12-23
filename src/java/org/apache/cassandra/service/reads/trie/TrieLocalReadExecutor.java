@@ -617,11 +617,27 @@ public final class TrieLocalReadExecutor
                 cfs.metric.topReadPartitionTombstoneCount.addSample(dk.getKey(), limitTracker.visitedTombstones - tombstonesBefore);
         }
 
+        /// To be called for each row that is read, with the number of those up to it.
+        private void onRow(int rowsScanned)
+        {
+            maybeDelayForTesting();
+            if ((rowsScanned & 0xFF) == 0)
+                controller.checkForCancellation();
+        }
+
+        /// To be called for each partition and row that is read.
+        void maybeDelayForTesting()
+        {
+            if (command.maybeDelayForTesting())
+                controller.checkForCancellation();
+        }
+
         private void readPartition(DecoratedKey dk,
                                    byte[] pkPrefix,
                                    ClusteringIndexFilter clusteringFilter,
                                    List<TrieSourceCollector.PartitionSource> sources)
         {
+            maybeDelayForTesting();
             limitTracker.currentPartitionKey = dk;
             Slices slices = clusteringFilter.getSlices(currentMeta);
             // Without clustering columns any slice is all of the partition.
@@ -814,8 +830,7 @@ public final class TrieLocalReadExecutor
                         int rowsScanned = 0;
                         while (rowIter.hasNext())
                         {
-                            if ((++rowsScanned & 0xFF) == 0)
-                                controller.checkForCancellation();
+                            onRow(++rowsScanned);
 
                             RowEntry entry = rowIter.next();
                             if (TrieBackedPartition.isStaticClusteringPath(entry.clusteringBytes, 0, entry.clusteringBytes.length))
@@ -1031,7 +1046,7 @@ public final class TrieLocalReadExecutor
                                          ClusteringIndexFilter clusteringFilter,
                                          Slices slices)
         {
-            if (sources.size() != 1 || clusteringFilter.isReversed() || slices != Slices.ALL)
+            if (sources.size() != 1 || clusteringFilter.isReversed() || slices != Slices.ALL || command.isSlowedDownForTesting())
                 return false;
             TrieSourceCollector.PartitionSource source = sources.get(0);
             return canCopyRows(source)
@@ -1231,8 +1246,7 @@ public final class TrieLocalReadExecutor
                         int tag = TrieCellCodec.type(raw);
                         if (copyRows && path.keyPos > 0 && (tag == TrieCellCodec.TYPE_LIVENESS || tag == TrieCellCodec.TYPE_EMPTY_LIVENESS))
                         {
-                            if ((++rowsScanned & 0xFF) == 0)
-                                controller.checkForCancellation();
+                            onRow(++rowsScanned);
                             if (!limitTracker.admitsRow(dk, rowsInPartition, perPartitionAllowed, hasRowInPartition))
                                 break;
                             if (!emittedPartitionMarker)
@@ -1258,8 +1272,7 @@ public final class TrieLocalReadExecutor
                         }
                         if (curRowDepth < 0 && path.keyPos > 0 && (tag == TrieCellCodec.TYPE_LIVENESS || tag == TrieCellCodec.TYPE_EMPTY_LIVENESS))
                         {
-                            if ((++rowsScanned & 0xFF) == 0)
-                                controller.checkForCancellation();
+                            onRow(++rowsScanned);
 
                             curRowDepth = depth;
                             curRowPosition = pos;
@@ -1561,8 +1574,7 @@ public final class TrieLocalReadExecutor
                     Object content = BasicCursor.content(cursor, pos);
                     if (curRowDepth < 0 && content instanceof LivenessInfo && path.keyPos > 0)
                     {
-                        if ((++rowsScanned & 0xFF) == 0)
-                            controller.checkForCancellation();
+                        onRow(++rowsScanned);
 
                         if (TrieBackedPartition.isStaticClusteringPath(path.keyBytes, 0, path.keyPos))
                         {

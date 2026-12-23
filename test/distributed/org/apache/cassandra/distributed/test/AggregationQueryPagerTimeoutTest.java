@@ -16,13 +16,17 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.Assert;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import com.datastax.driver.core.PoolingOptions;
 import com.datastax.driver.core.ProtocolVersion;
@@ -55,8 +59,18 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
  * Checks how the aggregation timeout, the native transport timeout and the read (verb) timeout interact for aggregation
  * queries, which are internally executed as a sequence of sub-pages (see {@code AggregationQueryPager}).
  */
+@RunWith(Parameterized.class)
 public class AggregationQueryPagerTimeoutTest extends TestBaseImpl
 {
+    @Parameterized.Parameter
+    public boolean trieReadPath;
+
+    @Parameterized.Parameters(name = "trieReadPath={0}")
+    public static Collection<Object[]> data()
+    {
+        return List.of(new Object[]{ false }, new Object[]{ true });
+    }
+
     private static final int AGGREGATION_NATIVE_TRANSPORT_TIMEOUT_MILLIS = 2000;
     private static final int AGGREGATION_READ_TIMEOUT_MILLIS = 1000;
     /**
@@ -224,6 +238,7 @@ public class AggregationQueryPagerTimeoutTest extends TestBaseImpl
              Cluster control = init(Cluster.build().withNodes(1)
                                            .withInstanceInitializer(PreExecutionDelay::install)
                                            .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL)
+                                                                       .set("trie_read_path_enabled", trieReadPath)
                                                                        .set("read_request_timeout", readTimeoutMillis + "ms")
                                                                        .set("range_request_timeout", readTimeoutMillis + "ms")
                                                                        .set("native_transport_timeout", nativeTransportTimeoutMillis + "ms")
@@ -275,7 +290,7 @@ public class AggregationQueryPagerTimeoutTest extends TestBaseImpl
         static void install(ClassLoader cl, int nodeNumber)
         {
             new ByteBuddy().rebase(SelectStatement.class)
-                           .method(named("execute").and(takesArguments(QueryState.class, QueryOptions.class, Dispatcher.RequestTime.class)))
+                           .method(named("execute").or(named("executeForClient")).and(takesArguments(QueryState.class, QueryOptions.class, Dispatcher.RequestTime.class)))
                            .intercept(MethodDelegation.to(PreExecutionDelay.class))
                            .make()
                            .load(cl, ClassLoadingStrategy.Default.INJECTION);
