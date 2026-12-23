@@ -336,6 +336,13 @@ Upgrading
       `org.apache.cassandra.db:type=StorageService`, now takes effect: it changes the deadlines of requests, load
       shedding and when a queued request is refused. Before, a node kept using the timeout it had at its first request,
       although the getter returned the new one.
+    - A full repair with --sequential or --dc-parallel that is limited with -local, -dc or -hosts could leave out part
+      of the data and still report success. Run such repairs again once all nodes are upgraded, if possible within
+      gc_grace_seconds, as deleted data can come back otherwise. Until then, use the default parallel repair of
+      nodetool for them. This includes full repairs that a tool starts through JMX with dataCenters or hosts, unless it
+      sets parallelism to parallel: sequential is the default there. Let such tools set it until all nodes are
+      upgraded. A sequential or DC-parallel full repair of several tables now takes a snapshot of each table; before,
+      only of the first one.
 
 5.0.8
 ======
