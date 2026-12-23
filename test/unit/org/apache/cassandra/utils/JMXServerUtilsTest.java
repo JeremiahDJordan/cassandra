@@ -30,7 +30,10 @@ import javax.management.NotificationBroadcasterSupport;
 import javax.management.NotificationFilter;
 import javax.management.NotificationListener;
 import javax.management.ObjectName;
+import javax.management.remote.JMXConnector;
+import javax.management.remote.JMXConnectorFactory;
 import javax.management.remote.JMXConnectorServer;
+import javax.management.remote.JMXServiceURL;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -40,7 +43,11 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.config.JMXServerOptions;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.ConfigurationException;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_JMX_SERIAL_FILTER;
+import static org.apache.cassandra.config.CassandraRelevantProperties.JDK_SERIAL_FILTER;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 
@@ -79,6 +86,45 @@ public class JMXServerUtilsTest
         finally
         {
             mbs.unregisterMBean(name);
+        }
+    }
+
+    @Test
+    public void testSerialFilter() throws Exception
+    {
+        String jvmFilter = '!' + AtomicInteger.class.getName();
+        try (WithProperties properties = new WithProperties().set(JDK_SERIAL_FILTER, jvmFilter))
+        {
+            // the JVM-wide filter is added to the default
+            assertThatThrownBy(() -> invokeWithAtomicInteger()).hasStackTraceContaining("filter status: REJECTED");
+
+            // but not to a filter set for JMX
+            properties.set(CASSANDRA_JMX_SERIAL_FILTER, "maxdepth=64");
+            assertThatThrownBy(() -> invokeWithAtomicInteger()).hasStackTraceContaining("No such operation");
+        }
+
+        try (WithProperties properties = new WithProperties().set(CASSANDRA_JMX_SERIAL_FILTER, "maxarray=4MB"))
+        {
+            assertThatThrownBy(() -> invokeWithAtomicInteger()).isInstanceOf(ConfigurationException.class)
+                                                              .hasMessageContaining(CASSANDRA_JMX_SERIAL_FILTER.getKey())
+                                                              .hasMessageContaining("maxarray=4MB");
+        }
+    }
+
+    // Calls an operation that doesn't exist, so it fails unless the filter rejects the parameter first
+    private static void invokeWithAtomicInteger() throws Exception
+    {
+        int port = CQLTester.getAutomaticallyAllocatedPort(InetAddress.getLoopbackAddress());
+        JMXConnectorServer server = JMXServerUtils.createJMXServer(options(port, 0), "localhost");
+        try (JMXConnector client = JMXConnectorFactory.connect(new JMXServiceURL("service:jmx:rmi:///jndi/rmi://localhost:" + port + "/jmxrmi")))
+        {
+            client.getMBeanServerConnection().invoke(new ObjectName(ManagementFactory.RUNTIME_MXBEAN_NAME), "missing",
+                                                     new Object[]{ new AtomicInteger() },
+                                                     new String[]{ AtomicInteger.class.getName() });
+        }
+        finally
+        {
+            server.stop();
         }
     }
 

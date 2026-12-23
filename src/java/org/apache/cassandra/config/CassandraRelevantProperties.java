@@ -382,6 +382,8 @@ public enum CassandraRelevantProperties
     JAVA_VERSION("java.version"),
     /** Java Virtual Machine implementation name */
     JAVA_VM_NAME("java.vm.name"),
+    /** JVM-wide serial filter, which takes precedence over the security property of the same name */
+    JDK_SERIAL_FILTER("jdk.serialFilter"),
     JOIN_RING("cassandra.join_ring", "true"),
 
     /**

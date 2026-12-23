@@ -19,6 +19,7 @@
 package org.apache.cassandra.utils;
 
 import java.io.IOException;
+import java.io.ObjectInputFilter;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.management.ManagementFactory;
@@ -36,6 +37,7 @@ import java.rmi.RemoteException;
 import java.rmi.server.RMIClientSocketFactory;
 import java.rmi.server.RMIServerSocketFactory;
 import java.rmi.server.UnicastRemoteObject;
+import java.security.Security;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -196,8 +198,40 @@ public class JMXServerUtils
         // the credentials are a username and a password; the limits bound what reading them allocates
         env.put("jmx.remote.rmi.server.credentials.filter.pattern", "maxarray=16;maxdepth=2;maxbytes=65536;" + String.class.getName() + ";!*");
         // limits only for the parameters of calls, as MBean operations can take any type
-        env.put("jmx.remote.rmi.server.serial.filter.pattern", CassandraRelevantProperties.CASSANDRA_JMX_SERIAL_FILTER.getString());
+        env.put("jmx.remote.rmi.server.serial.filter.pattern", serialFilterPattern());
         return env;
+    }
+
+    private static String serialFilterPattern()
+    {
+        String pattern = CassandraRelevantProperties.CASSANDRA_JMX_SERIAL_FILTER.getString();
+        String jvmPattern = CassandraRelevantProperties.JDK_SERIAL_FILTER.getString();
+        if (jvmPattern == null)
+            jvmPattern = Security.getProperty(CassandraRelevantProperties.JDK_SERIAL_FILTER.getKey());
+
+        // the filter of a connection, unless it is empty, replaces the JVM-wide one
+        if (!Strings.isNullOrEmpty(jvmPattern))
+        {
+            if (!CassandraRelevantProperties.CASSANDRA_JMX_SERIAL_FILTER.isPresent())
+                pattern += ';' + jvmPattern;
+            else if (!pattern.isEmpty())
+                logger.warn("{} does not apply to the parameters of JMX calls, because {} is set",
+                            CassandraRelevantProperties.JDK_SERIAL_FILTER.getKey(), CassandraRelevantProperties.CASSANDRA_JMX_SERIAL_FILTER.getKey());
+        }
+
+        try
+        {
+            ObjectInputFilter.Config.createFilter(pattern);
+        }
+        catch (IllegalArgumentException e)
+        {
+            throw new ConfigurationException(String.format("Invalid serial filter '%s' for JMX calls, set by %s or %s: %s",
+                                                           pattern,
+                                                           CassandraRelevantProperties.CASSANDRA_JMX_SERIAL_FILTER.getKey(),
+                                                           CassandraRelevantProperties.JDK_SERIAL_FILTER.getKey(),
+                                                           e.getMessage()), e);
+        }
+        return pattern;
     }
 
     private static Map<String, Object> configureJmxAuthentication(JMXServerOptions options)
