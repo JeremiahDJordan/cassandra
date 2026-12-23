@@ -105,6 +105,7 @@ import org.reflections.util.ConfigurationBuilder;
 import org.reflections.util.NameHelper;
 
 import static java.util.stream.Stream.of;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SHUTDOWN_ANNOUNCE_DELAY_IN_MS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SUPERUSER_SETUP_DELAY_MS;
 import static org.apache.cassandra.distributed.impl.IsolatedExecutor.DEFAULT_SHUTDOWN_EXECUTOR;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.addressAndPort;
@@ -1103,6 +1104,8 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
     {
         logger.info("Closing cluster {}", this.clusterId);
         FBUtilities.closeQuietly(instanceInitializer);
+        // all the nodes go down, so none of them has to wait for the others to hear of its shutdown
+        properties.set(SHUTDOWN_ANNOUNCE_DELAY_IN_MS, 0);
         try (properties)
         {
             FBUtilities.waitOnFutures(instances.stream()
