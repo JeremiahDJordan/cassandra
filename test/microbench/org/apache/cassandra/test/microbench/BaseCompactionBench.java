@@ -53,6 +53,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.service.NativeTransportService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordService;
@@ -208,6 +209,7 @@ public abstract class BaseCompactionBench extends CQLTester
     @TearDown(Level.Trial)
     public void teardown() throws Throwable
     {
+        LifecycleTransaction.waitForDeletions();
         removeShutdownHooks();
         tearDownClass();
         nativeTransportGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly();
