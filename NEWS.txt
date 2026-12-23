@@ -314,6 +314,11 @@ Upgrading
       receives it is not upgraded yet, and can when the node that sends the data is truncated later than the one that
       receives it, or with the files of a bulk load that starts to send them after the TRUNCATE. A view update that
       was sent before the TRUNCATE and arrives after it can also leave a row in a materialized view.
+    - A repair or bulk load (sstableloader) of a table with materialized views now flushes the views too, and reports
+      success only after the table and its views are flushed. Before, rows of a view were lost if the node stopped
+      before the view was flushed for another reason. This is one more flush for each view and one of system.batches
+      for each stream session and table, so a repair with many sessions can leave more small sstables in the views and
+      in system.batches.
 
 5.0.8
 ======
