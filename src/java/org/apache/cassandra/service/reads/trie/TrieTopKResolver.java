@@ -23,12 +23,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.PriorityQueue;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
@@ -44,12 +45,14 @@ import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
+import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.FastByteOperations;
-import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// Coordinator selection of the global top-k rows of an SAI `ORDER BY` read from the trie responses of its replicas.
 ///
@@ -57,10 +60,13 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 /// scores or sort column values. Otherwise the responses are reconciled by [TrieDataResolver] and the best `LIMIT`
 /// rows are copied into a new response. Either way the result carries a [TrieReadResult#rowOrder()], so the rows are
 /// never sorted again by `TopKProcessor`.
+///
+/// Each replica returns up to `LIMIT` rows, so with many of them most rows have no chance. The responses are then first
+/// reduced to all versions of the rows that rank first in any of them. That is enough if after the reconciliation the
+/// first `LIMIT` rows still rank before every version that was left out.
 public final class TrieTopKResolver
 {
     private static final Comparator<byte[]> UNSIGNED = (a, b) -> FastByteOperations.compareUnsigned(a, 0, a.length, b, 0, b.length);
-    private static final byte[] EMPTY_BYTES = new byte[0];
 
     private final ReadCommand command;
     private final TableMetadata metadata;
@@ -203,13 +209,123 @@ public final class TrieTopKResolver
                                           List<TrieDataResolver.ReplicaResponse> responses)
     {
         // Exact deletion summaries let the merge reconcile every row without asking the replicas again.
+        int rowCount = 0;
         for (int i = 0; i < responses.size(); i++)
         {
             TrieReadResponse.TrieDataResponse rsp = responses.get(i).response;
             if (rsp.summaryMode() != TrieSummaryMode.EXACT || rsp.hasMoreData())
                 throw new FallbackException("Top-k responses need exact deletion summaries");
+            if (scored && rsp.rowCount > 0 && !rsp.hasRowScores())
+                throw new FallbackException("Response to an ANN or BM25 read has no row scores");
+            rowCount += rsp.rowCount;
         }
 
+        // Every replica of a row can return it.
+        int replicas = Keyspace.open(metadata.keyspace).getReplicationStrategy().getReplicationFactor().allReplicas;
+        for (long count = (long) limit * replicas; count <= rowCount / 2; count *= 4)
+        {
+            TrieReadResult result = mergeFirstRows(consistencyLevel, requestTime, responses, (int) count);
+            if (result != null)
+                return result;
+        }
+        return merge(consistencyLevel, requestTime, responses, null);
+    }
+
+    /// Merges the `count` rows that rank first in the responses. Returns null if others could be in the result.
+    @Nullable
+    private TrieReadResult mergeFirstRows(ConsistencyLevel consistencyLevel,
+                                          Dispatcher.RequestTime requestTime,
+                                          List<TrieDataResolver.ReplicaResponse> responses,
+                                          int count)
+    {
+        PriorityQueue<ResultRow> first = new PriorityQueue<>(count, rankComparator().reversed());
+        for (int i = 0; i < responses.size(); i++)
+            addFirstRows(responses.get(i).response, count, first);
+        ResultRow last = first.peek();
+        if (last == null)
+            return null;
+        TreeSet<byte[]> paths = new TreeSet<>(UNSIGNED);
+        for (ResultRow row : first)
+            paths.add(row.path);
+        byte[][] sortedPaths = paths.toArray(new byte[0][]);
+
+        List<TrieDataResolver.ReplicaResponse> reduced = new ArrayList<>(responses.size());
+        try
+        {
+            for (int i = 0; i < responses.size(); i++)
+            {
+                TrieReadResponse.TrieDataResponse rsp = copyRows(responses.get(i).response, sortedPaths, responses.get(i).response.deletionSummary);
+                if (rsp.rowCount > 0 || rsp.liveTrieLength() > 0 || !rsp.deletionSummary.isEmpty())
+                    reduced.add(new TrieDataResolver.ReplicaResponse(responses.get(i).replica, rsp));
+            }
+            return merge(consistencyLevel, requestTime, reduced, last);
+        }
+        finally
+        {
+            releaseAll(reduced, null);
+        }
+    }
+
+    /// Adds the rows of `rsp` that are among the first `count` of those in `first`, which has the last of them at its head.
+    private void addFirstRows(TrieReadResponse.TrieDataResponse rsp, int count, PriorityQueue<ResultRow> first)
+    {
+        if (rsp.rowCount == 0)
+            return;
+        int end = rsp.rowCount;
+        while (scored && first.size() == count && end > 0 && rsp.rowScores[end - 1] < first.peek().score)
+            --end;
+        Comparator<ResultRow> comparator = rankComparator();
+        int sortIdx = scored ? -1 : columnIndexIn(rsp, sortColumn);
+        try (RowWalk walk = new RowWalk(rsp))
+        {
+            int index = -1;
+            while (index < end - 1 && walk.next())
+            {
+                if (!walk.isRow())
+                {
+                    if (scored && hasOneRowPerPartition() && first.size() == count && rsp.rowScores[index + 1] < first.peek().score)
+                    {
+                        ++index;
+                        walk.skipPartition();
+                    }
+                    continue;
+                }
+                ++index;
+                ByteBuffer value = scored ? null : walk.readValue(sortIdx);
+                if (!scored && value == null)
+                    continue;
+                ResultRow last = first.size() < count ? null : first.peek();
+                if (last != null && compareRank(scored ? rsp.rowScores[index] : 0, value, last.score, last.valueSlice) > 0)
+                    continue;
+                ResultRow row = new ResultRow(index, walk.copyRowPath());
+                if (scored)
+                    row.setScore(rsp.rowScores[index], rsp.rowScoreTimestamps[index]);
+                else
+                    row.setRawValue(value, 0);
+                if (last != null)
+                {
+                    if (comparator.compare(row, last) > 0)
+                        continue;
+                    first.poll();
+                }
+                first.add(row);
+            }
+        }
+    }
+
+    private boolean hasOneRowPerPartition()
+    {
+        return metadata.comparator.size() == 0;
+    }
+
+    /// Reconciles the responses and selects the first `limit` rows. Returns null if there are fewer up to `last`, unless
+    /// that is null.
+    @Nullable
+    private TrieReadResult merge(ConsistencyLevel consistencyLevel,
+                                 Dispatcher.RequestTime requestTime,
+                                 List<TrieDataResolver.ReplicaResponse> responses,
+                                 @Nullable ResultRow last)
+    {
         // The score of a merged row comes from the replica whose sort cell won reconciliation.
         TreeMap<byte[], long[]> scores = new TreeMap<>(UNSIGNED);
         if (scored)
@@ -219,8 +335,6 @@ public final class TrieTopKResolver
                 TrieReadResponse.TrieDataResponse rsp = responses.get(i).response;
                 if (rsp.rowCount == 0)
                     continue;
-                if (!rsp.hasRowScores())
-                    throw new FallbackException("Response to an ANN or BM25 read has no row scores");
                 List<ResultRow> rows = readRows(rsp, -1);
                 if (rows.size() != rsp.rowCount)
                     throw new FallbackException("Response has " + rsp.rowCount + " rows but " + rows.size() + " were found");
@@ -270,8 +384,18 @@ public final class TrieTopKResolver
                 candidates.add(row);
             }
             candidates.sort(rankComparator());
+            if (last != null && (candidates.size() < limit || rankComparator().compare(candidates.get(limit - 1), last) > 0))
+                return null;
             List<ResultRow> selected = candidates.size() > limit ? candidates.subList(0, limit) : candidates;
-            return compact(merged, rows, selected);
+
+            byte[][] paths = new byte[selected.size()][];
+            for (int i = 0; i < paths.length; i++)
+                paths[i] = selected.get(i).path;
+            Arrays.sort(paths, UNSIGNED);
+            int[] rowOrder = new int[paths.length];
+            for (int i = 0; i < paths.length; i++)
+                rowOrder[i] = Arrays.binarySearch(paths, selected.get(i).path, UNSIGNED);
+            return new TrieReadResult(command, metadata, Collections.singletonList(copyRows(merged, paths, TrieReadResponse.DeletionSummary.NONE)), rowOrder);
         }
         finally
         {
@@ -279,152 +403,109 @@ public final class TrieTopKResolver
         }
     }
 
+    /// Orders rows by their score or value, and then by their key.
     private Comparator<ResultRow> rankComparator()
     {
-        Comparator<ResultRow> byRank;
-        if (scored)
-        {
-            byRank = (a, b) -> Float.compare(b.score, a.score);
-        }
-        else
-        {
-            byRank = (a, b) -> {
-                if (!a.hasValue() || !b.hasValue())
-                    return Boolean.compare(!a.hasValue(), !b.hasValue());
-                int c = valueComparator.compare(a.valueSlice, b.valueSlice);
-                return descending ? -c : c;
-            };
-        }
-        return byRank.thenComparingInt(r -> r.index);
+        return (a, b) -> {
+            int c = scored || (a.hasValue() && b.hasValue())
+                    ? compareRank(a.score, a.valueSlice, b.score, b.valueSlice)
+                    : Boolean.compare(!a.hasValue(), !b.hasValue());
+            return c != 0 ? c : UNSIGNED.compare(a.path, b.path);
+        };
     }
 
-    /// Streams the `selected` rows of `merged`, with their partitions' static rows, straight into a new
-    /// off-heap trie response via [ForwardOnDiskTrieWriter#addRaw] without decoding cell payloads.
-    private TrieReadResult compact(TrieReadResponse.TrieDataResponse merged, List<ResultRow> allRows, List<ResultRow> selected)
+    private int compareRank(float scoreA, @Nullable ByteBuffer valueA, float scoreB, @Nullable ByteBuffer valueB)
     {
-        TreeSet<byte[]> selectedRows = new TreeSet<>(UNSIGNED);
-        TreeSet<byte[]> selectedPartitions = new TreeSet<>(UNSIGNED);
-        for (int i = 0; i < selected.size(); i++)
-        {
-            selectedRows.add(selected.get(i).path);
-            selectedPartitions.add(selected.get(i).partitionPrefix);
-        }
+        if (scored)
+            return Float.compare(scoreB, scoreA);
+        int c = valueComparator.compare(valueA, valueB);
+        return descending ? -c : c;
+    }
 
-        RefCountedTrieBuffer liveTrieBuf = RefCountedTrieBuffer.EMPTY;
-        long liveTrieRoot = 0L;
-        if (!selected.isEmpty() && merged.liveTrieLength() > 0 && merged.liveTrieRootPos > 0)
+    /// Copies those rows of `rsp` whose path is in `paths`, which are in key order, into a new response, with their scores
+    /// and the static rows of the partitions that `paths` has rows of.
+    private TrieReadResponse.TrieDataResponse copyRows(TrieReadResponse.TrieDataResponse rsp,
+                                                       byte[][] paths,
+                                                       TrieReadResponse.DeletionSummary deletionSummary)
+    {
+        RefCountedTrieBuffer liveTrie = RefCountedTrieBuffer.EMPTY;
+        long root = 0;
+        int rowCount = 0;
+        float[] scores = rsp.hasRowScores() ? new float[paths.length] : null;
+        long[] scoreTimestamps = rsp.hasRowScores() ? new long[paths.length] : null;
+        if (paths.length > 0 && rsp.rowCount > 0)
         {
-            OnDiskCursor.DataDeserializer<ByteBuffer> rawSliceSerDe = OnDiskCursor::readSliceOrCopy;
-            Trie<ByteBuffer> trie = OnDiskTrie.open(merged.liveTrieBuffer(),
-                                                    rawSliceSerDe,
-                                                    TrieBackedPartition.BYTE_COMPARABLE_VERSION,
-                                                    false,
-                                                    merged.liveTrieRootPos);
-            try (PooledDirectDataOutputBuffer buffer = new PooledDirectDataOutputBuffer(Math.max(256, merged.liveTrieLength()));
+            int size = (int) Math.min(rsp.liveTrieLength(), 256 + 2L * rsp.liveTrieLength() * paths.length / rsp.rowCount);
+            try (PooledDirectDataOutputBuffer buffer = new PooledDirectDataOutputBuffer(Math.max(256, size));
                  ForwardOnDiskTrieWriter<ByteBuffer> writer = new ForwardOnDiskTrieWriter<>(buffer, (out, v) -> out.write(v));
-                 Cursor<ByteBuffer> cursor = trie.cursor(Direction.FORWARD))
+                 RowWalk walk = new RowWalk(rsp))
             {
-                TriePathReconstructor path = new TriePathReconstructor();
-                long pos = cursor.getPositionAndAssertFresh();
-                int partitionDepth = merged.isSinglePartition() ? 0 : -1;
-                boolean inSelectedPartition = merged.isSinglePartition();
-                int rowDepth = -1;
-                boolean inSelectedRow = false;
-                while (true)
+                int next = 0;
+                int index = -1;
+                while (walk.next())
                 {
-                    int depth = path.keyPos;
-                    if (rowDepth >= 0 && depth <= rowDepth)
-                        rowDepth = -1;
-                    ByteBuffer raw = BasicCursor.content(cursor, pos);
-                    if (raw != null && raw.hasRemaining())
+                    int c = -1;
+                    while (next < paths.length && (c = walk.comparePath(paths[next])) > 0)
+                        ++next;
+                    if (next == paths.length)
+                        break;
+                    if (walk.isRow())
                     {
-                        int tag = TrieCellCodec.type(raw);
-                        if (tag == TrieCellCodec.TYPE_PARTITION_MARKER || tag == TrieCellCodec.TYPE_PARTITION_DATA)
+                        ++index;
+                        if (c != 0)
+                            continue;
+                        if (scores != null)
                         {
-                            partitionDepth = depth;
-                            inSelectedPartition = selectedPartitions.contains(Arrays.copyOf(path.keyBytes, depth));
-                            if (inSelectedPartition)
-                                writer.addRaw(path.keyBytes, depth, raw, raw.position(), raw.remaining());
+                            if (index >= rsp.rowCount)
+                                throw new FallbackException("Response has more than " + rsp.rowCount + " rows");
+                            scores[rowCount] = rsp.rowScores[index];
+                            scoreTimestamps[rowCount] = rsp.rowScoreTimestamps[index];
                         }
-                        else if ((tag == TrieCellCodec.TYPE_LIVENESS || tag == TrieCellCodec.TYPE_EMPTY_LIVENESS)
-                                 && rowDepth < 0 && depth > partitionDepth)
+                        ++rowCount;
+                        writer.addBranch(walk.path.keyBytes, walk.path.keyPos, walk);
+                    }
+                    else if (walk.isInPartitionOf(paths[next]))
+                    {
+                        if (walk.isPartition())
                         {
-                            rowDepth = depth;
-                            inSelectedRow = TrieBackedPartition.isStaticClusteringPath(path.keyBytes, partitionDepth, depth - partitionDepth)
-                                            ? inSelectedPartition
-                                            : selectedRows.contains(Arrays.copyOf(path.keyBytes, depth));
-                            if (inSelectedRow)
-                                writer.addRaw(path.keyBytes, depth, raw, raw.position(), raw.remaining());
+                            ByteBuffer content = walk.partitionContent();
+                            writer.addRaw(walk.path.keyBytes, walk.path.keyPos, content, content.position(), content.remaining());
                         }
-                        else if (rowDepth >= 0 && inSelectedRow)
+                        else
                         {
-                            writer.addRaw(path.keyBytes, depth, raw, raw.position(), raw.remaining());
+                            writer.addBranch(walk.path.keyBytes, walk.path.keyPos, walk);
                         }
                     }
-                    long next = cursor.advanceMultiple(path);
-                    if (Cursor.isExhausted(next))
-                        break;
-                    TrieReadMergeResolver.advancePath(path, pos, next);
-                    pos = next;
+                    else if (walk.isPartition() && (scores == null || hasOneRowPerPartition()))
+                    {
+                        ++index;
+                        walk.skipPartition();
+                    }
                 }
-                liveTrieRoot = writer.finish();
+                root = writer.finish();
                 if (buffer.getLength() > 0)
-                    liveTrieBuf = RefCountedTrieBuffer.wrapPooled(buffer.detach());
+                    liveTrie = RefCountedTrieBuffer.wrapPooled(buffer.detach());
             }
             catch (IOException e)
             {
                 throw new IllegalStateException("Failed to serialize top-k trie response", e);
             }
         }
-
-        try
-        {
-            // The compact response holds the selected rows in key order; rowOrder lists them by rank.
-            List<ResultRow> inKeyOrder = new ArrayList<>(selected);
-            inKeyOrder.sort(Comparator.comparingInt(r -> r.index));
-            int[] compactIndex = new int[allRows.size()];
-            for (int i = 0; i < inKeyOrder.size(); i++)
-                compactIndex[inKeyOrder.get(i).index] = i;
-            int[] rowOrder = new int[selected.size()];
-            for (int i = 0; i < selected.size(); i++)
-                rowOrder[i] = compactIndex[selected.get(i).index];
-
-            ByteBuffer lastPartitionKey = null;
-            byte[] lastClusteringPath = null;
-            if (!inKeyOrder.isEmpty())
-            {
-                ResultRow last = inKeyOrder.get(inKeyOrder.size() - 1);
-                lastClusteringPath = Arrays.copyOfRange(last.path, last.partitionPrefix.length, last.path.length);
-                if (!merged.isSinglePartition())
-                {
-                    ByteComparable pk = ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, last.partitionPrefix);
-                    lastPartitionKey = BufferDecoratedKey.fromByteComparable(pk, TrieBackedPartition.BYTE_COMPARABLE_VERSION, metadata.partitioner).getKey();
-                }
-            }
-
-            long logicalSize = allRows.isEmpty() ? 0L : merged.logicalLiveDataSize * selected.size() / allRows.size();
-            int flags = TrieReadResponse.FLAG_SUMMARY_IS_EXACT | (merged.flags & TrieReadResponse.FLAG_SINGLE_PARTITION);
-            TrieReadResponse.TrieDataResponse compact = TrieReadResponse.TrieDataResponse.builder()
-                                                                                         .flags(flags)
-                                                                                         .tableSchemaVersion(merged.tableSchemaVersion)
-                                                                                         .generations(merged.viewGeneration, merged.truncateGeneration)
-                                                                                         .rowCount(selected.size())
-                                                                                         .logicalLiveDataSize(logicalSize)
-                                                                                         .singlePartitionKey(merged.singlePartitionKey)
-                                                                                         .lastRow(lastPartitionKey, lastClusteringPath)
-                                                                                         .liveEncodingStats(merged.liveEncodingStats)
-                                                                                         .staticColumns(merged.staticColumnNames, merged.staticColumnIndexes)
-                                                                                         .regularColumns(merged.regularColumnNames, merged.regularColumnIndexes)
-                                                                                         .liveTrie(liveTrieBuf, liveTrieRoot)
-                                                                                         .deletionSummary(TrieReadResponse.DeletionSummary.NONE)
-                                                                                         .build();
-            return new TrieReadResult(command, metadata, Collections.singletonList(compact), rowOrder);
-        }
-        catch (Throwable t)
-        {
-            liveTrieBuf.release();
-            throw t;
-        }
+        return TrieReadResponse.TrieDataResponse.builder()
+                                                .flags(rsp.flags)
+                                                .tableSchemaVersion(rsp.tableSchemaVersion)
+                                                .generations(rsp.viewGeneration, rsp.truncateGeneration)
+                                                .rowCount(rowCount)
+                                                .logicalLiveDataSize(rsp.rowCount == 0 ? 0 : rsp.logicalLiveDataSize * rowCount / rsp.rowCount)
+                                                .singlePartitionKey(rsp.singlePartitionKey)
+                                                .liveEncodingStats(rsp.liveEncodingStats)
+                                                .staticColumns(rsp.staticColumnNames, rsp.staticColumnIndexes)
+                                                .regularColumns(rsp.regularColumnNames, rsp.regularColumnIndexes)
+                                                .liveTrie(liveTrie, root)
+                                                .deletionSummary(deletionSummary)
+                                                .rowScores(scores == null ? null : Arrays.copyOf(scores, rowCount),
+                                                           scoreTimestamps == null ? null : Arrays.copyOf(scoreTimestamps, rowCount))
+                                                .build();
     }
 
     /// Returns the trie column index of `column` in `rsp`, or -1 if the response does not carry it.
@@ -460,7 +541,7 @@ public final class TrieTopKResolver
             TriePathReconstructor path = new TriePathReconstructor();
             long pos = cursor.getPositionAndAssertFresh();
             int partitionDepth = rsp.isSinglePartition() ? 0 : -1;
-            byte[] partitionPrefix = EMPTY_BYTES;
+            byte[] partitionPrefix = ByteArrayUtil.EMPTY_BYTE_ARRAY;
             boolean partitionHasRows = false;
             boolean partitionHasStatic = false;
             int rowDepth = -1;
@@ -485,7 +566,7 @@ public final class TrieTopKResolver
                     if (tag == TrieCellCodec.TYPE_PARTITION_MARKER || tag == TrieCellCodec.TYPE_PARTITION_DATA)
                     {
                         if (partitionDepth >= 0 && !partitionHasRows && partitionHasStatic && selectsFullPartition)
-                            rows.add(new ResultRow(rows.size(), staticPath(partitionPrefix), partitionPrefix));
+                            rows.add(new ResultRow(rows.size(), staticPath(partitionPrefix)));
                         partitionDepth = depth;
                         partitionPrefix = Arrays.copyOf(path.keyBytes, depth);
                         partitionHasRows = false;
@@ -498,7 +579,7 @@ public final class TrieTopKResolver
                         rowIsStatic = TrieBackedPartition.isStaticClusteringPath(path.keyBytes, partitionDepth, depth - partitionDepth);
                         if (!rowIsStatic)
                         {
-                            row = new ResultRow(rows.size(), Arrays.copyOf(path.keyBytes, depth), partitionPrefix);
+                            row = new ResultRow(rows.size(), Arrays.copyOf(path.keyBytes, depth));
                             row.live = tag == TrieCellCodec.TYPE_LIVENESS;
                         }
                     }
@@ -537,9 +618,169 @@ public final class TrieTopKResolver
                 partitionHasRows = true;
             }
             if (partitionDepth >= 0 && !partitionHasRows && partitionHasStatic && selectsFullPartition)
-                rows.add(new ResultRow(rows.size(), staticPath(partitionPrefix), partitionPrefix));
+                rows.add(new ResultRow(rows.size(), staticPath(partitionPrefix)));
         }
         return rows;
+    }
+
+    /// Goes through the partitions and rows of a response in key order. As the content of the trie, this has the type and
+    /// place of the payload of the node that the cursor went to last.
+    private static final class RowWalk implements OnDiskCursor.DataDeserializer<RowWalk>, ForwardOnDiskTrieWriter.BranchWriter, AutoCloseable
+    {
+        private final OnDiskCursor<RowWalk> cursor;
+        private final int[] columnEnd = new int[1];
+        private long position;
+        private int payloadType;
+        private long payloadStart;
+        /// If the payload is a cell, where its value starts.
+        private long valueStart;
+        private long payloadEnd;
+
+        private boolean isStarted;
+        private boolean isPartition;
+        /// The position of the current partition or row, and whether to go on after its branch.
+        private long branchPosition;
+        private boolean skipsBranch;
+
+        /// The path to the current partition or row. After [#readValue] it goes on into the row.
+        final TriePathReconstructor path = new TriePathReconstructor();
+        int partitionLength;
+        private int rowLength;
+
+        RowWalk(TrieReadResponse.TrieDataResponse rsp)
+        {
+            cursor = (OnDiskCursor<RowWalk>) OnDiskTrie.open(rsp.liveTrieBuffer(), this, TrieBackedPartition.BYTE_COMPARABLE_VERSION, false, rsp.liveTrieRootPos)
+                                                       .cursor(Direction.FORWARD);
+        }
+
+        @Override
+        public RowWalk deserialize(DataInputPlus in, int length) throws IOException
+        {
+            payloadStart = OnDiskCursor.position(in);
+            payloadEnd = payloadStart + length;
+            int header = in.readUnsignedByte();
+            payloadType = TrieCellCodec.type(header);
+            if (payloadType == TrieCellCodec.TYPE_CELL)
+            {
+                TrieCellCodec.skipTimes(header, in);
+                valueStart = OnDiskCursor.position(in);
+            }
+            return this;
+        }
+
+        /// Goes to the next partition or row, or returns false if there are no more.
+        boolean next()
+        {
+            if (!isStarted)
+                position = cursor.getPositionAndAssertFresh();
+            else if (skipsBranch)
+                moveTo(cursor.skipTo(Cursor.positionForSkippingBranch(branchPosition)));
+            else if (isPartition)
+                moveTo(cursor.advanceMultiple(path));
+            isStarted = true;
+            for (; !Cursor.isExhausted(position); moveTo(cursor.advanceMultiple(path)))
+            {
+                if (BasicCursor.content(cursor, position) == null)
+                    continue;
+                boolean isRow = payloadType == TrieCellCodec.TYPE_LIVENESS || payloadType == TrieCellCodec.TYPE_EMPTY_LIVENESS;
+                isPartition = payloadType == TrieCellCodec.TYPE_PARTITION_MARKER || payloadType == TrieCellCodec.TYPE_PARTITION_DATA;
+                if (!isRow && !isPartition)
+                    continue;
+                branchPosition = position;
+                skipsBranch = isRow;
+                if (isRow)
+                    rowLength = path.keyPos;
+                else
+                    partitionLength = path.keyPos;
+                return true;
+            }
+            return false;
+        }
+
+        /// Makes [#next] go on after the current partition.
+        void skipPartition()
+        {
+            skipsBranch = true;
+        }
+
+        private void moveTo(long next)
+        {
+            if (!Cursor.isExhausted(next))
+                TrieReadMergeResolver.advancePath(path, position, next);
+            position = next;
+        }
+
+        boolean isPartition()
+        {
+            return isPartition;
+        }
+
+        /// Whether this is at a row that is not the static one.
+        boolean isRow()
+        {
+            return !isPartition && !TrieBackedPartition.isStaticClusteringPath(path.keyBytes, partitionLength, rowLength - partitionLength);
+        }
+
+        int comparePath(byte[] other)
+        {
+            return FastByteOperations.compareUnsigned(path.keyBytes, 0, path.keyPos, other, 0, other.length);
+        }
+
+        boolean isInPartitionOf(byte[] other)
+        {
+            return other.length >= partitionLength
+                   && FastByteOperations.compareUnsigned(path.keyBytes, 0, partitionLength, other, 0, partitionLength) == 0;
+        }
+
+        byte[] copyRowPath()
+        {
+            return Arrays.copyOf(path.keyBytes, rowLength);
+        }
+
+        /// The content of the current partition.
+        ByteBuffer partitionContent()
+        {
+            return cursor.dataAt(payloadStart, payloadEnd);
+        }
+
+        /// Reads the value of a simple column of the current row, or null if it has none.
+        @Nullable
+        ByteBuffer readValue(int columnIndex)
+        {
+            while (true)
+            {
+                moveTo(cursor.advanceMultiple(path));
+                if (Cursor.isExhausted(position) || Cursor.depth(position) <= Cursor.depth(branchPosition))
+                {
+                    skipsBranch = false;
+                    return null;
+                }
+                if (BasicCursor.content(cursor, position) == null || payloadType != TrieCellCodec.TYPE_CELL)
+                    continue;
+                int index = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, rowLength, path.keyPos, columnEnd);
+                if (index >= columnIndex)
+                    return index == columnIndex ? cursor.dataAt(valueStart, payloadEnd) : null;
+            }
+        }
+
+        /// Copies the current row.
+        @Override
+        public void writeTo(DataOutputPlus out) throws IOException
+        {
+            long end = cursor.currentNodePosition();
+            for (long start = cursor.currentBranchStart(); start < end; )
+            {
+                ByteBuffer data = cursor.dataAt(start, end);
+                start += data.remaining();
+                out.write(data);
+            }
+        }
+
+        @Override
+        public void close()
+        {
+            cursor.close();
+        }
     }
 
     private static byte[] staticPath(byte[] partitionPrefix)
@@ -554,7 +795,6 @@ public final class TrieTopKResolver
         /// Position of the row in the key order of its response.
         final int index;
         final byte[] path;
-        final byte[] partitionPrefix;
         boolean live;
         boolean hasSortValue;
         @Nullable
@@ -563,11 +803,10 @@ public final class TrieTopKResolver
         float score;
         long scoreTimestamp;
 
-        ResultRow(int index, byte[] path, byte[] partitionPrefix)
+        ResultRow(int index, byte[] path)
         {
             this.index = index;
             this.path = path;
-            this.partitionPrefix = partitionPrefix;
         }
 
         boolean hasValue()
