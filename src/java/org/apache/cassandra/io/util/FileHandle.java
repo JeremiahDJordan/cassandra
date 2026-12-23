@@ -204,11 +204,25 @@ public class FileHandle extends SharedCloseableImpl
      */
     public RandomAccessReader createUncachedReader(long position)
     {
+        return createUncachedReader(rebuffererFactory, position);
+    }
+
+    /**
+     * Create a {@link RandomAccessReader} at {@code position} like {@link #createUncachedReader} that checks the checksum
+     * of every chunk of compressed data, see {@link RebuffererFactory#verifying()}.
+     */
+    public RandomAccessReader createVerifyingReader(long position)
+    {
+        return createUncachedReader(rebuffererFactory.verifying(), position);
+    }
+
+    private RandomAccessReader createUncachedReader(RebuffererFactory factory, long position)
+    {
         assert position >= 0 : "Position must be non-negative - file: " + channel.filePath() + ", position: " + position;
         Rebufferer.BufferHolder bufferHolder = position > 0
                                                ? Rebufferer.emptyBufferHolderAt(position)
                                                : Rebufferer.EMPTY;
-        return new RandomAccessReader(rebuffererFactory.instantiateUncachedRebufferer(), order, bufferHolder);
+        return new RandomAccessReader(factory.instantiateUncachedRebufferer(), order, bufferHolder);
     }
 
     /**

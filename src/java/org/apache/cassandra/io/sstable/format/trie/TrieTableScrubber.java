@@ -53,6 +53,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.SortedTableScrubber;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
+import org.apache.cassandra.io.util.ChunkWindow;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
@@ -179,7 +180,8 @@ public class TrieTableScrubber implements IScrubber
             writer.switchWriter(sstableWriter);
 
             // The partitions are found from the frames of Data.db, so that a damaged index loses nothing.
-            try (TrieTableFrameScanner frames = new TrieTableFrameScanner(sstable.dataFileHandle()))
+            try (TrieTableFrameScanner frames = new TrieTableFrameScanner(sstable.dataFileHandle());
+                 ChunkWindow data = new ChunkWindow(sstable.dataFileHandle().rebuffererFactory().verifying()))
             {
                 DecoratedKey lastKey = null;
                 for (TrieTableFrameScanner.Frame frame = frames.next(); frame != null; frame = frames.next())
@@ -200,7 +202,7 @@ public class TrieTableScrubber implements IScrubber
                                 throw new IOException("TrieTable partition " + key + " of " + frame + " is not after " + lastKey);
                             if (sstable.filterFirst() && key.compareTo(sstable.getFirst()) < 0)
                                 continue;
-                            DeletionAwareTrie<Object, TrieTombstoneMarker> trie = sstable.partitionTrieAt(frame.root);
+                            DeletionAwareTrie<Object, TrieTombstoneMarker> trie = sstable.partitionTrieAt(data, frame.root);
                             partition = sstable.wrapPartitionTrie(key, trie.get(ByteComparable.EMPTY), trie, metadata);
                             readFully(partition, metadata);
                             lastKey = key;

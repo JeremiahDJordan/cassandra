@@ -39,6 +39,15 @@ public interface RebuffererFactory extends ReaderFileProxy
     }
 
     /**
+     * A factory for the same file that bypasses the chunk cache, and whose rebufferers check the checksum of every chunk
+     * of compressed data they read, whatever {@code crc_check_chance} is. It is only valid while this factory is.
+     */
+    default RebuffererFactory verifying()
+    {
+        return this;
+    }
+
+    /**
      * Returns true when rebufferers returned by {@link #instantiateRebufferer(boolean)} for {@code isScan} satisfy
      * {@link Rebufferer#supportsConcurrentHolders()}.
      */

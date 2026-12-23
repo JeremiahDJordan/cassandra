@@ -756,6 +756,12 @@ public class ChunkCache
         }
 
         @Override
+        public RebuffererFactory verifying()
+        {
+            return source.verifying();
+        }
+
+        @Override
         public boolean supportsConcurrentHolders()
         {
             return true;

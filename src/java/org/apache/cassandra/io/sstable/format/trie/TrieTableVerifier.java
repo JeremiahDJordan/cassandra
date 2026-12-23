@@ -240,7 +240,7 @@ public class TrieTableVerifier implements IVerifier
     }
 
     /// Walks the whole index, whatever the first and last keys of the sstable say, and checks that its partitions are
-    /// framed in `Data.db` in order, each with its checksum and found by its key, that the frames take up the whole
+    /// framed in `Data.db` in order, each undamaged and found by its key, that the frames take up the whole
     /// file, and that the number of partitions, the first and last keys and the Bloom filter agree with the index.
     private void verifyIndexAndFrames() throws IOException
     {
@@ -268,7 +268,7 @@ public class TrieTableVerifier implements IVerifier
                         throw corrupt("TrieTable partition " + key + " is not indexed by its key");
                     if (filter != null && !filter.isPresent(key))
                         throw corrupt("TrieTable partition " + key + " is not in the Bloom filter");
-                    end = root + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
+                    end = root + sstable.frameTrailerSize();
                     if (count++ == 0)
                         first = key;
                     last = key;

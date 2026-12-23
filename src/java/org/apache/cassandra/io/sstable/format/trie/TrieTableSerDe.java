@@ -92,7 +92,7 @@ public final class TrieTableSerDe
     private static ByteBuffer readPartitionKey(DataInputPlus in) throws IOException
     {
         int length = in.readUnsignedVInt32();
-        if (length > FBUtilities.MAX_UNSIGNED_SHORT)
+        if (length < 0 || length > FBUtilities.MAX_UNSIGNED_SHORT)
             throw new IOException("Invalid length " + length + " of a TrieTable partition key");
         return ByteBufferUtil.read(in, length);
     }

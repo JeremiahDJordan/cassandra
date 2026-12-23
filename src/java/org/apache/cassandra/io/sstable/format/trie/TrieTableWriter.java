@@ -127,6 +127,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.cassandra.utils.concurrent.Transactional;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static org.apache.cassandra.io.util.FileHandle.Builder.NO_LENGTH_OVERRIDE;
@@ -160,6 +161,7 @@ public class TrieTableWriter extends SSTableWriter
     private final boolean isInternalKeyspace;
     private final SequentialWriter dataWriter;
     private final TrieTableOutput dataOut;
+    private final FrameTrailer frameTrailer;
     private final FileHandle.Builder dataFileBuilder = StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.DATA);
     private final SequentialWriter partitionsWriter;
     /// The metadata [#partitionsFileBuilder] opens `Partitions.db` with if it is encrypted.
@@ -291,7 +293,8 @@ public class TrieTableWriter extends SSTableWriter
             this.partitionsEncryption = pe;
             this.bloomFilter = bf;
             this.partitionIndex = pi;
-            this.dataOut = new TrieTableOutput(dw, TrieTablePartitionIndex.PageLayout.PLAIN, 0, true);
+            this.frameTrailer = FrameTrailer.of(dw instanceof CompressedSequentialWriter);
+            this.dataOut = new TrieTableOutput(dw, TrieTablePartitionIndex.PageLayout.PLAIN, 0, frameTrailer.hasChecksum);
             this.contentSerDe = new TrieTableSerDe.ContentSerDe(header);
             OnDiskTrieWriter.DataSerializer<Object> contentSerializer = new OnDiskTrieWriter.DataSerializer<>()
             {
@@ -477,12 +480,11 @@ public class TrieTableWriter extends SSTableWriter
             throw new AssertionError("Partitions must be written in strictly ascending order: last=" + last + ", current=" + key + " writing into " + getDataFile());
     }
 
-    /// Writes the header of a frame and returns the position the frame starts at.
-    private long beginFrame() throws IOException
+    /// Starts a frame and returns its position.
+    private long beginFrame()
     {
         long start = dataWriter.position();
         dataOut.resetChecksum();
-        dataOut.writeInt(TrieTablePartitionIndex.FRAME_MAGIC);
         liveStats.start();
         liveSummary.start();
         return start;
@@ -492,10 +494,7 @@ public class TrieTableWriter extends SSTableWriter
     /// partition to the index and statistics.
     private void endFrame(DecoratedKey key, long frameStart, long root, TrieTablePartitionData partitionData) throws IOException
     {
-        int checksum = dataOut.checksum();
-        dataWriter.writeLong(root - frameStart);
-        dataWriter.writeInt(checksum);
-        dataWriter.writeInt(TrieTablePartitionIndex.FRAME_END_MAGIC);
+        frameTrailer.write(dataWriter, root - frameStart, dataOut.checksum());
         addPartition(key, frameStart, root, partitionData);
     }
 
@@ -759,17 +758,10 @@ public class TrieTableWriter extends SSTableWriter
     {
         checkState(activeKey == null, "A partition is already being written");
         checkKeyOrder(key);
-        try
-        {
-            activeFrameMark = dataWriter.mark();
-            activeKey = key;
-            activeFrameStart = beginFrame();
-            encodeAgainst(key, encodingStats);
-        }
-        catch (IOException e)
-        {
-            throw new FSWriteError(e, getFilename());
-        }
+        activeFrameMark = dataWriter.mark();
+        activeKey = key;
+        activeFrameStart = beginFrame();
+        encodeAgainst(key, encodingStats);
     }
 
     /// Adds live content to the partition started with [#startCompactedPartition].
@@ -891,11 +883,12 @@ public class TrieTableWriter extends SSTableWriter
 
     /// Copies the frame of the partition `key` of the sstable `scan` reads, whose root is at `sourceRoot`, as it is. The
     /// sstable must pass [#canCopyPartitionsOf], and the partition must have a [LiveSummary] and nothing to purge. The
-    /// header, trailer and checksum of the frame are checked as it is copied.
+    /// frame is checked as it is copied, for which the scan must be a [verifying][TrieTableReader#openVerifyingScan] one.
     public void copyPartition(DecoratedKey key, TrieTableReader.Scan scan, long sourceRoot,
                               DeletionAwareTrie<Object, TrieTombstoneMarker> sourcePartition, TrieTablePartitionData partitionData)
     {
         checkState(activeKey == null, "A partition is being written");
+        checkArgument(scan.isVerifying(), "The scan does not check all that it reads");
         checkKeyOrder(key);
         TrieTableReader source = scan.reader();
         if (sourceRoot <= 0)
@@ -904,42 +897,39 @@ public class TrieTableWriter extends SSTableWriter
         long frameStart = dataWriter.position();
         liveStats.start();
         liveSummary.start();
-        collectCopiedPartitionStats(sourcePartition, partitionData.liveSummary, partitionData.encodingStats);
         long sourceStart;
-        long checksummedLength;
-        byte[] trailer = new byte[TrieTablePartitionIndex.FRAME_TRAILER_SIZE];
-        CRC32C crc = new CRC32C();
+        long frameLength;
+        FrameTrailer sourceTrailer = FrameTrailer.of(source.dataFileHandle());
+        CRC32C checksum = sourceTrailer.hasChecksum || frameTrailer.hasChecksum ? new CRC32C() : null;
         try (FileDataInput in = scan.data().createReader())
         {
+            collectCopiedPartitionStats(sourcePartition, partitionData.liveSummary, partitionData.encodingStats);
             in.seek(sourceRoot);
-            sourceStart = TrieTableReader.readFrameStart(in, source.dataFileHandle(), sourceRoot);
-            checksummedLength = sourceRoot - sourceStart;
-            long frameLength = checksummedLength + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
+            sourceStart = sourceTrailer.readStart(in, sourceRoot);
+            frameLength = sourceRoot - sourceStart;
             in.seek(sourceStart);
             byte[] buffer = new byte[(int) Math.min(frameLength, 1 << 16)];
-            long copied = 0;
-            while (copied < frameLength)
+            for (long copied = 0; copied < frameLength; )
             {
                 int chunk = (int) Math.min(frameLength - copied, buffer.length);
                 in.readFully(buffer, 0, chunk);
-                if (copied == 0)
-                    TrieTableReader.checkFrameHeader(buffer, chunk, sourceStart);
-                int checksummed = (int) Math.max(0, Math.min(chunk, checksummedLength - copied));
-                crc.update(buffer, 0, checksummed);
-                if (checksummed < chunk)
-                    System.arraycopy(buffer, checksummed, trailer, (int) (copied + checksummed - checksummedLength), chunk - checksummed);
+                if (checksum != null)
+                    checksum.update(buffer, 0, chunk);
                 writeCopied(buffer, chunk);
                 copied += chunk;
             }
+            byte[] trailer = new byte[sourceTrailer.size];
+            in.readFully(trailer);
+            sourceTrailer.check(ByteBuffer.wrap(trailer), sourceStart, sourceRoot, checksum);
         }
         catch (IOException | CorruptSSTableException e)
         {
             throw source.corrupt(e);
         }
-        checkCopiedFrame(source, sourceStart, trailer, checksummedLength, (int) crc.getValue());
         try
         {
-            addPartition(key, frameStart, frameStart + checksummedLength, partitionData);
+            frameTrailer.write(dataWriter, frameLength, checksum != null ? (int) checksum.getValue() : 0);
+            addPartition(key, frameStart, frameStart + frameLength, partitionData);
         }
         catch (IOException e)
         {
@@ -992,18 +982,6 @@ public class TrieTableWriter extends SSTableWriter
         {
             throw new FSWriteError(e, getFilename());
         }
-    }
-
-    private static void checkCopiedFrame(TrieTableReader source, long start, byte[] trailer, long checksummedLength, int checksum)
-    {
-        ByteBuffer trailerBuffer = ByteBuffer.wrap(trailer);
-        long frameLength = trailerBuffer.getLong();
-        int storedChecksum = trailerBuffer.getInt();
-        if (frameLength != checksummedLength || trailerBuffer.getInt() != TrieTablePartitionIndex.FRAME_END_MAGIC)
-            throw source.corrupt(new IOException("Invalid TrieTable partition frame trailer at " + (start + checksummedLength)));
-        if (storedChecksum != checksum)
-            throw source.corrupt(new IOException(String.format("TrieTable partition frame at %d has checksum 0x%08x, expected 0x%08x",
-                                                               start, checksum, storedChecksum)));
     }
 
     @Override

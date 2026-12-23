@@ -157,6 +157,12 @@ public final class ChunkWindow implements RebuffererFactory, Rebufferer
         return true;
     }
 
+    @Override
+    public RebuffererFactory verifying()
+    {
+        return source.verifying();
+    }
+
     /// Closing one of the readers does not affect the others.
     @Override
     public void closeReader()

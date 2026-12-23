@@ -28,10 +28,12 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntConsumer;
 
 import com.google.common.base.Throwables;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -47,10 +49,13 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.compaction.AbstractCompactionTask;
+import org.apache.cassandra.db.compaction.CompactionTasks;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -58,6 +63,8 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.BufferCellData;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.EncodingStats;
@@ -68,6 +75,7 @@ import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.compress.EncryptorTest;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
@@ -83,6 +91,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -95,7 +104,11 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.memory.BufferPools;
+import org.junit.function.ThrowingRunnable;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.BLOOM_FILTER_LAZY_LOADING;
+import static org.apache.cassandra.config.CassandraRelevantProperties.BLOOM_FILTER_LAZY_LOADING_THRESHOLD;
+import static org.apache.cassandra.config.CassandraRelevantProperties.BLOOM_FILTER_LAZY_LOADING_WINDOW;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -372,6 +385,91 @@ public class TrieTableLayoutTest extends CQLTester
             assertEquals(write, lengths[differ], Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables()).uncompressedLength());
         }
         assertTrue(write + ": " + lengths[1] + " and " + lengths[0], lengths[1] - lengths[0] <= rows * bytesPerRow + 50);
+    }
+
+    @Test
+    public void testOnlyUncompressedPartitionsHaveChecksums() throws Throwable
+    {
+        int partitions = 50;
+        long[] lengths = new long[2];
+        for (int isCompressed = 0; isCompressed < 2; isCompressed++)
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie' AND compression = " +
+                        (isCompressed == 1 ? "{'class': 'LZ4Compressor'}" : "{'enabled': false}"));
+            disableCompaction();
+            for (int pk = 0; pk < partitions; pk++)
+                execute("INSERT INTO %s (pk, v) VALUES (?, ?) USING TIMESTAMP 1", pk, pk);
+            flush();
+            lengths[isCompressed] = Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables()).uncompressedLength();
+            compact();
+            assertEquals(lengths[isCompressed], Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables()).uncompressedLength());
+        }
+        assertEquals(partitions * Integer.BYTES, lengths[0] - lengths[1]);
+    }
+
+    @Test
+    public void testCompactionCopiesPartitionsToOtherCompression() throws Throwable
+    {
+        String[] compressions = { "{'enabled': false}", "{'class': 'LZ4Compressor', 'chunk_length_in_kb': 4}" };
+        for (int from = 0; from < 2; from++)
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, s text static, v text, m map<text, int>, PRIMARY KEY (pk, ck)) " +
+                        "WITH memtable = 'trie' AND compression = " + compressions[from]);
+            disableCompaction();
+            insertPartitions(0);
+            insertPartitions(1);
+            flush();
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            TrieTableReader flushed = (TrieTableReader) Iterables.getOnlyElement(cfs.getLiveSSTables());
+            long flushedLength = flushed.uncompressedLength();
+            List<String> flushedContents = contents(flushed);
+            Object[][] rows = getRows(execute("SELECT * FROM %s"));
+
+            alterTable("ALTER TABLE %s WITH compression = " + compressions[1 - from]);
+            compact();
+            TrieTableReader compacted = (TrieTableReader) Iterables.getOnlyElement(cfs.getLiveSSTables());
+            assertEquals(from == 0, compacted.compression);
+            assertEquals(40 * Integer.BYTES, from == 0 ? flushedLength - compacted.uncompressedLength() : compacted.uncompressedLength() - flushedLength);
+            assertEquals(flushedContents, contents(compacted));
+            assertRows(execute("SELECT * FROM %s"), rows);
+            try (IVerifier verifier = compacted.getVerifier(cfs, new OutputHandler.LogOutput(), true, IVerifier.options().extendedVerification(true).build()))
+            {
+                verifier.verify();
+            }
+        }
+    }
+
+    @Test
+    public void testCopyOfLivePartitionIsSameForCompressedData() throws Throwable
+    {
+        List<List<ByteBuffer>> copies = new ArrayList<>();
+        for (String compression : new String[]{ "{'enabled': false}", "{'class': 'LZ4Compressor', 'chunk_length_in_kb': 4}" })
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, s text static, v text, m map<text, int>, PRIMARY KEY (pk, ck)) " +
+                        "WITH memtable = 'trie' AND compression = " + compression);
+            disableCompaction();
+            insertPartitions(0);
+            insertPartitions(1);
+            for (int ck = 0; ck < 50; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (100, ?, ?) USING TIMESTAMP 1", ck, "v".repeat(300) + ck);
+            flush();
+            TrieTableReader reader = (TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+            List<ByteBuffer> copied = new ArrayList<>();
+            for (int pk : new int[]{ 0, 7, 39, 100 })
+            {
+                DecoratedKey key = reader.decorateKey(Int32Type.instance.decompose(pk));
+                reader.copyLivePartition(reader.normalizedPartitionTrie(key, reader.metadata()), null, copy -> {
+                    try (DataOutputBuffer out = new DataOutputBuffer())
+                    {
+                        copy.writeTo(out);
+                        assertEquals(copy.length(), out.getLength());
+                        copied.add(out.asNewBuffer());
+                    }
+                });
+            }
+            copies.add(copied);
+        }
+        assertEquals(copies.get(0), copies.get(1));
     }
 
     @Test
@@ -661,7 +759,13 @@ public class TrieTableLayoutTest extends CQLTester
     @Test
     public void testVerifierDetectsCorruptFrame() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        testVerifierDetectsCorruptFrame("compression = {'enabled': false}", "has checksum");
+        testVerifierDetectsCorruptFrame("compression = {'class': 'NoopCompressor'} AND crc_check_chance = 0", "CorruptBlockException");
+    }
+
+    private void testVerifierDetectsCorruptFrame(String options, String expected) throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH memtable = 'trie' AND " + options);
         disableCompaction();
         for (int pk = 0; pk < 20; pk++)
             execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, "value-" + pk);
@@ -670,13 +774,13 @@ public class TrieTableLayoutTest extends CQLTester
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
         // A byte of a value in the middle of the first frame.
-        long firstRoot;
+        DecoratedKey first;
         try (KeyReader keyReader = reader.keyReader())
         {
-            DecoratedKey first = cfs.decorateKey(keyReader.key());
-            firstRoot = OnDiskDeletionAwareTrie.rootOfTail(reader.normalizedPartitionTrie(first, reader.metadata()));
-            assertEquals(0L, reader.verifyFrame(firstRoot));
+            first = cfs.decorateKey(keyReader.key());
         }
+        long firstRoot = OnDiskDeletionAwareTrie.rootOfTail(reader.normalizedPartitionTrie(first, reader.metadata()));
+        assertEquals(0L, reader.verifyFrame(firstRoot));
         File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
         if (ChunkCache.instance != null)
             ChunkCache.instance.invalidateFileNow(dataFile);
@@ -688,6 +792,7 @@ public class TrieTableLayoutTest extends CQLTester
             file.seek(position);
             file.write(b ^ 0x40);
         }
+        assertThrows(CorruptSSTableException.class, () -> reader.verifyFrame(firstRoot));
         cfs.clearUnsafe();
         // Without the digest of the whole file, the verifier checks the frames.
         for (Component component : reader.descriptor.discoverComponents())
@@ -701,7 +806,7 @@ public class TrieTableLayoutTest extends CQLTester
                                                        IVerifier.options().extendedVerification(true).build()))
         {
             RuntimeException e = assertThrows(RuntimeException.class, verifier::verify);
-            assertTrue(Throwables.getStackTraceAsString(e), Throwables.getStackTraceAsString(e).contains("has checksum"));
+            assertTrue(Throwables.getStackTraceAsString(e), Throwables.getStackTraceAsString(e).contains(expected));
         }
         finally
         {
@@ -1094,19 +1199,45 @@ public class TrieTableLayoutTest extends CQLTester
     @Test
     public void testCompactionRefusesToCopyDamagedFrame() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) " +
-                    "WITH memtable = 'trie' AND compression = {'enabled': false}");
+        // With 50 rows, a partition takes several chunks.
+        for (int rows : new int[]{ 1, 50 })
+        {
+            testCompactionRefusesToCopyDamagedFrame("compression = {'enabled': false}", rows, "has checksum");
+            testCompactionRefusesToCopyDamagedFrame("compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4}", rows, "CorruptBlockException");
+            testCompactionRefusesToCopyDamagedFrame("compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4} AND crc_check_chance = 0", rows, "CorruptBlockException");
+        }
+    }
+
+    private void testCompactionRefusesToCopyDamagedFrame(String options, int rows, String expected) throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND " + options);
         disableCompaction();
         for (int pk = 0; pk < 20; pk++)
-            execute("INSERT INTO %s (pk, ck, v) VALUES (?, 0, ?) USING TIMESTAMP 1000", pk, "value-" + pk + "-xxxxxxxxxxxxxxxxxxxx");
+        {
+            for (int ck = 0; ck < rows; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?) USING TIMESTAMP 1000", pk, ck, "value-" + pk + '-' + ck + '-' + "x".repeat(200));
+        }
         flush();
 
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+        damageValue(reader, "value-7-" + rows / 2 + "-xxxxxxxxxx");
+
+        Throwable failure = assertThrows(Throwable.class, cfs::forceMajorCompaction);
+        String trace = Throwables.getStackTraceAsString(failure);
+        assertTrue(trace, Iterables.any(Throwables.getCausalChain(failure), t -> t instanceof CorruptSSTableException));
+        assertTrue(trace, trace.contains(expected));
+        assertTrue(reader.isMarkedSuspect());
+        reader.unmarkSuspect();
+        assertEquals(Collections.singleton(reader), cfs.getLiveSSTables());
+    }
+
+    /// Changes a byte of the value that starts with `valueStart`, which reads correctly but fails a checksum.
+    private static void damageValue(SSTableReader reader, String valueStart) throws Throwable
+    {
         File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
         byte[] data = Files.readAllBytes(dataFile.toPath());
-        // A byte of a value, which reads correctly but fails the checksum of its frame.
-        byte[] value = "value-7-xxxxxxxxxxxxxxxxxxxx".getBytes(StandardCharsets.UTF_8);
+        byte[] value = valueStart.getBytes(StandardCharsets.UTF_8);
         int position = -1;
         for (int i = 0; i <= data.length - value.length && position < 0; i++)
         {
@@ -1121,14 +1252,128 @@ public class TrieTableLayoutTest extends CQLTester
             file.seek(position);
             file.write(data[position] ^ 0x01);
         }
+    }
 
-        Throwable failure = assertThrows(Throwable.class, cfs::forceMajorCompaction);
+    @Test
+    public void testCompactionMarksOnlyDamagedSourceOfPartition() throws Throwable
+    {
+        for (int damaged = 0; damaged < 2; damaged++)
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' " +
+                        "AND compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4} AND crc_check_chance = 0");
+            disableCompaction();
+            List<SSTableReader> sstables = flushTwoSourcesOfPartition();
+            damageValue(sstables.get(damaged), "value-" + (100 + damaged) + "-xxxxxxxxxx");
+            assertCompactionMarksOnly(sstables, damaged, "CorruptBlockException");
+        }
+    }
+
+    @Test
+    public void testCompactionMarksOnlySourceWithInvalidExpirationTime() throws Throwable
+    {
+        Config.CorruptedTombstoneStrategy strategy = DatabaseDescriptor.getCorruptedTombstoneStrategy();
+        DatabaseDescriptor.setCorruptedTombstoneStrategy(Config.CorruptedTombstoneStrategy.exception);
+        try
+        {
+            // The order in which compaction reads the sstables depends on their identifiers, which are random.
+            for (int run = 0; run < 12; run++)
+            {
+                int invalid = run % 2;
+                createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+                disableCompaction();
+                List<SSTableReader> sstables = flushTwoSourcesOfPartition(half -> {
+                    if (half != invalid)
+                        return;
+                    TableMetadata metadata = currentTableMetadata();
+                    Row.Builder row = BTreeRow.unsortedBuilder();
+                    row.newRow(Clustering.make(Int32Type.instance.decompose(1000)));
+                    // It cannot expire before its TTL.
+                    row.addPrimaryKeyLivenessInfo(LivenessInfo.withExpirationTime(1000, 100, 50));
+                    row.addCell(BufferCell.live(metadata.getColumn(UTF8Type.instance.decompose("v")), 1000, UTF8Type.instance.decompose("invalid")));
+                    new Mutation(PartitionUpdate.singleRowUpdate(metadata, metadata.partitioner.decorateKey(Int32Type.instance.decompose(1)), row.build())).apply();
+                });
+                assertCompactionMarksOnly(sstables, invalid, "MarshalException");
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setCorruptedTombstoneStrategy(strategy);
+        }
+    }
+
+    @Test
+    public void testCompactionMarksOnlyDamagedOverlappingSSTable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' " +
+                    "AND gc_grace_seconds = 0 AND compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4}");
+        disableCompaction();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1000, 'overlapping-xxxxxxxxxx') USING TIMESTAMP 1000");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieTableReader overlapping;
+        // Until its Bloom filter is loaded, the data of an overlapping sstable is read to find whether it has a partition.
+        try (WithProperties properties = new WithProperties().set(BLOOM_FILTER_LAZY_LOADING, true)
+                                                             .set(BLOOM_FILTER_LAZY_LOADING_WINDOW, 0)
+                                                             .set(BLOOM_FILTER_LAZY_LOADING_THRESHOLD, 1000))
+        {
+            cfs.clearUnsafe();
+            cfs.loadNewSSTables();
+            overlapping = (TrieTableReader) Iterables.getOnlyElement(cfs.getLiveSSTables());
+        }
+        assertTrue(overlapping.isLazyBloomFilter());
+
+        List<SSTableReader> sources = flushTwoSourcesOfPartition();
+        execute("DELETE FROM %s USING TIMESTAMP 2000 WHERE pk = 1 AND ck = 0");
+        flush();
+        List<SSTableReader> sstables = new ArrayList<>(Sets.difference(cfs.getLiveSSTables(), Collections.singleton(overlapping)));
+        assertEquals(sources.size() + 1, sstables.size());
+        damageValue(overlapping, "overlapping-xxxxxxxxxx");
+
+        try (CompactionTasks tasks = cfs.getCompactionStrategy().getUserDefinedTasks(sstables, FBUtilities.nowInSeconds() + 1000))
+        {
+            AbstractCompactionTask task = Iterables.getOnlyElement(tasks);
+            sstables.add(overlapping);
+            assertCompactionMarksOnly(task::execute, sstables, sstables.size() - 1, "CorruptBlockException");
+        }
+    }
+
+    private List<SSTableReader> flushTwoSourcesOfPartition() throws Throwable
+    {
+        return flushTwoSourcesOfPartition(half -> {});
+    }
+
+    /// Writes a partition of several chunks with the rows of each parity in an sstable of their own.
+    private List<SSTableReader> flushTwoSourcesOfPartition(IntConsumer beforeFlush) throws Throwable
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        List<SSTableReader> sstables = new ArrayList<>();
+        for (int half = 0; half < 2; half++)
+        {
+            for (int ck = half; ck < 200; ck += 2)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?) USING TIMESTAMP 1000", ck, "value-" + ck + '-' + "x".repeat(200));
+            beforeFlush.accept(half);
+            Set<SSTableReader> before = cfs.getLiveSSTables();
+            flush();
+            sstables.add(Iterables.getOnlyElement(Sets.difference(cfs.getLiveSSTables(), before)));
+        }
+        return sstables;
+    }
+
+    private void assertCompactionMarksOnly(List<SSTableReader> sstables, int marked, String expected)
+    {
+        assertCompactionMarksOnly(getCurrentColumnFamilyStore()::forceMajorCompaction, sstables, marked, expected);
+    }
+
+    private static void assertCompactionMarksOnly(ThrowingRunnable compaction, List<SSTableReader> sstables, int marked, String expected)
+    {
+        Throwable failure = assertThrows(Throwable.class, compaction);
         String trace = Throwables.getStackTraceAsString(failure);
         assertTrue(trace, Iterables.any(Throwables.getCausalChain(failure), t -> t instanceof CorruptSSTableException));
-        assertTrue(trace, trace.contains("has checksum"));
-        assertTrue(reader.isMarkedSuspect());
-        reader.unmarkSuspect();
-        assertEquals(Collections.singleton(reader), cfs.getLiveSSTables());
+        assertTrue(trace, trace.contains(expected));
+        for (int i = 0; i < sstables.size(); i++)
+            assertEquals(i == marked, sstables.get(i).isMarkedSuspect());
+        sstables.get(marked).unmarkSuspect();
     }
 
     @Test

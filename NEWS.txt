@@ -387,11 +387,14 @@ New features
       mode other than `NONE` refuse whole `trie` SSTables in streams, so select `trie` only once every node runs with
       `storage_compatibility_mode: NONE`. A node that writes `trie` SSTables writes the partitions it receives from
       peers that do not send whole `trie` SSTables in the `trie` format as well. Scrub finds the partitions of a `trie`
-      SSTable from `Data.db` alone and skips those whose checksum fails or whose key is not after the previous
+      SSTable from `Data.db` alone and skips those that are damaged or whose key is not after the previous
       partition's. The offline scrubber (`sstablescrub`) also scrubs a `trie` SSTable whose `Partitions.db` is missing
       or cannot be read, on which the other offline tools fail. If the footer of `Partitions.db` cannot be read, the
       scrub takes the columns of the SSTable to be numbered as in the current table, which is only right if no column
-      was added or dropped since the SSTable was written.
+      was added or dropped since the SSTable was written. Scrub and extended verification of `trie` SSTables check the
+      checksums of all the compressed chunks they read, whatever the table's `crc_check_chance` is. So do compactions
+      that merge `trie` SSTables directly. Others, such as those of tables with indexes or counters or with inputs in
+      another format, follow `crc_check_chance`.
     - An opt-in tombstone-independent trie read path (`trie_read_path_enabled`, default `false`) is available when all
       participating replicas speak a messaging version from DS 23 up to, but not including, DS 30. DataStax 6.0 nodes do
       not support it. When a read touches more deletion markers than `trie_read_exact_tombstone_budget` (default derived

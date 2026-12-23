@@ -45,12 +45,13 @@ final class TrieTableOutput implements DataOutputPlus
 
     void resetChecksum()
     {
-        checksum.reset();
+        if (checksum != null)
+            checksum.reset();
     }
 
     int checksum()
     {
-        return (int) checksum.getValue();
+        return checksum != null ? (int) checksum.getValue() : 0;
     }
 
     @Override

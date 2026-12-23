@@ -211,15 +211,15 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                             root);
     }
 
-    /// The trie of the partition whose root is at `root` in `Data.db`.
-    OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrieAt(long root)
+    /// The trie of the partition whose root is at `root` in the `Data.db` read through `dataFile`.
+    OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrieAt(RebuffererFactory dataFile, long root)
     {
-        return partitionTrieAt(root, false);
+        return partitionTrieAt(dataFile, root, false);
     }
 
-    private OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrieAt(long root, boolean zeroCopyValueSlices)
+    private OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrieAt(RebuffererFactory dataFile, long root, boolean zeroCopyValueSlices)
     {
-        return OnDiskDeletionAwareTrie.open(dfile.rebuffererFactory(),
+        return OnDiskDeletionAwareTrie.open(dataFile,
                                             zeroCopyValueSlices ? zeroCopyContentSerDe : contentSerDe,
                                             markerSerDe,
                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
@@ -252,7 +252,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         long root = TrieTablePartitionIndex.find(indexTrie, key);
         if (root < 0)
             return null;
-        OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> partition = partitionTrieAt(root, zeroCopyValueSlices).openAtRoot();
+        OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> partition = partitionTrieAt(dfile.rebuffererFactory(), root, zeroCopyValueSlices).openAtRoot();
         boolean isFound = false;
         try
         {
@@ -371,7 +371,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             throw new CorruptSSTableException(new IOException("Invalid TrieTable partition root position " + root), dataFile.path());
         try (FileDataInput in = dataFile.createUncachedReader(root))
         {
-            return readFrameStart(in, dataFile, root);
+            return FrameTrailer.of(dataFile).readStart(in, root);
         }
         catch (IOException e)
         {
@@ -379,44 +379,36 @@ public class TrieTableReader extends SSTableReaderWithFilter
         }
     }
 
-    static long readFrameStart(FileDataInput in, FileHandle dataFile, long root) throws IOException
+    /// The size of the trailer that follows the root of a partition.
+    int frameTrailerSize()
     {
-        long frameLength = in.readLong();
-        in.readInt();
-        int magic = in.readInt();
-        if (magic != TrieTablePartitionIndex.FRAME_END_MAGIC || frameLength <= 0 || frameLength > root)
-            throw new CorruptSSTableException(new IOException(String.format("Invalid TrieTable partition frame trailer at %d: magic=0x%08x length=%d",
-                                                                            root, magic, frameLength)),
-                                              dataFile.path());
-        return root - frameLength;
+        return FrameTrailer.of(dfile).size;
     }
 
-    /// Checks the header and checksum of the frame of the partition whose root is at `root`, and returns where the
-    /// frame starts.
+    /// Checks the frame of the partition whose root is at `root` with its checksum or, if the data is compressed, those of
+    /// the chunks it is in. Returns where the frame starts.
     public long verifyFrame(long root)
     {
         if (root <= 0)
             throw new CorruptSSTableException(new IOException("Invalid TrieTable partition root position " + root), dfile.path());
-        try (FileDataInput in = dfile.createUncachedReader(root))
+        try (FileDataInput in = dfile.createVerifyingReader(root))
         {
-            long start = readFrameStart(in, dfile, root);
+            FrameTrailer trailerFormat = FrameTrailer.of(dfile);
+            long start = trailerFormat.readStart(in, root);
             in.seek(start);
-            CRC32C crc = new CRC32C();
+            CRC32C crc = trailerFormat.hasChecksum ? new CRC32C() : null;
             byte[] buffer = new byte[(int) Math.min(root - start, 1 << 16)];
             for (long position = start; position < root; )
             {
                 int chunk = (int) Math.min(root - position, buffer.length);
                 in.readFully(buffer, 0, chunk);
-                if (position == start)
-                    checkFrameHeader(buffer, chunk, start);
-                crc.update(buffer, 0, chunk);
+                if (crc != null)
+                    crc.update(buffer, 0, chunk);
                 position += chunk;
             }
-            in.readLong();
-            int storedCrc = in.readInt();
-            if ((int) crc.getValue() != storedCrc)
-                throw new IOException(String.format("TrieTable partition frame at %d has checksum 0x%08x, expected 0x%08x",
-                                                    start, (int) crc.getValue(), storedCrc));
+            byte[] trailer = new byte[trailerFormat.size];
+            in.readFully(trailer);
+            trailerFormat.check(ByteBuffer.wrap(trailer), start, root, crc);
             return start;
         }
         catch (IOException e)
@@ -425,21 +417,21 @@ public class TrieTableReader extends SSTableReaderWithFilter
         }
     }
 
-    /// Checks the start of the frame at `start` in `Data.db`, of which `frame` has the first `length` bytes.
-    static void checkFrameHeader(byte[] frame, int length, long start) throws IOException
-    {
-        if (length < TrieTablePartitionIndex.FRAME_HEADER_SIZE || ByteBuffer.wrap(frame).getInt() != TrieTablePartitionIndex.FRAME_MAGIC)
-            throw new IOException("No TrieTable partition frame at " + start);
-    }
-
     /// A view of this sstable for a sequential scan by one thread, such as a compaction or an index build. It bypasses
     /// the chunk cache, and the cursors of the scan share the chunks they read. The partitions taken from it can still
     /// be read after it is closed.
     public final class Scan implements AutoCloseable
     {
-        private final ChunkWindow data = new ChunkWindow(dfile.rebuffererFactory());
+        private final ChunkWindow data;
+        private final boolean isVerifying;
         private final ChunkWindow index = new ChunkWindow(partitionsFactory());
         private final OnDiskTrie<TrieTablePartitionIndex.Entry> indexTrie = TrieTablePartitionIndex.openTrie(index, footer.rootPosition);
+
+        private Scan(boolean isVerifying)
+        {
+            this.isVerifying = isVerifying;
+            this.data = new ChunkWindow(isVerifying ? dfile.rebuffererFactory().verifying() : dfile.rebuffererFactory());
+        }
 
         public TrieTableReader reader()
         {
@@ -469,6 +461,12 @@ public class TrieTableReader extends SSTableReaderWithFilter
             return data;
         }
 
+        /// Whether the checksums of all chunks of `Data.db` are checked.
+        boolean isVerifying()
+        {
+            return isVerifying;
+        }
+
         @Override
         public void close()
         {
@@ -478,7 +476,14 @@ public class TrieTableReader extends SSTableReaderWithFilter
 
     public Scan openScan()
     {
-        return new Scan();
+        return new Scan(false);
+    }
+
+    /// A scan that checks the checksums of all chunks of compressed data it reads, whatever `crc_check_chance` is, as
+    /// [TrieTableWriter#copyPartition] needs.
+    public Scan openVerifyingScan()
+    {
+        return new Scan(true);
     }
 
     public boolean hasMaxDeletionOrExpiringTimestamp()

@@ -26,7 +26,7 @@ import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.io.util.DataOutputPlus;
 
 /// Copies what is below the root of a partition that has a [LiveSummary] from its frame (see [TrieTablePartitionIndex])
-/// without walking it: the pointers of the trie are distances, so the bytes between the header of the frame and the content
+/// without walking it: the pointers of the trie are distances, so the bytes between the start of the frame and the content
 /// of the root are the same branch wherever they are placed. The root to put above it must have the partition's
 /// [org.apache.cassandra.db.rows.EncodingStats].
 public final class LivePartitionCopy implements ForwardOnDiskTrieWriter.BranchWriter
@@ -38,11 +38,10 @@ public final class LivePartitionCopy implements ForwardOnDiskTrieWriter.BranchWr
 
     private final TrieTableReader reader;
     private final OnDiskCursor<?> cursor;
+    private final FrameTrailer trailerFormat;
     private final long frameStart;
-    private final long trieStart;
     private final long childrenEnd;
     private final long root;
-    private final int storedChecksum;
 
     /// The cursor must be positioned at the root of the partition. It remains owned by the caller, and must stay where it
     /// is until the copy is made.
@@ -52,12 +51,11 @@ public final class LivePartitionCopy implements ForwardOnDiskTrieWriter.BranchWr
         this.cursor = cursor;
         this.root = cursor.currentNodePosition();
         this.childrenEnd = cursor.currentNodeChildrenEnd();
-        ByteBuffer trailer = read(root, TrieTablePartitionIndex.FRAME_TRAILER_SIZE);
-        long frameLength = trailer.getLong();
-        this.storedChecksum = trailer.getInt();
+        this.trailerFormat = FrameTrailer.of(reader.dataFileHandle());
+        long lengthPosition = root + trailerFormat.size - Long.BYTES;
+        long frameLength = FrameTrailer.length(read(lengthPosition, Long.BYTES).getLong());
         this.frameStart = root - frameLength;
-        this.trieStart = frameStart + TrieTablePartitionIndex.FRAME_HEADER_SIZE;
-        if (trailer.getInt() != TrieTablePartitionIndex.FRAME_END_MAGIC || frameLength <= 0 || frameStart < 0 || trieStart >= childrenEnd)
+        if (frameLength < 0 || frameStart < 0 || frameStart >= childrenEnd)
             throw reader.corrupt(new IOException("Invalid TrieTable partition frame trailer at " + root));
     }
 
@@ -77,24 +75,33 @@ public final class LivePartitionCopy implements ForwardOnDiskTrieWriter.BranchWr
     /// The number of bytes [#writeTo] writes.
     public long length()
     {
-        return childrenEnd - trieStart;
+        return childrenEnd - frameStart;
     }
 
-    /// Writes the branch. The checksum of the frame is checked once it is read, so nothing written can be used if this
-    /// throws.
+    /// Writes the branch. If the frame has a checksum, that is checked once it is read, so nothing written can be used if
+    /// this throws. The checksums of the chunks of compressed data are checked as in other reads, by `crc_check_chance`.
     @Override
     public void writeTo(DataOutputPlus out) throws IOException
     {
+        if (!trailerFormat.hasChecksum)
+        {
+            copy(frameStart, childrenEnd, out, null);
+            return;
+        }
         CRC32C checksum = new CRC32C();
-        copy(frameStart, trieStart, null, checksum);
-        copy(trieStart, childrenEnd, out, checksum);
+        copy(frameStart, childrenEnd, out, checksum);
         copy(childrenEnd, root, null, checksum);
-        if ((int) checksum.getValue() != storedChecksum)
-            throw reader.corrupt(new IOException(String.format("TrieTable partition frame at %d has checksum 0x%08x, expected 0x%08x",
-                                                               frameStart, (int) checksum.getValue(), storedChecksum)));
+        try
+        {
+            trailerFormat.check(read(root, trailerFormat.size), frameStart, root, checksum);
+        }
+        catch (IOException e)
+        {
+            throw reader.corrupt(e);
+        }
     }
 
-    private void copy(long from, long to, @Nullable DataOutputPlus out, CRC32C checksum) throws IOException
+    private void copy(long from, long to, @Nullable DataOutputPlus out, @Nullable CRC32C checksum) throws IOException
     {
         long position = from;
         while (position < to)
@@ -103,7 +110,8 @@ public final class LivePartitionCopy implements ForwardOnDiskTrieWriter.BranchWr
             position += data.remaining();
             if (out != null)
                 out.write(data.duplicate());
-            checksum.update(data);
+            if (checksum != null)
+                checksum.update(data);
         }
     }
 }

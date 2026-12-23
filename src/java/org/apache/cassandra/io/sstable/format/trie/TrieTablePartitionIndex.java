@@ -58,12 +58,12 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 ///
 /// `Data.db` holds the partitions in ascending key order, each a contiguous frame:
 /// ```
-/// int FRAME_MAGIC                                                (header)
 /// the partition's deletion-aware trie, its root last
-/// long frameLength, int crc32c, int FRAME_END_MAGIC              (trailer, at the position of the root)
+/// int crc32c                                                     (at the position of the root, if the data is not compressed)
+/// 40 bits frameLength, 24 bits magic                             (after the checksum, or at the position of the root)
 /// ```
 /// where `frameLength` is the distance from the start of the frame to the position of the root, and the checksum covers
-/// the header and the trie. The root's content has the partition key and what the cells are encoded against (see
+/// these bytes (see [FrameTrailer]). The root's content has the partition key and what the cells are encoded against (see
 /// [TrieTablePartitionData]), and all pointers of the trie are distances back from a node, so a frame stays valid
 /// wherever it is placed.
 ///
@@ -77,10 +77,6 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 /// [org.apache.cassandra.io.sstable.format.bti.BtiFormat] (see [PageLayout]).
 public final class TrieTablePartitionIndex
 {
-    public static final int FRAME_MAGIC = 0x54525046;       // "TRPF"
-    public static final int FRAME_END_MAGIC = 0x54525045;   // "TRPE"
-    public static final int FRAME_TRAILER_SIZE = 16;
-
     /// The number of samples above which every other sample is dropped and the sampling interval doubled.
     static final int MAX_SAMPLES = 1 << 17;
 
@@ -108,8 +104,6 @@ public final class TrieTablePartitionIndex
     private TrieTablePartitionIndex()
     {
     }
-
-    static final int FRAME_HEADER_SIZE = 4;
 
     /// Where the content of `Partitions.db` is in the file. Each page of an encrypted file ends with bytes used for the
     /// encryption. All positions in the index are content positions, which leave those out.

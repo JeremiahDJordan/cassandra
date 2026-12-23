@@ -356,7 +356,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                 return false;
             }
         }
-        catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+        catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
         {
             throw identifyCorruptSource(inputReaders, inputs, e);
         }
@@ -607,7 +607,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                 }
             }
         }
-        catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+        catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
         {
             throw identifyCorruptSource(inputReaders, inputs, e);
         }
@@ -789,7 +789,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                 pos = next;
             }
         }
-        catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+        catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
         {
             throw identifyCorruptSource(inputReaders, inputs, e);
         }
@@ -1034,7 +1034,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                     validateMarker(key, marker, srcReader);
             }
         }
-        catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+        catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
         {
             throw srcReader.corrupt(e);
         }
@@ -1074,7 +1074,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                         return readers.get(i);
                 }
             }
-            catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError ignored)
+            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError ignored)
             {
                 return readers.get(i);
             }
@@ -1086,6 +1086,17 @@ public final class TrieCompactionMerger implements AutoCloseable
                                                                  List<DeletionAwareTrie<Object, TrieTombstoneMarker>> tries,
                                                                  Throwable cause)
     {
+        if (cause instanceof CorruptSSTableException && ((CorruptSSTableException) cause).file != null)
+        {
+            // It has the file it is about, whose data can be invalid without failing another read.
+            for (TrieTableReader reader : readers)
+            {
+                if (reader.getDataFile().equals(((CorruptSSTableException) cause).file))
+                    return reader.corrupt(cause);
+            }
+            // An sstable that is not compacted but overlaps, which is read to find what can be purged.
+            return (CorruptSSTableException) cause;
+        }
         if (readers.size() == 1)
             return readers.get(0).corrupt(cause);
         for (int i = 0; i < tries.size(); i++)
@@ -1099,7 +1110,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                     pos = cur.advance();
                 }
             }
-            catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError inner)
+            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError inner)
             {
                 return readers.get(i).corrupt(inner);
             }
@@ -1121,12 +1132,12 @@ public final class TrieCompactionMerger implements AutoCloseable
         SourceReader(TrieTableReader sstable, @Nullable Range<Token> tokenRange)
         {
             this.sstable = sstable;
-            this.scan = sstable.openScan();
+            this.scan = sstable.openVerifyingScan();
             try
             {
                 this.partitions = scan.partitions(tokenRange != null ? Range.makeRowRange(tokenRange) : null);
             }
-            catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
             {
                 close();
                 throw sstable.corrupt(e);
@@ -1146,7 +1157,7 @@ public final class TrieCompactionMerger implements AutoCloseable
                 if (!hasNext)
                     close();
             }
-            catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
             {
                 close();
                 throw sstable.corrupt(e);

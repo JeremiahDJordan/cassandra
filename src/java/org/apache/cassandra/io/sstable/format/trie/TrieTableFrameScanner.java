@@ -19,29 +19,43 @@ package org.apache.cassandra.io.sstable.format.trie;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
-import java.util.Arrays;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.zip.CRC32C;
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
+
+import org.agrona.collections.Long2LongHashMap;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.util.ChunkWindow;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.RandomAccessReader;
-import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.utils.Throwables;
 
-/// Finds the partition frames of the `Data.db` of a [TrieTableFormat] sstable without its index (see
-/// [TrieTablePartitionIndex] for the layout of a frame).
+/// Finds the partition frames in `Data.db` without the index, and the parts of the file that are damaged. The checksums of
+/// all that is read are checked.
 ///
-/// A frame is valid when its trailer gives the distance back to its header and the checksum of what is between them.
-/// As the values of a partition can hold the same bytes, a frame inside another one is part of its data, and of several
-/// valid ones from the same header the first that is followed by a header or the end of the file is taken.
+/// The trailer of a frame tells where the frame starts, which is where the one before it ends. The frames are therefore
+/// found from the end of the file backwards, whatever values hold that looks like a trailer. Only before a trailer that is
+/// damaged, the file is searched for the last one that ends a valid frame, and what is after that is a damaged part.
 ///
-/// The frames are given as they are read until one is damaged. Those after it can be data of the damaged one, so the
-/// rest of the file is then read once to find which are not (see [Resolver]), and again to give them. This takes memory
-/// for each gap between the valid frames and for each header outside them, but not for each frame.
+/// Not every frame can be found when there is more damage. If the length in a trailer is damaged, the frames in between are
+/// lost if it leads to the end of another frame and the trailer before the damaged frame is damaged too, and a frame that a
+/// value holds can be taken for one if it leads anywhere else. All that is before a damaged trailer is given as one damaged
+/// part once wrong checksums were calculated for [#SEARCH_LIMIT] times the length of the file, which takes many values that
+/// look like trailers.
+///
+/// To give the frames in the order of the file, it is first walked back for the ends of batches of them and for the damaged
+/// parts. Each batch is walked back again when its turn comes, which only reads the trailers.
 final class TrieTableFrameScanner implements AutoCloseable
 {
+    private static final int DEFAULT_BATCH_SIZE = 1 << 16;
     private static final int DEFAULT_BLOCK_SIZE = 1 << 16;
+    private static final int CHECKSUM_BUFFER_SIZE = 1 << 16;
+    /// No more is searched after checksums that turned out to be wrong were calculated for this many times the length of the
+    /// file. The one that reaches the limit is still calculated.
+    private static final int SEARCH_LIMIT = 4;
 
     /// A frame of `Data.db`, or a damaged part of the file.
     static final class Frame
@@ -76,57 +90,53 @@ final class TrieTableFrameScanner implements AutoCloseable
         }
     }
 
-    /// Receives what looks like a header or trailer in the part of the file read by [#read]. The checksums are those of
-    /// the file from where the reading started, or resumed after an unreadable part, up to the given position.
-    private interface Visitor
-    {
-        void header(long start, int checksum);
-
-        /// Receives a trailer at `root` for the frame from `start`. Returns false to stop reading.
-        boolean trailer(long start, long root, int frameChecksum, int checksum);
-
-        /// Called when a part of the file cannot be read. Returns false to stop reading, true to go on at `resumedAt`.
-        boolean unreadable(long resumedAt);
-    }
-
-    private final RebuffererFactory dataFile;
-    private final RandomAccessReader search;
+    private final ChunkWindow data;
+    private final FrameTrailer trailer;
     private final RandomAccessReader frames;
+    private final RandomAccessReader search;
     private final long length;
-    private final int blockSize;
+    private final int batchSize;
     private long position;
+    /// The ends of the batches that were not given yet, the first in the file first.
     @Nullable
-    private Resolver resolved;
+    private Deque<Long> batchEnds;
+    /// The ends of the frames and damaged parts of the batch that were not given yet, the first in the file first.
+    private final Deque<Long> batch = new ArrayDeque<>();
+    /// Where each damaged part starts, by its end.
+    private final Long2LongHashMap damagedParts = new Long2LongHashMap(-1);
+    private long searchLimit;
+    /// The end of the frame that the last search found, whose checksum is right.
+    private long checkedEnd = -1;
+    @Nullable
+    private byte[] checksumBuffer;
 
-    // The part of the file being searched.
+    /// The part of the file that was searched last, and up to two bytes after it, as a magic can start in it.
     private final byte[] block;
-    private final ByteBuffer blockBuffer;
-    private long blockStart;
-    private long blockEnd;
+    private final int blockSize;
+    private long blockStart = -1;
+    private int blockLength;
 
     TrieTableFrameScanner(FileHandle dataFile)
     {
-        this.dataFile = dataFile.rebuffererFactory();
-        this.search = dataFile.createReader();
-        RandomAccessReader framesReader = null;
-        try
-        {
-            framesReader = dataFile.createReader();
-        }
-        catch (Throwable t)
-        {
-            search.close();
-            throw t;
-        }
-        this.frames = framesReader;
-        this.length = search.length();
-        int chunkSize = dataFile.rebuffererFactory().chunkSize();
-        this.blockSize = chunkSize > 0 ? chunkSize : DEFAULT_BLOCK_SIZE;
-        this.block = new byte[TrieTablePartitionIndex.FRAME_TRAILER_SIZE + blockSize];
-        this.blockBuffer = ByteBuffer.wrap(block);
+        this(dataFile, DEFAULT_BATCH_SIZE);
     }
 
-    /// The position up to which the file has been scanned.
+    @VisibleForTesting
+    TrieTableFrameScanner(FileHandle dataFile, int batchSize)
+    {
+        this.data = new ChunkWindow(dataFile.rebuffererFactory().verifying());
+        this.trailer = FrameTrailer.of(dataFile);
+        this.batchSize = batchSize;
+        this.frames = data.createReader();
+        this.search = data.createReader();
+        this.length = data.fileLength();
+        this.searchLimit = SEARCH_LIMIT * length;
+        int chunkSize = data.chunkSize();
+        this.blockSize = chunkSize > 0 ? chunkSize : DEFAULT_BLOCK_SIZE;
+        this.block = new byte[blockSize + FrameTrailer.MAGIC_SIZE - 1];
+    }
+
+    /// The position up to which the frames were given.
     long position()
     {
         return position;
@@ -138,145 +148,144 @@ final class TrieTableFrameScanner implements AutoCloseable
     {
         if (position >= length)
             return null;
-        Frame frame = null;
-        if (resolved == null)
+        if (batchEnds == null)
+            batchEnds = findDamagedPartsAndBatchEnds();
+        if (batch.isEmpty())
         {
-            frame = validFrame(position, length);
-            if (frame == null)
-            {
-                resolved = new Resolver();
-                read(position, resolved);
-                resolved.dropFramesOfDamaged();
-            }
+            for (long end = batchEnds.pop(); end > position; end = startOfPartBefore(end))
+                batch.push(end);
         }
-        if (frame == null)
-            frame = resolved.partAt(position);
-        position = frame.end;
-        return frame;
+        long start = position;
+        position = batch.pop();
+        long root = position - trailer.size;
+        ByteBuffer key = !damagedParts.containsKey(position) && startNamedBefore(position) == start ? readKey(root) : null;
+        return new Frame(start, position, key != null ? root : -1, key);
     }
 
-    /// The valid frame that starts at `start` and ends at `limit` or before another header.
-    @Nullable
-    private Frame validFrame(long start, long limit)
+    private Deque<Long> findDamagedPartsAndBatchEnds()
     {
-        if (!frameMagicAt(start))
-            return null;
-        Frame[] found = new Frame[1];
-        read(start, new Visitor()
+        Deque<Long> ends = new ArrayDeque<>();
+        long end = length;
+        for (long count = 0; end > 0; ++count)
         {
-            @Override
-            public void header(long headerStart, int checksum)
+            if (count % batchSize == 0)
+                ends.push(end);
+            long start = startNamedBefore(end);
+            if (start < 0 || end != checkedEnd && !isChecksumValid(start, end))
             {
+                start = findStartOfDamagedPart(start, end);
+                damagedParts.put(end, start);
             }
-
-            @Override
-            public boolean trailer(long frameStart, long root, int frameChecksum, int checksum)
-            {
-                long end = root + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
-                if (end > limit)
-                    return false;
-                if (frameStart != start || frameChecksum != checksum || (end != limit && !frameMagicAt(end)))
-                    return true;
-                ByteBuffer key = readKey(root);
-                if (key == null)
-                    return true;
-                found[0] = new Frame(start, end, root, key);
-                return false;
-            }
-
-            @Override
-            public boolean unreadable(long resumedAt)
-            {
-                return false;
-            }
-        });
-        return found[0];
-    }
-
-    /// Reads the file from `from` and gives `visitor` all that looks like a header or a trailer.
-    private void read(long from, Visitor visitor)
-    {
-        CRC32C crc = new CRC32C();
-        long pos = from;
-        while (length - pos >= TrieTablePartitionIndex.FRAME_TRAILER_SIZE)
-        {
-            if (!fillBlock(pos))
-            {
-                // The block that failed is the one after what is buffered.
-                pos = Math.min(length, blockEnd + nextBlockLength());
-                crc.reset();
-                if (!visitor.unreadable(pos))
-                    return;
-                continue;
-            }
-            int index = (int) (pos - blockStart);
-            int checksummed = index;
-            int last = (int) (blockEnd - blockStart) - TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
-            for (; index <= last; ++index)
-            {
-                boolean isHeader = blockBuffer.getInt(index) == TrieTablePartitionIndex.FRAME_MAGIC;
-                boolean isTrailer = blockBuffer.getInt(index + 12) == TrieTablePartitionIndex.FRAME_END_MAGIC;
-                if (!isHeader && !isTrailer)
-                    continue;
-                crc.update(block, checksummed, index - checksummed);
-                checksummed = index;
-                int checksum = (int) crc.getValue();
-                long at = blockStart + index;
-                if (isTrailer && !visitor.trailer(at - blockBuffer.getLong(index), at, blockBuffer.getInt(index + 8), checksum))
-                    return;
-                if (isHeader)
-                    visitor.header(at, checksum);
-            }
-            crc.update(block, checksummed, index - checksummed);
-            pos = blockStart + index;
+            end = start;
         }
+        return ends;
     }
 
-    /// Buffers the file from `pos` for at least the size of a trailer. Returns false if the next block cannot be read.
-    private boolean fillBlock(long pos)
+    /// Where the frame or the damaged part starts that ends at `end`, once the damaged parts are known.
+    private long startOfPartBefore(long end)
     {
-        if (pos < blockStart || pos > blockEnd)
-            blockStart = blockEnd = pos;
-        while (blockEnd - pos < TrieTablePartitionIndex.FRAME_TRAILER_SIZE)
+        long start = damagedParts.get(end);
+        return start >= 0 ? start : startNamedBefore(end);
+    }
+
+    /// Where the damaged part starts that ends at `end`, for which a trailer gives `namedStart`, or -1 if there is none.
+    private long findStartOfDamagedPart(long namedStart, long end)
+    {
+        // If the length in the trailer is damaged, there is usually no frame before where it leads.
+        return namedStart >= 0 && isAfterFrame(namedStart) ? findStartAfter(namedStart, end) : endOfLastFrameBefore(end);
+    }
+
+    /// Where the damaged frame starts that ends at `end`, for which the trailer gives `namedStart`, where another frame ends.
+    ///
+    /// If only the length is damaged, there are other frames in between, and the checksum is right for the data after the
+    /// last of them. This tells them from what values in the frame hold that looks like frames.
+    private long findStartAfter(long namedStart, long end)
+    {
+        long root = end - trailer.size;
+        // Wrong checksums are calculated for as many bytes as there are from the named start to the end. Several values that
+        // look like trailers can use that up, which leaves all of it one damaged part.
+        long limit = Math.max(0, searchLimit - (end - namedStart));
+        long start = end;
+        while (searchLimit > limit && (start = endOfLastMagicBefore(start, namedStart)) > namedStart)
         {
-            int kept = (int) (blockEnd - pos);
-            System.arraycopy(block, (int) (pos - blockStart), block, 0, kept);
-            blockStart = pos;
-            int toRead = nextBlockLength();
-            try
-            {
-                search.seek(blockEnd);
-                search.readFully(block, kept, toRead);
-            }
-            catch (IOException | CorruptSSTableException e)
-            {
-                return false;
-            }
-            blockEnd += toRead;
+            if (start < root && startNamedBefore(start) >= namedStart && isChecksumValid(start, end))
+                return start;
         }
-        return true;
+        return namedStart;
     }
 
-    /// The length of the part of the file after what is buffered that is read at once: up to the next chunk, so that
-    /// one that cannot be read does not take others with it.
-    private int nextBlockLength()
+    /// Where the frame starts that ends at `end` according to its trailer, or -1 if there is no trailer.
+    private long startNamedBefore(long end)
     {
-        return (int) Math.min(length - blockEnd, blockSize - blockEnd % blockSize);
-    }
-
-    private boolean frameMagicAt(long pos)
-    {
-        if (length - pos < 4)
-            return false;
+        long root = end - trailer.size;
+        if (root <= 0)
+            return -1;
         try
         {
-            frames.seek(pos);
-            return frames.readInt() == TrieTablePartitionIndex.FRAME_MAGIC;
+            frames.seek(end - Long.BYTES);
+            long frameLength = FrameTrailer.length(frames.readLong());
+            return frameLength < 0 || frameLength > root ? -1 : root - frameLength;
+        }
+        catch (IOException | CorruptSSTableException e)
+        {
+            return -1;
+        }
+    }
+
+    /// Whether there is what looks like a frame before `position`, or nothing.
+    private boolean isAfterFrame(long position)
+    {
+        return position == 0 || startNamedBefore(position) >= 0;
+    }
+
+    /// Whether `position` is where data can be read again after a damaged chunk, which may have the end of another frame.
+    private boolean isAfterDamagedChunk(long position)
+    {
+        return position > Long.BYTES && !isReadable(position - Long.BYTES) && isReadable(position);
+    }
+
+    private boolean isReadable(long position)
+    {
+        try
+        {
+            frames.seek(position);
+            frames.readByte();
+            return true;
         }
         catch (IOException | CorruptSSTableException e)
         {
             return false;
         }
+    }
+
+    /// Whether the frame has the right checksum, or none. What is read for a wrong one counts towards the limit.
+    private boolean isChecksumValid(long start, long end)
+    {
+        if (!trailer.hasChecksum)
+            return true;
+        if (checksumBuffer == null)
+            checksumBuffer = new byte[(int) Math.min(length, CHECKSUM_BUFFER_SIZE)];
+        try
+        {
+            CRC32C checksum = new CRC32C();
+            long root = end - trailer.size;
+            frames.seek(start);
+            for (long at = start; at < root; )
+            {
+                int read = (int) Math.min(checksumBuffer.length, root - at);
+                frames.readFully(checksumBuffer, 0, read);
+                checksum.update(checksumBuffer, 0, read);
+                at += read;
+            }
+            if (frames.readInt() == (int) checksum.getValue())
+                return true;
+        }
+        catch (IOException | CorruptSSTableException e)
+        {
+            // Not valid either.
+        }
+        searchLimit -= end - start;
+        return false;
     }
 
     /// The key of the partition whose root is at `root`, or null if there is none.
@@ -285,7 +294,7 @@ final class TrieTableFrameScanner implements AutoCloseable
     {
         try
         {
-            return TrieTableReader.partitionKeyAt(dataFile, root);
+            return TrieTableReader.partitionKeyAt(data, root);
         }
         catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
         {
@@ -293,220 +302,79 @@ final class TrieTableFrameScanner implements AutoCloseable
         }
     }
 
-    /// Finds the valid frames that are not inside another one in a file with damage, as the runs of adjacent ones.
-    ///
-    /// A trailer that names a header but has another checksum is taken as the end of a frame with damaged data if it is
-    /// followed by a header or the end of the file, and the frames inside that one are dropped. A valid frame that
-    /// extends beyond that end shows that it is not one.
-    private final class Resolver implements Visitor
+    /// Searches for the end of the last valid frame before `end`, without the one that ends there. Returns 0 if there is none.
+    private long endOfLastFrameBefore(long end)
     {
-        /// The headers that are not part of a valid frame, and the checksum up to each.
-        private long[] headers = new long[16];
-        private int[] headerChecksums = new int[16];
-        private int headerCount;
-        /// What starts before this cannot be checked, as something that cannot be read follows it.
-        private long readableFrom;
-        private final Ranges valid = new Ranges();
-        private final Ranges damaged = new Ranges();
-        private int nextValid;
-        private int nextDamaged;
-        private int nextHeader;
-
-        @Override
-        public void header(long start, int checksum)
+        long at = end;
+        while (searchLimit > 0 && (at = endOfLastMagicBefore(at, 0)) > 0)
         {
-            // The trailer of a frame can hold the same bytes.
-            if (start < valid.lastEnd())
-                return;
-            if (headerCount == headers.length)
+            if (isEndOfFrame(at))
             {
-                headers = Arrays.copyOf(headers, headerCount * 2);
-                headerChecksums = Arrays.copyOf(headerChecksums, headerCount * 2);
+                checkedEnd = at;
+                return at;
             }
-            headers[headerCount] = start;
-            headerChecksums[headerCount++] = checksum;
         }
+        return 0;
+    }
 
-        @Override
-        public boolean trailer(long start, long root, int frameChecksum, int checksum)
-        {
-            int header = Arrays.binarySearch(headers, 0, headerCount, start);
-            if (header < 0)
-                return true;
-            long end = root + TrieTablePartitionIndex.FRAME_TRAILER_SIZE;
-            boolean isFollowed = end == length || frameMagicAt(end);
-            if (start >= readableFrom
-                && frameChecksum == Crc32cRange.checksum(headerChecksums[header], checksum, root - start)
-                && readKey(root) != null)
-            {
-                damaged.removeEndingAfter(start);
-                valid.truncate(start);
-                valid.append(start, end);
-                // Without a header after it, this can be data of a longer frame from the same header.
-                headerCount = isFollowed ? header : header + 1;
-            }
-            else if (isFollowed && !valid.contains(start))
-            {
-                damaged.removeStartingFrom(start);
-                damaged.add(start, end);
-            }
-            return true;
-        }
+    /// Whether a valid frame ends at `end`, which has a trailer that nothing refers to.
+    private boolean isEndOfFrame(long end)
+    {
+        long start = startNamedBefore(end);
+        if (start < 0 || readKey(end - trailer.size) == null)
+            return false;
+        return trailer.hasChecksum ? isChecksumValid(start, end) : isAfterFrame(start) || isAfterDamagedChunk(start);
+    }
 
-        @Override
-        public boolean unreadable(long resumedAt)
+    /// Searches for the last position between `limit` and `end` that has the magic of a trailer before it. Returns `limit` if
+    /// there is none.
+    private long endOfLastMagicBefore(long end, long limit)
+    {
+        long lastMagic = end - 1 - FrameTrailer.MAGIC_SIZE;
+        long firstMagic = Math.max(0, limit + 1 - FrameTrailer.MAGIC_SIZE);
+        for (long at = lastMagic + FrameTrailer.MAGIC_SIZE - 1; at >= firstMagic; at = blockStart - 1)
         {
-            readableFrom = resumedAt;
-            return true;
-        }
-
-        void dropFramesOfDamaged()
-        {
-            int kept = 0;
-            int d = 0;
-            for (int i = 0; i < valid.count; ++i)
+            if (readBlock(at))
             {
-                while (d < damaged.count && damaged.ends[d] <= valid.starts[i])
-                    ++d;
-                if (d < damaged.count && damaged.starts[d] <= valid.starts[i])
-                    continue;
-                valid.starts[kept] = valid.starts[i];
-                valid.ends[kept++] = valid.ends[i];
-            }
-            valid.count = kept;
-        }
-
-        /// The valid frame at `start`, or the damaged part from there to the next frame or header. The positions must be
-        /// given in ascending order.
-        Frame partAt(long start)
-        {
-            while (nextValid < valid.count && valid.ends[nextValid] <= start)
-                ++nextValid;
-            long end = length;
-            if (nextValid < valid.count)
-            {
-                if (valid.starts[nextValid] <= start)
+                for (int i = (int) Math.min(blockLength - FrameTrailer.MAGIC_SIZE, lastMagic - blockStart); i >= 0; --i)
                 {
-                    end = valid.ends[nextValid];
-                    Frame frame = validFrame(start, end);
-                    return frame != null ? frame : new Frame(start, end, -1, null);
+                    if (block[i] == (byte) (FrameTrailer.MAGIC >>> 16)
+                        && block[i + 1] == (byte) (FrameTrailer.MAGIC >>> 8)
+                        && block[i + 2] == (byte) FrameTrailer.MAGIC)
+                        return Math.max(limit, blockStart + i + FrameTrailer.MAGIC_SIZE);
                 }
-                end = valid.starts[nextValid];
             }
-            while (nextDamaged < damaged.count && damaged.starts[nextDamaged] < start)
-                ++nextDamaged;
-            if (nextDamaged < damaged.count && damaged.starts[nextDamaged] == start)
-                return new Frame(start, damaged.ends[nextDamaged], -1, null);
-            while (nextHeader < headerCount && headers[nextHeader] <= start)
-                ++nextHeader;
-            if (nextHeader < headerCount)
-                end = Math.min(end, headers[nextHeader]);
-            return new Frame(start, end, -1, null);
         }
+        return limit;
     }
 
-    /// Parts of the file whose starts and ends both ascend.
-    private static final class Ranges
+    /// Reads the block of the file that has the byte at `at`, which is a chunk, so that one that cannot be read does not
+    /// take others with it. Returns false if it cannot be read.
+    private boolean readBlock(long at)
     {
-        long[] starts = new long[16];
-        long[] ends = new long[16];
-        int count;
-
-        long lastEnd()
+        long start = at - at % blockSize;
+        if (start == blockStart)
+            return blockLength > 0;
+        int toRead = (int) Math.min(blockSize, length - start);
+        int after = start + blockSize == blockStart ? Math.min(blockLength, FrameTrailer.MAGIC_SIZE - 1) : 0;
+        System.arraycopy(block, 0, block, toRead, after);
+        blockStart = start;
+        try
         {
-            return count == 0 ? 0 : ends[count - 1];
+            search.seek(start);
+            search.readFully(block, 0, toRead);
+            blockLength = toRead + after;
         }
-
-        void add(long start, long end)
+        catch (IOException | CorruptSSTableException e)
         {
-            if (count == starts.length)
-            {
-                starts = Arrays.copyOf(starts, count * 2);
-                ends = Arrays.copyOf(ends, count * 2);
-            }
-            starts[count] = start;
-            ends[count++] = end;
+            blockLength = 0;
         }
-
-        /// Adds a range, extending the last one if it is adjacent to it.
-        void append(long start, long end)
-        {
-            if (count > 0 && ends[count - 1] == start)
-                ends[count - 1] = end;
-            else
-                add(start, end);
-        }
-
-        /// Removes everything from `position` on.
-        void truncate(long position)
-        {
-            removeStartingFrom(position);
-            if (lastEnd() > position)
-                ends[count - 1] = position;
-        }
-
-        void removeStartingFrom(long position)
-        {
-            while (count > 0 && starts[count - 1] >= position)
-                --count;
-        }
-
-        void removeEndingAfter(long position)
-        {
-            while (count > 0 && ends[count - 1] > position)
-                --count;
-        }
-
-        boolean contains(long position)
-        {
-            int i = Arrays.binarySearch(starts, 0, count, position);
-            if (i < 0)
-                i = -i - 2;
-            return i >= 0 && position < ends[i];
-        }
-    }
-
-    /// Gives the CRC32C of a part of the file from the ones of the file up to where the part starts and ends.
-    private static final class Crc32cRange
-    {
-        private static final int POLYNOMIAL = 0x82F63B78;
-        /// `x^(8 * 2^i)` modulo the polynomial, bit-reflected: what a checksum is multiplied with for `2^i` more bytes.
-        private static final int[] SHIFTS = new int[63];
-
-        static
-        {
-            SHIFTS[0] = 1 << (31 - 8);
-            for (int i = 1; i < SHIFTS.length; ++i)
-                SHIFTS[i] = multiply(SHIFTS[i - 1], SHIFTS[i - 1]);
-        }
-
-        static int checksum(int upToStart, int upToEnd, long length)
-        {
-            int shifted = upToStart;
-            for (int i = 0; shifted != 0 && length >>> i != 0; ++i)
-            {
-                if ((length >>> i & 1) != 0)
-                    shifted = multiply(SHIFTS[i], shifted);
-            }
-            return upToEnd ^ shifted;
-        }
-
-        private static int multiply(int a, int b)
-        {
-            int product = 0;
-            for (int bit = 1 << 31; bit != 0; bit >>>= 1)
-            {
-                if ((a & bit) != 0)
-                    product ^= b;
-                b = (b & 1) != 0 ? (b >>> 1) ^ POLYNOMIAL : b >>> 1;
-            }
-            return product;
-        }
+        return blockLength > 0;
     }
 
     @Override
     public void close()
     {
-        Throwables.maybeFail(Throwables.close(null, search, frames));
+        Throwables.maybeFail(Throwables.close(null, frames, search, data));
     }
 }

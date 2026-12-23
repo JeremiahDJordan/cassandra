@@ -57,10 +57,15 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
 
     protected CompressedChunkReader(CompressedChunkReader parent)
     {
+        this(parent, parent.crcCheckChanceSupplier);
+    }
+
+    private CompressedChunkReader(CompressedChunkReader parent, Supplier<Double> crcCheckChanceSupplier)
+    {
         super(parent.channel, parent.metadata.dataLength + parent.startOffset);
         this.metadata = parent.metadata;
         this.maxCompressedLength = parent.maxCompressedLength;
-        this.crcCheckChanceSupplier = parent.crcCheckChanceSupplier;
+        this.crcCheckChanceSupplier = crcCheckChanceSupplier;
         this.startOffset = parent.startOffset;
         this.onDiskStartOffset = parent.onDiskStartOffset;
     }
@@ -256,6 +261,20 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
             this.readAheadBufferSize = 0;
         }
 
+        private Standard(Standard parent, Supplier<Double> crcCheckChanceSupplier)
+        {
+            super(parent, crcCheckChanceSupplier);
+            this.reader = parent.reader;
+            this.scanReader = null;
+            this.readAheadBufferSize = parent.readAheadBufferSize;
+        }
+
+        @Override
+        public RebuffererFactory verifying()
+        {
+            return new Standard(this, () -> 1.0);
+        }
+
         @Override
         protected CompressedChunkReader forScan()
         {
@@ -367,6 +386,18 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
         {
             super(channel, metadata, crcCheckChanceSupplier, startOffset);
             this.regions = regions;
+        }
+
+        private Mmap(Mmap parent, Supplier<Double> crcCheckChanceSupplier)
+        {
+            super(parent, crcCheckChanceSupplier);
+            this.regions = parent.regions;
+        }
+
+        @Override
+        public RebuffererFactory verifying()
+        {
+            return new Mmap(this, () -> 1.0);
         }
 
         @Override
