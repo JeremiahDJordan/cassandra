@@ -19,15 +19,16 @@
 package org.apache.cassandra.distributed.upgrade;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
+import org.assertj.core.api.SoftAssertions;
 import org.junit.Assert;
 import org.junit.Test;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SimpleBuilders;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -44,13 +45,10 @@ import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.lang.String.format;
+import static org.awaitility.Awaitility.await;
 
-public abstract class MixedModePaxosTestBase extends UpgradeTestBase
+public class MixedModePaxosTest extends UpgradeTestBase
 {
-    private static final Logger logger = LoggerFactory.getLogger(MixedModePaxosTestBase.class);
-
-    abstract boolean upgradedCoordinator();
-
     /**
      * Tests the mixed mode loop bug in CASSANDRA-20493
      * <p>
@@ -72,13 +70,16 @@ public abstract class MixedModePaxosTestBase extends UpgradeTestBase
      * the more recent write updating the commit with timestamp 0 would be shadowed by the now ttl’d write with a ‘real’
      * timestamp. When the prepare phase restarted it would again get the old zero value and cause the prepare phase to
      * get into an infinite loop.
+     * <p>
+     * Each combination of the nodes that had the ttl'd state and the coordinator has its own key.
      */
-    private void ttldPaxosStateTest(boolean legacyAware, boolean upgradeAware) throws Throwable
+    @Test
+    public void ttldPaxosStateTest() throws Throwable
     {
         String keyspace = KEYSPACE;
         String table = "tbl";
         int gcGrace = 10;
-        int key = 1;
+        int[][] awareNodes = { { 1 }, { 2 }, { 1, 2 } };
         new TestCase()
         .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK))
         .nodes(2)
@@ -92,51 +93,48 @@ public abstract class MixedModePaxosTestBase extends UpgradeTestBase
             // disable compaction to prevent paxos state from being purged
             cluster.forEach(instance -> instance.nodetool("disableautocompaction"));
 
-            // insert a ttl'd committed paxos state
+            // insert a ttl'd committed paxos state for each key, which its aware nodes save
             long ballotMicros = TimeUnit.NANOSECONDS.toMicros(System.currentTimeMillis());
-            FakePaxosHelper helper = FakePaxosHelper.create(cluster.coordinator(1), keyspace, table, key, gcGrace, ballotMicros);
+            List<FakePaxosHelper> helpers = new ArrayList<>();
+            for (int key = 0; key < awareNodes.length * cluster.size(); key++)
+            {
+                FakePaxosHelper helper = FakePaxosHelper.create(cluster.coordinator(1), keyspace, table, key, gcGrace, ballotMicros);
+                helpers.add(helper);
 
-            // confirm none of the nodes have paxos state
-            for (int i = 1; i <= cluster.size(); i++)
-                helper.assertNoPaxosData(cluster.coordinator(i));
+                // confirm none of the nodes have paxos state
+                for (int i = 1; i <= cluster.size(); i++)
+                    helper.assertNoPaxosData(cluster.coordinator(i));
 
-
-            // save commit to both nodes
-            if (upgradeAware)
-                helper.saveCommit(cluster.coordinator(1));
-
-            if (legacyAware)
-                helper.saveCommit(cluster.coordinator(2));
+                for (int node : awareNodes[key % awareNodes.length])
+                {
+                    helper.saveCommit(cluster.coordinator(node));
+                    helper.assertPaxosData(cluster.coordinator(node));
+                }
+            }
 
             // wait for the paxos state to expire
-            Thread.sleep(TimeUnit.SECONDS.toMillis(gcGrace * 2));
+            await().atMost(1, TimeUnit.MINUTES)
+                   .untilAsserted(() -> {
+                       for (FakePaxosHelper helper : helpers)
+                       {
+                           helper.assertNoPaxosData(cluster.coordinator(1));
+                           helper.assertNoPaxosData(cluster.coordinator(2));
+                       }
+                   });
 
-            // confirm paxos state has ttld
-            helper.assertNoPaxosData(cluster.coordinator(1));
-            helper.assertNoPaxosData(cluster.coordinator(2));
-
-            // paxos operation should not timeout
-            cluster.coordinator(upgradedCoordinator() ? 1 : 2).execute(format("SELECT * FROM %s.%s WHERE k=%s", keyspace, table, key), ConsistencyLevel.SERIAL);
+            // paxos operations should not timeout, on the upgraded coordinator (node 1) or the legacy one
+            SoftAssertions results = new SoftAssertions();
+            for (int key = 0; key < helpers.size(); key++)
+            {
+                int coordinator = 1 + key / awareNodes.length;
+                String select = format("SELECT * FROM %s.%s WHERE k=%s", keyspace, table, key);
+                results.assertThatCode(() -> cluster.coordinator(coordinator).execute(select, ConsistencyLevel.SERIAL))
+                       .as("coordinator %s, paxos state on nodes %s", coordinator, Arrays.toString(awareNodes[key % awareNodes.length]))
+                       .doesNotThrowAnyException();
+            }
+            results.assertAll();
         })
         .run();
-    }
-
-    @Test
-    public void upgradeAwareTTldPaxosStateTest() throws Throwable
-    {
-        ttldPaxosStateTest(false, true);
-    }
-
-    @Test
-    public void legacyAwareTTldPaxosStateTest() throws Throwable
-    {
-        ttldPaxosStateTest(true, false);
-    }
-
-    @Test
-    public void bothAwareTTldPaxosStateTest() throws Throwable
-    {
-        ttldPaxosStateTest(true, true);
     }
 
     /**
@@ -170,7 +168,7 @@ public abstract class MixedModePaxosTestBase extends UpgradeTestBase
 
             this.key = ByteBufferUtil.bytes(key);
             Row row = new SimpleBuilders.RowBuilder(metadata).add("v", (int) key).build();
-            DecoratedKey decoratedKey = DatabaseDescriptor.getPartitioner().decorateKey(this.key);
+            DecoratedKey decoratedKey = metadata.partitioner.decorateKey(this.key);
             this.update = PartitionUpdate.singleRowUpdate(metadata, decoratedKey, row);
 
 
