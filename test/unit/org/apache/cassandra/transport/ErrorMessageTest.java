@@ -21,6 +21,7 @@ package org.apache.cassandra.transport;
 import java.net.UnknownHostException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import com.google.common.base.Strings;
 
@@ -32,6 +33,7 @@ import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.exceptions.CasWriteTimeoutException;
 import org.apache.cassandra.exceptions.CasWriteUnknownResultException;
 import org.apache.cassandra.exceptions.ReadFailureException;
+import org.apache.cassandra.exceptions.ReadSizeAbortException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.exceptions.WriteFailureException;
@@ -39,6 +41,9 @@ import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.transport.messages.EncodeAndDecodeTestBase;
 import org.apache.cassandra.transport.messages.ErrorMessage;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -204,6 +209,26 @@ public class ErrorMessageTest extends EncodeAndDecodeTestBase<ErrorMessage>
 
         assertEquals(failureReasonMap1, rfe.failureReasonByEndpoint);
         assertEquals(failureReasonMap1, wfe.failureReasonByEndpoint);
+    }
+
+    /**
+     * A replica failure that arrives between the calculation of the size of a read abort error and its encoding isn't
+     * part of the error.
+     */
+    @Test
+    public void testV5ReadAbortWithLateReplicaFailure() throws UnknownHostException
+    {
+        Map<InetAddressAndPort, RequestFailureReason> failureReasons = new ConcurrentHashMap<>(failureReasonMap1);
+        ErrorMessage message = ErrorMessage.fromTransportException(new ReadSizeAbortException("aborted", ConsistencyLevel.ALL, 0, 3, false, failureReasons));
+
+        int size = ErrorMessage.codec.encodedSize(message, ProtocolVersion.V5);
+        failureReasons.put(InetAddressAndPort.getByName("127.0.0.4"), RequestFailureReason.UNKNOWN);
+        ByteBuf body = Unpooled.buffer(size);
+        ErrorMessage.codec.encode(message, body, ProtocolVersion.V5);
+
+        assertEquals(size, body.readableBytes());
+        ErrorMessage decoded = ErrorMessage.codec.decode(body, ProtocolVersion.V5);
+        assertEquals(failureReasonMap1, ((ReadFailureException) decoded.error).failureReasonByEndpoint);
     }
 
     protected Message.Codec<ErrorMessage> getCodec()
