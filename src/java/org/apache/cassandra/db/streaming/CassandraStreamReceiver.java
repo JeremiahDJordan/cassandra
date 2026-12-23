@@ -78,7 +78,8 @@ public class CassandraStreamReceiver implements StreamReceiver
     //  holds references to SSTables received
     protected Collection<SSTableReader> sstables;
 
-    private final boolean requiresWritePath;
+    // decided when all files are received, as a view or CDC can be added to the table while they are streamed
+    private volatile boolean requiresWritePath;
 
 
     public CassandraStreamReceiver(ColumnFamilyStore cfs, StreamSession session, int totalFiles)
@@ -89,7 +90,6 @@ public class CassandraStreamReceiver implements StreamReceiver
         // this should be revisited at a later date, so that LifecycleTransaction manages all sstable state changes
         this.txn = LifecycleTransaction.offline(OperationType.STREAM);
         this.sstables = new ArrayList<>(totalFiles);
-        this.requiresWritePath = requiresWritePath(cfs);
     }
 
     public static CassandraStreamReceiver fromReceiver(StreamReceiver receiver)
@@ -233,7 +233,7 @@ public class CassandraStreamReceiver implements StreamReceiver
     @Override
     public void finished()
     {
-        boolean requiresWritePath = requiresWritePath(cfs);
+        requiresWritePath = requiresWritePath(cfs);
         Collection<SSTableReader> readers = sstables;
         boolean added;
 
@@ -301,12 +301,22 @@ public class CassandraStreamReceiver implements StreamReceiver
     @Override
     public void cleanup()
     {
-        // We don't keep the streamed sstables since we've applied them manually so we abort the txn and delete
-        // the streamed sstables.
-        if (requiresWritePath)
+        try
         {
-            cfs.forceBlockingFlush();
-            abort();
+            if (requiresWritePath)
+                cfs.forceBlockingFlush();
         }
+        finally
+        {
+            closeTransaction();
+        }
+    }
+
+    /**
+     * Deletes the streamed sstables, unless the transaction was finished to add them to the table.
+     */
+    private synchronized void closeTransaction()
+    {
+        txn.close();
     }
 }
