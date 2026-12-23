@@ -311,9 +311,9 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
         writeLock.lock();
         try
         {
-            for (CompactionSSTable sstable : realm.getSSTables(SSTableSet.CANONICAL))
+            for (CompactionSSTable sstable : getSSTablesForStartup())
             {
-                if (sstable.isSuitableForCompaction())
+                if (sstable.isSuitableForCompaction() && !sstable.isMarkedCompacted())
                     compactionStrategyFor(sstable).addSSTable(sstable);
             }
             holders.forEach(AbstractStrategyHolder::startup);
@@ -328,6 +328,39 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
 
         if (repaired.first().getOptions().isLogEnabled())
             compactionLogger.enable();
+    }
+
+    /**
+     * Returns the canonical sstables, corrected for transactions that have published their changes but have not yet
+     * unmarked their sstables as compacting: the live instance of an sstable replaces the one that the transaction started
+     * with, which can't be acquired any more, and the results of a compaction are included.
+     */
+    private List<CompactionSSTable> getSSTablesForStartup()
+    {
+        // before the live ones, as the strategies are notified of any instance that is published later
+        Iterable<? extends CompactionSSTable> canonical = realm.getSSTables(SSTableSet.CANONICAL);
+
+        Set<CompactionSSTable> live = new HashSet<>();
+        for (CompactionSSTable sstable : realm.getSSTables(SSTableSet.LIVE))
+        {
+            // the start of a source of a running compaction moves, its canonical instance has the original one
+            if (!(sstable instanceof SSTableReader) || ((SSTableReader) sstable).openReason != SSTableReader.OpenReason.MOVED_START)
+                live.add(sstable);
+        }
+
+        List<CompactionSSTable> sstables = new ArrayList<>();
+        for (CompactionSSTable sstable : canonical)
+        {
+            if (!live.contains(sstable))
+                sstables.add(sstable);
+        }
+        // The sources of a compaction, which are no longer live or older than its results, come first:
+        // LeveledCompactionStrategy rewrites the level of an sstable that overlaps one it already has. The files of a source
+        // may be deleted at that time, and it has to keep its level if the compaction is aborted.
+        List<CompactionSSTable> liveByAge = new ArrayList<>(live);
+        liveByAge.sort(CompactionSSTable.idComparator);
+        sstables.addAll(liveByAge);
+        return sstables;
     }
 
     /**
