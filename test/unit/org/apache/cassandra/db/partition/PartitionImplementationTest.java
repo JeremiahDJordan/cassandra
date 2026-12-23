@@ -57,6 +57,7 @@ import org.apache.cassandra.db.rows.Row.Deletion;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 @RunWith(Parameterized.class)
@@ -598,6 +599,8 @@ public class PartitionImplementationTest
                 return;
             assertEquals(expected.clustering(), actual.clustering());
             assertEquals(expected.deletion(), actual.deletion());
+            long nowInSec = FBUtilities.nowInSeconds();
+            assertEquals(expected.hasDeletion(nowInSec), actual.hasDeletion(nowInSec));
             assertArrayEquals(Iterables.toArray(expected.cells(), Cell.class), Iterables.toArray(actual.cells(), Cell.class));
         } catch (Throwable t)
         {
