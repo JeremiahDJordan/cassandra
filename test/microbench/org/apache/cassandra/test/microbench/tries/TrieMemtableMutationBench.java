@@ -317,10 +317,7 @@ public class TrieMemtableMutationBench extends CQLTester
             {
                 opOrderGroupField.set(cellDataBufferManager, opGroup);
                 for (PartitionUpdate update : list)
-                {
-                    TriePartitionUpdate.Mergable mergable = TriePartitionUpdate.asMergable(update, update.metadata());
-                    updater.mergeUpdate(mergable.trie, mergable.minTimestamp);
-                }
+                    updater.mergeUpdate(TriePartitionUpdate.asMergableTrie(update));
                 opOrderGroupField.set(cellDataBufferManager, null);
             }
         }

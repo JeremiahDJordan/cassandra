@@ -163,18 +163,21 @@ public class TrieBackedPartition implements Partition
 
     protected static ContentBuilder build(UnfilteredRowIterator iterator, boolean collectDataSize)
     {
-        return build(iterator, new ContentBuilder(iterator.metadata(), iterator.partitionLevelDeletion(), iterator.isReverseOrder(), collectDataSize));
+        return build(iterator, iterator.metadata(), collectDataSize);
     }
 
-    protected static <B extends ContentBuilder> B build(UnfilteredRowIterator iterator, B builder)
+    /// Build the content of the given iterator, keying cells with the column ids of the given version of the table's
+    /// metadata, which may be another one than the iterator's.
+    protected static ContentBuilder build(UnfilteredRowIterator iterator, TableMetadata metadata, boolean collectDataSize)
     {
+        ContentBuilder builder = new ContentBuilder(metadata, iterator.partitionLevelDeletion(), iterator.isReverseOrder(), collectDataSize);
+
         builder.addStatic(iterator.staticRow());
 
         while (iterator.hasNext())
             builder.addUnfiltered(iterator.next());
 
-        builder.complete();
-        return builder;
+        return builder.complete();
     }
 
     /// Create a row with the given properties and content, making sure to copy all off-heap data to keep it alive when
@@ -790,18 +793,22 @@ public class TrieBackedPartition implements Partition
         return MERGE_TOMBSTONE_RANGES;
     }
 
+    private static final InMemoryBaseTrie.UpsertTransformer<Object, TrieTombstoneMarker> IGNORE_UPDATE = (left, right) -> left;
+
     /// Resolver for applying incoming deletions to existing data in trie-backed partitions. We assume that the data is
-    /// not affected by the deletion. Null, so that mutators skip applying the deletions.
+    /// not affected by the deletion.
     public static InMemoryBaseTrie.UpsertTransformer<Object, TrieTombstoneMarker> noIncomingSelfDeletion()
     {
-        return null;
+        return IGNORE_UPDATE;
     }
 
+    private static final BiFunction<TrieTombstoneMarker, Object, Object> IGNORE_EXISTING = (left, right) -> right;
+
     /// Resolver for applying existing deletions to incoming data in trie-backed partitions. We assume that the data is
-    /// not affected by the deletion. Null, so that mutators skip applying the deletions.
+    /// not affected by the deletion.
     public static BiFunction<TrieTombstoneMarker, Object, Object> noExistingSelfDeletion()
     {
-        return null;
+        return IGNORE_EXISTING;
     }
 
     protected static InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> newTrieWithPartitionMarker()
