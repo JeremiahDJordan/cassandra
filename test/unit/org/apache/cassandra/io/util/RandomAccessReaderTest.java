@@ -204,6 +204,30 @@ public class RandomAccessReaderTest
         testReadFullyFloatArray(Float.BYTES, ByteOrder.LITTLE_ENDIAN);
     }
 
+    @Test
+    public void testSeekToEndKeepsByteOrderOfSharedBuffer() throws IOException
+    {
+        File file = writeFile(writer -> {
+            try
+            {
+                writer.writeInt(1);
+                return false;
+            }
+            catch (IOException e)
+            {
+                throw new RuntimeException(e);
+            }
+        });
+        try (FileHandle handle = new FileHandle.Builder(file).order(ByteOrder.LITTLE_ENDIAN).complete();
+             RandomAccessReader reader = handle.createReader())
+        {
+            assertEquals(Integer.reverseBytes(1), reader.readInt());
+            reader.seek(reader.length());
+            assertTrue(reader.isEOF());
+        }
+        assertEquals(ByteOrder.BIG_ENDIAN, Rebufferer.EMPTY.buffer().order());
+    }
+
     private void testReadFullyFloatArray(int shift, ByteOrder order) throws IOException
     {
         int bufferSize = 2048;
