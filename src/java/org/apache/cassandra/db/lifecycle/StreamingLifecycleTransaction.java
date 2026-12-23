@@ -61,6 +61,14 @@ public class StreamingLifecycleTransaction
         sharedTxn.commit();
     }
 
+    /**
+     * Aborts the transaction, unless it was finished.
+     */
+    public synchronized void close()
+    {
+        sharedTxn.close();
+    }
+
     public synchronized void takeOwnership(ILifecycleTransaction txn)
     {
         sharedTxn.takeOwnership(txn);
