@@ -26,6 +26,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -357,6 +358,31 @@ public class HintsServiceTest
         // the three hints are applied there
         spinAssertEquals(true, () -> Stage.MUTATION.executor().getCompletedTaskCount() >= mutationTasks + 3);
         assertTrue(cfs.isEmpty());
+    }
+
+    @Test
+    public void testHintsFileIsNotCorruptWhenReadIsInterrupted() throws InterruptedException, ExecutionException
+    {
+        HintsService.instance.pauseDispatch();
+        sendHintsAndResponses(metadata, 1, -1);
+        HintsService.instance.shutdownBlocking(); // closes the file
+
+        HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
+        // the dispatch checks that the host is alive between two reads of the file
+        HintsDispatchExecutor executor = new HintsDispatchExecutor(DatabaseDescriptor.getHintsDirectory(), 1, new AtomicBoolean(), host -> {
+            Thread.currentThread().interrupt();
+            return true;
+        });
+        try
+        {
+            executor.dispatch(store).get();
+            assertTrue(store.hasFiles());
+        }
+        finally
+        {
+            executor.shutdownBlocking();
+            HintsService.instance.deleteAllHints();
+        }
     }
 
     /*
