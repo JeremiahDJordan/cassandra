@@ -108,6 +108,7 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.service.AsyncCompletion;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -122,7 +123,6 @@ import org.apache.cassandra.triggers.TriggerExecutor;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.Pair;
-import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
@@ -612,29 +612,11 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
             if (mutations.isEmpty())
                 return ImmediateFuture.success(afterExecute(null, options));
 
-            AsyncPromise<ResultMessage> result = new AsyncPromise<>();
-            StorageProxy.mutateWithTriggersAsync(mutations, options.getConsistency(), false, requestTime, queryState.getClientState())
-                        .addCallback((ignored, failure) -> {
-                            if (failure != null)
-                            {
-                                result.tryFailure(failure);
-                                return;
-                            }
-
-                            ResultMessage response;
-                            try
-                            {
-                                recordWriteMetrics(mutations);
-                                response = afterExecute(null, options);
-                            }
-                            catch (Throwable t)
-                            {
-                                result.tryFailure(t);
-                                return;
-                            }
-                            result.trySuccess(response);
-                        });
-            return result;
+            return AsyncCompletion.map(StorageProxy.mutateWithTriggersAsync(mutations, options.getConsistency(), false, requestTime, queryState.getClientState()),
+                                       ignored -> {
+                                           recordWriteMetrics(mutations);
+                                           return afterExecute(null, options);
+                                       });
         }
         catch (Throwable t)
         {

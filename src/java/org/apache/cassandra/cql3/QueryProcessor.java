@@ -87,6 +87,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaChangeListener;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.AsyncCompletion;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageService;
@@ -338,8 +339,8 @@ public class QueryProcessor implements QueryHandler
             return ImmediateFuture.success(result == null ? new ResultMessage.Void() : result);
         }
 
-        return statement.executeAsync(queryState, options, requestTime)
-                        .map(result -> result == null ? new ResultMessage.Void() : result);
+        return AsyncCompletion.map(statement.executeAsync(queryState, options, requestTime),
+                                   result -> result == null ? new ResultMessage.Void() : result);
     }
 
     /**

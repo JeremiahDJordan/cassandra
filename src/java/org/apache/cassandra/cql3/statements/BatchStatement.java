@@ -73,6 +73,7 @@ import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.SensorsCustomParams;
+import org.apache.cassandra.service.AsyncCompletion;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -81,7 +82,6 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
-import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
@@ -495,29 +495,11 @@ public class BatchStatement implements CQLStatement
                 return ImmediateFuture.success(withSensors(new ResultMessage.Void(), options));
 
             beforeWrite(mutations, clientState);
-            AsyncPromise<ResultMessage> result = new AsyncPromise<>();
-            StorageProxy.mutateWithTriggersAsync(mutations, options.getConsistency(), mutatesAtomically(mutations), requestTime, clientState)
-                        .addCallback((ignored, failure) -> {
-                            if (failure != null)
-                            {
-                                result.tryFailure(failure);
-                                return;
-                            }
-
-                            ResultMessage response;
-                            try
-                            {
-                                ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
-                                response = withSensors(new ResultMessage.Void(), options);
-                            }
-                            catch (Throwable t)
-                            {
-                                result.tryFailure(t);
-                                return;
-                            }
-                            result.trySuccess(response);
-                        });
-            return result;
+            return AsyncCompletion.map(StorageProxy.mutateWithTriggersAsync(mutations, options.getConsistency(), mutatesAtomically(mutations), requestTime, clientState),
+                                       ignored -> {
+                                           ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
+                                           return withSensors(new ResultMessage.Void(), options);
+                                       });
         }
         catch (Throwable t)
         {

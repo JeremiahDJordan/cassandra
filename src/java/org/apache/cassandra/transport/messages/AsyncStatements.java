@@ -31,6 +31,7 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Message;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 /**
  * The statements of QUERY, EXECUTE and BATCH messages that may complete on the thread that receives a replica
@@ -70,17 +71,27 @@ final class AsyncStatements
                                             String completedTrace,
                                             boolean trackable)
     {
+        // a statement that waited on this thread needs no promise
+        if (processed.isDone())
+        {
+            try
+            {
+                Message.Response response = responseOf(processed.getNow(), processed.cause(), afterProcess, handleException);
+                Tracing.trace(completedTrace);
+                return ImmediateFuture.success(response);
+            }
+            catch (Throwable t)
+            {
+                return ImmediateFuture.failure(t);
+            }
+        }
+
         AsyncPromise<Message.Response> result = new AsyncPromise<>();
         processed.addCallback((processedResult, failure) -> {
             Message.Response response;
             try
             {
-                if (failure == null)
-                    response = afterProcessOrHandle(processedResult, afterProcess, handleException);
-                else if (failure instanceof Exception)
-                    response = handleException.apply((Exception) failure);
-                else
-                    throw failure;
+                response = responseOf(processedResult, failure, afterProcess, handleException);
             }
             catch (Throwable t)
             {
@@ -104,6 +115,18 @@ final class AsyncStatements
         // the thread that makes the response has the warnings
         CoordinatorWarnings.clearState();
         return result;
+    }
+
+    private static Message.Response responseOf(ResultMessage processed,
+                                               Throwable failure,
+                                               Function<ResultMessage, Message.Response> afterProcess,
+                                               Function<Exception, Message.Response> handleException) throws Throwable
+    {
+        if (failure == null)
+            return afterProcessOrHandle(processed, afterProcess, handleException);
+        if (failure instanceof Exception)
+            return handleException.apply((Exception) failure);
+        throw failure;
     }
 
     private static Message.Response afterProcessOrHandle(ResultMessage processed,

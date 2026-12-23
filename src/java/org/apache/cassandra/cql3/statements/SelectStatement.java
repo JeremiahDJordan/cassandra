@@ -162,7 +162,6 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
-import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
@@ -663,27 +662,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     private Future<ResultMessage> rowsOf(Future<PartitionIterator> partitions,
                                          java.util.function.Function<PartitionIterator, ResultMessage.Rows> toRows)
     {
-        AsyncPromise<ResultMessage> result = new AsyncPromise<>();
-        partitions.addCallback((data, failure) -> {
-            if (failure != null)
-            {
-                result.tryFailure(failure);
-                return;
-            }
-
-            ResultMessage.Rows rows;
-            try
-            {
-                rows = recordResponseMetrics(toRows.apply(data));
-            }
-            catch (Throwable t)
-            {
-                result.tryFailure(t);
-                return;
-            }
-            result.trySuccess(rows);
-        });
-        return result;
+        return AsyncCompletion.map(partitions, data -> recordResponseMetrics(toRows.apply(data)));
     }
 
     /**

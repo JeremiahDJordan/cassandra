@@ -20,6 +20,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.function.Function;
 import java.util.function.LongConsumer;
 
 import io.netty.util.HashedWheelTimer;
@@ -57,18 +58,10 @@ public final class AsyncCompletion
      */
     public static void complete(Runnable completion, ExecutorService executor, RequestContext context, AsyncPromise<?> done, LongConsumer waited)
     {
-        if (onlySignalsRequests())
+        if (Thread.currentThread() == timerThread || ThreadExecutorMap.currentExecutor() != null)
             execute(executor, completion, context, done, waited);
         else
             completion.run();
-    }
-
-    /**
-     * Whether this is the timer thread or a netty event loop, which leave the work of a completion to an executor.
-     */
-    public static boolean onlySignalsRequests()
-    {
-        return Thread.currentThread() == timerThread || ThreadExecutorMap.currentExecutor() != null;
     }
 
     /**
@@ -108,6 +101,50 @@ public final class AsyncCompletion
         {
             return ImmediateFuture.failure(t);
         }
+    }
+
+    /**
+     * As {@link Future#map(Function)}, but an exception of the mapper only fails the returned future, and the result of
+     * a future that is already done, as that of a request that waited on its own thread, needs no promise.
+     */
+    public static <V, T> Future<T> map(Future<V> future, Function<? super V, ? extends T> mapper)
+    {
+        if (future.isDone())
+        {
+            if (!future.isSuccess())
+                return ImmediateFuture.failure(future.cause());
+
+            try
+            {
+                return ImmediateFuture.success(mapper.apply(future.getNow()));
+            }
+            catch (Throwable t)
+            {
+                return ImmediateFuture.failure(t);
+            }
+        }
+
+        AsyncPromise<T> result = new AsyncPromise<>();
+        future.addCallback((value, failure) -> {
+            if (failure != null)
+            {
+                result.tryFailure(failure);
+                return;
+            }
+
+            T mapped;
+            try
+            {
+                mapped = mapper.apply(value);
+            }
+            catch (Throwable t)
+            {
+                result.tryFailure(t);
+                return;
+            }
+            result.trySuccess(mapped);
+        });
+        return result;
     }
 
     /**
