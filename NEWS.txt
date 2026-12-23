@@ -60,6 +60,12 @@ Upgrading
       communicate with AWS IMDS of version 2. This change is transparent, there does not need 
       to be done anything upon upgrade. Furthermore, IMDS of version 2 can be configured to be required in AWS EC2 console.
       Consult cassandra-rackdc.properties for more details. (CASSANDRA-16555)
+    - An incremental repair with --push no longer marks sstables as repaired. It copies data only from the node that
+      coordinates it to the others. That node can miss data that the others have, and later incremental repairs skipped
+      it. If you ran such repairs without -hosts, -dc and -local, run a full repair (nodetool repair -full) on each
+      node that coordinated one, of all ranges that they covered. Do it before the tombstones in them reach
+      gc_grace_seconds if possible, as deleted data can come back otherwise. Until all nodes are upgraded, use --push
+      only with -full.
 
 Deprecation
 ---------
