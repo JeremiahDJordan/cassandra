@@ -451,7 +451,7 @@ final class HintsDispatchExecutor
             logger.debug("Dispatching hints file {}", descriptor.fileName());
 
             InetAddressAndPort address = HintsEndpointProvider.instance.endpointForHost(hostId);
-            if (address == null && hostId != RETRY_ON_DIFFERENT_SYSTEM_UUID)
+            if (address == null && !hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID))
             {
                 if (isTransfer)
                 {
