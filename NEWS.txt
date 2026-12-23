@@ -62,6 +62,9 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
+    - nodetool compact and nodetool relocatesstables now fail with an error if the running compactions of a table can
+      not be stopped. Before, relocatesstables reported success although nothing was done, and compact failed with a
+      NullPointerException.
 
 4.1.11
 ======
