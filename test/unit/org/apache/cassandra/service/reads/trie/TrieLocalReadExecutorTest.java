@@ -2013,6 +2013,59 @@ public class TrieLocalReadExecutorTest extends CQLTester
         return data.digest();
     }
 
+    /// Without the chunk cache, a read has buffers for the chunks that its cursors share, also after it has claimed the cursor
+    /// that a partition was opened with.
+    @Test
+    public void testUncachedReadsGiveBuffersBack() throws Throwable
+    {
+        boolean isCacheEnabled = ChunkCache.instance != null && ChunkCache.instance.isEnabled();
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.enable(false);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v text, w text, PRIMARY KEY (pk, ck)) " +
+                        "WITH memtable = 'trie' AND compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 4}");
+            disableCompaction();
+            for (int ck = 0; ck < 100; ck++)
+                execute("INSERT INTO %s (pk, ck, v, w) VALUES (1, ?, ?, 'w')", ck, "v".repeat(100) + ck);
+            flush();
+
+            // a single live sstable: copied whole, and read as it is encoded
+            assertReadGivesBuffersBack(DataLimits.NONE, 100);
+            assertReadGivesBuffersBack(DataLimits.cqlLimits(70), 70);
+
+            // a merge
+            for (int ck = 50; ck < 120; ck++)
+                execute("INSERT INTO %s (pk, ck, v, w) VALUES (1, ?, ?, 'x')", ck, "x".repeat(100) + ck);
+            execute("DELETE FROM %s WHERE pk = 1 AND ck = 3");
+            flush();
+            assertReadGivesBuffersBack(DataLimits.NONE, 119);
+            assertReadGivesBuffersBack(DataLimits.cqlLimits(70), 70);
+
+            // sstables whose columns are remapped
+            execute("ALTER TABLE %s DROP v");
+            assertReadGivesBuffersBack(DataLimits.NONE, 119);
+        }
+        finally
+        {
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.enable(isCacheEnabled);
+        }
+    }
+
+    private void assertReadGivesBuffersBack(DataLimits limits, int expectedRows)
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        ReadCommand command = SinglePartitionReadCommand.create(meta, FBUtilities.nowInSeconds(), ColumnFilter.all(meta), RowFilter.none(), limits,
+                                                                cfs.decorateKey(Int32Type.instance.decompose(1)),
+                                                                new ClusteringIndexSliceFilter(Slices.ALL, false));
+        long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+        // with the static row
+        assertEquals(expectedRows + 1, readRows(command, cfs).size());
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+    }
+
     private static List<String> readRows(ReadCommand cmd, ColumnFamilyStore cfs)
     {
         TrieReadResponse.TrieDataResponse rsp;

@@ -85,8 +85,9 @@ import org.apache.cassandra.io.sstable.format.CellReader;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
-import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.io.util.ChunkReader;
 import org.apache.cassandra.io.util.ChunkWindow;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.RebuffererFactory;
@@ -243,16 +244,28 @@ public class TrieTableReader extends SSTableReaderWithFilter
         }
     }
 
-    /// Opens the partition `key` at its root, or returns null if this sstable does not have it.
+    /// What the cursors that read a partition share its chunks through, or null if they share them anyway, in the chunk cache
+    /// or a mapped region. Without either, each cursor would read and decompress them again.
     @Nullable
-    private OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> openPartition(DecoratedKey key, boolean zeroCopyValueSlices)
+    private ChunkWindow newPartitionWindow()
+    {
+        RebuffererFactory dataFile = dfile.rebuffererFactory();
+        return dataFile instanceof ChunkReader ? new ChunkWindow(dataFile) : null;
+    }
+
+    /// Opens the partition `key` at its root, or returns null if this sstable does not have it. If `window` is given, the
+    /// trie reads through it.
+    @Nullable
+    private OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> openPartition(DecoratedKey key,
+                                                                                              @Nullable ChunkWindow window,
+                                                                                              boolean zeroCopyValueSlices)
     {
         if (filterFirst() && getFirst() != null && key.compareTo(getFirst()) < 0)
             return null;
         long root = TrieTablePartitionIndex.find(indexTrie, key);
         if (root < 0)
             return null;
-        OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> partition = partitionTrieAt(dfile.rebuffererFactory(), root, zeroCopyValueSlices).openAtRoot();
+        OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> partition = partitionTrieAt(window != null ? window : dfile.rebuffererFactory(), root, zeroCopyValueSlices).openAtRoot();
         boolean isFound = false;
         try
         {
@@ -536,7 +549,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Nullable
     public DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedPartitionTrie(DecoratedKey key, TableMetadata targetMetadata)
     {
-        try (OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> partition = openPartition(key, false))
+        try (OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> partition = openPartition(key, null, false))
         {
             return partition == null ? null : normalizePartitionTrie(partition.tailTrie, targetMetadata);
         }
@@ -551,14 +564,18 @@ public class TrieTableReader extends SSTableReaderWithFilter
         public final Object rootContent;
         @Nullable
         private OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positionedTail;
+        @Nullable
+        private final ChunkWindow window;
 
         OpenedPartition(DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
                         @Nullable Object rootContent,
-                        @Nullable OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positionedTail)
+                        @Nullable OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positionedTail,
+                        @Nullable ChunkWindow window)
         {
             this.trie = trie;
             this.rootContent = rootContent;
             this.positionedTail = positionedTail;
+            this.window = window;
         }
 
         @Nullable
@@ -598,11 +615,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
         public void close()
         {
             OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> tail = this.positionedTail;
-            if (tail != null)
-            {
-                this.positionedTail = null;
-                tail.close();
-            }
+            this.positionedTail = null;
+            Throwables.maybeFail(Throwables.close(null, tail, window));
         }
     }
 
@@ -633,7 +647,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
     }
 
     /// Looks `key` up, returning the partition trie, its root content, and an optional reusable forward cursor.
-    /// Callers must close the returned [OpenedPartition] (unless its cursor was claimed and closed separately).
+    /// Callers must close the returned [OpenedPartition], also if its cursor was claimed, which they must close separately.
     @Nullable
     public OpenedPartition openPartitionForRead(DecoratedKey key,
                                                 TableMetadata targetMetadata,
@@ -642,24 +656,32 @@ public class TrieTableReader extends SSTableReaderWithFilter
     {
         boolean needsNorm = needsSchemaNormalization(targetMetadata);
         listener.onSSTablePartitionIndexAccessed(this);
-        OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positioned = openPartition(key, zeroCopyValueSlices && !needsNorm);
-        if (positioned == null)
-        {
-            notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, Operator.EQ, true);
-            return null;
-        }
-        notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, Operator.EQ, true, new TrieRowIndexEntry(OnDiskDeletionAwareTrie.rootOfTail(positioned.tailTrie)));
-        if (!needsNorm)
-            return new OpenedPartition(positioned.tailTrie, positioned.rootContent, positioned);
-
+        ChunkWindow window = newPartitionWindow();
+        OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> positioned = null;
         try
         {
+            positioned = openPartition(key, window, zeroCopyValueSlices && !needsNorm);
+            if (positioned == null)
+            {
+                if (window != null)
+                    window.close();
+                notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, Operator.EQ, true);
+                return null;
+            }
+            notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, Operator.EQ, true, new TrieRowIndexEntry(OnDiskDeletionAwareTrie.rootOfTail(positioned.tailTrie)));
+            if (!needsNorm)
+                return new OpenedPartition(positioned.tailTrie, positioned.rootContent, positioned, window);
+
             DeletionAwareTrie<Object, TrieTombstoneMarker> norm = normalizePartitionTrie(positioned.tailTrie, targetMetadata);
-            return new OpenedPartition(norm, norm.get(ByteComparable.EMPTY), null);
-        }
-        finally
-        {
+            Object rootContent = norm.get(ByteComparable.EMPTY);
             positioned.close();
+            positioned = null;
+            return new OpenedPartition(norm, rootContent, null, window);
+        }
+        catch (Throwable t)
+        {
+            Throwables.close(t, positioned, window);
+            throw t;
         }
     }
 
@@ -1004,11 +1026,14 @@ public class TrieTableReader extends SSTableReaderWithFilter
 
         listener.onSSTablePartitionIndexAccessed(this);
         Ref<SSTableReader> ref = refForRead();
+        ChunkWindow window = newPartitionWindow();
         try
         {
-            OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> found = openPartition(key, false);
+            OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> found = openPartition(key, window, false);
             if (found == null)
             {
+                if (window != null)
+                    window.close();
                 Ref<SSTableReader> toRelease = ref;
                 ref = null;
                 if (toRelease != null)
@@ -1020,10 +1045,11 @@ public class TrieTableReader extends SSTableReaderWithFilter
             notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, Operator.EQ, true, new TrieRowIndexEntry(OnDiskDeletionAwareTrie.rootOfTail(found.tailTrie)));
             TrieBackedPartition partition = wrapPartitionTrie(key, found.rootContent, found.tailTrie, metadata());
             UnfilteredRowIterator delegate = partition.unfilteredIterator(selectedColumns, slices, reversed);
-            return new RefHoldingRowIterator(this, delegate, ref);
+            return new RefHoldingRowIterator(this, delegate, window, ref);
         }
         catch (Throwable t)
         {
+            Throwables.close(t, window);
             if (ref != null)
                 ref.release();
             if (t instanceof UncheckedIOException || t instanceof IllegalArgumentException || t instanceof IndexOutOfBoundsException || t instanceof AssertionError || t instanceof CorruptSSTableException)
@@ -1290,13 +1316,16 @@ public class TrieTableReader extends SSTableReaderWithFilter
         private final TrieTableReader sstable;
         private final UnfilteredRowIterator wrapped;
         @Nullable
+        private final ChunkWindow window;
+        @Nullable
         private final Ref<SSTableReader> ref;
         private boolean closed;
 
-        RefHoldingRowIterator(TrieTableReader sstable, UnfilteredRowIterator wrapped, @Nullable Ref<SSTableReader> ref)
+        RefHoldingRowIterator(TrieTableReader sstable, UnfilteredRowIterator wrapped, @Nullable ChunkWindow window, @Nullable Ref<SSTableReader> ref)
         {
             this.sstable = sstable;
             this.wrapped = wrapped;
+            this.window = window;
             this.ref = ref;
             try
             {
@@ -1356,7 +1385,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
                 closed = true;
                 try
                 {
-                    wrapped.close();
+                    Throwables.maybeFail(Throwables.close(null, wrapped, window));
                 }
                 finally
                 {

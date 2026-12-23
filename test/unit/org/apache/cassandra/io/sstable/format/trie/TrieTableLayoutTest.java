@@ -71,13 +71,19 @@ import org.apache.cassandra.db.rows.BufferCellData;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.tries.Cursor;
+import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
+import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.inject.Expression;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.compress.EncryptorTest;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
@@ -93,6 +99,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
+import org.apache.cassandra.io.util.CompressedChunkReader;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -1815,6 +1822,83 @@ public class TrieTableLayoutTest extends CQLTester
             assertEquals(200, rowCount(reader, key));
             assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
         }
+    }
+
+    /// Without the chunk cache, the cursors of a point read share the chunks they read.
+    @Test
+    public void testUncachedPointReadReadsChunkOnce() throws Throwable
+    {
+        boolean wasEnabled = ChunkCache.instance != null && ChunkCache.instance.isEnabled();
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.enable(false);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, s int static, v text, m map<int, int>, PRIMARY KEY (pk, ck)) "
+                        + "WITH memtable = 'trie' AND compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 16}");
+            disableCompaction();
+            for (int pk = 0; pk < 3; pk++)
+            {
+                execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, pk);
+                for (int ck = 0; ck < 10; ck++)
+                    execute("INSERT INTO %s (pk, ck, v, m) VALUES (?, ?, ?, ?)", pk, ck, "v" + ck, map(1, ck, 2, ck));
+                execute("DELETE FROM %s WHERE pk = ? AND ck = 20", pk);
+                execute("DELETE m[3] FROM %s WHERE pk = ? AND ck = 1", pk);
+            }
+            flush();
+
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+            assertTrue("Expected a single chunk, got " + reader.uncompressedLength(), reader.uncompressedLength() <= 16384);
+            DecoratedKey key = cfs.decorateKey(Int32Type.instance.decompose(1));
+
+            Injections.Counter chunkReads = countChunkReadsOfThisThread();
+            Injections.inject(chunkReads);
+            assertPointReadsReadOneChunk(reader, key, chunkReads);
+
+            // reads through a remapping of the columns
+            execute("ALTER TABLE %s DROP v");
+            assertPointReadsReadOneChunk(reader, key, chunkReads);
+        }
+        finally
+        {
+            Injections.deleteAll();
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.enable(wasEnabled);
+        }
+    }
+
+    private static Injections.Counter countChunkReadsOfThisThread()
+    {
+        Injections.Counter.CounterBuilder counter = Injections.newCounter("chunk_reads")
+                                                              .add(InvokePointBuilder.newInvokePoint().onClass(CompressedChunkReader.class.getName() + "$Standard").onMethod("readChunk"))
+                                                              .add(InvokePointBuilder.newInvokePoint().onClass(CompressedChunkReader.class.getName() + "$Mmap").onMethod("readChunk"));
+        counter.lastActionBuilder().conditions().when(Expression.expr("Thread.currentThread().getId() == " + Thread.currentThread().getId()));
+        return counter.build();
+    }
+
+    private void assertPointReadsReadOneChunk(TrieTableReader reader, DecoratedKey key, Injections.Counter chunkReads)
+    {
+        long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+        chunkReads.reset();
+        assertEquals(11, rowCount(reader, key));
+        assertEquals(1, chunkReads.get());
+
+        chunkReads.reset();
+        try (TrieTableReader.OpenedPartition partition = reader.openPartitionForRead(key, currentTableMetadata(), true, SSTableReadsListener.NOOP_LISTENER))
+        {
+            assertNotNull(partition);
+            try (RangeCursor<TrieTombstoneMarker> deletions = partition.deletions())
+            {
+                assertNotNull(deletions.advanceToContent(null));
+            }
+            Cursor<Object> claimed = partition.claimForwardCursor();
+            try (Cursor<Object> cursor = claimed != null ? claimed : partition.trie.cursor(Direction.FORWARD))
+            {
+                assertNotNull(cursor.advanceToContent(null));
+            }
+        }
+        assertEquals(1, chunkReads.get());
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
     }
 
     private static int walkRawPartitionPayloads(TrieTableReader reader, DecoratedKey key, TableMetadata metadata)

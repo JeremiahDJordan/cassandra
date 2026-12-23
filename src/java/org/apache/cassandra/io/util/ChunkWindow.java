@@ -23,8 +23,8 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.utils.Throwables;
 
-/// The last few chunks a sequential scan has read from a file, shared by all the readers the scan opens, so that a scan
-/// that opens readers for every partition still reads each chunk only once. The chunk cache is bypassed.
+/// The last few chunks a scan or the read of a partition has read from a file, shared by all the readers it opens, so that
+/// it reads each chunk only once although it opens several. The chunk cache is bypassed.
 ///
 /// All the readers must be used by one thread at a time. They keep working after [#close], but share nothing then.
 public final class ChunkWindow implements RebuffererFactory, Rebufferer

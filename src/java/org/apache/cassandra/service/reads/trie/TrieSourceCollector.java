@@ -62,6 +62,7 @@ import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitions;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// Collects and wraps [TrieMemtable], [TrieTableReader], and legacy partition/range sources for local trie reads.
@@ -152,7 +153,15 @@ final class TrieSourceCollector
                     if (newer != null && newer.shadow(ttr))
                         break;
                     TrieTableReader.OpenedPartition opened = ttr.openPartitionForRead(key, currentMeta, zeroCopySlices, READ_COUNTER);
-                    ps = opened == null ? null : wrapTrieTablePartition(ttr, opened);
+                    try
+                    {
+                        ps = opened == null ? null : wrapTrieTablePartition(ttr, opened);
+                    }
+                    catch (Throwable t)
+                    {
+                        Throwables.close(t, opened);
+                        throw t;
+                    }
                 }
                 else
                 {
@@ -176,7 +185,7 @@ final class TrieSourceCollector
         }
         catch (Throwable t)
         {
-            closeSources(sources);
+            Throwables.perform(t, () -> closeSources(sources));
             throwIfDamaged(key, view, t);
             throw t;
         }
@@ -413,8 +422,10 @@ final class TrieSourceCollector
     {
         if (sources == null)
             return;
+        Throwable failure = null;
         for (int i = 0; i < sources.size(); i++)
-            sources.get(i).close();
+            failure = Throwables.perform(failure, sources.get(i)::close);
+        Throwables.maybeFail(failure);
     }
 
     /// Computes a tight lower bound of [EncodingStats] for streaming reads: if `singlePartitionSources` has a single
@@ -466,6 +477,7 @@ final class TrieSourceCollector
         final EncodingStats sstableEncodingStats;
         @Nullable
         Object sourceId;
+        /// Remains open until this source is closed, even if its cursor is claimed.
         @Nullable
         TrieTableReader.OpenedPartition openedPartition;
         @Nullable
@@ -558,21 +570,14 @@ final class TrieSourceCollector
         @Nullable
         DeletionAwareCursor<Object, TrieTombstoneMarker> claimForwardCursor()
         {
-            TrieTableReader.OpenedPartition op = this.openedPartition;
-            if (op == null)
-                return null;
-            this.openedPartition = null;
-            return op.claimForwardCursor();
+            return openedPartition != null ? openedPartition.claimForwardCursor() : null;
         }
 
         @Nullable
         OnDiskCursor<ByteBuffer> claimRawForwardCursor()
         {
-            TrieTableReader.OpenedPartition op = this.openedPartition;
-            if (op == null)
-                return OnDiskDeletionAwareTrie.rawCursorOfTail(trie, TrieCellCodec.maxPayloadLength());
-            this.openedPartition = null;
-            return op.claimRawForwardCursor();
+            OnDiskCursor<ByteBuffer> claimed = openedPartition != null ? openedPartition.claimRawForwardCursor() : null;
+            return claimed != null ? claimed : OnDiskDeletionAwareTrie.rawCursorOfTail(trie, TrieCellCodec.maxPayloadLength());
         }
 
         void close()
