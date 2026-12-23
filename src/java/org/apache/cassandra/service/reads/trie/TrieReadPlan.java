@@ -93,6 +93,24 @@ public final class TrieReadPlan
             this.replicaPlan = replicaPlan;
             this.consistencyLevel = consistencyLevel;
         }
+
+        /// This plan, with the given column filter if it uses a single response as it is.
+        private SinglePartitionPlan withFilterOfSingleResponse(ColumnFilter filter)
+        {
+            if (replicaPlan.readQuorum() != 1)
+                return this;
+            SinglePartitionReadCommand filtered = SinglePartitionReadCommand.create(command.metadata(),
+                                                                                    command.nowInSec(),
+                                                                                    filter,
+                                                                                    command.rowFilter(),
+                                                                                    command.limits(),
+                                                                                    command.partitionKey(),
+                                                                                    command.clusteringIndexFilter(),
+                                                                                    command.indexQueryPlan());
+            if (command.isTrackingWarnings())
+                filtered.trackWarnings();
+            return new SinglePartitionPlan(filtered, cfs, retryPolicy, replicaPlan, consistencyLevel);
+        }
     }
 
     public static final class SinglePartitionGroupPlan
@@ -310,6 +328,22 @@ public final class TrieReadPlan
         return new TopKRangePlan(command, plan.replicaPlan, plan.commands, consistencyLevel);
     }
 
+    /// The filter for reads that return only primary key columns and use a single response as it is, or null if other columns
+    /// are needed. It fetches the other columns, which tell what rows exist, but doesn't query their values. If responses are
+    /// merged, the columns have to be queried, or read repair would not send them.
+    @Nullable
+    private static ColumnFilter filterWithoutValues(TableMetadata table, TrieProjection projection, StatementRestrictions restrictions, ColumnFilter filter)
+    {
+        if (!filter.isWildcard())
+            return null;
+        for (ColumnMetadata column : projection.columns)
+        {
+            if (!column.isPrimaryKeyColumn())
+                return null;
+        }
+        return ColumnFilter.selection(table, RegularAndStaticColumns.NONE, restrictions.returnStaticContentOnPartitionWithNoRows());
+    }
+
     @Nullable
     public static NativePlan planNativeRead(TableMetadata table,
                                             Selection selection,
@@ -458,6 +492,12 @@ public final class TrieReadPlan
                     pageSize, remainingGlobal, userPerPartitionLimit, incomingPaging, cl);
                 if (singlePlans == null)
                     return null;
+                ColumnFilter withoutValues = filterWithoutValues(table, projection, restrictions, selectors.getColumnFilter());
+                if (withoutValues != null)
+                {
+                    for (int i = 0; i < singlePlans.size(); i++)
+                        singlePlans.set(i, singlePlans.get(i).withFilterOfSingleResponse(withoutValues));
+                }
                 return new NativePlan(NativeMode.SINGLE_PARTITION_GROUP, table, selection, restrictions, query, state, options, cl, projection, returnsTrieRows,
                                       true, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
                                       baseLimits, effectiveLimits, null, null, singlePlans, null, null);
@@ -474,6 +514,7 @@ public final class TrieReadPlan
             Iterator<ReplicaPlan.ForRangeRead> planIter = RangeCommands.rangePlans(effectiveRange, cl);
             List<ReplicaPlan.ForRangeRead> rangePlans = new ArrayList<>();
             boolean trackRepairedCfg = DatabaseDescriptor.getRepairedDataTrackingForRangeReadsEnabled();
+            boolean usesSingleResponses = true;
             while (planIter.hasNext())
             {
                 ReplicaPlan.ForRangeRead rp = planIter.next();
@@ -481,7 +522,18 @@ public final class TrieReadPlan
                 if (!TrieReadEligibility.isEligible(effectiveRange, rp, trackRepaired))
                     return null;
                 rangePlans.add(rp);
+                usesSingleResponses &= rp.contacts().size() == 1;
             }
+            ColumnFilter withoutValues = filterWithoutValues(table, projection, restrictions, selectors.getColumnFilter());
+            if (usesSingleResponses && withoutValues != null)
+                effectiveRange = PartitionRangeReadCommand.create(effectiveRange.metadata(),
+                                                                  effectiveRange.nowInSec(),
+                                                                  withoutValues,
+                                                                  effectiveRange.rowFilter(),
+                                                                  effectiveRange.limits(),
+                                                                  effectiveRange.dataRange(),
+                                                                  effectiveRange.indexQueryPlan(),
+                                                                  effectiveRange.isTrackingWarnings());
             return new NativePlan(NativeMode.RANGE, table, selection, restrictions, query, state, options, cl, projection, returnsTrieRows,
                                   false, isPaging, pageSize, incomingPaging, userLimit, remainingGlobal, userPerPartitionLimit,
                                   baseLimits, effectiveLimits, null, null, null, effectiveRange, rangePlans);

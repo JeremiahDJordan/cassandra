@@ -427,6 +427,11 @@ public final class TrieLocalReadExecutor
         /// Whether columns are only selected whole.
         final boolean onlyWholeColumns;
         final boolean allFetchedQueriedAndWholeColumns;
+        /// Whether a row is returned without the columns that are only fetched if something else of it is returned. Those
+        /// matter if the response is merged, and to the size of the read.
+        private final boolean omitsUnqueriedColumns;
+        /// For each regular column by its index, the first queried one from there on, or -1.
+        private final int[] nextQueriedRegularIdx;
 
         final ByteBuffer[] staticColNames;
         final int[] staticColIndexes;
@@ -545,6 +550,11 @@ public final class TrieLocalReadExecutor
                                         ? TrieSourceCollector.streamingStatsLowerBound(view, singlePartitionSources)
                                         : EncodingStats.NO_STATS;
             this.sink = TrieLiveSink.create(command, currentMeta, singlePartition, digestOnly, allowStreaming, streamStats);
+            this.omitsUnqueriedColumns = !describesDeletions && limitTracker.bytesLimit == DataLimits.NO_LIMIT && !limitTracker.trackLocalReadSize;
+            this.nextQueriedRegularIdx = new int[regularByIdx.length + 1];
+            nextQueriedRegularIdx[regularByIdx.length] = -1;
+            for (int i = regularByIdx.length - 1; i >= 0; i--)
+                nextQueriedRegularIdx[i] = queriedRegularIdx[i] ? i : nextQueriedRegularIdx[i + 1];
             this.deletionSummaryBuilder = new TrieDeletionSummaryBuilder(currentMeta, singlePartition, purgeBefore,
                                                                          fetchedStatics, this::isPathFetched,
                                                                          limitTracker, describesDeletions);
@@ -1108,6 +1118,7 @@ public final class TrieLocalReadExecutor
                 TriePathReconstructor path = new TriePathReconstructor();
                 long pos = cursor.getPositionAndAssertFresh();
                 int curRowDepth = -1;
+                long curRowPosition = 0;
                 int curRowCkLen = 0;
                 boolean curRowStreaming = false;
                 ByteBuffer curRowPayload = null;
@@ -1251,6 +1262,7 @@ public final class TrieLocalReadExecutor
                                 controller.checkForCancellation();
 
                             curRowDepth = depth;
+                            curRowPosition = pos;
                             curRowCkLen = path.keyPos;
                             if (curRowCkBuf.length < curRowCkLen)
                                 curRowCkBuf = new byte[Math.max(curRowCkLen, curRowCkBuf.length * 2)];
@@ -1282,7 +1294,8 @@ public final class TrieLocalReadExecutor
                         else if (curRowDepth >= 0 && depth > curRowDepth && tag == TrieCellCodec.TYPE_CELL)
                         {
                             int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, curRowDepth, path.keyPos, colEndScratch);
-                            if (colIdx >= 0 && colIdx < regularByIdx.length && fetchedRegularIdx[colIdx])
+                            if (colIdx >= 0 && colIdx < regularByIdx.length && fetchedRegularIdx[colIdx]
+                                && (queriedRegularIdx[colIdx] || !curRowStreaming || !omitsUnqueriedColumns))
                             {
                                 if (!curRowStreaming)
                                 {
@@ -1313,7 +1326,9 @@ public final class TrieLocalReadExecutor
                         }
                     }
 
-                    long next = cursor.advanceMultiple(path);
+                    long next = curRowStreaming && omitsUnqueriedColumns
+                                ? advanceToQueriedColumn(cursor, path, raw != null, curRowPosition, curRowCkLen)
+                                : cursor.advanceMultiple(path);
                     if (Cursor.isExhausted(next))
                         break;
                     TrieReadMergeResolver.advancePath(path, pos, next);
@@ -1439,6 +1454,7 @@ public final class TrieLocalReadExecutor
                 TriePathReconstructor path = new TriePathReconstructor();
                 long pos = cursor.getPositionAndAssertFresh();
                 int curRowDepth = -1;
+                long curRowPosition = 0;
                 int curRowCkLen = 0;
                 LivenessInfo curRowEmittedLiveness = LivenessInfo.EMPTY;
                 boolean curRowStreaming = false;
@@ -1499,7 +1515,7 @@ public final class TrieLocalReadExecutor
                                 if (staticContent instanceof CellData)
                                 {
                                     CellData<?, ?> toEmit = evaluateCell(true, (CellData<?, ?>) staticContent, path.keyBytes, 1, path.keyPos,
-                                                                         pkPrefix, hasMemtableSource, sink.retainsLiveObjects(), cellFilter);
+                                                                         pkPrefix, hasMemtableSource, sink.retainsLiveObjects(), st.hasLiveStaticRow, cellFilter);
                                     if (toEmit != null)
                                     {
                                         st.hasLiveStaticRow = true;
@@ -1559,6 +1575,7 @@ public final class TrieLocalReadExecutor
                         }
 
                         curRowDepth = depth;
+                        curRowPosition = pos;
                         curRowCkLen = path.keyPos;
                         if (curRowCkBuf.length < curRowCkLen)
                             curRowCkBuf = new byte[Math.max(curRowCkLen, curRowCkBuf.length * 2)];
@@ -1606,7 +1623,7 @@ public final class TrieLocalReadExecutor
                     else if (curRowDepth >= 0 && depth > curRowDepth && content instanceof CellData)
                     {
                         CellData<?, ?> toEmit = evaluateCell(false, (CellData<?, ?>) content, path.keyBytes, curRowDepth, path.keyPos,
-                                                             pkPrefix, hasMemtableSource, sink.retainsLiveObjects(), cellFilter);
+                                                             pkPrefix, hasMemtableSource, sink.retainsLiveObjects(), curRowStreaming, cellFilter);
                         if (toEmit != null)
                         {
                             if (!curRowStreaming)
@@ -1634,7 +1651,9 @@ public final class TrieLocalReadExecutor
                         }
                     }
 
-                    long next = cursor.advanceMultiple(path);
+                    long next = curRowStreaming && omitsUnqueriedColumns
+                                ? advanceToQueriedColumn(cursor, path, content != null, curRowPosition, curRowCkLen)
+                                : cursor.advanceMultiple(path);
                     if (Cursor.isExhausted(next))
                         break;
                     TrieReadMergeResolver.advancePath(path, pos, next);
@@ -1655,6 +1674,34 @@ public final class TrieLocalReadExecutor
                         st.truncatedByLimit = true;
                 }
             }
+        }
+
+        /// Advances from the current row or a node in it, but over the columns that are not queried.
+        ///
+        /// @param isAtContent whether the cursor is at the row or a cell
+        /// @param rowPosition the position of the row
+        /// @param rowLength the length of the path to the row
+        private long advanceToQueriedColumn(Cursor<?> cursor, TriePathReconstructor path, boolean isAtContent, long rowPosition, int rowLength)
+        {
+            if (!isAtContent)
+                return cursor.advanceMultiple(path);
+            int firstByte = -1;
+            int nextIdx = 0;
+            if (path.keyPos > rowLength)
+            {
+                firstByte = path.keyBytes[rowLength] & 0xFF;
+                int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, rowLength, path.keyPos, colEndScratch);
+                nextIdx = Math.min(colIdx + 1, regularByIdx.length);
+                if (colIdx < 0 || (colIdx < regularByIdx.length && queriedRegularIdx[colIdx] && regularByIdx[colIdx].isComplex()))
+                    return cursor.advanceMultiple(path);
+            }
+            int queriedIdx = nextQueriedRegularIdx[nextIdx];
+            if (queriedIdx < 0)
+                return cursor.skipTo(Cursor.positionForSkippingBranch(rowPosition));
+            int queriedFirstByte = ByteSource.variableLengthUnsignedInteger(queriedIdx).next();
+            if (queriedIdx == nextIdx || queriedFirstByte == firstByte)
+                return cursor.advanceMultiple(path);
+            return cursor.skipTo(Cursor.positionForDescentWithByte(rowPosition, queriedFirstByte));
         }
 
         private LivenessInfo evaluateLiveness(LivenessInfo liveness, byte[] rowFullPrefix)
@@ -1685,6 +1732,7 @@ public final class TrieLocalReadExecutor
 
         /// Unified cell filter, liveness check, cloning, and omitted-entry recording used by all read paths.
         /// Returns the cell to emit if fetched and live, or `null` otherwise (recording any omitted tombstone/expired cell).
+        /// `isRowReturned` tells whether something of the row was emitted already.
         @Nullable
         private CellData<?, ?> evaluateCell(boolean isStatic,
                                             CellData<?, ?> cell,
@@ -1694,6 +1742,7 @@ public final class TrieLocalReadExecutor
                                             byte[] omittedPrefix,
                                             boolean hasMemtableSource,
                                             boolean mustCloneIfBorrowed,
+                                            boolean isRowReturned,
                                             CellFilterState state)
         {
             ColumnMetadata[] byIdx = isStatic ? staticByIdx : regularByIdx;
@@ -1722,7 +1771,7 @@ public final class TrieLocalReadExecutor
                     cellQueried = cellFetched && state.activeTester.fetchedCellIsQueried(decodedCellPath);
                 }
             }
-            if (!cellFetched)
+            if (!cellFetched || (!cellQueried && isRowReturned && omitsUnqueriedColumns))
                 return null;
 
             if (deletions != null && deletions.hasCellDeletions())
@@ -1765,7 +1814,7 @@ public final class TrieLocalReadExecutor
                     if (content instanceof CellData && path.keyPos > 0)
                     {
                         CellData<?, ?> toEmit = evaluateCell(isStatic, (CellData<?, ?>) content, path.keyBytes, 0, path.keyPos,
-                                                             rowFullPrefix, hasMemtableSource, true, cellFilter);
+                                                             rowFullPrefix, hasMemtableSource, true, false, cellFilter);
                         if (toEmit != null)
                         {
                             byte[] relPath = Arrays.copyOf(path.keyBytes, path.keyPos);

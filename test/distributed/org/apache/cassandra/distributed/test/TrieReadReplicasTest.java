@@ -1,0 +1,71 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.distributed.test;
+
+import java.io.IOException;
+
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.junit.Assert.assertEquals;
+
+/// Tests of trie reads from several replicas, on one cluster.
+public class TrieReadReplicasTest extends TestBaseImpl
+{
+    private static Cluster cluster;
+
+    @BeforeClass
+    public static void startCluster() throws IOException
+    {
+        cluster = init(Cluster.build(3)
+                              .withConfig(cfg -> cfg.with(Feature.NETWORK, Feature.GOSSIP)
+                                                    .set("storage_compatibility_mode", StorageCompatibilityMode.NONE.name())
+                                                    .set("sstable.selected_format", TrieTableFormat.NAME)
+                                                    .set("trie_read_path_enabled", true))
+                              .start());
+    }
+
+    @AfterClass
+    public static void closeCluster()
+    {
+        if (cluster != null)
+            cluster.close();
+    }
+
+    @Test
+    public void testReadsOfOnlyKeysRepairRowsWithoutLiveness()
+    {
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_keys (pk int, ck int, v int, PRIMARY KEY (pk, ck))"));
+        // Only the cells tell that the rows exist.
+        for (int pk = 1; pk <= 2; pk++)
+            cluster.get(2).executeInternal(withKeyspace("UPDATE %s.t_keys USING TIMESTAMP 100 SET v = 1 WHERE pk = ? AND ck = 1"), pk);
+
+        assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck FROM %s.t_keys WHERE pk = 1"), ConsistencyLevel.ALL), row(1, 1));
+        assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 1")), row(1, 1, 1));
+        assertEquals(2, cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck FROM %s.t_keys"), ConsistencyLevel.ALL).length);
+        assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 2")), row(2, 1, 1));
+    }
+}

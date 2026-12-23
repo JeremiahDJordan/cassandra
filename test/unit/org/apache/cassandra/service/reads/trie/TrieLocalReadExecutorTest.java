@@ -1302,6 +1302,75 @@ public class TrieLocalReadExecutorTest extends CQLTester
     }
 
     @Test
+    public void testSingleResponseHasNoColumnsThatAreNotQueried() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, a int, b int, c int, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        execute("INSERT INTO %s (pk, ck, a, b, c, m) VALUES (0, 0, 1, 1, 1, {1: 1}) USING TIMESTAMP 10");
+        // A column that is not queried tells that the row exists.
+        execute("UPDATE %s USING TIMESTAMP 10 SET c = 1, m[1] = 1 WHERE pk = 0 AND ck = 1");
+        ReadCommand command = SinglePartitionReadCommand.create(meta, FBUtilities.nowInSeconds(),
+                                                                ColumnFilter.selection(meta, RegularAndStaticColumns.of(meta.getColumn(ByteBufferUtil.bytes("b"))), true),
+                                                                RowFilter.none(), DataLimits.NONE, meta.partitioner.decorateKey(Int32Type.instance.decompose(0)),
+                                                                new ClusteringIndexSliceFilter(Slices.ALL, false));
+        List<String> expected = Arrays.asList("ck=0 [b=00000001@10/0]", "ck=1 [c=@10/0]");
+        assertEquals(expected, readCells(command, cfs));
+        flush();
+        assertEquals(expected, readCells(command, cfs));
+
+        execute("UPDATE %s USING TIMESTAMP 20 SET a = 2, b = 2, m = {2: 2} WHERE pk = 0 AND ck = 0");
+        expected = Arrays.asList("ck=0 [b=00000002@20/0]", "ck=1 [c=@10/0]");
+        assertEquals(expected, readCells(command, cfs));
+        flush();
+        assertEquals(expected, readCells(command, cfs));
+    }
+
+    @Test
+    public void testRowsOfTableWhoseOnlyColumnWasDropped() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        execute("INSERT INTO %s (pk, ck, m) VALUES (0, 0, {1: 1})");
+        flush();
+        execute("INSERT INTO %s (pk, ck, m) VALUES (0, 1, {1: 1, 2: 2})");
+        alterTable("ALTER TABLE %s DROP m");
+        execute("INSERT INTO %s (pk, ck) VALUES (0, 2)");
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        ReadCommand command = SinglePartitionReadCommand.create(meta, FBUtilities.nowInSeconds(),
+                                                                ColumnFilter.selection(meta, RegularAndStaticColumns.NONE, true),
+                                                                RowFilter.none(), DataLimits.NONE, meta.partitioner.decorateKey(Int32Type.instance.decompose(0)),
+                                                                new ClusteringIndexSliceFilter(Slices.ALL, false));
+        List<String> expected = Arrays.asList("ck=0 []", "ck=1 []", "ck=2 []");
+        assertEquals(expected, readCells(command, cfs));
+        flush();
+        assertEquals(expected, readCells(command, cfs));
+    }
+
+    private static List<String> readCells(ReadCommand command, ColumnFamilyStore cfs)
+    {
+        TrieReadResponse.TrieDataResponse response;
+        try (ReadExecutionController controller = command.executionController(false))
+        {
+            response = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executeForSingleResponse(command, cfs, controller);
+        }
+        List<String> rows = new ArrayList<>();
+        try (PartitionIterator partitions = TrieReadResult.single(command, cfs.metadata(), response).toPartitionIterator();
+             RowIterator partition = partitions.next())
+        {
+            while (partition.hasNext())
+            {
+                Row row = partition.next();
+                rows.add(row.clustering().toString(cfs.metadata()) + ' ' + cells(row));
+            }
+        }
+        return rows;
+    }
+
+    @Test
     public void testOlderSstablesAreNotReadForColumnsThatAreNotQueried() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, a int, b int) WITH memtable = 'trie' AND compression = {'enabled': false}");

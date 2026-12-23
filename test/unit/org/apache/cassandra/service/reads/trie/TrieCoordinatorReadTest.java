@@ -128,6 +128,30 @@ public class TrieCoordinatorReadTest extends CQLTester
     }
 
     @Test
+    public void testReadsWithoutValues() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, a int, b int, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, a) VALUES (1, 1, 1)");
+        execute("INSERT INTO %s (pk, ck) VALUES (1, 2)");
+        execute("UPDATE %s SET b = 3 WHERE pk = 1 AND ck = 3");
+        execute("UPDATE %s SET a = 4 WHERE pk = 1 AND ck = 4");
+        execute("DELETE a FROM %s WHERE pk = 1 AND ck = 4");
+        execute("INSERT INTO %s (pk, s) VALUES (2, 2)");
+
+        for (boolean enabled : new boolean[]{ false, true })
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(enabled);
+            beforeAndAfterFlush(() -> {
+                assertRowsNet(executeNet("SELECT ck FROM %s WHERE pk = 1"), row(1), row(2), row(3));
+                assertRowsNet(executeNet("SELECT pk, ck FROM %s"), row(1, 1), row(1, 2), row(1, 3), row(2, null));
+                assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE pk = 1"), row(3L));
+                assertRowsNet(executeNet("SELECT pk, count(*) FROM %s GROUP BY pk"), row(1, 3L), row(2, 1L));
+                assertRowsNet(executeNet("SELECT DISTINCT pk FROM %s"), row(1), row(2));
+            });
+        }
+    }
+
+    @Test
     public void testScannedTombstonesAreCounted() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, v text, m map<text, int>, PRIMARY KEY (pk, ck))");
