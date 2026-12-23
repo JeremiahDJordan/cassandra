@@ -122,6 +122,13 @@ Upgrading
     - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
       the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
       bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - A repair advances the migration of a table to Accord only if all replicas have the data after it. Previews,
+      repairs where -local, -dc or -hosts leaves out a replica of any of their ranges, pull repairs and full repairs
+      with --sequential or --dc-parallel no longer do. Full repairs through JMX are sequential unless they set
+      parallelism to parallel. The node that coordinates a repair decides whether it counts, so don't run these
+      repairs, including scheduled previews, on tables that are migrating to Accord until all nodes are upgraded.
+      nodetool repair -full and nodetool consensus_admin finish-migration advance the migration as before.
+      (CASSANDRA-XXXXX)
 
 Deprecation
 -----------
