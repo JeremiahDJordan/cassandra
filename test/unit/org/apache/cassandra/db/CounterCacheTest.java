@@ -26,12 +26,15 @@ import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.cache.CounterCacheKey;
 import org.apache.cassandra.db.marshal.*;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
@@ -46,6 +49,7 @@ public class CounterCacheTest
 {
     private static final String KEYSPACE1 = "CounterCacheTest";
     private static final String COUNTER1 = "Counter1";
+    private static final String STATIC_COUNTER = "StaticCounter";
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
@@ -59,7 +63,15 @@ public class CounterCacheTest
                          .addClusteringColumn("name", Int32Type.instance)
                          .addRegularColumn("c", CounterColumnType.instance);
 
-        SchemaLoader.createKeyspace(KEYSPACE1, KeyspaceParams.simple(1), counterTable);
+        TableMetadata.Builder staticCounterTable =
+            TableMetadata.builder(KEYSPACE1, STATIC_COUNTER)
+                         .isCounter(true)
+                         .addPartitionKeyColumn("key", Int32Type.instance)
+                         .addClusteringColumn("name", Int32Type.instance)
+                         .addStaticColumn("s", CounterColumnType.instance)
+                         .addRegularColumn("c", CounterColumnType.instance);
+
+        SchemaLoader.createKeyspace(KEYSPACE1, KeyspaceParams.simple(1), counterTable, staticCounterTable);
     }
 
     @AfterClass
@@ -172,6 +184,40 @@ public class CounterCacheTest
         assertEquals(2L, cfs.getCachedCounter(bytes(1), c2, cd, null).count);
         assertEquals(1L, cfs.getCachedCounter(bytes(2), c1, cd, null).count);
         assertEquals(2L, cfs.getCachedCounter(bytes(2), c2, cd, null).count);
+    }
+
+    @Test
+    public void testStaticSaveLoad() throws ExecutionException, InterruptedException, WriteTimeoutException
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STATIC_COUNTER);
+        cfs.truncateBlocking();
+        CacheService.instance.invalidateCounterCache();
+
+        for (int key = 1; key <= 3; key++)
+        {
+            new CounterMutation(new RowUpdateBuilder(cfs.metadata(), 0, bytes(key)).add("s", 1L).build(), ConsistencyLevel.ONE).apply();
+            new CounterMutation(new RowUpdateBuilder(cfs.metadata(), 0, bytes(key)).clustering(1).add("c", 2L).build(), ConsistencyLevel.ONE).apply();
+            // the first partition is read from an sstable
+            if (key == 1)
+                cfs.forceBlockingFlush();
+        }
+        // a deletion doesn't remove the counter from the cache
+        new Mutation(PartitionUpdate.fullPartitionDelete(cfs.metadata(), bytes(3), FBUtilities.timestampMicros(), FBUtilities.nowInSeconds())).apply();
+        assertEquals(6, CacheService.instance.counterCache.size());
+
+        CacheService.instance.counterCache.submitWrite(Integer.MAX_VALUE).get();
+        CacheService.instance.invalidateCounterCache();
+        CacheService.instance.counterCache.loadSaved();
+
+        Clustering<?> c1 = CBuilder.create(cfs.metadata().comparator).add(ByteBufferUtil.bytes(1)).build();
+        ColumnMetadata s = cfs.metadata().getColumn(ByteBufferUtil.bytes("s"));
+        ColumnMetadata c = cfs.metadata().getColumn(ByteBufferUtil.bytes("c"));
+        for (int key = 1; key <= 2; key++)
+        {
+            assertEquals(1L, cfs.getCachedCounter(bytes(key), Clustering.STATIC_CLUSTERING, s, null).count);
+            assertEquals(2L, cfs.getCachedCounter(bytes(key), c1, c, null).count);
+        }
+        assertNull(CounterCacheKey.create(cfs.metadata(), bytes(3), Clustering.STATIC_CLUSTERING, s, null).readCounterValue(cfs));
     }
 
     @Test
