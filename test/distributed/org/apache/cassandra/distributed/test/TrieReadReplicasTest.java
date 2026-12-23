@@ -30,6 +30,7 @@ import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
@@ -81,13 +82,20 @@ public class TrieReadReplicasTest extends TestBaseImpl
     {
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_keys (pk int, ck int, v int, PRIMARY KEY (pk, ck))"));
         // Only the cells tell that the rows exist.
-        for (int pk = 1; pk <= 2; pk++)
+        for (int pk = 1; pk <= 4; pk++)
             cluster.get(2).executeInternal(withKeyspace("UPDATE %s.t_keys USING TIMESTAMP 100 SET v = 1 WHERE pk = ? AND ck = 1"), pk);
 
         assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck FROM %s.t_keys WHERE pk = 1"), ConsistencyLevel.ALL), row(1, 1));
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 1")), row(1, 1, 1));
-        assertEquals(2, cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck FROM %s.t_keys"), ConsistencyLevel.ALL).length);
+        String ofClient = withKeyspace("SELECT pk, ck FROM %s.t_keys WHERE pk = 2");
+        cluster.get(1).runOnInstance(() -> execute(ofClient, "ALL", true));
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 2")), row(2, 1, 1));
+
+        String rangeOfClient = withKeyspace("SELECT pk, ck FROM %s.t_keys WHERE token(pk) = token(3)");
+        cluster.get(1).runOnInstance(() -> execute(rangeOfClient, "ALL", true));
+        assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 3")), row(3, 1, 1));
+        assertEquals(4, cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck FROM %s.t_keys"), ConsistencyLevel.ALL).length);
+        assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 4")), row(4, 1, 1));
     }
 
     @Test
@@ -101,13 +109,21 @@ public class TrieReadReplicasTest extends TestBaseImpl
             ByteBuffer ck = ByteBuffer.allocate(200);
             for (int j = 1; j < ck.capacity(); j += 2)
                 ck.put(j, (byte) (i + 1));
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_aggregation (pk, ck, v) VALUES (1, ?, 0) USING TIMESTAMP 100"), ConsistencyLevel.ALL, ck);
-            cluster.get(2).executeInternal(withKeyspace("INSERT INTO %s.t_aggregation (pk, ck, v) VALUES (1, ?, 1) USING TIMESTAMP 200"), ck);
+            for (int pk = 1; pk <= 2; pk++)
+            {
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_aggregation (pk, ck, v) VALUES (?, ?, 0) USING TIMESTAMP 100"), ConsistencyLevel.ALL, pk, ck);
+                cluster.get(2).executeInternal(withKeyspace("INSERT INTO %s.t_aggregation (pk, ck, v) VALUES (?, ?, 1) USING TIMESTAMP 200"), pk, ck);
+            }
         }
         cluster.get(1).runOnInstance(() -> DatabaseDescriptor.setAggregationSubPageSize(PageSize.inBytes(4096)));
 
         assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT count(*), sum(v) FROM %s.t_aggregation WHERE pk = 1"), ConsistencyLevel.ALL),
                    row((long) rows, rows));
+        String count = withKeyspace("SELECT count(*) FROM %s.t_aggregation WHERE pk = 2");
+        assertEquals(rows, (long) cluster.get(1).callOnInstance(() -> {
+            ResultMessage.Rows result = (ResultMessage.Rows) execute(count, "ALL", true);
+            return LongType.instance.compose(result.result.rows.get(0).get(0));
+        }));
     }
 
     @Test

@@ -28,9 +28,11 @@ import com.google.common.collect.Iterators;
 import com.google.common.collect.Lists;
 
 import org.apache.cassandra.cql3.*;
+import org.apache.cassandra.cql3.functions.AggregateFcts;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.selection.Selector.InputRow;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -326,6 +328,16 @@ public abstract class Selection
     }
 
     public abstract boolean isAggregate();
+
+    /// Whether this selects nothing but `count(*)`.
+    public boolean isRowCount()
+    {
+        if (isJson || !columns.isEmpty() || metadata.names.size() != 1 || metadata.names.get(0).type != LongType.instance)
+            return false;
+        List<Function> functions = new ArrayList<>(1);
+        addFunctionsTo(functions);
+        return functions.size() == 1 && functions.get(0) instanceof AggregateFcts.CountRowsFunction;
+    }
 
     /// Returns the per-output-slot [ColumnMetadata] list if every selector in this selection is a plain column
     /// reference (including duplicates and aliases), or `null` if any selector performs function/literal/element

@@ -47,7 +47,8 @@ import org.apache.cassandra.utils.memory.HeapCloner;
 
 /// Output sink for live trie entries emitted by [TrieLocalReadExecutor] and [TrieSaiLocalReadExecutor].
 ///
-/// Supports three modes without building an `InMemoryTrie`:
+/// Supports four modes without building an `InMemoryTrie`:
+/// - [EmptySink]: drops all entries, for reads that only count rows.
 /// - [DigestSink]: hashes forward entries directly into XXH3-128 without serializing bytes.
 /// - [StreamingSink]: streams forward or single-partition reverse entries directly into [ForwardOnDiskTrieWriter]
 ///   over a limit-sized [PooledDirectDataOutputBuffer], writing leaf cells directly without staging copies.
@@ -160,6 +161,61 @@ abstract class TrieLiveSink implements AutoCloseable
     @Override
     public void close()
     {
+    }
+
+    /// Keeps nothing, for reads that only count rows.
+    static final class EmptySink extends TrieLiveSink
+    {
+        @Override
+        boolean retainsLiveObjects()
+        {
+            return false;
+        }
+
+        @Override
+        boolean supportsRawPassThrough()
+        {
+            return true;
+        }
+
+        @Override
+        void put(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, Object value, boolean isLeaf)
+        {
+        }
+
+        @Override
+        void putRaw(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, ByteBuffer raw, boolean isLeaf)
+        {
+        }
+
+        @Override
+        void copyRow(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, OnDiskCursor<?> cursor)
+        {
+        }
+
+        @Override
+        void copyPartition(byte[] pkPrefix, ByteBuffer root, LivePartitionCopy copy)
+        {
+        }
+
+        @Override
+        FinishedTrie finishData()
+        {
+            return new FinishedTrie(RefCountedTrieBuffer.EMPTY, 0L, EncodingStats.NO_STATS);
+        }
+
+        @Override
+        ByteBuffer finishDigest(UUID schemaVersion,
+                                boolean hasMoreData,
+                                int rowCount,
+                                ByteBuffer[] staticColNames,
+                                int[] staticColIndexes,
+                                ByteBuffer[] regularColNames,
+                                int[] regularColIndexes,
+                                TrieReadResponse.DeletionSummary summary)
+        {
+            throw new IllegalStateException("EmptySink cannot build a digest");
+        }
     }
 
     static final class DigestSink extends TrieLiveSink

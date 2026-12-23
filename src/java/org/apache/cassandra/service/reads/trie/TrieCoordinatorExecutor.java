@@ -401,6 +401,8 @@ public final class TrieCoordinatorExecutor
         int blockFor = plan.replicaPlan.readQuorum();
         TrieReadRequest.SpeculationMode specMode = TrieReadRequest.SpeculationMode.of(plan.retryPolicy, plan.replicaPlan, plan.consistencyLevel);
 
+        TrieReadRequest.ResponseUse singleUse = plan.countsRows ? TrieReadRequest.ResponseUse.COUNT : TrieReadRequest.ResponseUse.SINGLE;
+
         // Filtered reads never merge responses of several replicas (see TrieReadEligibility#isEligible).
         if (blockFor == 1 && (plan.command.indexQueryPlan() != null || specMode == TrieReadRequest.SpeculationMode.NONE))
         {
@@ -409,7 +411,7 @@ public final class TrieCoordinatorExecutor
                                                          Verb.TRIE_READ_REQ,
                                                          plan.consistencyLevel,
                                                          1,
-                                                         true,
+                                                         singleUse,
                                                          plan.command,
                                                          requestTime,
                                                          deadlineNanos);
@@ -439,7 +441,7 @@ public final class TrieCoordinatorExecutor
                                                   plan.consistencyLevel,
                                                   blockFor,
                                                   true,
-                                                  blockFor == 1,
+                                                  blockFor == 1 ? singleUse : TrieReadRequest.ResponseUse.MERGED,
                                                   plan.cfs,
                                                   plan.replicaPlan,
                                                   plan.command,
@@ -533,7 +535,7 @@ public final class TrieCoordinatorExecutor
                                                                  Verb.TRIE_READ_REQ,
                                                                  plan.consistencyLevel,
                                                                  needDataReplicas.size(),
-                                                                 false,
+                                                                 TrieReadRequest.ResponseUse.MERGED,
                                                                  plan.command,
                                                                  requestTime,
                                                                  deadlineNanos);
@@ -605,7 +607,7 @@ public final class TrieCoordinatorExecutor
 
         TrieReadRequest req = TrieReadRequest.simple(queried, cmds, Verb.TRIE_RANGE_REQ, cl,
                                                      contacts.size() == 1 ? 1 : blockFor,
-                                                     contacts.size() == 1,
+                                                     contacts.size() == 1 ? TrieReadRequest.ResponseUse.SINGLE : TrieReadRequest.ResponseUse.MERGED,
                                                      plan.command, requestTime, deadlineNanos);
         req.start(allowInlineLocal);
         return req;
@@ -676,7 +678,7 @@ public final class TrieCoordinatorExecutor
                                               Dispatcher.RequestTime requestTime,
                                               long deadlineNanos)
     {
-        TrieReadRequest req = TrieReadRequest.simple(contacts, commands, verb, cl, blockFor, false, command, requestTime, deadlineNanos);
+        TrieReadRequest req = TrieReadRequest.simple(contacts, commands, verb, cl, blockFor, TrieReadRequest.ResponseUse.MERGED, command, requestTime, deadlineNanos);
         req.start(true);
         TrieReadRequest.ParallelReadResult result = req.await();
         List<TrieDataResolver.ReplicaResponse> responses = new ArrayList<>(result.responses.length);
@@ -699,7 +701,7 @@ public final class TrieCoordinatorExecutor
     {
         TrieReadRequest req = TrieReadRequest.simple(Collections.singletonList(target),
                                                      Collections.singletonList(command),
-                                                     verb, cl, blockFor, false, command, requestTime, deadlineNanos);
+                                                     verb, cl, blockFor, TrieReadRequest.ResponseUse.MERGED, command, requestTime, deadlineNanos);
         req.start(true);
         return (TrieReadResponse.TrieDataResponse) req.await().responses[0];
     }

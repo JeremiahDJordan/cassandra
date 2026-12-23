@@ -30,10 +30,12 @@ import com.google.common.collect.Iterables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.cql3.selection.Selection;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -44,6 +46,7 @@ import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
@@ -70,7 +73,9 @@ import org.apache.cassandra.sensors.SensorsFactory;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.service.pager.AggregationQueryPager;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.transport.Dispatcher;
@@ -154,6 +159,7 @@ public final class TrieNativeReadExecutor
                     break;
                 }
                 case SINGLE_PARTITION_GROUP:
+                case COUNT:
                     rawSegments = executeSinglePartitionGroup(plan, requestTime, readTracker);
                     break;
                 case RANGE:
@@ -181,6 +187,12 @@ public final class TrieNativeReadExecutor
                         return null;
                     }
                 }
+            }
+
+            if (plan.mode == TrieReadPlan.NativeMode.COUNT)
+            {
+                recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
+                return countResult(plan, rawSegments.get(0));
             }
 
             int duplicateProjectionFactor = computeDuplicateProjectionFactor(plan.projection.columns);
@@ -340,6 +352,56 @@ public final class TrieNativeReadExecutor
                 }
             }
         }
+    }
+
+    /// Counts the rows of the partition that `query` reads, in pages like [AggregationQueryPager]. The replicas don't return the
+    /// rows if a single one is read. Returns null if the query has to be executed in another way.
+    @Nullable
+    public static ResultMessage.Rows executeCount(TableMetadata table,
+                                                  Selection selection,
+                                                  StatementRestrictions restrictions,
+                                                  ReadQuery query,
+                                                  QueryState state,
+                                                  QueryOptions options,
+                                                  Dispatcher.RequestTime requestTime)
+    {
+        long timeoutNanos = DatabaseDescriptor.getAggregationRpcTimeout(TimeUnit.NANOSECONDS);
+        long count = 0;
+        PagingState paging = null;
+        do
+        {
+            AggregationQueryPager.checkTimeout(requestTime.baseTimeNanos(), timeoutNanos, options.getConsistency());
+            TrieReadPlan.NativePlan plan = TrieReadPlan.planCount(table, selection, restrictions, query, state, options, paging);
+            ResultMessage.Rows page = plan == null ? null : (ResultMessage.Rows) execute(plan, Dispatcher.RequestTime.forImmediateExecution());
+            if (page == null)
+                return null;
+            count += LongType.instance.compose(page.result.rows.get(0).get(0));
+            paging = page.result.metadata.getPagingState();
+        }
+        while (paging != null);
+        return new ResultMessage.Rows(countResultSet(selection, count));
+    }
+
+    /// The number of rows in the response, with the paging state to continue after them if there are more.
+    private static ResultMessage.Rows countResult(TrieReadPlan.NativePlan plan, TrieReadResponse.TrieDataResponse rsp)
+    {
+        ResultSet result = countResultSet(plan.selection, rsp.rowCount);
+        if (rsp.hasMoreData())
+            result.metadata.setHasMorePages(buildNextPagingState(plan.table,
+                                                                 plan.query,
+                                                                 rsp,
+                                                                 DataLimits.NO_LIMIT,
+                                                                 DataLimits.NO_LIMIT,
+                                                                 plan.incomingPaging,
+                                                                 plan.options.getProtocolVersion()));
+        return new ResultMessage.Rows(result);
+    }
+
+    private static ResultSet countResultSet(Selection selection, long count)
+    {
+        ResultSet result = new ResultSet(selection.getResultMetadata().copy());
+        result.addRow(Collections.singletonList(LongType.instance.decompose(count)));
+        return result;
     }
 
     @Nullable

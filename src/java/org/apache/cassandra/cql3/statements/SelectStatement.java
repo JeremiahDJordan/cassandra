@@ -546,6 +546,18 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             }
         }
 
+        if (forClient && externalQuery == null && aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING
+            && userOffset == NO_OFFSET && selection.isRowCount())
+        {
+            ResultMessage.Rows count = TrieNativeReadExecutor.executeCount(table, selection, restrictions, query, state, options, requestTime);
+            if (count != null)
+            {
+                addSensors(count, options);
+                ClientRequestSizeMetrics.recordReadResponseMetrics(count, restrictions, selection);
+                return count;
+            }
+        }
+
         ResultMessage.Rows rows;
 
         if (query.limits().isGroupByLimit() && pageSize != null && pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES)

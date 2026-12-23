@@ -80,6 +80,8 @@ public final class TrieReadPlan
         public final SpeculativeRetryPolicy retryPolicy;
         public final ReplicaPlan.ForTokenRead replicaPlan;
         public final ConsistencyLevel consistencyLevel;
+        /// Whether only the number of rows is used, not what is in them.
+        final boolean countsRows;
 
         SinglePartitionPlan(SinglePartitionReadCommand command,
                             ColumnFamilyStore cfs,
@@ -87,11 +89,27 @@ public final class TrieReadPlan
                             ReplicaPlan.ForTokenRead replicaPlan,
                             ConsistencyLevel consistencyLevel)
         {
+            this(command, cfs, retryPolicy, replicaPlan, consistencyLevel, false);
+        }
+
+        private SinglePartitionPlan(SinglePartitionReadCommand command,
+                                    ColumnFamilyStore cfs,
+                                    SpeculativeRetryPolicy retryPolicy,
+                                    ReplicaPlan.ForTokenRead replicaPlan,
+                                    ConsistencyLevel consistencyLevel,
+                                    boolean countsRows)
+        {
             this.command = command;
             this.cfs = cfs;
             this.retryPolicy = retryPolicy;
             this.replicaPlan = replicaPlan;
             this.consistencyLevel = consistencyLevel;
+            this.countsRows = countsRows;
+        }
+
+        private SinglePartitionPlan countingRows()
+        {
+            return new SinglePartitionPlan(command, cfs, retryPolicy, replicaPlan, consistencyLevel, true);
         }
 
         /// This plan, with the given column filter if it uses a single response as it is.
@@ -165,7 +183,8 @@ public final class TrieReadPlan
         TOP_K_SINGLE,
         TOP_K_RANGE,
         SINGLE_PARTITION_GROUP,
-        RANGE
+        RANGE,
+        COUNT
     }
 
     public static final class NativePlan
@@ -178,6 +197,8 @@ public final class TrieReadPlan
         public final QueryState state;
         public final QueryOptions options;
         public final ConsistencyLevel consistencyLevel;
+        /// What is returned of the rows, or null if they are counted.
+        @Nullable
         final TrieProjection projection;
         /// Whether to return `TRIE_ROWS`, or else `ROWS`.
         final boolean returnsTrieRows;
@@ -212,7 +233,7 @@ public final class TrieReadPlan
                    QueryState state,
                    QueryOptions options,
                    ConsistencyLevel consistencyLevel,
-                   TrieProjection projection,
+                   @Nullable TrieProjection projection,
                    boolean returnsTrieRows,
                    boolean isSingle,
                    boolean isPaging,
@@ -541,6 +562,48 @@ public final class TrieReadPlan
         catch (UnavailableException e)
         {
             // Defer to standard StorageProxy execution so unavailable metrics and logging run identically.
+            return null;
+        }
+    }
+
+    /// Plans the read of a page of a partition whose rows are counted for `SELECT count(*)`, or returns null if native reads
+    /// cannot count them.
+    ///
+    /// @param paging what the count of the previous page returned to continue with, or null for the first page
+    @Nullable
+    static NativePlan planCount(TableMetadata table,
+                                Selection selection,
+                                StatementRestrictions restrictions,
+                                ReadQuery query,
+                                QueryState state,
+                                QueryOptions options,
+                                @Nullable PagingState paging)
+    {
+        ConsistencyLevel cl = options.getConsistency();
+        if (!DatabaseDescriptor.isTrieReadPathEnabled() || cl.isSerialConsistency() || options.getPagingState() != null)
+            return null;
+        if (SchemaConstants.isSystemKeyspace(table.keyspace) || table.isVirtual() || !TrieReadEligibility.isTableEligible(table))
+            return null;
+        if (!(query instanceof SinglePartitionReadCommand.Group) || query.limits() != DataLimits.NONE)
+            return null;
+        SinglePartitionReadCommand.Group group = (SinglePartitionReadCommand.Group) query;
+        if (group.queries.size() != 1 || group.queries.get(0).indexQueryPlan() != null || !TrieReadEligibility.isCommandEligible(group.queries.get(0)))
+            return null;
+
+        PageSize pageSize = DatabaseDescriptor.getAggregationSubPageSize();
+        DataLimits limits = query.limits().forPaging(pageSize);
+        try
+        {
+            List<SinglePartitionPlan> plans = planNativeSinglePartitionGroup(group, table, query.limits(), limits, pageSize, DataLimits.NO_LIMIT,
+                                                                             DataLimits.NO_LIMIT, paging, cl);
+            if (plans == null)
+                return null;
+            return new NativePlan(NativeMode.COUNT, table, selection, restrictions, query, state, options, cl, null, false,
+                                  true, true, pageSize, paging, DataLimits.NO_LIMIT, DataLimits.NO_LIMIT, DataLimits.NO_LIMIT,
+                                  query.limits(), limits, null, null, List.of(plans.get(0).countingRows()), null, null);
+        }
+        catch (UnavailableException e)
+        {
             return null;
         }
     }

@@ -106,7 +106,7 @@ public final class TrieLocalReadExecutor
                                            ColumnFamilyStore cfs,
                                            ReadExecutionController controller)
     {
-        return execute(command, cfs, controller, command.isDigestQuery(), true);
+        return execute(command, cfs, controller, command.isDigestQuery(), true, false);
     }
 
     /// Like [#execute], for a response that is not compared or merged with others. It does not tell what is deleted.
@@ -114,7 +114,16 @@ public final class TrieLocalReadExecutor
                                                      ColumnFamilyStore cfs,
                                                      ReadExecutionController controller)
     {
-        return execute(command, cfs, controller, false, false);
+        return execute(command, cfs, controller, false, false, false);
+    }
+
+    /// Like [#executeForSingleResponse], for a response of which only the number of rows and the last one are used. It has
+    /// no data.
+    static TrieReadResponse executeForCount(SinglePartitionReadCommand command,
+                                            ColumnFamilyStore cfs,
+                                            ReadExecutionController controller)
+    {
+        return execute(command, cfs, controller, false, false, true);
     }
 
     /// Test convenience returning an unpooled heap-backed data response that requires no release.
@@ -122,7 +131,7 @@ public final class TrieLocalReadExecutor
                                                                 ColumnFamilyStore cfs,
                                                                 ReadExecutionController controller)
     {
-        TrieReadResponse.TrieDataResponse pooled = (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, false, true);
+        TrieReadResponse.TrieDataResponse pooled = (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, false, true, false);
         try
         {
             byte[] copy = pooled.liveTrieBytesCopy();
@@ -153,7 +162,8 @@ public final class TrieLocalReadExecutor
                                             ColumnFamilyStore cfs,
                                             ReadExecutionController controller,
                                             boolean digestOnly,
-                                            boolean describesDeletions)
+                                            boolean describesDeletions,
+                                            boolean countsRows)
     {
         assert controller != null;
         boolean isSinglePartition = command instanceof SinglePartitionReadCommand;
@@ -161,7 +171,7 @@ public final class TrieLocalReadExecutor
         long startNanos = Clock.Global.nanoTime();
         try
         {
-            return executeUnrecorded(command, cfs, controller, digestOnly, describesDeletions, startNanos);
+            return executeUnrecorded(command, cfs, controller, digestOnly, describesDeletions, countsRows, startNanos);
         }
         finally
         {
@@ -174,6 +184,7 @@ public final class TrieLocalReadExecutor
                                                       ReadExecutionController controller,
                                                       boolean digestOnly,
                                                       boolean describesDeletions,
+                                                      boolean countsRows,
                                                       long startNanos)
     {
         if (command.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan)
@@ -191,7 +202,7 @@ public final class TrieLocalReadExecutor
             }
         }
         if (command instanceof SinglePartitionReadCommand)
-            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, describesDeletions, startNanos);
+            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, describesDeletions, countsRows, startNanos);
         if (command instanceof PartitionRangeReadCommand)
             return executeRange((PartitionRangeReadCommand) command, cfs, controller, digestOnly, describesDeletions);
         throw new UnsupportedOperationException("Unsupported read command for trie read path: " + command.getClass().getName());
@@ -202,6 +213,7 @@ public final class TrieLocalReadExecutor
                                                            ReadExecutionController controller,
                                                            boolean digestOnly,
                                                            boolean describesDeletions,
+                                                           boolean countsRows,
                                                            long startNanos)
     {
         DecoratedKey key = command.partitionKey();
@@ -216,7 +228,7 @@ public final class TrieLocalReadExecutor
             List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
                 key, forwardSlices, command.columnFilter(), command, requestedRows, view, currentMeta, !command.isReversed(), false);
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             true, key, requestedRows, view, sources, digestOnly, true, describesDeletions))
+                                                             true, key, requestedRows, view, sources, digestOnly, true, describesDeletions, countsRows))
             {
                 try
                 {
@@ -275,7 +287,7 @@ public final class TrieLocalReadExecutor
             long tokenBefore = viewToken(cfs, view, null, describesDeletions);
             long truncGen = cfs.getTrieTruncateGeneration();
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             false, null, null, view, null, digestOnly, true, describesDeletions))
+                                                             false, null, null, view, null, digestOnly, true, describesDeletions, false))
             {
                 List<TrieSourceCollector.RangeSourceCursor> cursors = TrieSourceCollector.openRangeSourceCursors(command, keyRange, view, currentMeta);
                 cfs.metric.updateSSTableIteratedInRangeRead(cursors.size() - Iterables.size(view.memtables));
@@ -430,6 +442,10 @@ public final class TrieLocalReadExecutor
         /// Whether a row is returned without the columns that are only fetched if something else of it is returned. Those
         /// matter if the response is merged, and to the size of the read.
         private final boolean omitsUnqueriedColumns;
+        /// Whether only the number of rows is used, so that no column matters once a row is known to exist.
+        private final boolean countsRows;
+        /// The least that a row counts towards the size of the read, to stand for the columns a count leaves out.
+        private final long minRowSize;
         /// For each regular column by its index, the first queried one from there on, or -1.
         private final int[] nextQueriedRegularIdx;
 
@@ -463,7 +479,8 @@ public final class TrieLocalReadExecutor
                          @Nullable List<TrieSourceCollector.PartitionSource> singlePartitionSources,
                          boolean digestOnly,
                          boolean allowStreaming,
-                         boolean describesDeletions)
+                         boolean describesDeletions,
+                         boolean countsRows)
         {
             this.command = command;
             this.cfs = cfs;
@@ -549,8 +566,15 @@ public final class TrieLocalReadExecutor
             EncodingStats streamStats = allowStreaming && !digestOnly
                                         ? TrieSourceCollector.streamingStatsLowerBound(view, singlePartitionSources)
                                         : EncodingStats.NO_STATS;
-            this.sink = TrieLiveSink.create(command, currentMeta, singlePartition, digestOnly, allowStreaming, streamStats);
-            this.omitsUnqueriedColumns = !describesDeletions && limitTracker.bytesLimit == DataLimits.NO_LIMIT && !limitTracker.trackLocalReadSize;
+            this.sink = countsRows ? new TrieLiveSink.EmptySink()
+                                   : TrieLiveSink.create(command, currentMeta, singlePartition, digestOnly, allowStreaming, streamStats);
+            this.countsRows = countsRows;
+            this.minRowSize = countsRows ? averageRowSize(view) : 0;
+            this.omitsUnqueriedColumns = !describesDeletions
+                                         && (limitTracker.bytesLimit == DataLimits.NO_LIMIT || minRowSize > 0)
+                                         && !limitTracker.trackLocalReadSize;
+            if (countsRows && omitsUnqueriedColumns)
+                Arrays.fill(queriedRegularIdx, false);
             this.nextQueriedRegularIdx = new int[regularByIdx.length + 1];
             nextQueriedRegularIdx[regularByIdx.length] = -1;
             for (int i = regularByIdx.length - 1; i >= 0; i--)
@@ -580,6 +604,19 @@ public final class TrieLocalReadExecutor
                     c++;
             }
             return c;
+        }
+
+        /// The average size of the rows in the sstables, or 0 if there are none.
+        private static long averageRowSize(ColumnFamilyStore.ViewFragment view)
+        {
+            long length = 0;
+            long rows = 0;
+            for (SSTableReader sstable : view.sstables)
+            {
+                length += sstable.uncompressedLength();
+                rows += sstable.getTotalRows();
+            }
+            return rows > 0 ? length / rows : 0;
         }
 
         private static long computeOldestUnrepaired(ColumnFamilyStore cfs, ColumnFamilyStore.ViewFragment view)
@@ -874,7 +911,7 @@ public final class TrieLocalReadExecutor
                                                    + emittedLiveness.dataSize() + bytesAcc[0];
                             limitTracker.rowCount++;
                             rowsInPartition++;
-                            limitTracker.logicalLiveDataSize += rowLogicalBytes;
+                            limitTracker.logicalLiveDataSize += Math.max(minRowSize, rowLogicalBytes);
                             limitTracker.addLocalReadSize(rowLogicalBytes);
                             limitTracker.setLastClustering(dk, entry.clusteringBytes, entry.clusteringBytes.length);
                             hasRowInPartition = true;
@@ -1051,8 +1088,8 @@ public final class TrieLocalReadExecutor
             TrieSourceCollector.PartitionSource source = sources.get(0);
             return canCopyRows(source)
                    && sink.supportsRawPassThrough()
-                   && limitTracker.admitsWholePartition(source.liveSummary.rowCount,
-                                                        limitTracker.limits.perPartitionRemainingFor(limitTracker.currentPartitionKey));
+                   && (countsRows || limitTracker.admitsWholePartition(source.liveSummary.rowCount,
+                                                                       limitTracker.limits.perPartitionRemainingFor(limitTracker.currentPartitionKey)));
         }
 
         /// Whether the rows of a partition can be returned as they are in its sstable. No value of a partition below
@@ -1113,7 +1150,7 @@ public final class TrieLocalReadExecutor
 
             // The size of a row that is copied is not known, so the average of the partition stands for it, unless the
             // read has a limit that it counts towards.
-            boolean copyRows = canCopyRows(sole) && limitTracker.bytesLimit == DataLimits.NO_LIMIT && !limitTracker.trackLocalReadSize;
+            boolean copyRows = canCopyRows(sole) && (countsRows || limitTracker.bytesLimit == DataLimits.NO_LIMIT) && !limitTracker.trackLocalReadSize;
             long averageRowSize = copyRows ? sole.liveSummary.dataSize / sole.liveSummary.rowCount : 0L;
 
             int perPartitionAllowed = limitTracker.limits.perPartitionRemainingFor(dk);
@@ -1152,7 +1189,7 @@ public final class TrieLocalReadExecutor
                             long rowLogicalBytes = limitTracker.clusteringDataSize(curRowCkBuf, curRowCkLen) + 8L + curRowCellBytes;
                             limitTracker.rowCount++;
                             rowsInPartition++;
-                            limitTracker.logicalLiveDataSize += rowLogicalBytes;
+                            limitTracker.logicalLiveDataSize += Math.max(minRowSize, rowLogicalBytes);
                             limitTracker.addLocalReadSize(rowLogicalBytes);
                             limitTracker.setLastClustering(dk, curRowCkBuf, curRowCkLen);
                             hasRowInPartition = true;
@@ -1353,7 +1390,7 @@ public final class TrieLocalReadExecutor
                     long rowLogicalBytes = limitTracker.clusteringDataSize(curRowCkBuf, curRowCkLen) + 8L + curRowCellBytes;
                     limitTracker.rowCount++;
                     rowsInPartition++;
-                    limitTracker.logicalLiveDataSize += rowLogicalBytes;
+                    limitTracker.logicalLiveDataSize += Math.max(minRowSize, rowLogicalBytes);
                     limitTracker.addLocalReadSize(rowLogicalBytes);
                     limitTracker.setLastClustering(dk, curRowCkBuf, curRowCkLen);
                     hasRowInPartition = true;
@@ -1487,7 +1524,7 @@ public final class TrieLocalReadExecutor
                                                    + curRowEmittedLiveness.dataSize() + curRowCellBytes;
                             limitTracker.rowCount++;
                             st.rowsInPartition++;
-                            limitTracker.logicalLiveDataSize += rowLogicalBytes;
+                            limitTracker.logicalLiveDataSize += Math.max(minRowSize, rowLogicalBytes);
                             limitTracker.addLocalReadSize(rowLogicalBytes);
                             limitTracker.setLastClustering(dk, curRowCkBuf, curRowCkLen);
                             st.hasRowInPartition = true;
@@ -1678,7 +1715,7 @@ public final class TrieLocalReadExecutor
                                            + curRowEmittedLiveness.dataSize() + curRowCellBytes;
                     limitTracker.rowCount++;
                     st.rowsInPartition++;
-                    limitTracker.logicalLiveDataSize += rowLogicalBytes;
+                    limitTracker.logicalLiveDataSize += Math.max(minRowSize, rowLogicalBytes);
                     limitTracker.addLocalReadSize(rowLogicalBytes);
                     limitTracker.setLastClustering(dk, curRowCkBuf, curRowCkLen);
                     st.hasRowInPartition = true;

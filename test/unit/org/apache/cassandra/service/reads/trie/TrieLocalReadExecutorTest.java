@@ -44,6 +44,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.ClusteringComparator;
@@ -1348,6 +1349,46 @@ public class TrieLocalReadExecutorTest extends CQLTester
         assertEquals(expected, readCells(command, cfs));
         flush();
         assertEquals(expected, readCells(command, cfs));
+    }
+
+    @Test
+    public void testCountHasNoData() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, a text, b int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String value = String.join("", Collections.nCopies(100, "a"));
+        for (int ck = 0; ck < 50; ck++)
+            execute("INSERT INTO %s (pk, ck, a, b) VALUES (0, ?, ?, 1)", ck, value);
+        assertCount(cfs, 50);
+        flush();
+        assertCount(cfs, 50);
+        execute("DELETE FROM %s WHERE pk = 0 AND ck = 7");
+        execute("UPDATE %s SET b = 2 WHERE pk = 0 AND ck IN (8, 60)");
+        assertCount(cfs, 50);
+        flush();
+        assertCount(cfs, 50);
+    }
+
+    private static void assertCount(ColumnFamilyStore cfs, int rows)
+    {
+        TableMetadata meta = cfs.metadata();
+        for (int bytesLimit : new int[]{ DataLimits.NO_LIMIT, 1024 })
+        {
+            DataLimits limits = bytesLimit == DataLimits.NO_LIMIT ? DataLimits.NONE : DataLimits.NONE.forPaging(PageSize.inBytes(bytesLimit));
+            SinglePartitionReadCommand command = SinglePartitionReadCommand.create(meta, FBUtilities.nowInSeconds(), ColumnFilter.all(meta), RowFilter.none(), limits,
+                                                                                   meta.partitioner.decorateKey(Int32Type.instance.decompose(0)),
+                                                                                   new ClusteringIndexSliceFilter(Slices.ALL, false));
+            try (ReadExecutionController controller = command.executionController(false))
+            {
+                TrieReadResponse.TrieDataResponse response = (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executeForCount(command, cfs, controller);
+                assertEquals(0, response.liveTrieLength());
+                if (response.hasMoreData())
+                    assertTrue("" + response.rowCount, bytesLimit == 1024 && response.rowCount >= 5 && response.rowCount <= 10);
+                else
+                    assertEquals(rows, response.rowCount);
+            }
+        }
     }
 
     private static List<String> readCells(ReadCommand command, ColumnFamilyStore cfs)

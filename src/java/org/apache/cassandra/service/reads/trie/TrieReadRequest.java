@@ -36,6 +36,7 @@ import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.RejectException;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.exceptions.QueryCancelledException;
@@ -85,6 +86,17 @@ final class TrieReadRequest
         Collections.singletonList(MessageFlag.CALL_BACK_ON_FAILURE);
     private static final List<MessageFlag> READ_FLAGS_WITH_WARNINGS =
         Collections.unmodifiableList(Arrays.asList(MessageFlag.CALL_BACK_ON_FAILURE, MessageFlag.TRACK_WARNINGS));
+
+    /// What the responses are used for.
+    enum ResponseUse
+    {
+        /// They are compared or merged.
+        MERGED,
+        /// The first one is used as it is.
+        SINGLE,
+        /// Like `SINGLE`, but only the number of rows is used and what a further read needs to continue after them.
+        COUNT
+    }
 
     enum SpeculationMode
     {
@@ -137,8 +149,7 @@ final class TrieReadRequest
     private final int blockFor;
     private final int required;
     private final boolean requireData;
-    /// Whether the first response is used as it is, instead of being compared or merged with others.
-    private final boolean singleResponse;
+    private final ResponseUse responseUse;
     @Nullable
     private final ColumnFamilyStore cfs;
     @Nullable
@@ -173,7 +184,7 @@ final class TrieReadRequest
                     ConsistencyLevel cl,
                     int blockFor,
                     boolean requireData,
-                    boolean singleResponse,
+                    ResponseUse responseUse,
                     @Nullable ColumnFamilyStore cfs,
                     @Nullable ReplicaPlan.ForTokenRead tokenPlan,
                     ReadCommand baseCommand,
@@ -193,7 +204,7 @@ final class TrieReadRequest
         this.required = Math.min(maxSlots, Math.max(1, blockFor));
         this.executionTimes = new ExecutionTimeSensorAccumulator(required);
         this.requireData = requireData;
-        this.singleResponse = singleResponse;
+        this.responseUse = responseUse;
         this.cfs = cfs;
         this.tokenPlan = tokenPlan;
         this.baseCommand = baseCommand;
@@ -209,12 +220,12 @@ final class TrieReadRequest
                                   Verb verb,
                                   ConsistencyLevel cl,
                                   int blockFor,
-                                  boolean singleResponse,
+                                  ResponseUse responseUse,
                                   ReadCommand baseCommand,
                                   Dispatcher.RequestTime requestTime,
                                   long deadlineNanos)
     {
-        return new TrieReadRequest(replicas, commands, verb, cl, blockFor, true, singleResponse,
+        return new TrieReadRequest(replicas, commands, verb, cl, blockFor, true, responseUse,
                                    null, null, baseCommand, SpeculationMode.NONE, requestTime, deadlineNanos);
     }
 
@@ -532,7 +543,7 @@ final class TrieReadRequest
         try
         {
             long startNanos = Clock.Global.nanoTime();
-            localRsp = executeLocally(cmd, singleResponse, requestTime, deadlineNanos);
+            localRsp = executeLocally(cmd, responseUse, requestTime, deadlineNanos);
             executionTimes.accumulate(Context.from(cmd), Type.READ_EXECUTION_TIME, Clock.Global.nanoTime() - startNanos);
             if (Clock.Global.nanoTime() >= deadlineNanos)
             {
@@ -642,7 +653,7 @@ final class TrieReadRequest
         return warningContext;
     }
 
-    private static TrieReadResponse executeLocally(ReadCommand cmd, boolean singleResponse, Dispatcher.RequestTime requestTime, long deadlineNanos)
+    private static TrieReadResponse executeLocally(ReadCommand cmd, ResponseUse responseUse, Dispatcher.RequestTime requestTime, long deadlineNanos)
     {
         long timeoutNanos = Math.max(1L, deadlineNanos - requestTime.startedAtNanos());
         cmd.setMonitoringTime(requestTime.startedAtNanos(), false, timeoutNanos, DatabaseDescriptor.getSlowQueryTimeout(NANOSECONDS));
@@ -652,8 +663,17 @@ final class TrieReadRequest
         {
             try (ReadExecutionController controller = cmd.executionController(false))
             {
-                response = singleResponse ? TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller)
-                                          : TrieLocalReadExecutor.execute(cmd, cfs, controller);
+                switch (responseUse)
+                {
+                    case COUNT:
+                        response = TrieLocalReadExecutor.executeForCount((SinglePartitionReadCommand) cmd, cfs, controller);
+                        break;
+                    case SINGLE:
+                        response = TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller);
+                        break;
+                    default:
+                        response = TrieLocalReadExecutor.execute(cmd, cfs, controller);
+                }
             }
             return response;
         }

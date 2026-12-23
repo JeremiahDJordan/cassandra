@@ -88,7 +88,7 @@ final class TrieSaiLocalReadExecutor
             this.ctx = new TrieLocalReadExecutor.ExecutionContext(command, cfs, controller, metadata,
                                                                   TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN,
                                                                   cfs.getTrieTruncateGeneration(),
-                                                                  singlePartition, key, null, view, null, false, false, true);
+                                                                  singlePartition, key, null, view, null, false, false, true, false);
             this.inspectedStatics = new boolean[ctx.staticByIdx.length];
             this.inspectedRegulars = new boolean[ctx.regularByIdx.length];
             for (ColumnMetadata column : inspectedColumns)
