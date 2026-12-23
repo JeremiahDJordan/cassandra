@@ -57,6 +57,7 @@ final class HintsDispatchExecutor
     private final AtomicBoolean isPaused;
     private final Predicate<InetAddressAndPort> isAlive;
     private final Map<UUID, Future> scheduledDispatches;
+    private int dispatchedFiles; // files taken from their store whose dispatch isn't done, guarded by this
 
     HintsDispatchExecutor(File hintsDirectory, int maxThreads, AtomicBoolean isPaused, Predicate<InetAddressAndPort> isAlive)
     {
@@ -136,6 +137,41 @@ final class HintsDispatchExecutor
         }
     }
 
+    private synchronized HintsDescriptor pollFile(HintsStore store)
+    {
+        HintsDescriptor descriptor = store.poll();
+        if (descriptor != null)
+            dispatchedFiles++;
+        return descriptor;
+    }
+
+    private synchronized void onFileDispatched()
+    {
+        dispatchedFiles--;
+        notifyAll();
+    }
+
+    /*
+     * Will return true once a store has files, false once none has and no file is being dispatched.
+     */
+    private synchronized boolean awaitFiles(HintsCatalog catalog)
+    {
+        try
+        {
+            while (!catalog.hasFiles())
+            {
+                if (dispatchedFiles == 0)
+                    return false;
+                wait();
+            }
+            return true;
+        }
+        catch (InterruptedException e)
+        {
+            throw new UncheckedInterruptedException(e);
+        }
+    }
+
     void interruptDispatch(UUID hostId)
     {
         Future future = scheduledDispatches.remove(hostId);
@@ -191,11 +227,19 @@ final class HintsDispatchExecutor
 
         private boolean transfer(UUID hostId)
         {
-            catalog.stores()
-                   .map(store -> new DispatchHintsTask(store, hostId, true))
-                   .forEach(Runnable::run);
+            boolean delivered;
+            do
+            {
+                delivered = true;
+                for (HintsStore store : (Iterable<HintsStore>) catalog.stores()::iterator)
+                    delivered &= new DispatchHintsTask(store, hostId, true).dispatch();
 
-            return !catalog.hasFiles();
+                if (!awaitFiles(catalog))
+                    return true;
+            }
+            while (delivered); // go on with the files that an ordinary dispatch put back
+
+            return false;
         }
     }
 
@@ -239,21 +283,24 @@ final class HintsDispatchExecutor
             }
         }
 
-        private void dispatch()
+        /*
+         * Will return true if all files were dispatched, false if dispatch is paused or we hit a failure.
+         */
+        private boolean dispatch()
         {
             while (true)
             {
                 if (isPaused.get())
-                    break;
+                    return false;
 
-                HintsDescriptor descriptor = store.poll();
+                HintsDescriptor descriptor = pollFile(store);
                 if (descriptor == null)
-                    break;
+                    return true;
 
                 try
                 {
                     if (!dispatch(descriptor))
-                        break;
+                        return false;
                 }
                 catch (FSReadError e)
                 {
@@ -261,6 +308,10 @@ final class HintsDispatchExecutor
                     store.cleanUp(descriptor);
                     store.markCorrupted(descriptor);
                     throw e;
+                }
+                finally
+                {
+                    onFileDispatched();
                 }
             }
         }
