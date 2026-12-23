@@ -106,7 +106,6 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
-import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertEquals;
@@ -117,6 +116,7 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -2636,7 +2636,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
     {
         IllegalStateException failure = new IllegalStateException();
         Cursor<Object> cursor = mock(Cursor.class);
-        when(cursor.descendAlong(any(ByteSource.class))).thenThrow(failure);
+        when(cursor.skipTo(anyLong())).thenThrow(failure);
         assertSame(failure, assertThrows(IllegalStateException.class, () -> new BranchCursor<>(cursor, new byte[]{ 1 })));
         verify(cursor).close();
     }

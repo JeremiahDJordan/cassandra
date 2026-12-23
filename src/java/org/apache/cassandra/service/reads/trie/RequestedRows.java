@@ -32,14 +32,13 @@ import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.Cursor;
-import org.apache.cassandra.db.tries.DeletionAwareCursor;
+import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 /// What the sources of a partition have for a read of some of its rows by their clusterings, and of the static row if that
@@ -85,9 +84,6 @@ final class RequestedRows
         final long[] columnTimestamps;
         LivenessInfo liveness = LivenessInfo.EMPTY;
         long deletion = Long.MIN_VALUE;
-        /// The number of sources examined for the liveness and deletion of the row, and for its columns.
-        private int examinedForRow;
-        private int examinedForColumns;
         private long completeSince = Long.MIN_VALUE;
 
         RowTimestamps(byte[] path, ReadColumns columns)
@@ -104,7 +100,7 @@ final class RequestedRows
         {
             if (completeSince <= timestamp)
             {
-                examineForRow(sources);
+                examineRows(sources);
                 completeSince = Math.max(completeSince, deletion);
                 if (completeSince <= timestamp && (columns.isStatic || liveness.timestamp() > timestamp))
                     completeSince(sources);
@@ -114,10 +110,8 @@ final class RequestedRows
 
         long completeSince(List<TrieSourceCollector.PartitionSource> sources)
         {
-            examineForRow(sources);
-            for (; examinedForColumns < sources.size(); examinedForColumns++)
-                addColumns(sources.get(examinedForColumns));
-
+            examineRows(sources);
+            examineColumns(sources);
             boolean[] isNeeded = isResponseMerged || !liveness.isLive(nowInSec) ? columns.isFetched : columns.isQueried;
             long since = columns.isStatic ? Long.MAX_VALUE : liveness.timestamp();
             for (int i = 0; i < columnTimestamps.length; i++)
@@ -129,40 +123,20 @@ final class RequestedRows
             return completeSince;
         }
 
-        private void examineForRow(List<TrieSourceCollector.PartitionSource> sources)
+        private void addDeletion(DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
         {
-            for (; examinedForRow < sources.size(); examinedForRow++)
+            try (RangeCursor<TrieTombstoneMarker> cursor = trie.deletionBranchAtRoot().cursor(Direction.FORWARD))
             {
-                TrieSourceCollector.PartitionSource source = sources.get(examinedForRow);
-                if (source.mayHaveDeletionBranch())
-                {
-                    try (RangeCursor<TrieTombstoneMarker> cursor = source.trie.deletionBranchAtRoot().cursor(Direction.FORWARD))
-                    {
-                        TrieTombstoneMarker state = cursor.descendAlong(ByteSource.preencoded(path)) ? cursor.state() : cursor.precedingState();
-                        TrieTombstoneMarker.Covering covering = state != null ? state.applicableToPointForward() : null;
-                        if (covering != null)
-                            deletion = Math.max(deletion, covering.markedForDeleteAt());
-                    }
-                }
-
-                Object content = source.trie.get(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, path));
-                if (content instanceof LivenessInfo)
-                    liveness = LivenessInfo.merge(liveness, (LivenessInfo) content);
+                TrieTombstoneMarker state = cursor.descendAlong(ByteSource.preencoded(path)) ? cursor.state() : cursor.precedingState();
+                TrieTombstoneMarker.Covering covering = state != null ? state.applicableToPointForward() : null;
+                if (covering != null)
+                    deletion = Math.max(deletion, covering.markedForDeleteAt());
             }
         }
 
-        private void addColumns(TrieSourceCollector.PartitionSource source)
+        private void addDeletionsOfColumns(DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
         {
-            if (source.mayHaveDeletionBranch())
-            {
-                try (RangeCursor<TrieTombstoneMarker> cursor = source.trie.deletionBranchAtRoot().cursor(Direction.FORWARD))
-                {
-                    if (cursor.descendAlong(ByteSource.preencoded(path)))
-                        addColumns(cursor);
-                }
-            }
-
-            try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = source.trie.cursor(Direction.FORWARD))
+            try (RangeCursor<TrieTombstoneMarker> cursor = trie.deletionBranchAtRoot().cursor(Direction.FORWARD))
             {
                 if (cursor.descendAlong(ByteSource.preencoded(path)))
                     addColumns(cursor);
@@ -222,6 +196,9 @@ final class RequestedRows
     /// Created when first needed, with the static row first, which most often has nothing new.
     @Nullable
     private RowTimestamps[] rows;
+    /// The number of sources examined for the liveness and deletion of the rows, and for their columns.
+    private int examinedForRows;
+    private int examinedForColumns;
     /// The rows before this one are known to be newer than the last timestamp asked for.
     private int next;
 
@@ -244,11 +221,60 @@ final class RequestedRows
         return clusterings.isEmpty() ? null : new RequestedRows(command, clusterings, metadata, isResponseMerged);
     }
 
-    /// The path of the only row that is requested, or null if there are several, or if it is all of the partition.
+    /// The paths of the rows without the static one, or null if the only row is all of the partition.
     @Nullable
-    byte[] onlyRow()
+    byte[][] paths()
     {
-        return clusterings.size() == 1 && metadata.comparator.size() > 0 ? rows()[rows().length - 1].path : null;
+        return metadata.comparator.size() > 0 ? pathsFrom(rows().length - clusterings.size()) : null;
+    }
+
+    private byte[][] pathsFrom(int first)
+    {
+        byte[][] paths = new byte[rows().length - first][];
+        for (int i = 0; i < paths.length; i++)
+            paths[i] = rows()[first + i].path;
+        return paths;
+    }
+
+    private void examineRows(List<TrieSourceCollector.PartitionSource> sources)
+    {
+        for (; examinedForRows < sources.size(); examinedForRows++)
+        {
+            TrieSourceCollector.PartitionSource source = sources.get(examinedForRows);
+            if (source.mayHaveDeletionBranch())
+            {
+                for (RowTimestamps row : rows())
+                    row.addDeletion(source.trie);
+            }
+
+            try (BranchCursor<Object> cursor = new BranchCursor<>(source.trie.cursor(Direction.FORWARD), pathsFrom(0)))
+            {
+                for (int i = cursor.nextBranch(); i >= 0; i = cursor.nextBranch())
+                {
+                    if (cursor.content() instanceof LivenessInfo)
+                        rows()[i].liveness = LivenessInfo.merge(rows()[i].liveness, (LivenessInfo) cursor.content());
+                }
+            }
+        }
+    }
+
+    private void examineColumns(List<TrieSourceCollector.PartitionSource> sources)
+    {
+        for (; examinedForColumns < sources.size(); examinedForColumns++)
+        {
+            TrieSourceCollector.PartitionSource source = sources.get(examinedForColumns);
+            if (source.mayHaveDeletionBranch())
+            {
+                for (RowTimestamps row : rows())
+                    row.addDeletionsOfColumns(source.trie);
+            }
+
+            try (BranchCursor<Object> cursor = new BranchCursor<>(source.trie.cursor(Direction.FORWARD), pathsFrom(0)))
+            {
+                for (int i = cursor.nextBranch(); i >= 0; i = cursor.nextBranch())
+                    rows()[i].addColumns(cursor);
+            }
+        }
     }
 
     private RowTimestamps[] rows()
