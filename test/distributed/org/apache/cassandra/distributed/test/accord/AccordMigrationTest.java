@@ -583,6 +583,66 @@ public class AccordMigrationTest extends AccordTestBase
         assertTransactionalModes(KEYSPACE, accordTableName, mode, migration);
     }
 
+    /**
+     * The snapshot that a sequential repair validates can be older than its Paxos repair, which matters only for the
+     * migration to Accord.
+     */
+    @Test
+    public void testMigrationWithSequentialRepair() throws Exception
+    {
+        testRepairsThatDontCount(tableName -> {
+            nodetool(coordinator, "repair", "-full", "-seq", KEYSPACE, tableName);
+            nodetool(coordinator, "repair", "-full", "-dcpar", KEYSPACE, tableName);
+        }, tableName -> {
+            alterTableTransactionalMode(TransactionalMode.off);
+            assertTransactionalModes(TransactionalMode.off, TransactionalMigrationFromMode.full);
+            nodetool(coordinator, "repair", "-full", "-seq", KEYSPACE, tableName);
+            spinUntilSuccess(() -> assertTransactionalModes(TransactionalMode.off, TransactionalMigrationFromMode.none));
+            // assertMigrationState needs a keyspace where all tables are migrating
+            SHARED_CLUSTER.schemaChange(format("DROP TABLE %s", qualifiedAccordTableName));
+        });
+    }
+
+    @Test
+    public void testMigrationWithPreviewRepair() throws Exception
+    {
+        testRepairsThatDontCount(tableName -> {
+            nodetool(coordinator, "repair", "--validate", KEYSPACE, tableName);
+            nodetool(coordinator, "repair", "-full", "--preview", KEYSPACE, tableName);
+        }, tableName -> {});
+    }
+
+    @Test
+    public void testMigrationWithRepairOfSomeReplicas() throws Exception
+    {
+        testRepairsThatDontCount(tableName -> nodetool(coordinator, "repair", "-full", "-hosts", "127.0.0.1", "-hosts", "127.0.0.2", KEYSPACE, tableName),
+                                 tableName -> {});
+    }
+
+    private void testRepairsThatDontCount(Consumer<String> repairs, Consumer<String> afterwards) throws Exception
+    {
+        test(format(TABLE_FMT, qualifiedAccordTableName),
+             cluster -> {
+                 String tableName = accordTableName;
+                 NormalizedRanges<Token> migratingRanges = normalizedRanges(ImmutableList.of(new Range<>(midToken, maxToken)));
+
+                 alterTableTransactionalMode(TransactionalMode.full);
+                 nodetool(coordinator, "consensus_admin", "begin-migration", "-st", midToken.toString(), "-et", maxToken.toString(), KEYSPACE, tableName);
+
+                 // First phase, which needs a data repair
+                 repairs.accept(tableName);
+                 assertMigrationState(tableName, ConsensusMigrationTarget.accord, emptyList(), migratingRanges, migratingRanges, 1);
+                 nodetool(coordinator, "repair", "-full", KEYSPACE, tableName);
+                 spinUntilSuccess(() -> assertMigrationState(tableName, ConsensusMigrationTarget.accord, emptyList(), emptyList(), migratingRanges, 1));
+
+                 // Second phase, which needs a data and Paxos repair
+                 repairs.accept(tableName);
+                 assertMigrationState(tableName, ConsensusMigrationTarget.accord, emptyList(), emptyList(), migratingRanges, 1);
+
+                 afterwards.accept(tableName);
+             });
+    }
+
     @Test
     public void testAccordToPaxos() throws Exception
     {
