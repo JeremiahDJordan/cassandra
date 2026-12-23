@@ -19,6 +19,8 @@ package org.apache.cassandra.hints;
 
 import java.net.UnknownHostException;
 import java.nio.file.Files;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -35,6 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
@@ -61,6 +64,7 @@ import accord.primitives.Keys;
 import accord.primitives.TxnId;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -73,6 +77,7 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.diag.DiagnosticEventService;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -120,6 +125,7 @@ import static org.apache.cassandra.Util.dk;
 import static org.apache.cassandra.Util.spinAssertEquals;
 import static org.apache.cassandra.config.CassandraRelevantProperties.HINT_DISPATCH_INTERVAL_MS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_REWRITING_HINTS_ON_HOST_LEFT;
+import static org.apache.cassandra.hints.HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID;
 import static org.apache.cassandra.hints.HintsTestUtil.sendHintsAndResponses;
 import static org.apache.cassandra.hints.HintsTestUtil.sendHintsWithRetryDifferentSystemUUID;
 import static org.apache.cassandra.hints.HintsTestUtil.writeAndFlushHints;
@@ -134,6 +140,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.notNull;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -679,7 +686,7 @@ public class HintsServiceTest
         // several hosts, as the order of the stores depends on their ids
         for (int i = 2; i < 10; i++)
             writeAndFlushHints(addMember("127.0.0." + i), 1);
-        HintsStore accordStore = writeAndFlushHints(HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID, 1);
+        HintsStore accordStore = writeAndFlushHints(RETRY_ON_DIFFERENT_SYSTEM_UUID, 1);
 
         Future transfer = HintsService.instance.transferHints(() -> target);
         assertThatThrownBy(() -> transfer.get(60, TimeUnit.SECONDS)).hasMessageContaining("Failed to transfer all hints");
@@ -696,7 +703,7 @@ public class HintsServiceTest
         AtomicInteger accordTxns = mutateThroughAccord(null);
 
         HintsStore downStore = writeAndFlushHints(addMember("127.0.0.2"), 1);
-        HintsStore accordStore = writeAndFlushHints(HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID, 1);
+        HintsStore accordStore = writeAndFlushHints(RETRY_ON_DIFFERENT_SYSTEM_UUID, 1);
 
         Future transfer = HintsService.instance.transferHints(() -> leftTarget);
         assertThatThrownBy(() -> transfer.get(60, TimeUnit.SECONDS)).hasMessageContaining("Failed to transfer all hints");
@@ -859,6 +866,68 @@ public class HintsServiceTest
             assertTrue(dispatchOffset != null);
             assertTrue(((ChecksummedDataInput.Position) dispatchOffset).sourcePosition > 0);
         }
+    }
+
+    @Test
+    public void testDispatchForDifferentSystemWithDiagnosticEvents() throws Throwable
+    {
+        writeHintsForDifferentSystem();
+        AtomicInteger events = new AtomicInteger();
+        Consumer<HintEvent> subscriber = event -> events.incrementAndGet();
+        DatabaseDescriptor.setDiagnosticEventsEnabled(true);
+        DiagnosticEventService.instance().subscribe(HintEvent.class, subscriber);
+        try
+        {
+            HintsService.instance.resumeDispatch();
+            spinAssertEquals(0, HintsServiceTest::countHintsFilesForDifferentSystem);
+            assertTrue(events.get() > 0);
+        }
+        finally
+        {
+            DiagnosticEventService.instance().unsubscribe(subscriber);
+            DatabaseDescriptor.setDiagnosticEventsEnabled(false);
+        }
+    }
+
+    @Test
+    public void testCleanupKeepsHintsForDifferentSystem() throws Throwable
+    {
+        writeHintsForDifferentSystem();
+        HintsService.instance.getCatalog().get(RETRY_ON_DIFFERENT_SYSTEM_UUID).closeWriter();
+        // older than any hint can be
+        for (File file : hintsFilesForDifferentSystem())
+            Files.setLastModifiedTime(file.toPath(), FileTime.from(Instant.now().minusSeconds(Schema.instance.largestGcgs() + 1)));
+
+        boolean cleanupEnabled = DatabaseDescriptor.isAutoHintsCleanupEnabled();
+        DatabaseDescriptor.setAutoHintsCleanupEnabled(true);
+        try
+        {
+            new HintsCleanupTrigger(HintsService.instance.getCatalog(), mock(HintsDispatchExecutor.class)).run();
+            ScheduledExecutors.optionalTasks.submit(() -> {}).get(); // the cleanup runs there
+        }
+        finally
+        {
+            DatabaseDescriptor.setAutoHintsCleanupEnabled(cleanupEnabled);
+        }
+        assertEquals(1, countHintsFilesForDifferentSystem());
+    }
+
+    private static void writeHintsForDifferentSystem()
+    {
+        HintsService.instance.pauseDispatch();
+        sendHintsWithRetryDifferentSystemUUID(metadata);
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(RETRY_ON_DIFFERENT_SYSTEM_UUID));
+        assertEquals(1, countHintsFilesForDifferentSystem());
+    }
+
+    private static int countHintsFilesForDifferentSystem()
+    {
+        return hintsFilesForDifferentSystem().length;
+    }
+
+    private static File[] hintsFilesForDifferentSystem()
+    {
+        return DatabaseDescriptor.getHintsDirectory().tryList((dir, name) -> name.startsWith(RETRY_ON_DIFFERENT_SYSTEM_UUID.toString()) && HintsDescriptor.isHintFileName(new File(dir, name).toPath()));
     }
 
     /*
