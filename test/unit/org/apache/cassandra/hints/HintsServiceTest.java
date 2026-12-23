@@ -22,6 +22,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 
 import com.google.common.util.concurrent.Futures;
@@ -36,6 +37,7 @@ import org.junit.runner.RunWith;
 import com.datastax.driver.core.utils.MoreFutures;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.metrics.StorageMetrics;
@@ -197,6 +199,31 @@ public class HintsServiceTest
         HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
         assertTrue(store.hasFiles());
         HintsService.instance.deleteAllHints(); // not done for a service that is shut down
+    }
+
+    @Test
+    public void testHintsFileIsNotCorruptWhenReadIsInterrupted() throws InterruptedException, ExecutionException
+    {
+        HintsService.instance.pauseDispatch();
+        sendHintsAndResponses(metadata, 1, -1);
+        HintsService.instance.shutdownBlocking(); // closes the file
+
+        HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
+        // the dispatch checks that the host is alive between two reads of the file
+        HintsDispatchExecutor executor = new HintsDispatchExecutor(DatabaseDescriptor.getHintsDirectory(), 1, new AtomicBoolean(), host -> {
+            Thread.currentThread().interrupt();
+            return true;
+        });
+        try
+        {
+            executor.dispatch(store).get();
+            assertTrue(store.hasFiles());
+        }
+        finally
+        {
+            executor.shutdownBlocking();
+            HintsService.instance.deleteAllHints();
+        }
     }
 
     // BM rule to get the timestamp that was used to store the hint so that we avoid any flakiness in timestamps between
