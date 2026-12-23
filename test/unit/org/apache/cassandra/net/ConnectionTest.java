@@ -131,7 +131,7 @@ public class ConnectionTest
         CommitLog.instance.start();
         // reconnect attempts wait getMinRpcTimeout() / 2, and some tests wait for them once per setting
         originalReadRpcTimeout = DatabaseDescriptor.getReadRpcTimeout(TimeUnit.MILLISECONDS);
-        DatabaseDescriptor.setReadRpcTimeout(2000L);
+        DatabaseDescriptor.setReadRpcTimeout(200L);
     }
 
     @AfterClass
