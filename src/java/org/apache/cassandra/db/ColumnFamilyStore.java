@@ -3077,6 +3077,20 @@ public <T> T withAllSSTables(final OperationType operationType, Function<Lifecyc
         return metadata().isIndex();
     }
 
+    /**
+     * @return true if the table or one of its index tables has rows in a memtable, also in one that is being flushed
+     */
+    public boolean hasRowsToFlush()
+    {
+        for (ColumnFamilyStore cfs : concatWithIndexes())
+        {
+            View view = cfs.getTracker().getView();
+            if (!view.getCurrentMemtable().isClean() || view.liveMemtables.size() > 1 || !view.flushingMemtables.isEmpty())
+                return true;
+        }
+        return false;
+    }
+
     public Iterable<ColumnFamilyStore> concatWithIndexes()
     {
         // we return the main CFS first, which we rely on for simplicity in switchMemtable(), for getting the
