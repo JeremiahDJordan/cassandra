@@ -928,7 +928,7 @@ public class AccordDebugKeyspace extends VirtualKeyspace
                 result.column("table_id", state.tableId.asUUID());
                 result.column("target_protocol", state.targetProtocol.toString());
                 result.column("transactional_mode", table.params.transactionalMode.toString());
-                result.column("transactional_migration_from", table.params.transactionalMode.toString());
+                result.column("transactional_migration_from", table.params.transactionalMigrationFrom.toString());
 
                 List<String> primitiveMigratedRanges = state.migratedRanges.stream().map(Objects::toString).collect(toImmutableList());
                 result.column("migrated_ranges", primitiveMigratedRanges);
