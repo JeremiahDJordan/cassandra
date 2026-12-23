@@ -224,6 +224,26 @@ _build_all_dtest_jars() {
         ant dtest-jar ${ANT_TEST_OPTS} -Dbuild.dir="${DIST_DIR}"
     fi
 
+    # past branches whose dtest jar a CI has put in place, with a line "<branch> <commit> <jar name>" for each
+    local -r prebuilt_jars="${DIST_DIR}/dtest-jars.prebuilt"
+    # Note: cassandra-5.0.7 tag is used instead of cassandra-5.0 branch to enable
+    # testing upgrades from 5.0.7 to the current local build for autorepair feature.
+    # Converged Core skips its corresponding branch head (cassandra-5.0) as it is always ahead of CC's version;
+    # the 5.0.7 tag is older than this build (5.0.10.x), so it is a valid upgrade source.
+    local branch commit jar branches=""
+    for branch in cassandra-4.0 cassandra-4.1 cassandra-5.0.7 ; do
+        read -r commit jar < <(sed -n "s/^${branch} //p" "${prebuilt_jars}" 2>/dev/null) || true
+        if [ -n "${jar}" ] && _is_valid_jar "${DIST_DIR}/${jar}" ; then
+            echo "Using ${DIST_DIR}/${jar}, built from ${branch} at ${commit}"
+        else
+            branches="${branches} ${branch}"
+        fi
+    done
+    if [ -z "${branches}" ] ; then
+        ls -l ${DIST_DIR}/dtest*.jar
+        return
+    fi
+
     if [ -d ${TMP_DIR}/cassandra-dtest-jars/.git ] && [ "https://github.com/apache/cassandra.git" == "$(git -C ${TMP_DIR}/cassandra-dtest-jars remote get-url origin)" ] ; then
       echo "Reusing ${TMP_DIR}/cassandra-dtest-jars for past branch dtest jars"
       if [ "x" == "x${OFFLINE}" ] ; then
@@ -241,11 +261,7 @@ _build_all_dtest_jars() {
     [ "${java_version}" -eq 11 ] && export CASSANDRA_USE_JDK11=true
 
     pushd ${TMP_DIR}/cassandra-dtest-jars >/dev/null
-    # Note: cassandra-5.0.7 tag is used instead of cassandra-5.0 branch to enable
-    # testing upgrades from 5.0.7 to the current local build for autorepair feature.
-    # Converged Core skips its corresponding branch head (cassandra-5.0) as it is always ahead of CC's version;
-    # the 5.0.7 tag is older than this build (5.0.10.x), so it is a valid upgrade source.
-    for branch in cassandra-4.0 cassandra-4.1 cassandra-5.0.7 ; do
+    for branch in ${branches} ; do
         git clean -qxdff && git reset --hard HEAD  || echo "WARNING: could not reset/clean ${TMP_DIR}/cassandra-dtest-jars… continuing…"
         git checkout --quiet $branch
         dtest_jar_version=$(grep 'property\s*name=\"base.version\"' build.xml |sed -ne 's/.*value=\"\([^"]*\)\".*/\1/p')
