@@ -404,7 +404,9 @@ New features
       dead-key-only tombstones where no contacted replica holds live data are not propagated until anti-entropy repair
       (or until a stale replica holding older live data is contacted). Because skipped tombstones are not materialized
       during reads, `tombstone_warn_threshold`, `tombstone_failure_threshold`, and read tombstone metrics count only
-      tombstones actually visited by the read.
+      tombstones actually visited by the read. Tables that cache rows (`rows_per_partition` in `caching`
+      set to `ALL` or a positive number) are read by the existing path, which uses the row cache of the nodes that have
+      one (`row_cache_size`).
       Internode trie read digests use logical XXH3-128 hashes over canonical live entries, the deletion summary mode,
       and (in `EXACT` mode) the deletion summary contents at these messaging versions when `trie_read_path_enabled:
       true`. Legacy read digests, repair Merkle trees, and SSTable checksums are unchanged.

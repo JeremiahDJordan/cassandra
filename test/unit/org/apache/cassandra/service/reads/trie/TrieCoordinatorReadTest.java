@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
+import com.datastax.driver.core.PreparedStatement;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -33,9 +34,12 @@ import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class TrieCoordinatorReadTest extends CQLTester
@@ -150,6 +154,42 @@ public class TrieCoordinatorReadTest extends CQLTester
                 assertRowsNet(executeNet("SELECT pk, count(*) FROM %s GROUP BY pk"), row(1, 3L), row(2, 1L));
                 assertRowsNet(executeNet("SELECT DISTINCT pk FROM %s"), row(1), row(2));
             });
+        }
+    }
+
+    @Test
+    public void testReadsOfTableWithCachedRowsUseRowCache() throws Throwable
+    {
+        long capacity = CacheService.instance.rowCache.getCapacity();
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}");
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+            flush();
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            TableMetadata preparedMetadata = cfs.metadata();
+            PreparedStatement prepared = sessionNet().prepare(formatQuery("SELECT ck, v FROM %s WHERE pk = 1"));
+            assertRowsNet(executeNet(prepared.bind()), row(1, 1));
+            assertTrue(TrieReadEligibility.isTableEligible(preparedMetadata));
+
+            alterTable("ALTER TABLE %s WITH caching = {'keys': 'ALL', 'rows_per_partition': 'ALL'}");
+            assertFalse(TrieReadEligibility.isTableEligible(preparedMetadata));
+            // Only a statement prepared since then adds the partition to the cache.
+            assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1));
+            long hits = cfs.metric.rowCacheHit.getCount();
+            assertRowsNet(executeNet(prepared.bind()), row(1, 1));
+            assertEquals(hits + 1, cfs.metric.rowCacheHit.getCount());
+
+            alterTable("ALTER TABLE %s WITH caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}");
+            assertTrue(TrieReadEligibility.isTableEligible(preparedMetadata));
+            assertRowsNet(executeNet(prepared.bind()), row(1, 1));
+            assertEquals(hits + 1, cfs.metric.rowCacheHit.getCount());
+        }
+        finally
+        {
+            CacheService.instance.rowCache.setCapacity(capacity);
         }
     }
 

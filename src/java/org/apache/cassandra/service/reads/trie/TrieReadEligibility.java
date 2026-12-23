@@ -183,6 +183,9 @@ public final class TrieReadEligibility
             ColumnFamilyStore cfs = ks.getColumnFamilyStore(metadata.id);
             if (cfs != null)
             {
+                // The trie read path does not use the row cache. A prepared statement keeps its metadata when this is altered.
+                if (cfs.metadata().params.caching.cacheRows())
+                    return false;
                 if (cfs.getTracker().getView().getCurrentMemtable() instanceof TrieMemtable)
                     return true;
                 for (SSTableReader sstable : cfs.getLiveSSTables())
