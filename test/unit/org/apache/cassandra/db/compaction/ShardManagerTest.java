@@ -26,6 +26,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.ImmutableList;
+
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -219,6 +221,29 @@ public class ShardManagerTest
         assertThat(coveringRange.contains(minimumToken)).isTrue();
     }
 
+    @Test
+    public void testSplitSSTablesInShardsInputBeforeFirstShard()
+    {
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTesting(realm, ImmutableList.of(new Splitter.WeightedRange(1.0, range(0.5, 0.9))));
+        ShardManager shardManager = new ShardManagerNoDisks(sortedRanges);
+        CompactionSSTable table = mockedTable(0.1, 0.95, Double.NaN);
+
+        List<Range<Token>> ranges = shardManager.splitSSTablesInShards(ImmutableList.of(table), 4, (sstables, range) -> range);
+        assertEquals(4, ranges.size());
+        assertEquals(minimumToken, ranges.get(0).left);
+
+        List<Range<Token>> capped = shardManager.splitSSTablesInShardsLimited(ImmutableList.of(table), null, 4, 4, 2, (sstables, range) -> range);
+        assertEquals(2, capped.size());
+        assertEquals(minimumToken, capped.get(0).left);
+        // the tasks group the shards by their spans, not by the widened first range
+        assertEquals(ranges.get(2).right, capped.get(0).right);
+
+        ranges = shardManager.splitSSTablesInShards(ImmutableList.of(table), range(0.6, 0.8), 4, (sstables, range) -> range);
+        assertFalse(ranges.get(0).left.isMinimum());
+    }
+
     Token tokenAt(double pos)
     {
         return partitioner.split(minimumToken, minimumToken, pos);
@@ -309,6 +334,33 @@ public class ShardManagerTest
         testShardBoundariesWeighted(ints(10, 20, 30, 40, 50, 60, 70, 80), 3, 3, ints(0, 90));
         testShardBoundariesWeighted(ints(14, 29, 43, 64, 71, 79, 86, 93), 3, 3, ints(0, 51, 61, 100));
         testShardBoundariesWeighted(ints(18, 36, 50, 63, 74, 83, 91, 96), 3, 3, ints(0, 40, 40, 70, 70, 90, 90, 100));
+    }
+
+    @Test
+    public void testShardBoundariesRangeSmallerThanShardCount()
+    {
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
+        Range<Token> owned = new Range<>(new Murmur3Partitioner.LongToken(0), new Murmur3Partitioner.LongToken(2));
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTesting(realm, ImmutableList.of(new Splitter.WeightedRange(1.0, owned)));
+        CompactionSSTable sstable = mockSSTable(new BufferDecoratedKey(new Murmur3Partitioner.LongToken(-2), ByteBuffer.allocate(0)),
+                                                new BufferDecoratedKey(owned.right, ByteBuffer.allocate(0)));
+
+        for (int numDisks = 1; numDisks <= 3; ++numDisks)
+        {
+            List<Token> diskBoundaries = sortedRanges.split(numDisks);
+            DiskBoundaries db = Mockito.mock(DiskBoundaries.class);
+            when(db.getLocalRanges()).thenReturn(sortedRanges);
+            when(db.getPositions()).thenReturn(diskBoundaries);
+            ShardManager shardManager = ShardManager.create(db, Mockito.mock(AbstractReplicationStrategy.class), false);
+
+            for (Range<Token> shard : shardManager.splitSSTablesInShards(ImmutableList.of(sstable), 4, (sstables, range) -> range))
+                assertFalse("Disks " + numDisks + " shard " + shard, shard.isTrulyWrapAround());
+
+            ShardTracker tracker = shardManager.boundaries(4);
+            tracker.advanceTo(sstable.getFirst().getToken());
+            assertTrue(tracker.fractionInShard(ShardManager.coveringRange(sstable)) > 0);
+        }
     }
 
     private int[] ints(int... values)
