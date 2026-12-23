@@ -185,9 +185,12 @@ public class Dse6ModeToMetadataServiceTest extends TestBaseImpl
                                  .createWithoutStarting();
         try
         {
+            IMessageFilters.Filter noPulls;
             try (WithProperties bb = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, DSE_6_TRIE_INDEX_FORMAT_VERSION))
             {
                 cluster.startup();
+                // the answer to a pull could write rows while they are replaced below
+                noPulls = cluster.filters().verbs(Verb.SCHEMA_PULL_REQ.id).drop();
                 init(cluster, 2);
                 cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int)"));
             }
@@ -196,6 +199,7 @@ public class Dse6ModeToMetadataServiceTest extends TestBaseImpl
                 node.runOnInstance(Dse6ModeToMetadataServiceTest::writeSchemaOfDse);
                 node.shutdown().get();
             }
+            noPulls.off();
             for (IInvokableInstance node : cluster)
             {
                 restartStoppedInDse6Mode(node);

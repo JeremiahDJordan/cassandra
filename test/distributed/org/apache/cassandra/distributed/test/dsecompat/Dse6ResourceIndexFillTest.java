@@ -87,10 +87,13 @@ public class Dse6ResourceIndexFillTest extends TestBaseImpl
                                                         .set("paxos_variant", "v1"))
                                       .createWithoutStarting())
         {
+            IMessageFilters.Filter noPulls;
             // the first start stands for DSE
             try (WithProperties bb = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, DSE_6_TRIE_INDEX_FORMAT_VERSION))
             {
                 cluster.startup();
+                // the answer to a pull could write rows while they are replaced below
+                noPulls = cluster.filters().verbs(Verb.SCHEMA_PULL_REQ.id).drop();
                 init(cluster);
                 cluster.schemaChange("ALTER KEYSPACE system_auth WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
                 for (String table : new String[]{ "t1", "t2" })
@@ -101,6 +104,7 @@ public class Dse6ResourceIndexFillTest extends TestBaseImpl
                 node.runOnInstance(Dse6ResourceIndexFillTest::writeSystemAuthOfDse);
                 node.shutdown().get();
             }
+            noPulls.off();
             startStoppedInDseMode(cluster, "DSE_6_8");
 
             // a grant made in the mode through the authorizer, as GRANT makes it, and one written as DSE writes it
