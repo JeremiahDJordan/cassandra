@@ -429,6 +429,17 @@ New features
       SSTables directly, which includes those of tables whose indexes are all storage-attached, also check the checksums
       of all the chunks they read. Others, such as those of tables with other indexes or counters or with inputs in
       another format, use the iterators and follow `crc_check_chance`.
+    - With `native_transport_async_read_completion_enabled` and `native_transport_async_write_completion_enabled` (both
+      default `false`), a native protocol read of one partition, or a write without conditions, no longer holds a native
+      transport request thread while it waits for replicas. The thread that receives the last response it needs completes
+      it. `native_transport_max_concurrent_async_reads` and `native_transport_max_concurrent_async_writes` (default 128
+      per available processor) bound such requests, and the rest wait on a request thread as before. With the settings
+      on, `native_transport_max_threads` and the active and pending request counts no longer show how many requests are
+      in progress. The gauges `AsyncReadsInFlight` and `AsyncWritesInFlight` show those that were admitted to complete
+      this way and haven't finished, also while a request thread works on them. The counters `AsyncReadsOverLimit` and
+      `AsyncWritesOverLimit` count the requests that waited on a request thread because of the bounds. Aggregates, paged
+      reads with an `OFFSET`, keyspaces with transient replicas and the other requests that cassandra.yaml lists are not
+      affected.
     - An opt-in tombstone-independent trie read path (`trie_read_path_enabled`, default `false`) is available when all
       participating replicas speak a messaging version from DS 23 up to, but not including, DS 30. DataStax 6.0 nodes do
       not support it. When a read touches more deletion markers than `trie_read_exact_tombstone_budget` (default derived
