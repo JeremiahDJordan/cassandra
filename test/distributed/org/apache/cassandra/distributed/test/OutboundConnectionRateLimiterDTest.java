@@ -69,17 +69,19 @@ public class OutboundConnectionRateLimiterDTest extends TestBaseImpl
     @Test
     public void testNodeRestartUnderRateLimiter() throws Exception
     {
-        // in gossip mode a restarted node opens its connection types one at a time, within the limiter's one-second burst
+        // the writes of the restarted node open several connections to each of two peers at once, more than the limiter's
+        // one-second burst; in gossip mode it opens them one at a time
         try (Cluster cluster = init(Cluster.build()
-                                           .withNodes(2)
+                                           .withNodes(3)
                                            .withConfig(c -> c.with(Feature.NETWORK)
                                                              .with(Feature.GOSSIP)
                                                              .set("internode_max_outbound_connections_per_second", 1)
                                                              .set("block_for_peers_timeout_in_secs", 60)
+                                                             .set("write_request_timeout", "30s")
                                                              .set("storage_compatibility_mode", "NONE"))
                                            .start()))
         {
-            cluster.schemaChange("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+            cluster.schemaChange("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}");
             cluster.schemaChange("CREATE TABLE ks.tbl (k int PRIMARY KEY, v text)");
             cluster.coordinator(1).execute("INSERT INTO ks.tbl (k, v) VALUES (?, ?)", ConsistencyLevel.ALL, 1, "before_restart");
 
