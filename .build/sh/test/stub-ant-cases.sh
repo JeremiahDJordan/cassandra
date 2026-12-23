@@ -253,6 +253,29 @@ run_case "${CASSANDRA_DIR}/.build/run-tests.sh" -s -a test -t StorageServiceServ
 expect_rc "run-tests.sh -s stops when the ant setup target fails" 1
 expect_no_invocation "run-tests.sh -s runs no test after a failed setup target" "testclasslist"
 
+# the libraries are only resolved again when one is missing or a build file is newer than their list
+libs_case() {
+  reset_stub
+  run_case "${CASSANDRA_DIR}/.build/run-tests.sh" -a test -t StorageServiceServerTest
+  expect_rc "run-tests.sh exits 0 with ${1}" 0
+}
+mkdir -p "${DIST_DIR}/lib/jars" && echo jar > "${DIST_DIR}/lib/jars/a.jar"
+echo "build/lib/jars/a.jar" > "${DIST_DIR}/resolved-libs.txt"
+libs_case "the libraries in place"
+expect_no_invocation "run-tests.sh doesn't resolve libraries that are in place" "resolver-dist-lib"
+printf 'build/lib/jars/a.jar\nbuild/lib/jars/b.jar' > "${DIST_DIR}/resolved-libs.txt"
+libs_case "a library missing"
+expect_invocation "run-tests.sh resolves a missing library" "resolver-dist-lib"
+echo "build/lib/jars/a.jar" > "${DIST_DIR}/resolved-libs.txt"
+touch -d "2001-01-01" "${DIST_DIR}/resolved-libs.txt"
+libs_case "a newer build file"
+expect_invocation "run-tests.sh resolves the libraries after a change of a build file" "resolver-dist-lib"
+echo "build/lib/jars/a.jar" > "${DIST_DIR}/resolved-libs.txt"
+mkdir -p "${STUB_DIR}/home/.ant" && touch -d "2100-01-01" "${STUB_DIR}/home/.ant/build.properties"
+HOME="${STUB_DIR}/home" libs_case "a newer build.properties"
+expect_invocation "run-tests.sh resolves the libraries after a change of build.properties" "resolver-dist-lib"
+rm -r "${DIST_DIR}/lib" "${DIST_DIR}/resolved-libs.txt"
+
 ################################
 #
 # Cases: microbench, whose JUnit xml .build/sh/jmh-junit-report.py renders
