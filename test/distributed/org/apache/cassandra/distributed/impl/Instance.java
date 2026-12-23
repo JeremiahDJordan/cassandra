@@ -1030,12 +1030,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
             // trigger init early or else it could try to init and touch a thread pool that got shutdown
             HintsService hints = HintsService.instance;
-            ThrowingRunnable shutdownBatchlogAndHints = () -> {
+            ThrowingRunnable shutdownHints = () -> {
                 // this is to allow shutdown in the case hints were halted already
                 try
                 {
-                    // Batchlog manager can submit tasks to hints executor, so shut it down earlier and in sequence
-                    BatchlogManager.instance.shutdownAndWait(1L, MINUTES);
                     hints.shutdownBlocking();
                 }
                 catch (IllegalStateException e)
@@ -1059,7 +1057,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             error = parallelRun(error, executor, () -> AutoRepair.instance.shutdownBlocking(1L, MINUTES));
 
             error = parallelRun(error, executor,
-                                shutdownBatchlogAndHints,
+                                // before HintsService shuts down, as it can submit tasks to its executor
+                                () -> BatchlogManager.instance.shutdownAndWait(1L, MINUTES),
+                                HintsService.instance::pauseDispatch,
                                 () -> CompactionLogger.shutdownNowAndWait(1L, MINUTES),
                                 () -> AuthCache.shutdownAllAndWait(1L, MINUTES),
                                 () -> Sampler.shutdownNowAndWait(1L, MINUTES),
@@ -1104,6 +1104,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> Stage.shutdownAndWait(1L, MINUTES),
                                 () -> SharedExecutorPool.SHARED.shutdownAndWait(1L, MINUTES)
             );
+
+            // HintsService must shut down after Stage, or threads from the latter may write to a buffer it has freed.
+            error = parallelRun(error, executor, shutdownHints);
 
             // must come after the memtable flush writers (ColumnFamilyStore.shutdownExecutorsAndWait) and the stages
             // have terminated: it is a vector index build, i.e. a flush, that creates the pool's workers, so shutting
