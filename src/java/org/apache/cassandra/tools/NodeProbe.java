@@ -509,7 +509,11 @@ public class NodeProbe implements AutoCloseable
 
     public void relocateSSTables(int jobs, String keyspace, String[] cfnames) throws IOException, ExecutionException, InterruptedException
     {
-        ssProxy.relocateSSTables(jobs, keyspace, cfnames);
+        // being aborted isn't a failure: it is also the status of tables without anything to relocate, such as those of a
+        // keyspace without replicas on the node
+        perform(output.out, keyspace,
+                () -> ssProxy.relocateSSTables(jobs, keyspace, cfnames),
+                "relocating sstables");
     }
 
     /**
