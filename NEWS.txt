@@ -91,6 +91,13 @@ Upgrading
     - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
       the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
       bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - A full repair with --sequential or --dc-parallel that is limited with -local, -dc or -hosts could leave out part
+      of the data and still report success, in 5.0-alpha2 to 5.0.9. Run such repairs again once all nodes are upgraded,
+      if possible within gc_grace_seconds, as deleted data can come back otherwise. Until then, use the default
+      parallel repair of nodetool for them. This includes full repairs that a tool starts through JMX with dataCenters
+      or hosts, unless it sets parallelism to parallel: sequential is the default there. Let such tools set it until
+      all nodes are upgraded. A sequential or DC-parallel full repair of several tables now takes a snapshot of each
+      table; before, only of the first one. (CASSANDRA-XXXXX)
 
 5.0.9
 =====

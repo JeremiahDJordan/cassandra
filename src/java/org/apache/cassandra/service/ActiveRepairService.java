@@ -27,7 +27,6 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import javax.management.openmbean.CompositeData;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -878,7 +877,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
             return null;
 
         String snapshotName = parentSessionId.toString();
-        if (session.hasSnapshots.get())
+        if (session.hasSnapshots())
         {
             snapshotExecutor.submit(() -> {
                 logger.info("[repair #{}] Clearing snapshots for {}", parentSessionId,
@@ -954,7 +953,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
         public final long repairedAt;
         public final InetAddressAndPort coordinator;
         public final PreviewKind previewKind;
-        public final AtomicBoolean hasSnapshots = new AtomicBoolean(false);
+        private final Set<TableId> tablesWithSnapshot = ConcurrentHashMap.newKeySet();
 
         public ParentRepairSession(InetAddressAndPort coordinator, List<ColumnFamilyStore> columnFamilyStores, Collection<Range<Token>> ranges, boolean isIncremental, long repairedAt, boolean isGlobal, PreviewKind previewKind)
         {
@@ -1011,9 +1010,18 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
                    '}';
         }
 
-        public boolean setHasSnapshots()
+        public boolean hasSnapshots()
         {
-            return hasSnapshots.compareAndSet(false, true);
+            return !tablesWithSnapshot.isEmpty();
+        }
+
+        /**
+         * @return false if the snapshot of the table was already requested by another session of this repair, or by a
+         * message that is retried
+         */
+        public boolean setHasSnapshot(TableId tableId)
+        {
+            return tablesWithSnapshot.add(tableId);
         }
     }
 
