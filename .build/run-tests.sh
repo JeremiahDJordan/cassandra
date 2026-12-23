@@ -220,8 +220,8 @@ _build_all_dtest_jars() {
     if _is_valid_jar "${DIST_DIR}/dtest-${dtest_jar_version}.jar" ; then
         echo "Skipping dtest jar build for branch under test as ${DIST_DIR}/dtest-${dtest_jar_version}.jar already exists"
     else
-        ant jar dtest-jar ${ANT_TEST_OPTS} -Dbuild.dir=${TMP_DIR}/cassandra-dtest-jars/build
-        cp "${TMP_DIR}/cassandra-dtest-jars/build/dtest-${dtest_jar_version}.jar" ${DIST_DIR}/
+        # from the classes of the project's build, which _main checks for
+        ant dtest-jar ${ANT_TEST_OPTS} -Dbuild.dir="${DIST_DIR}"
     fi
 
     if [ -d ${TMP_DIR}/cassandra-dtest-jars/.git ] && [ "https://github.com/apache/cassandra.git" == "$(git -C ${TMP_DIR}/cassandra-dtest-jars remote get-url origin)" ] ; then
@@ -547,7 +547,7 @@ _main() {
       # needs the HCD 1.2 dtest jar, built here with test/bin/build-hcd12-dtest-jar.sh when it is not in place
       # (with JAVA11_HOME, or the JDK in use, which must then be 11; HCD12_REMOTE names the git remote of hcd-1.2.3);
       # -t takes a simple class name (a file name pattern under dsecompat/, without .java), the target fails when
-      # nothing matches; the target rebuilds the dtest jar, and with it the tests, whatever -Dno-build-test says
+      # nothing matches; the target rebuilds the dtest jar from the project's build
       [[ ${test_target} == *"-repeat" ]] && error 1 "Target ${target} does not support repeats."
       [[ -z "${chunk}" || "1/1" == "${chunk}" ]] || error 1 "Target ${target} does not support splits."
       # returns at once when the jar of the pinned commit is in place; builds it otherwise
