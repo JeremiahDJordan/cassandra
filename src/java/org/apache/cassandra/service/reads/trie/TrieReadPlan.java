@@ -378,7 +378,7 @@ public final class TrieReadPlan
                                             QueryOptions options,
                                             int userLimit,
                                             int userPerPartitionLimit,
-                                            int userOffset)
+                                            boolean hasOffset)
     {
         if (!DatabaseDescriptor.isTrieReadPathEnabled())
             return null;
@@ -387,7 +387,7 @@ public final class TrieReadPlan
             return null;
         if (SchemaConstants.isSystemKeyspace(table.keyspace) || table.isVirtual() || table.hasMaskedColumns())
             return null;
-        if (selection.isJson() || selection.isAggregate() || userOffset > 0)
+        if (selection.isJson() || selection.isAggregate() || hasOffset)
             return null;
         if (selectors.getColumnFilter().subSelections() != null)
             return null;

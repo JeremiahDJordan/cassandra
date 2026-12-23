@@ -532,7 +532,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                                              options,
                                                                              userLimit,
                                                                              userPerPartitionLimit,
-                                                                             userOffset);
+                                                                             userOffset != NO_OFFSET);
             if (nativePlan != null)
             {
                 ResultMessage<?> result = TrieNativeReadExecutor.execute(nativePlan, requestTime);

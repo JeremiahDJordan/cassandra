@@ -706,6 +706,24 @@ public class TrieNativeProtocolReadTest extends CQLTester
                + tracker.readFilteredPartitions + " filtered partitions, " + tracker.readFilteredRows + " filtered rows";
     }
 
+    /// Queries with an offset return all their rows at once.
+    @Test
+    public void testOffsetOfZeroIsNotPaged() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, PRIMARY KEY (pk, ck))");
+        for (int ck = 0; ck < 5; ck++)
+            execute("INSERT INTO %s (pk, ck) VALUES (0, ?)", ck);
+
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        for (QueryState state : new QueryState[]{ trieQueryState(), legacyQueryState() })
+        {
+            ResultMessage.Rows rows = (ResultMessage.Rows) executeCql(state, formatQuery("SELECT * FROM %s WHERE pk = 0 LIMIT 4 OFFSET 0"), PageSize.inRows(2), null);
+            assertEquals(4, rows.result.size());
+            assertNull(rows.result.metadata.getPagingState());
+        }
+    }
+
     private void assertSamePagingStates(String query) throws Throwable
     {
         DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
