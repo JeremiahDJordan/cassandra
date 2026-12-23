@@ -113,6 +113,16 @@ public final class Hint
         return ImmediateFuture.success(null);
     }
 
+    /**
+     * @return the given part of the mutation without the updates for tables truncated since the hint's creation, or null
+     * if there are no others or the hint is expired
+     */
+    @Nullable
+    Mutation filterOutdated(Mutation part)
+    {
+        return isLive() ? part.filter(id -> creationTime > SystemKeyspace.getTruncatedAt(id)) : null;
+    }
+
     void apply()
     {
         try

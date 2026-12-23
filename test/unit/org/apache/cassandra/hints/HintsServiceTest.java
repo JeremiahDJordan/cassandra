@@ -50,6 +50,7 @@ import accord.primitives.TxnId;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -337,6 +338,25 @@ public class HintsServiceTest
     private static File[] hintsFilesForDifferentSystem()
     {
         return DatabaseDescriptor.getHintsDirectory().tryList((dir, name) -> name.startsWith(RETRY_ON_DIFFERENT_SYSTEM_UUID.toString()) && name.endsWith(".hints"));
+    }
+
+    @Test
+    public void testHintsNeedingRehintingAfterTruncate() throws Throwable
+    {
+        HintsService.instance.pauseDispatch();
+        sendHintsWithRetryDifferentSystemUUID(metadata);
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(RETRY_ON_DIFFERENT_SYSTEM_UUID));
+        assertEquals(1, countHintsFilesForDifferentSystem());
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(metadata.id);
+        Thread.sleep(1); // the truncation is later than the hints
+        cfs.truncateBlocking();
+
+        long mutationTasks = Stage.MUTATION.executor().getCompletedTaskCount();
+        HintsService.instance.resumeDispatch();
+        spinAssertEquals(0, HintsServiceTest::countHintsFilesForDifferentSystem);
+        // the three hints are applied there
+        spinAssertEquals(true, () -> Stage.MUTATION.executor().getCompletedTaskCount() >= mutationTasks + 3);
+        assertTrue(cfs.isEmpty());
     }
 
     /*
