@@ -55,6 +55,7 @@ import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryBaseTrie;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.RangeTrie;
+import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieEntriesIterator;
 import org.apache.cassandra.db.tries.TrieSet;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
@@ -266,7 +267,43 @@ public class TrieBackedPartitionStage3 implements Partition
                : new WithEnsureOnHeap(partitionKey, columnMetadata, encodingStats, rowCountIncludingStatic, tombstoneCount, trie, metadata, ensureOnHeap);
     }
 
-    class RowIterator extends TrieEntriesIterator.WithNullFiltering<Object, Row>
+    /// Base of the iterators of this partition. A reversed cursor lists the deletion of a row on the return path, after
+    /// the data of the row, and [#combineDataAndDeletion] is called separately for the two. This class combines them.
+    abstract class EntriesIterator<V extends Unfiltered> extends TrieEntriesIterator.WithNullFiltering<Object, V>
+    {
+        private final Direction direction;
+
+        EntriesIterator(Trie<Object> trie, Direction direction)
+        {
+            super(trie, direction);
+            this.direction = direction;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public V next()
+        {
+            V current = super.next();
+            if (direction.isForward() || !current.isRow())
+                return current;
+
+            // The deletion can only be the very next content; don't look for the next entry beyond it.
+            advanceToNextContent();
+            V following = peekNextIfAvailable();
+            if (following == null || !following.isRow())
+                return current;
+
+            // The clusterings must be the same: different rows can have clusterings that only compare as equal, e.g. NaNs.
+            DeletionTime deletion = ((Row) following).deletion().time();
+            if (deletion.isLive() || !current.clustering().equals(following.clustering()))
+                return current;
+
+            consumeNext();
+            return (V) ((Row) current).withRowDeletion(deletion);
+        }
+    }
+
+    class RowIterator extends EntriesIterator<Row>
     {
         public RowIterator(DeletionAwareTrie<Object, TrieTombstoneMarker> trie, Direction direction)
         {
@@ -549,7 +586,7 @@ public class TrieBackedPartitionStage3 implements Partition
     /// we extract the partition-level deletion from its coverage of the static row and filter out tombstone ranges that
     /// switch to it.
     class UnfilteredIterator
-    extends TrieEntriesIterator.WithNullFiltering<Object, Unfiltered>
+    extends EntriesIterator<Unfiltered>
     implements UnfilteredRowIterator
     {
         final boolean reversed;
@@ -655,7 +692,7 @@ public class TrieBackedPartitionStage3 implements Partition
             ((DeletionAwareTrie.DeletionsStopControl) cursor).stopIssuingDeletions(this);
 
             Unfiltered next = peekNextIfAvailable();
-            if (next != null && next.isRangeTombstoneMarker())
+            if (next != null && (next.isRangeTombstoneMarker() || ((Row) next).isEmptyAfterDeletion()))
                 consumeNext();
             return true;
         }
