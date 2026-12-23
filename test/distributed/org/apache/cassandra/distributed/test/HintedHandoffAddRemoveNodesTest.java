@@ -18,10 +18,13 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.util.concurrent.TimeUnit;
+
 import org.awaitility.Awaitility;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -29,9 +32,14 @@ import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.hints.Hint;
+import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.metrics.StorageMetrics;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.consensus.TransactionalMode;
+import org.apache.cassandra.utils.Clock;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.config.DatabaseDescriptor.setProgressBarrierMinConsistencyLevel;
@@ -43,6 +51,7 @@ import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.hints.HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
@@ -94,6 +103,38 @@ public class HintedHandoffAddRemoveNodesTest extends TestBaseImpl
             String mode = cluster.get(secondNode).callOnInstance(() -> StorageService.instance.getOperationMode());
             assertEquals(StorageService.Mode.DECOMMISSIONED.toString(), mode);
             assertThat(hintsDeliveredByDecom).isEqualTo(0);
+        }
+    }
+
+    /**
+     * The hints for Accord mutations are not for a host, so they can't be transferred to one.
+     */
+    @Test
+    public void shouldDeliverAccordHintsDuringDecommission() throws Exception
+    {
+        // only the transfer dispatches the hint
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.HINT_DISPATCH_INTERVAL_MS, TimeUnit.HOURS.toMillis(1));
+             Cluster cluster = builder().withNodes(2)
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                    // Just to make test pass faster
+                                                                    .set("progress_barrier_min_consistency_level", NODE_LOCAL)
+                                                                    .set("progress_barrier_default_consistency_level", NODE_LOCAL))
+                                        .withoutVNodes()
+                                        .start())
+        {
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.decom_accord_hint_test (key int PRIMARY KEY, value int) WITH " + TransactionalMode.full.asCqlParam()));
+            ClusterUtils.awaitAccordEpochReady(cluster, ClusterUtils.getCurrentEpoch(cluster.get(1)).getEpoch());
+
+            cluster.get(2).runOnInstance(() -> {
+                HintsService.instance.pauseDispatch();
+                PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(Schema.instance.getTableMetadata(KEYSPACE, "decom_accord_hint_test"), 1);
+                builder.row().add("value", 2);
+                HintsService.instance.write(RETRY_ON_DIFFERENT_SYSTEM_UUID, Hint.create(builder.buildAsMutation(), Clock.Global.currentTimeMillis()));
+            });
+
+            cluster.get(2).nodetoolResult("decommission", "--force").asserts().success();
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT key, value FROM %s.decom_accord_hint_test WHERE key = 1"), ConsistencyLevel.SERIAL), row(1, 2));
         }
     }
 
