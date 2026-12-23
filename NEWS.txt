@@ -343,6 +343,12 @@ Upgrading
       sets parallelism to parallel: sequential is the default there. Let such tools set it until all nodes are
       upgraded. A sequential or DC-parallel full repair of several tables now takes a snapshot of each table; before,
       only of the first one.
+    - An incremental repair with --push no longer marks sstables as repaired. It copies data only from the node that
+      coordinates it to the others. That node can miss data that the others have, and later incremental repairs skipped
+      it. If you ran such repairs without -hosts, -dc and -local, run a full repair (nodetool repair -full) on each
+      node that coordinated one, of all ranges that they covered. Do it before the tombstones in them reach
+      gc_grace_seconds if possible, as deleted data can come back otherwise. Until all nodes are upgraded, use --push
+      only with -full.
 
 5.0.8
 ======
