@@ -21,16 +21,20 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
+import java.util.NavigableSet;
 import java.util.Objects;
 
 import org.apache.cassandra.db.*;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -40,6 +44,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.*;
+import org.apache.cassandra.utils.btree.BTreeSet;
 
 public final class CounterCacheKey extends CacheKey
 {
@@ -97,14 +102,17 @@ public final class CounterCacheKey extends CacheKey
         TableMetadata metadata = cfs.metadata();
         assert metadata.id.equals(tableId) && Objects.equals(metadata.indexName().orElse(null), indexName);
 
+        // The length of a first clustering value of 65535 bytes is the marker of a static name, which splitName skips
+        if (CompositeType.isStaticName(cellName, ByteArrayAccessor.instance))
+            return null;
+
         DecoratedKey key = cfs.decorateKey(partitionKey());
 
         int clusteringSize = metadata.comparator.size();
         List<ByteBuffer> buffers = CompositeType.splitName(ByteBuffer.wrap(cellName), ByteBufferAccessor.instance);
-        assert buffers.size() >= clusteringSize + 1; // See makeCellName above
-
-        Clustering<?> clustering = Clustering.make(buffers.subList(0, clusteringSize).toArray(new ByteBuffer[clusteringSize]));
-        ColumnMetadata column = metadata.getColumn(buffers.get(clusteringSize));
+        // See makeCellName above: there are no clustering values before the name of a static column
+        boolean isStatic = buffers.size() <= clusteringSize;
+        ColumnMetadata column = metadata.getColumn(buffers.get(isStatic ? 0 : clusteringSize));
         // This can theoretically happen if a column is dropped after the cache is saved and we
         // try to load it. Not point if failing in any case, just skip the value.
         if (column == null)
@@ -119,18 +127,18 @@ public final class CounterCacheKey extends CacheKey
         else
             builder.select(column, path);
 
-        ClusteringIndexFilter filter = new ClusteringIndexNamesFilter(FBUtilities.singleton(clustering, metadata.comparator), false);
+        NavigableSet<Clustering<?>> clusterings = isStatic
+                                                  ? BTreeSet.empty(metadata.comparator)
+                                                  : FBUtilities.singleton(Clustering.make(buffers.subList(0, clusteringSize).toArray(new ByteBuffer[clusteringSize])), metadata.comparator);
+        ClusteringIndexFilter filter = new ClusteringIndexNamesFilter(clusterings, false);
         SinglePartitionReadCommand cmd = SinglePartitionReadCommand.create(metadata, nowInSec, key, builder.build(), filter);
         try (ReadExecutionController controller = cmd.executionController();
              RowIterator iter = UnfilteredRowIterators.filter(cmd.queryMemtableAndDisk(cfs, controller), nowInSec))
         {
-            ByteBuffer value = null;
-            if (column.isStatic())
-                value = iter.staticRow().getCell(column).buffer();
-            else if (iter.hasNext())
-                value = iter.next().getCell(column).buffer();
-
-            return value;
+            Row row = isStatic ? iter.staticRow() : iter.hasNext() ? iter.next() : null;
+            // there is no cell if the counter was deleted after it was cached
+            Cell<?> cell = row == null ? null : row.getCell(column);
+            return cell == null ? null : cell.buffer();
         }
     }
 
