@@ -130,7 +130,6 @@ import static org.apache.cassandra.utils.AbstractTypeGenerators.allowsEmpty;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.extractUDTs;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.forEachPrimitiveTypePair;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.forEachTypesPair;
-import static org.apache.cassandra.utils.AbstractTypeGenerators.getTypeSupport;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.overridePrimitiveTypeSupport;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.stringComparator;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.typeTree;
@@ -847,24 +846,6 @@ public class AbstractTypeTest
         assertions.assertAll();
     }
 
-    @Test
-    public void testImplementedCompatibility()
-    {
-        SoftAssertions assertions = new SoftAssertionsWithLimit(100);
-
-        forEachTypesPair(true, (l, r) -> {
-            if (l instanceof MultiCellCapableType && l.isMultiCell && ((MultiCellCapableType<?>) l).nameComparator().referencesDuration())
-                return;
-            if (r instanceof MultiCellCapableType && r.isMultiCell && ((MultiCellCapableType<?>) r).nameComparator().referencesDuration())
-                return;
-            if (l.equals(r) != r.equals(l)) // creating a soft assertion for each of the pairs would take most of the time
-                assertions.fail("equals symmetricity for %s and %s", l, r);
-            verifyTypesCompatibility(l, r, getTypeSupport(r).valueGen, assertions);
-        });
-
-        assertions.assertAll();
-    }
-
     private static Path compatibilityFile(CassandraVersion version)
     {
         return BASE_OUTPUT_PATH.resolve(String.format("%s.%s.json.gz", version.major, version.minor));
@@ -882,7 +863,7 @@ public class AbstractTypeTest
         currentTypesCompatibility.store(compatibilityFile(CASSANDRA_VERSION));
     }
 
-    private static void verifyTypesCompatibility(AbstractType left, AbstractType right, Gen rightGen, SoftAssertions assertions)
+    static void verifyTypesCompatibility(AbstractType left, AbstractType right, Gen rightGen, SoftAssertions assertions)
     {
         if (left.equals(right))
             return;
