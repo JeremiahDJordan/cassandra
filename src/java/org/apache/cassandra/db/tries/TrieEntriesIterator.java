@@ -163,18 +163,23 @@ public abstract class TrieEntriesIterator<T, V> extends TriePathReconstructor im
         public boolean hasNext()
         {
             while (!gotNext)
-            {
-                T nextContent = cursor.advanceToContent(this);
-                if (nextContent != null)
-                {
-                    next = mapContent(nextContent, keyBytes, keyPos);
-                    gotNext = next != null;
-                }
-                else
-                    gotNext = true;
-            }
+                advanceToNextContent();
 
             return next != null;
+        }
+
+        /// Advances to the next content in the trie, whether or not [#mapContent] skips it. If it isn't skipped,
+        /// [#peekNextIfAvailable] returns it. Must not be called when an entry is already prepared.
+        protected void advanceToNextContent()
+        {
+            T nextContent = cursor.advanceToContent(this);
+            if (nextContent != null)
+            {
+                next = mapContent(nextContent, keyBytes, keyPos);
+                gotNext = next != null;
+            }
+            else
+                gotNext = true;
         }
 
         public V next()
