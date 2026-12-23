@@ -272,6 +272,8 @@ Upgrading
       parallel: sequential is the default there. Let such tools set it until all nodes are upgraded. A sequential or
       DC-parallel full repair of several tables now takes a snapshot of each table; before, only of the first one.
       (CASSANDRA-XXXXX)
+    - Automatic snapshots are also taken on a node that joins with nodetool join. Before, a TRUNCATE failed while such
+      a node was joining.
 
 Deprecation
 -----------
