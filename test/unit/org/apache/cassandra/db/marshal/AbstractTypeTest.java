@@ -37,6 +37,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
@@ -1011,7 +1012,8 @@ public class AbstractTypeTest
                 return;
             if (r instanceof MultiCellCapableType && r.isMultiCell && ((MultiCellCapableType<?>) r).nameComparator().referencesDuration())
                 return;
-            assertions.assertThat(l.equals(r)).describedAs("equals symmetricity for %s and %s", l, r).isEqualTo(r.equals(l));
+            if (l.equals(r) != r.equals(l)) // creating a soft assertion for each of the pairs would take most of the time
+                assertions.fail("equals symmetricity for %s and %s", l, r);
             verifyTypesCompatibility(l, r, getTypeSupport(r).valueGen, assertions);
         });
 
@@ -1123,7 +1125,8 @@ public class AbstractTypeTest
         if (lt.isCompatibleWith(rt) && rt.isCompatibleWith(lt))
             return;
 
-        assertions.assertThat(l.getSerializer()).describedAs(typeRelDesc("should have different serializer to", l, r)).isNotEqualTo(r.getSerializer());
+        if (Objects.equals(l.getSerializer(), r.getSerializer()))
+            assertions.fail(typeRelDesc("should have different serializer to", l, r).value());
     }
     private static int sign(int value)
     {
