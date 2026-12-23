@@ -868,11 +868,17 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
             GossipSchemaCoordinator.instance().writeSystemKeyspacesAfterDse();
 
-        // before gossip starts, as DSE nodes take the version of this node from its first states
+        // before gossip starts, as peers, DSE nodes included, take the versions of this node from its first states
+        if (ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
+        {
+            Gossiper.instance.addLocalApplicationState(ApplicationState.NET_VERSION, valueFactory.networkVersion());
+            Gossiper.instance.addLocalApplicationState(ApplicationState.SSTABLE_VERSIONS,
+                                                       valueFactory.sstableVersions(sstablesTracker.versionsInUse()));
+        }
+
         if (DseCompat.enabled())
         {
             Map<ApplicationState, VersionedValue> dseStates = new EnumMap<>(ApplicationState.class);
-            dseStates.put(ApplicationState.NET_VERSION, valueFactory.networkVersion());
             // DSE 5.1 doesn't read INTERNAL_ADDRESS_AND_PORT; for DSE 6 it is translated
             if (DseCompat.isDse51())
                 dseStates.put(ApplicationState.INTERNAL_IP, valueFactory.internalIP(FBUtilities.getJustLocalAddress()));

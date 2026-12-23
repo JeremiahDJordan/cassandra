@@ -18,9 +18,21 @@ package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.stream.Collectors;
+
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
+import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
 import org.junit.Test;
 
@@ -36,7 +48,10 @@ import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SimpleLocationProvider;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -44,12 +59,17 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 import org.apache.cassandra.tcm.transformations.cms.PreInitialize;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Shared;
 
 import static java.util.concurrent.TimeUnit.MINUTES;
+import static net.bytebuddy.matcher.ElementMatchers.named;
+import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.impl.TestEndpointCache.toCassandraInetAddressAndPort;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.test.FreshNodeAdmissionTest.assertStartupRefused;
@@ -111,6 +131,89 @@ public class GossipModeRestartTest extends TestBaseImpl
                                        "This node is registered, moving state to REGISTERED and interrupting any previously established peer connections",
                                        "InetAddress /127.0.0.1:7012 is now UP"),
                          messages);
+        }
+    }
+
+    /**
+     * The first states that the peers get from a restarted node have its messaging version, which its version in the
+     * cluster metadata is derived from, and its sstable versions.
+     */
+    @Test
+    public void testFirstStatesAfterRestartHaveVersions() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(3)
+                                      .withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2"))
+                                      .withInstanceInitializer(FirstStates::install)
+                                      .start())
+        {
+            IInvokableInstance node = cluster.get(1);
+            node.shutdown().get();
+            Received.missing.clear();
+            Received.byPeers = new CountDownLatch(2);
+            InetSocketAddress address = node.config().broadcastAddress();
+            for (int peer : new int[]{ 2, 3 })
+                cluster.get(peer).runOnInstance(() -> Gossiper.instance.register(new FirstStates(toCassandraInetAddressAndPort(address))));
+            node.startup();
+            assertEquals(Collections.emptyList(), new ArrayList<>(Received.missing));
+        }
+        finally
+        {
+            Received.byPeers = null;
+        }
+    }
+
+    @Shared
+    public static class Received
+    {
+        public static final Queue<String> missing = new ConcurrentLinkedQueue<>();
+        public static volatile CountDownLatch byPeers;
+    }
+
+    /**
+     * Holds the restart of node 1 right after gossip has started until the peers have its first states.
+     */
+    public static class FirstStates implements IEndpointStateChangeSubscriber
+    {
+        private final InetAddressAndPort node;
+        private boolean received;
+
+        FirstStates(InetAddressAndPort node)
+        {
+            this.node = node;
+        }
+
+        @Override
+        public void onJoin(InetAddressAndPort endpoint, EndpointState state)
+        {
+            if (received || !endpoint.equals(node))
+                return;
+            received = true;
+            for (ApplicationState version : new ApplicationState[]{ ApplicationState.NET_VERSION, ApplicationState.SSTABLE_VERSIONS })
+            {
+                if (state.getApplicationState(version) == null)
+                    Received.missing.add(FBUtilities.getBroadcastAddressAndPort() + " got no " + version);
+            }
+            Received.byPeers.countDown();
+        }
+
+        static void install(ClassLoader cl, int node)
+        {
+            if (node != 1)
+                return;
+            new ByteBuddy().rebase(GossipSchemaCoordinator.class)
+                           .method(named("start").and(takesArguments(0)))
+                           .intercept(MethodDelegation.to(FirstStates.class))
+                           .make()
+                           .load(cl, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        @SuppressWarnings("unused")
+        public static void start(@SuperCall Callable<Void> zuper) throws Exception
+        {
+            zuper.call();
+            CountDownLatch byPeers = Received.byPeers;
+            if (byPeers != null)
+                assertTrue("The peers didn't get the states of the node", byPeers.await(1, MINUTES));
         }
     }
 
