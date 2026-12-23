@@ -338,6 +338,7 @@ public class Cassandra5ModeMixedClusterTest extends ApacheMixedClusterTestBase
             departing.shutdown().get();
             departing.config().set("storage_compatibility_mode", "UPGRADING");
             departing.startup();
+            awaitLiveMembers(cluster);
             for (int pk = 0; pk < 100; pk++)
                 cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.indexed (pk, v) VALUES (?, 'v')"), ALL, pk);
             departing.flush(KEYSPACE);
