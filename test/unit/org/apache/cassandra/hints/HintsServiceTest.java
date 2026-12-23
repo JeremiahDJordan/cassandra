@@ -17,6 +17,10 @@
  */
 package org.apache.cassandra.hints;
 
+import java.nio.file.Files;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
+import java.util.Collections;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -24,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import javax.annotation.Nullable;
 
@@ -44,11 +49,14 @@ import accord.primitives.Keys;
 import accord.primitives.TxnId;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.diag.DiagnosticEventService;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.MessagingService;
@@ -74,12 +82,14 @@ import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.Util.spinAssertEquals;
 import static org.apache.cassandra.config.CassandraRelevantProperties.HINT_DISPATCH_INTERVAL_MS;
+import static org.apache.cassandra.hints.HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID;
 import static org.apache.cassandra.hints.HintsTestUtil.sendHintsAndResponses;
 import static org.apache.cassandra.hints.HintsTestUtil.sendHintsWithRetryDifferentSystemUUID;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.notNull;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -267,6 +277,68 @@ public class HintsServiceTest
         }
     }
 
+    @Test
+    public void testDispatchForDifferentSystemWithDiagnosticEvents() throws Throwable
+    {
+        writeHintsForDifferentSystem();
+        AtomicInteger events = new AtomicInteger();
+        Consumer<HintEvent> subscriber = event -> events.incrementAndGet();
+        DatabaseDescriptor.setDiagnosticEventsEnabled(true);
+        DiagnosticEventService.instance().subscribe(HintEvent.class, subscriber);
+        try
+        {
+            HintsService.instance.resumeDispatch();
+            spinAssertEquals(0, HintsServiceTest::countHintsFilesForDifferentSystem);
+            assertTrue(events.get() > 0);
+        }
+        finally
+        {
+            DiagnosticEventService.instance().unsubscribe(subscriber);
+            DatabaseDescriptor.setDiagnosticEventsEnabled(false);
+        }
+    }
+
+    @Test
+    public void testCleanupKeepsHintsForDifferentSystem() throws Throwable
+    {
+        writeHintsForDifferentSystem();
+        HintsService.instance.getCatalog().get(RETRY_ON_DIFFERENT_SYSTEM_UUID).closeWriter();
+        // older than any hint can be
+        for (File file : hintsFilesForDifferentSystem())
+            Files.setLastModifiedTime(file.toPath(), FileTime.from(Instant.now().minusSeconds(Schema.instance.largestGcgs() + 1)));
+
+        boolean cleanupEnabled = DatabaseDescriptor.isAutoHintsCleanupEnabled();
+        DatabaseDescriptor.setAutoHintsCleanupEnabled(true);
+        try
+        {
+            new HintsCleanupTrigger(HintsService.instance.getCatalog(), mock(HintsDispatchExecutor.class)).run();
+            ScheduledExecutors.optionalTasks.submit(() -> {}).get(); // the cleanup runs there
+        }
+        finally
+        {
+            DatabaseDescriptor.setAutoHintsCleanupEnabled(cleanupEnabled);
+        }
+        assertEquals(1, countHintsFilesForDifferentSystem());
+    }
+
+    private static void writeHintsForDifferentSystem()
+    {
+        HintsService.instance.pauseDispatch();
+        sendHintsWithRetryDifferentSystemUUID(metadata);
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(RETRY_ON_DIFFERENT_SYSTEM_UUID));
+        assertEquals(1, countHintsFilesForDifferentSystem());
+    }
+
+    private static int countHintsFilesForDifferentSystem()
+    {
+        return hintsFilesForDifferentSystem().length;
+    }
+
+    private static File[] hintsFilesForDifferentSystem()
+    {
+        return DatabaseDescriptor.getHintsDirectory().tryList((dir, name) -> name.startsWith(RETRY_ON_DIFFERENT_SYSTEM_UUID.toString()) && name.endsWith(".hints"));
+    }
+
     /*
      * Make sure that if hints from the batchlog end up needing to be executed without Accord
      * that they are turned into
@@ -276,6 +348,7 @@ public class HintsServiceTest
     {
         ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(metadata.id);
         long startWrites =  cfs.metric.writeLatency.latency.getCount();
+        long startDelays = HintsServiceMetrics.getDelayCount(HintsServiceMetrics.ACCORD_HINT_ENDPOINT);
         HintsService.instance = spy(HintsService.instance);
         AtomicInteger accordTxnCount = new AtomicInteger();
         ConsensusMigrationMutationHelper.replaceInstanceForTest(
@@ -318,6 +391,6 @@ public class HintsServiceTest
         spinAssertEquals(startWrites + 1L, cfs.metric.writeLatency.latency::getCount, 10);
 
         // Hints that are rehinted are treated as succeeding immediately for the ACCORD_HINT_ENDPOINT
-        assertEquals(3, HintsServiceMetrics.getDelayCount(HintsServiceMetrics.ACCORD_HINT_ENDPOINT));
+        assertEquals(startDelays + 3, HintsServiceMetrics.getDelayCount(HintsServiceMetrics.ACCORD_HINT_ENDPOINT));
     }
 }
