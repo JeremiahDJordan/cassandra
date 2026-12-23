@@ -39,6 +39,7 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -191,7 +192,7 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
                 currentPartitions = openPartitions(bounds);
             }
         }
-        catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+        catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
         {
             throw sstable.corrupt(e);
         }
@@ -222,7 +223,7 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
             activeRowIterator = wrapped;
             return wrapped;
         }
-        catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+        catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
         {
             throw sstable.corrupt(e);
         }
@@ -258,7 +259,7 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
                 catch (Throwable t)
                 {
                     close();
-                    if (t instanceof UncheckedIOException || t instanceof IllegalArgumentException || t instanceof IndexOutOfBoundsException || t instanceof AssertionError)
+                    if (t instanceof UncheckedIOException || t instanceof CorruptSSTableException || t instanceof IllegalArgumentException || t instanceof IndexOutOfBoundsException || t instanceof AssertionError)
                         throw sstable.corrupt(t);
                     throw t;
                 }
@@ -300,13 +301,6 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
         }
 
         @Override
-        public boolean isEmpty()
-        {
-            maybeInit();
-            return wrapped.isEmpty();
-        }
-
-        @Override
         public boolean hasNext()
         {
             maybeInit();
@@ -314,7 +308,7 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
             {
                 return wrapped.hasNext();
             }
-            catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
             {
                 throw sstable.corrupt(e);
             }
@@ -330,7 +324,7 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
                 UnfilteredValidation.maybeValidateUnfiltered(u, metadata, wrapped.partitionKey(), sstable);
                 return u;
             }
-            catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
             {
                 throw sstable.corrupt(e);
             }

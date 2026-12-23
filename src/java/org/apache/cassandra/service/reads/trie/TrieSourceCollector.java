@@ -700,10 +700,17 @@ final class TrieSourceCollector
         @Override
         public PartitionSource currentPartitionSource(TableMetadata targetMeta)
         {
-            DeletionAwareTrie<Object, TrieTombstoneMarker> trie = partitions.trie();
-            DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = reader.normalizePartitionTrie(trie, targetMeta);
-            Object rootContent = normalized == trie ? partitions.partitionData() : normalized.get(ByteComparable.EMPTY);
-            return wrapTrieTablePartition(reader, normalized, rootContent, null);
+            try
+            {
+                DeletionAwareTrie<Object, TrieTombstoneMarker> trie = partitions.trie();
+                DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = reader.normalizePartitionTrie(trie, targetMeta);
+                Object rootContent = normalized == trie ? partitions.partitionData() : normalized.get(ByteComparable.EMPTY);
+                return wrapTrieTablePartition(reader, normalized, rootContent, null);
+            }
+            catch (CorruptSSTableException e)
+            {
+                throw reader.corrupt(e);
+            }
         }
 
         @Override

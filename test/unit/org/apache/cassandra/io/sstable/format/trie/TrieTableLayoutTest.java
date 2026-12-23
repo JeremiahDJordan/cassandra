@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
@@ -28,6 +29,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
 import com.google.common.base.Throwables;
@@ -114,6 +116,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -1269,6 +1272,97 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
+    public void testReadsAndIteratorCompactionMarkOnlyDamagedSSTable() throws Throwable
+    {
+        for (int damaged = 0; damaged < 2; damaged++)
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v text, i int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' " +
+                        "AND compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4}");
+            // Tables with indexes are compacted by iterators.
+            createIndex("CREATE INDEX ON %s (i) USING 'legacy_local_table'");
+            disableCompaction();
+            List<SSTableReader> sstables = flushTwoSourcesOfPartition();
+            damageValue(sstables.get(damaged), "value-" + (100 + damaged) + "-xxxxxxxxxx");
+
+            assertMarksOnly(() -> execute("SELECT * FROM %s WHERE pk = 1"), sstables, damaged, "CorruptBlockException");
+            assertMarksOnly(() -> execute("SELECT * FROM %s"), sstables, damaged, "CorruptBlockException");
+            assertCompactionMarksOnly(sstables, damaged, "CorruptBlockException");
+        }
+    }
+
+    @Test
+    public void testScansMarkSSTableWithDamagedFirstRow() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, i int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' " +
+                    "AND compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4}");
+        createIndex("CREATE INDEX ON %s (i) USING 'legacy_local_table'");
+        disableCompaction();
+        // The value starts in another chunk than the root of the partition, which reads correctly.
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, ?)", "value-" + "x".repeat(10000));
+        flush();
+        TrieTableReader reader = (TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        damageValue(reader, "value-xxxxxxxxxx");
+
+        List<SSTableReader> sstables = Collections.singletonList(reader);
+        assertMarksOnly(() -> {
+            try (ISSTableScanner scanner = reader.getScanner();
+                 UnfilteredRowIterator partition = scanner.next())
+            {
+                partition.isEmpty();
+            }
+        }, sstables, 0, "CorruptBlockException");
+        assertCompactionMarksOnly(sstables, 0, "CorruptBlockException");
+    }
+
+    @Test
+    public void testSearchForKeyMarksSSTableWithDamagedRoot() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH memtable = 'trie' AND compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4}");
+        disableCompaction();
+        execute("INSERT INTO %s (pk, v) VALUES (1, 'value-xxxxxxxxxx')");
+        flush();
+        TrieTableReader reader = (TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        PartitionPosition start = reader.getPartitioner().getMinimumToken().minKeyBound();
+        assertEquals(reader.getFirst(), reader.firstKeyBeyond(start));
+
+        damageValue(reader, "value-xxxxxxxxxx");
+        assertMarksOnly(() -> reader.firstKeyBeyond(start), Collections.singletonList(reader), 0, "CorruptBlockException");
+    }
+
+    @Test
+    public void testIndexBuildMarksOnlyItsDamagedSSTable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' " +
+                    "AND compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4}");
+        disableCompaction();
+        TrieTableReader reader = (TrieTableReader) flushTwoSourcesOfPartition().get(0);
+
+        CorruptSSTableException otherFile = new CorruptSSTableException(new IOException(), new File("other"));
+        assertSame(otherFile, assertThrows(CorruptSSTableException.class, () -> readForIndexBuild(reader, row -> { throw otherFile; })));
+        assertFalse(reader.isMarkedSuspect());
+
+        damageValue(reader, "value-100-xxxxxxxxxx");
+        assertMarksOnly(() -> readForIndexBuild(reader, row -> row.cells().forEach(Cell::buffer)), Collections.singletonList(reader), 0, "CorruptBlockException");
+    }
+
+    private static void readForIndexBuild(TrieTableReader reader, Consumer<Row> rows)
+    {
+        reader.scanRowsForIndexBuild(reader.metadata(), new TrieTableReader.IndexBuildConsumer()
+        {
+            @Override
+            public void startPartition(DecoratedKey key, long position)
+            {
+            }
+
+            @Override
+            public void row(Row row)
+            {
+                rows.accept(row);
+            }
+        });
+    }
+
+    @Test
     public void testCompactionMarksOnlySourceWithInvalidExpirationTime() throws Throwable
     {
         Config.CorruptedTombstoneStrategy strategy = DatabaseDescriptor.getCorruptedTombstoneStrategy();
@@ -1334,7 +1428,7 @@ public class TrieTableLayoutTest extends CQLTester
         {
             AbstractCompactionTask task = Iterables.getOnlyElement(tasks);
             sstables.add(overlapping);
-            assertCompactionMarksOnly(task::execute, sstables, sstables.size() - 1, "CorruptBlockException");
+            assertMarksOnly(task::execute, sstables, sstables.size() - 1, "CorruptBlockException");
         }
     }
 
@@ -1362,12 +1456,12 @@ public class TrieTableLayoutTest extends CQLTester
 
     private void assertCompactionMarksOnly(List<SSTableReader> sstables, int marked, String expected)
     {
-        assertCompactionMarksOnly(getCurrentColumnFamilyStore()::forceMajorCompaction, sstables, marked, expected);
+        assertMarksOnly(getCurrentColumnFamilyStore()::forceMajorCompaction, sstables, marked, expected);
     }
 
-    private static void assertCompactionMarksOnly(ThrowingRunnable compaction, List<SSTableReader> sstables, int marked, String expected)
+    private static void assertMarksOnly(ThrowingRunnable operation, List<SSTableReader> sstables, int marked, String expected)
     {
-        Throwable failure = assertThrows(Throwable.class, compaction);
+        Throwable failure = assertThrows(Throwable.class, operation);
         String trace = Throwables.getStackTraceAsString(failure);
         assertTrue(trace, Iterables.any(Throwables.getCausalChain(failure), t -> t instanceof CorruptSSTableException));
         assertTrue(trace, trace.contains(expected));

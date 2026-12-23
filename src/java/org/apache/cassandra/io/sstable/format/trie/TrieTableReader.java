@@ -1208,7 +1208,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         {
             return partitions.advance() ? partitions.key() : null;
         }
-        catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+        catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
         {
             throw corrupt(e);
         }
@@ -1270,6 +1270,13 @@ public class TrieTableReader extends SSTableReaderWithFilter
                 }.walk(partition);
             }
         }
+        catch (CorruptSSTableException e)
+        {
+            // The consumer can throw one for another file.
+            if (dfile.file().equals(e.file) || partitionsFile.file().equals(e.file))
+                throw corrupt(e);
+            throw e;
+        }
     }
 
     @Override
@@ -1320,7 +1327,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             {
                 return wrapped.hasNext();
             }
-            catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
             {
                 throw sstable.corrupt(e);
             }
@@ -1335,7 +1342,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
                 UnfilteredValidation.maybeValidateUnfiltered(u, sstable.metadata(), wrapped.partitionKey(), sstable);
                 return u;
             }
-            catch (UncheckedIOException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
             {
                 throw sstable.corrupt(e);
             }
