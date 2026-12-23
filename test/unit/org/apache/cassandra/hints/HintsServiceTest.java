@@ -184,6 +184,21 @@ public class HintsServiceTest
         assertTrue(((ChecksummedDataInput.Position) dispatchOffset).sourcePosition > 0);
     }
 
+    @Test
+    public void testHintsKeptWhenShutdownInterruptsDispatch() throws InterruptedException, ExecutionException
+    {
+        // no response to the only hint, which the dispatcher waits for
+        MockMessagingSpy spy = sendHintsAndResponses(metadata, 1, 0);
+        spy.interceptMessageOut(1).get();
+        spy.interceptNoMsg(200, TimeUnit.MILLISECONDS).get();
+
+        HintsService.instance.shutdownBlocking();
+
+        HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
+        assertTrue(store.hasFiles());
+        HintsService.instance.deleteAllHints(); // not done for a service that is shut down
+    }
+
     // BM rule to get the timestamp that was used to store the hint so that we avoid any flakiness in timestamps between
     // when we send the hint and when it actually got written.
     static volatile long timestampForHint = 0L;
