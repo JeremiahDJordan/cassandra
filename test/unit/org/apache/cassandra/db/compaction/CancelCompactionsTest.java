@@ -506,7 +506,7 @@ public class CancelCompactionsTest extends CQLTester
     }
 
     @Test
-    public void testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled()
+    public void testSubmitMaximalThrowsWhenCompactionsCannotBeDisabled()
     {
         // Only CompactionStrategyManager computes maximal tasks under runWithCompactionsDisabled (and so can return
         // null); the default UCS selects them with tryModify, without pausing other operations.
@@ -517,8 +517,9 @@ public class CancelCompactionsTest extends CQLTester
         // to return null immediately.
         try (NonThrowingCloseable ignored = CompactionManager.instance.active.onOperationStart(p0Operation(cfs)))
         {
-            // submitMaximal should no-op on null getMaximalTasks result
-            assertTrue(CompactionManager.instance.submitMaximal(cfs, -1, false).isEmpty());
+            Assertions.assertThatThrownBy(() -> CompactionManager.instance.submitMaximal(cfs, -1, false))
+                      .isInstanceOf(RuntimeException.class)
+                      .hasMessageContaining("Unable to cancel in-progress compactions");
         }
     }
 
