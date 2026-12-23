@@ -2844,13 +2844,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (!skipMemtable)
         {
             Memtable current = getTracker().getView().getCurrentMemtable();
-            if (!current.isClean())
-            {
-                if (current.shouldSwitch(FlushReason.SNAPSHOT))
-                    FBUtilities.waitOnFuture(switchMemtableIfCurrent(current, FlushReason.SNAPSHOT));
-                else
-                    current.performSnapshot(snapshotName);
-            }
+            if (!current.shouldSwitch(FlushReason.SNAPSHOT) && !current.isClean())
+                current.performSnapshot(snapshotName);
+            // waits for the flushes that are running too, whose rows aren't in the current memtable any more
+            if (hasRowsToFlush())
+                forceBlockingFlush(FlushReason.SNAPSHOT);
         }
         return snapshotWithoutMemtable(snapshotName, predicate, ephemeral, ttl, rateLimiter, creationTime);
     }
@@ -3924,6 +3922,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     public boolean isIndex()
     {
         return metadata().isIndex();
+    }
+
+    /**
+     * @return true if the table or one of its index tables has rows in a memtable, also in one that is being flushed
+     */
+    private boolean hasRowsToFlush()
+    {
+        for (ColumnFamilyStore cfs : concatWithIndexes())
+        {
+            View view = cfs.getTracker().getView();
+            if (!view.getCurrentMemtable().isClean() || view.liveMemtables.size() > 1 || !view.flushingMemtables.isEmpty())
+                return true;
+        }
+        return false;
     }
 
     public Iterable<ColumnFamilyStore> concatWithIndexes()
