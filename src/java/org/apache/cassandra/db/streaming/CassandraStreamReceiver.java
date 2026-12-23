@@ -96,7 +96,8 @@ public class CassandraStreamReceiver implements StreamReceiver
 
     protected volatile boolean receivedEntireSSTable;
 
-    private final boolean requiresWritePath;
+    // decided when all files are received, as a view or CDC can be added to the table while they are streamed
+    private volatile boolean requiresWritePath;
 
     private final List<Range<Token>> ranges;
 
@@ -110,7 +111,6 @@ public class CassandraStreamReceiver implements StreamReceiver
         this.txn = new StreamingLifecycleTransaction();
         this.ranges = ranges;
         this.sstables = new ArrayList<>(totalFiles);
-        this.requiresWritePath = requiresWritePath(cfs);
     }
 
     public static CassandraStreamReceiver fromReceiver(StreamReceiver receiver)
@@ -248,7 +248,7 @@ public class CassandraStreamReceiver implements StreamReceiver
                                       , accordRanges, new LatencyRequestBookkeeping(cfs.metric.accordPostStreamRepair), startedAtNanos, deadlineNanos);
         }
 
-        boolean requiresWritePath = requiresWritePath(cfs);
+        requiresWritePath = requiresWritePath(cfs);
         Collection<SSTableReader> readers = sstables;
         boolean added;
 
@@ -323,12 +323,22 @@ public class CassandraStreamReceiver implements StreamReceiver
     @Override
     public void cleanup()
     {
-        // We don't keep the streamed sstables since we've applied them manually so we abort the txn and delete
-        // the streamed sstables.
-        if (requiresWritePath)
+        try
         {
-            cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.STREAMS_RECEIVED);
-            abort();
+            if (requiresWritePath)
+                cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.STREAMS_RECEIVED);
         }
+        finally
+        {
+            closeTransaction();
+        }
+    }
+
+    /**
+     * Deletes the streamed sstables, unless the transaction was finished to add them to the table.
+     */
+    private synchronized void closeTransaction()
+    {
+        txn.close();
     }
 }
