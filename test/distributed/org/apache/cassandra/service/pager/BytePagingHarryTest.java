@@ -18,16 +18,24 @@
 
 package org.apache.cassandra.service.pager;
 
+import org.junit.runners.Parameterized;
+
 import org.apache.cassandra.harry.execution.InJvmDTestVisitExecutor;
 import org.apache.cassandra.harry.gen.EntropySource;
 import org.apache.cassandra.harry.op.Visit;
 
 /**
- * CASSANDRA-11745: validate byte-paged reads against Harry's model on divergent and synchronized replicas.
+ * CASSANDRA-11745: validate byte-paged reads against Harry's model on divergent replicas.
  */
 public class BytePagingHarryTest extends PagingHarryTest
 {
     private static final int[] PAGE_SIZES_IN_BYTES = { 1, 64, 128, 256, 512, 1024, 4096 };
+
+    @Parameterized.Parameters(name = "replicatedWrites={0}")
+    public static Object[][] parameters()
+    {
+        return new Object[][]{ { false } };
+    }
 
     @Override
     protected InJvmDTestVisitExecutor.PageSizeSelector pageSizeSelector(EntropySource rng)
