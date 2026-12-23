@@ -2387,10 +2387,10 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         //   2) or we can ensure than any data the filter selects is in the cached partition
 
         // We can guarantee that a partition is fully cached if the number of rows it contains is less than
-        // what we're caching. Wen doing that, we should be careful about expiring cells: we should count
-        // something expired that wasn't when the partition was cached, or we could decide that the whole
-        // partition is cached when it's not. This is why we use CachedPartition#cachedLiveRows.
-        if (cached.cachedLiveRows() < metadata().params.caching.rowsPerPartitionToCache())
+        // what we were caching when it was cached. When doing that, we should be careful about expiring cells: we
+        // should count something expired that wasn't when the partition was cached, or we could decide that the whole
+        // partition is cached when it's not. This is why we use CachedPartition#isFullyCached.
+        if (cached.isFullyCached())
             return true;
 
         // If the whole partition isn't cached, then we must guarantee that the filter cannot select data that
