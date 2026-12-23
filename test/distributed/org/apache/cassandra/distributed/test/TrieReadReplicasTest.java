@@ -36,6 +36,7 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.sensors.ActiveSensorsFactory;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -43,12 +44,14 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SENSORS_FACTORY;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SENSORS_VIA_NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /// Tests of trie reads from several replicas, on one cluster.
 public class TrieReadReplicasTest extends TestBaseImpl
@@ -96,6 +99,60 @@ public class TrieReadReplicasTest extends TestBaseImpl
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 3")), row(3, 1, 1));
         assertEquals(4, cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck FROM %s.t_keys"), ConsistencyLevel.ALL).length);
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 4")), row(4, 1, 1));
+    }
+
+    @Test
+    public void testReadRepairIsAwaitedForReadTimeout()
+    {
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_timeout (pk int PRIMARY KEY, v int)"));
+        cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.t_timeout (pk, v) VALUES (1, 1)"));
+
+        long[] timeouts = cluster.get(1).callOnInstance(() -> new long[]{ DatabaseDescriptor.getReadRpcTimeout(MILLISECONDS), DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS) });
+        cluster.get(1).runOnInstance(() -> {
+            DatabaseDescriptor.setReadRpcTimeout(2000);
+            DatabaseDescriptor.setWriteRpcTimeout(200);
+        });
+        cluster.filters().verbs(Verb.READ_REPAIR_RSP.id).to(1).drop();
+        long start = System.nanoTime();
+        try
+        {
+            cluster.coordinator(1).execute(withKeyspace("SELECT * FROM %s.t_timeout WHERE pk = 1"), ConsistencyLevel.ALL);
+            fail("The read should time out");
+        }
+        catch (Exception e)
+        {
+            // The exception is of another class loader.
+            assertTrue(e.toString(), e.getClass().toString().contains("ReadTimeoutException"));
+            assertTrue(System.nanoTime() - start > MILLISECONDS.toNanos(1900));
+        }
+        finally
+        {
+            cluster.filters().reset();
+            cluster.get(1).runOnInstance(() -> {
+                DatabaseDescriptor.setReadRpcTimeout(timeouts[0]);
+                DatabaseDescriptor.setWriteRpcTimeout(timeouts[1]);
+            });
+        }
+    }
+
+    @Test
+    public void testReadRepairGoesToAnotherReplicaIfOneDoesNotAnswer()
+    {
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_lost (pk int PRIMARY KEY, v int) WITH speculative_retry = '50ms' AND additional_write_policy = '50ms'"));
+        cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.t_lost (pk, v) VALUES (1, 1)"));
+
+        cluster.filters().verbs(Verb.TRIE_READ_REQ.id).to(2).drop();
+        cluster.filters().verbs(Verb.READ_REPAIR_REQ.id).to(3).drop();
+        try
+        {
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT * FROM %s.t_lost WHERE pk = 1"), ConsistencyLevel.QUORUM), row(1, 1));
+        }
+        finally
+        {
+            cluster.filters().reset();
+        }
+        assertRows(cluster.get(2).executeInternal(withKeyspace("SELECT * FROM %s.t_lost WHERE pk = 1")), row(1, 1));
+        assertRows(cluster.get(3).executeInternal(withKeyspace("SELECT * FROM %s.t_lost WHERE pk = 1")));
     }
 
     @Test
