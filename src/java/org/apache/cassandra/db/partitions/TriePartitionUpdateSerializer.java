@@ -39,6 +39,7 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
+import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.rows.BufferCellData;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
@@ -313,17 +314,18 @@ public class TriePartitionUpdateSerializer
         // columns here, and the update is rebuilt with this node's numbering; the result is in memory. An update that
         // may hold data of a column dropped here not newer than the drop is rebuilt as well, to leave that data out:
         // the rebuild filters each row by the table's dropped columns, which leaves out the column's cells and complex
-        // deletions, and the rows left empty, and counts the rows and tombstones that remain. A column that is dropped
-        // here and not added again has no index here, so the update is rebuilt whatever its timestamps. A schema change
-        // can still come between reading an update and merging it, so the memtable checks the numbering again
-        // (TrieMemtable.put).
+        // deletions, and the rows left empty, and counts the rows and tombstones that remain. Data of a dropped column
+        // that is newer than the drop is kept, as in the other encoding, and the update then has the numbering of a
+        // memtable of the table. A schema change can still come between reading an update and merging it, so the
+        // memtable checks the numbering again (TrieMemtable.put).
+        TableMetadata localMetadata = TrieMemtable.withDroppedColumns(metadata, header.columns());
         if (mayHoldDroppedData
-            || !hasLocalIndexes(TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().statics), statics, staticIndexes)
-            || !hasLocalIndexes(TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().regulars), regulars, regularIndexes))
+            || !hasLocalIndexes(TrieBackedRow.columnIdsMap(localMetadata.regularAndStaticColumns().statics), statics, staticIndexes)
+            || !hasLocalIndexes(TrieBackedRow.columnIdsMap(localMetadata.regularAndStaticColumns().regulars), regulars, regularIndexes))
         {
             TriePartitionUpdate senderKeyed = new TriePartitionUpdate(metadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie);
             return TriePartitionUpdate.withColumnIndexes(senderKeyed,
-                                                         metadata,
+                                                         localMetadata,
                                                          TrieBackedRow.columnIds(statics, staticIndexes),
                                                          TrieBackedRow.columnIds(regulars, regularIndexes));
         }
@@ -333,7 +335,7 @@ public class TriePartitionUpdateSerializer
         if (metadata.isCounter())
             trie = TriePartitionUpdate.copyToMemory(trie);
 
-        return new TriePartitionUpdate(metadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie);
+        return new TriePartitionUpdate(localMetadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie);
     }
 
     /// Fails if a node would not accept the given update from this one. The update is laid out an additional time.

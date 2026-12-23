@@ -1254,6 +1254,59 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
                    row(2, null, null, 7));
     }
 
+    /** The data of a dropped column that is newer than the drop is kept in both encodings, and is visible if the column is added again. */
+    @Test
+    public void testReceiverKeepsDataNewerThanDrop() throws Throwable
+    {
+        for (boolean asTrie : new boolean[]{ true, false })
+        {
+            createSchemaChangeTable();
+            long newer = FBUtilities.timestampMicros() + TimeUnit.HOURS.toMicros(1);
+            Consumer<PartitionUpdate.SimpleBuilder> content = builder -> {
+                builder.timestamp(newer).nowInSec(1500);
+                builder.row().add("s", 7);
+                builder.row(1).add("b", 1).add("d", 42).add("m", ImmutableMap.of("x", "1"));
+                builder.row(2).delete("m");
+            };
+            byte[] bytes = asTrie ? serialize(build(content)) : serializeAsBTree(build(content));
+
+            alterTable("ALTER TABLE %s DROP b");
+            alterTable("ALTER TABLE %s DROP m");
+            alterTable("ALTER TABLE %s DROP s");
+
+            TriePartitionUpdate read = asTrie ? deserialize(bytes, VERSION, DeserializationHelper.Flag.FROM_REMOTE) : deserializeBTree(bytes);
+            // As the commit log and hints write it and read it again.
+            TriePartitionUpdate replayed = deserialize(serialize(read));
+            assertEquals(read, replayed);
+            new Mutation(replayed).apply();
+            assertRows(execute("SELECT c, d FROM %s WHERE k = 'key0' AND c = 1"), row(1, 42));
+
+            alterTable("ALTER TABLE %s ADD b int");
+            alterTable("ALTER TABLE %s ADD m map<text, text>");
+            alterTable("ALTER TABLE %s ADD s int static");
+            execute("UPDATE %s USING TIMESTAMP ? SET m['y'] = '2' WHERE k = 'key0' AND c = 2", newer - 2);
+            assertRows(execute("SELECT b, d, m, s FROM %s WHERE k = 'key0' AND c = 1"), row(1, 42, map("x", "1"), 7));
+            assertEmpty(execute("SELECT m FROM %s WHERE k = 'key0' AND c = 2 AND m CONTAINS '2' ALLOW FILTERING"));
+        }
+    }
+
+    private static byte[] serializeAsBTree(TriePartitionUpdate update) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            PartitionUpdate.serializer.serialize(update, out, MessagingService.VERSION_DS_20);
+            return out.toByteArray();
+        }
+    }
+
+    private static TriePartitionUpdate deserializeBTree(byte[] bytes) throws IOException
+    {
+        try (DataInputBuffer in = new DataInputBuffer(bytes))
+        {
+            return TriePartitionUpdate.asTrieUpdate(PartitionUpdate.serializer.deserialize(in, MessagingService.VERSION_DS_20, DeserializationHelper.Flag.FROM_REMOTE));
+        }
+    }
+
     /** A row deleted inside an older range tombstone, read by a node that has dropped a column of the update. */
     @Test
     public void testReceiverHasDroppedColumnOfRowDeletedInsideRangeTombstone() throws Throwable

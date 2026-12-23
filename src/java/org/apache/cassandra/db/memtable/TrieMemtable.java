@@ -32,6 +32,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Predicates;
+import com.google.common.collect.MapMaker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -123,6 +124,8 @@ public class TrieMemtable extends AbstractShardedMemtable
     public static final Predicate<InMemoryBaseTrie.NodeFeatures<Object>> FORCE_COPY_PARTITION_BOUNDARY =
         features -> TrieBackedPartition.isPartitionBoundary(features.content());
 
+    private static final Map<TableMetadata, TableMetadata> withDroppedColumnsCache = new MapMaker().weakKeys().makeMap();
+
     public static volatile boolean SHARD_LOCK_FAIRNESS = CassandraRelevantProperties.TRIE_MEMTABLE_SHARD_LOCK_FAIRNESS.getBoolean();
 
     public static final String TRIE_MEMTABLE_CONFIG_OBJECT_NAME = "org.apache.cassandra.db:type=TrieMemtableConfig";
@@ -198,11 +201,32 @@ public class TrieMemtable extends AbstractShardedMemtable
     /// The given metadata with the dropped columns that are not columns of the table any more put back as columns, so
     /// that late writes of cells newer than the drop have a column id in this memtable. Reads and flushes filter the
     /// dropped columns' data by drop time using the table's current metadata.
-    static TableMetadata withDroppedColumns(TableMetadata metadata)
+    public static TableMetadata withDroppedColumns(TableMetadata metadata)
+    {
+        for (DroppedColumn dropped : metadata.droppedColumns.values())
+        {
+            if (metadata.getColumn(dropped.column.name) == null)
+                return withDroppedColumnsCache.computeIfAbsent(metadata, TrieMemtable::addDroppedColumns);
+        }
+        return metadata;
+    }
+
+    /// The metadata to number the columns of stored or sent data with, which has some of the given columns: the given
+    /// metadata, or the one [#withDroppedColumns(TableMetadata)] returns if one of `columns` is a dropped column.
+    public static TableMetadata withDroppedColumns(TableMetadata metadata, RegularAndStaticColumns columns)
     {
         if (metadata.droppedColumns.isEmpty())
             return metadata;
+        for (ColumnMetadata column : columns)
+        {
+            if (metadata.getColumn(column.name) == null && metadata.getDroppedColumn(column.name.bytes, column.isStatic()) != null)
+                return withDroppedColumns(metadata);
+        }
+        return metadata;
+    }
 
+    private static TableMetadata addDroppedColumns(TableMetadata metadata)
+    {
         TableMetadata.Builder builder = null;
         for (DroppedColumn dropped : metadata.droppedColumns.values())
         {

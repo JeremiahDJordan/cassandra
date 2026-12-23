@@ -46,6 +46,7 @@ import org.apache.cassandra.db.MutableDeletionInfo;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.CellPath;
@@ -180,9 +181,10 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     @SuppressWarnings("resource")
     public static TriePartitionUpdate fromIterator(UnfilteredRowIterator iterator)
     {
-        ContentBuilder builder = build(iterator, true);
+        TableMetadata metadata = TrieMemtable.withDroppedColumns(iterator.metadata(), iterator.columns());
+        ContentBuilder builder = build(iterator, new ContentBuilder(metadata, iterator.partitionLevelDeletion(), iterator.isReverseOrder(), true));
 
-        return new TriePartitionUpdate(iterator.metadata(),
+        return new TriePartitionUpdate(metadata,
                                        iterator.partitionKey(),
                                        iterator.columns(),
                                        iterator.stats(),
@@ -582,8 +584,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     /// keys them by those: one read from a node whose schema numbers the columns differently from this node's, or one
     /// built or read before a schema change that renumbered them, to merge into a memtable created after the change.
     /// `staticColumnIds` and `regularColumnIds` give the index the update's trie keys each of its columns by (see
-    /// [TrieBackedRow#columnIds]). Columns `metadata` does not have are left out, and so is the data of a column
-    /// dropped and added again that is not newer than the drop.
+    /// [TrieBackedRow#columnIds]). Columns `metadata` does not have are left out, and so is the data of a dropped column
+    /// that is not newer than the drop.
     public static TriePartitionUpdate withColumnIndexes(TriePartitionUpdate source,
                                                         TableMetadata metadata,
                                                         Object2IntHashMap<ColumnIdentifier> staticColumnIds,
