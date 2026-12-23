@@ -300,6 +300,9 @@ Upgrading
         partition instead of the row an index identified; the query now reads the row the index identified.
       - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
         or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
+    - nodetool relocatesstables, and nodetool compact of a table that does not use UnifiedCompactionStrategy, now fail
+      with an error if the running compactions of the table can not be stopped. Before, relocatesstables reported
+      success although nothing was done.
 
 5.0.8
 ======
