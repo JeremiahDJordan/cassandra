@@ -72,6 +72,24 @@ public class MessageDispatcherTest
     }
 
     @Test
+    public void testDeadlineFollowsTimeoutSetAtRuntime()
+    {
+        long timeoutMillis = DatabaseDescriptor.getNativeTransportTimeout(TimeUnit.MILLISECONDS);
+        Dispatcher.RequestTime requestTime = new Dispatcher.RequestTime(0);
+        Assert.assertEquals(TimeUnit.MILLISECONDS.toNanos(timeoutMillis), requestTime.clientDeadline());
+
+        try
+        {
+            DatabaseDescriptor.setNativeTransportTimeout(timeoutMillis + 5000, TimeUnit.MILLISECONDS);
+            Assert.assertEquals(TimeUnit.MILLISECONDS.toNanos(timeoutMillis + 5000), requestTime.clientDeadline());
+        }
+        finally
+        {
+            DatabaseDescriptor.setNativeTransportTimeout(timeoutMillis, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
     public void testAuthRateLimiter() throws Exception
     {
         long startRequests = completedRequests();
