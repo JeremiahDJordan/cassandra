@@ -19,6 +19,7 @@
 package org.apache.cassandra.service.consensus.migration;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -87,9 +88,19 @@ public class ConsensusMigrationState implements MetadataValue<ConsensusMigration
         return tableStates.values();
     }
 
+    /**
+     * @return the states of the given tables, without those that aren't migrating
+     */
     public List<TableMigrationState> tableStatesFor(List<TableId> tableIDs)
     {
-        return tableIDs.stream().map(tableStates::get).collect(Collectors.toList());
+        List<TableMigrationState> states = new ArrayList<>(tableIDs.size());
+        for (TableId tableId : tableIDs)
+        {
+            TableMigrationState state = tableStates.get(tableId);
+            if (state != null)
+                states.add(state);
+        }
+        return states;
     }
 
     private List<Map<String, Object>> tableStatesAsMaps(@Nullable Set<String> keyspaceNames,
