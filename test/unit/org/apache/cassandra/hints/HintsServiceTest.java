@@ -20,6 +20,7 @@ package org.apache.cassandra.hints;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -230,6 +231,31 @@ public class HintsServiceTest
             InputPosition dispatchOffset = store.getDispatchOffset(descriptor);
             assertTrue(dispatchOffset != null);
             assertTrue(((ChecksummedDataInput.Position) dispatchOffset).sourcePosition > 0);
+        }
+    }
+
+    @Test
+    public void testHintsFileIsNotCorruptWhenReadIsInterrupted() throws InterruptedException, ExecutionException
+    {
+        HintsService.instance.pauseDispatch();
+        sendHintsAndResponses(metadata, 1, -1);
+        HintsService.instance.shutdownBlocking(); // closes the file
+
+        HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
+        // the dispatch checks that the host is alive between two reads of the file
+        HintsDispatchExecutor executor = new HintsDispatchExecutor(DatabaseDescriptor.getHintsDirectory(), 1, new AtomicBoolean(), host -> {
+            Thread.currentThread().interrupt();
+            return true;
+        });
+        try
+        {
+            executor.dispatch(store).get();
+            assertTrue(store.hasFiles());
+        }
+        finally
+        {
+            executor.shutdownBlocking();
+            HintsService.instance.deleteAllHints();
         }
     }
 
