@@ -704,15 +704,198 @@
         </javac>
     </target>
 
+    <!--
+        With -Dbuild.parallel=true the main classes are compiled in parts at the same time, in one JVM, and then the test
+        classes, with the tools and the main jar made next to them. A part writes the classes of its own packages only, and
+        finds the others through the source path. The targets that make them otherwise run afterwards and find them up to
+        date.
+
+        A package belongs to one part: javac finds the classes that share a source file with another one, and duplicate
+        classes, only among the files it is given. Each last part takes the packages that no other part names.
+    -->
+    <property name="main.part.1" value="org/apache/cassandra/db/**"/>
+    <property name="main.part.2" value="org/apache/cassandra/cql3/**,org/apache/cassandra/schema/**,org/apache/cassandra/service/**"/>
+    <property name="main.part.3" value="org/apache/cassandra/index/**,org/apache/cassandra/io/**,org/apache/cassandra/net/**,org/apache/cassandra/transport/**"/>
+    <!-- every benchmark, as JMH writes one list of them -->
+    <property name="test.part.jmh" value="**/org/apache/cassandra/test/microbench/**,**/org/apache/cassandra/db/tries/**"/>
+    <property name="test.part.1" value="org/apache/cassandra/db/**"/>
+    <property name="test.part.2" value="org/apache/cassandra/cql3/**,org/apache/cassandra/tools/**"/>
+    <property name="test.part.3" value="org/apache/cassandra/index/**"/>
+    <property name="test.part.4" value="org/apache/cassandra/distributed/**,org/apache/cassandra/simulator/**"/>
+    <property name="test.part.5" value="org/apache/cassandra/io/**,org/apache/cassandra/net/**,org/apache/cassandra/repair/**,org/apache/cassandra/service/**,org/apache/cassandra/transport/**"/>
+
+    <!-- the annotation processors that javac finds on the class path of the main and of the test classes -->
+    <property name="compiler.hints.processor" value="net.nicoulaj.compilecommand.CompileCommandProcessor"/>
+    <property name="jmh.processor" value="org.openjdk.jmh.generators.BenchmarkProcessor"/>
+
+    <macrodef name="javac-part">
+        <attribute name="name"/>
+        <attribute name="destdir"/>
+        <attribute name="srcs"/>
+        <attribute name="includes" default="**"/>
+        <attribute name="excludes" default=""/>
+        <attribute name="sourcepath" default="@{srcs}"/>
+        <attribute name="classpath" default="parallel.classpath"/>
+        <attribute name="antruntime" default="false"/>
+        <attribute name="processor" default="${compiler.hints.processor}"/>
+        <sequential>
+            <!-- not the classes in destdir: another part may be writing them -->
+            <javac debug="true" debuglevel="${debuglevel}" encoding="utf-8" destdir="@{destdir}" includeDestClasses="false"
+                   includeantruntime="@{antruntime}" source="${ant.java.version}" target="${ant.java.version}"
+                   includes="@{includes}" excludes="@{excludes}" sourcepathref="@{sourcepath}">
+                <src refid="@{srcs}"/>
+                <classpath refid="@{classpath}"/>
+                <compilerarg value="-implicit:none"/>
+                <compilerarg value="-XDignore.symbol.file"/>
+                <compilerarg line="${jdk11plus-javac-exports}"/>
+                <compilerarg value="-processor"/>
+                <compilerarg value="@{processor}"/>
+                <compilerarg value="-Acompile.command.file.output.path=META-INF/hotspot_compiler.@{name}"/>
+            </javac>
+        </sequential>
+    </macrodef>
+
+    <!-- the compiler hints of the parts in one sorted file, as the processor writes it for a compile in one part -->
+    <macrodef name="merge-compiler-hints">
+        <attribute name="dir"/>
+        <sequential>
+            <concat destfile="@{dir}/META-INF/hotspot_compiler">
+                <fileset dir="@{dir}/META-INF" includes="hotspot_compiler.*"/>
+                <filterchain>
+                    <sortfilter/>
+                    <uniqfilter/>
+                </filterchain>
+            </concat>
+            <delete>
+                <fileset dir="@{dir}/META-INF" includes="hotspot_compiler.*"/>
+            </delete>
+        </sequential>
+    </macrodef>
+
+    <target name="_main-resources" depends="_createVersionPropFile">
+        <copy todir="${build.classes.main}">
+            <fileset dir="${build.src.resources}" />
+        </copy>
+    </target>
+
+    <target name="_build-parallel" if="${build.parallel}">
+        <path id="parallel.main.src">
+            <pathelement location="${build.src.java}"/>
+            <pathelement location="${build.src.gen-java}"/>
+        </path>
+        <path id="parallel.test.src">
+            <pathelement location="${test.anttasks.src}"/>
+            <pathelement location="${test.unit.src}"/>
+            <pathelement location="${test.long.src}"/>
+            <pathelement location="${test.burn.src}"/>
+            <pathelement location="${test.memory.src}"/>
+            <pathelement location="${test.microbench.src}"/>
+            <pathelement location="${test.distributed.src}"/>
+            <pathelement location="${test.simulator.src}"/>
+            <pathelement location="${test.simulator-asm.src}"/>
+            <pathelement location="${test.simulator-bootstrap.src}"/>
+            <pathelement location="${test.simulator-test.src}"/>
+        </path>
+        <path id="parallel.test.sourcepath">
+            <path refid="parallel.test.src"/>
+            <pathelement location="${fqltool.build.src}"/>
+            <pathelement location="${dsepreflight.build.src}"/>
+        </path>
+        <!-- without the directory that the parts write to -->
+        <path id="parallel.classpath">
+            <fileset dir="${build.dir.lib}" includes="**/*.jar"/>
+        </path>
+        <path id="parallel.test.classpath">
+            <pathelement location="${build.classes.main}"/>
+            <path refid="parallel.classpath"/>
+            <fileset dir="${test.lib}/jars" includes="**/*.jar" excludes="**/ant-*.jar"/>
+        </path>
+        <parallel>
+            <javac-part name="1" destdir="${build.classes.main}" srcs="parallel.main.src" includes="${main.part.1}"/>
+            <javac-part name="2" destdir="${build.classes.main}" srcs="parallel.main.src" includes="${main.part.2}"/>
+            <javac-part name="3" destdir="${build.classes.main}" srcs="parallel.main.src" includes="${main.part.3}"/>
+            <javac-part name="4" destdir="${build.classes.main}" srcs="parallel.main.src"
+                        excludes="${main.part.1},${main.part.2},${main.part.3}"/>
+            <antcall target="_simulator-asm_build"/>
+            <antcall target="_simulator-bootstrap_build"/>
+            <sequential>
+                <fail message="A benchmark outside the packages of test.part.jmh in build.xml: add its package there">
+                    <condition>
+                        <resourcecount when="greater" count="0">
+                            <union>
+                                <fileset dir="${test.dir}" includes="**/*Bench.java" excludes="${test.part.jmh}"/>
+                                <fileset dir="${test.dir}" includes="**/*.java" excludes="${test.part.jmh}">
+                                    <contains text="org.openjdk.jmh.annotations."/>
+                                </fileset>
+                            </union>
+                        </resourcecount>
+                    </condition>
+                </fail>
+                <concat destfile="${build.dir}/other-processors.txt" force="true">
+                    <restrict>
+                        <union>
+                            <archives>
+                                <zips>
+                                    <fileset dir="${build.dir.lib}" includes="**/*.jar"/>
+                                    <fileset dir="${test.lib}/jars" includes="**/*.jar" excludes="**/ant-*.jar"/>
+                                </zips>
+                            </archives>
+                            <fileset dir="${build.src.resources}"/>
+                        </union>
+                        <name name="META-INF/services/javax.annotation.processing.Processor" xmlns="antlib:org.apache.tools.ant.types.resources.selectors"/>
+                    </restrict>
+                    <filterchain>
+                        <striplinecomments>
+                            <comment value="#"/>
+                        </striplinecomments>
+                        <linecontains negate="true">
+                            <contains value="${compiler.hints.processor}"/>
+                        </linecontains>
+                        <linecontains negate="true">
+                            <contains value="${jmh.processor}"/>
+                        </linecontains>
+                        <ignoreblank/>
+                    </filterchain>
+                </concat>
+                <loadfile property="other.processors" srcfile="${build.dir}/other-processors.txt" failonerror="false"/>
+                <fail if="other.processors" message="An annotation processor on the class path that the javac-part calls in build.xml don't name: add it there. ${other.processors}"/>
+            </sequential>
+        </parallel>
+        <merge-compiler-hints dir="${build.classes.main}"/>
+        <antcall target="_main-resources"/>
+
+        <parallel>
+            <antcall target="_assemble-main-jar"/>
+            <antcall target="_stress_build"/>
+            <antcall target="_fqltool_build"/>
+            <antcall target="_dsepreflight_build"/>
+            <javac-part name="jmh" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.jmh}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"
+                        processor="${jmh.processor},${compiler.hints.processor}"/>
+            <javac-part name="1" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.1}" excludes="${test.part.jmh}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+            <javac-part name="2" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.2}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+            <javac-part name="3" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.3}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+            <javac-part name="4" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.4}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+            <javac-part name="5" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.5}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+            <javac-part name="6" destdir="${test.classes}" srcs="parallel.test.src"
+                        excludes="${test.part.jmh},${test.part.1},${test.part.2},${test.part.3},${test.part.4},${test.part.5},**/ValidateJacocoExecTask.java"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+        </parallel>
+        <merge-compiler-hints dir="${test.classes}"/>
+    </target>
+
     <target depends="init,gen-cql3-grammar,generate-cql-html,generate-snyk-file"
             name="build-project">
         <echo message="${ant.project.name}: ${ant.file}"/>
         <!-- Order matters! -->
+        <antcall target="_build-parallel"/>
         <antcall target="_build_java"/>
-        <antcall target="_createVersionPropFile"/>
-        <copy todir="${build.classes.main}">
-            <fileset dir="${build.src.resources}" />
-        </copy>
+        <antcall target="_main-resources" unless:true="${build.parallel}"/>
         <copy todir="${basedir}/conf" file="${build.classes.main}/META-INF/hotspot_compiler"/>
     </target>
 
@@ -935,6 +1118,10 @@
     <target name="_main-jar"
             depends="build"
             description="Assemble DSE DB JAR files">
+      <antcall target="_assemble-main-jar"/>
+    </target>
+
+    <target name="_assemble-main-jar">
       <mkdir dir="${build.classes.main}/META-INF" />
       <copy file="LICENSE.txt"
             tofile="${build.classes.main}/META-INF/LICENSE.txt"/>
