@@ -119,8 +119,8 @@ public class DseBatchlogStateTest extends TestBaseImpl
                     node.startup();
                     assertThat(node.callOnInstance(() -> DseCompat.enabled())).describedAs("node " + node.config().num()).isTrue();
                 }
-                // a restart only waits for its own node's view of gossip to settle: every node must see the other up again, or
-                // the replay below would hint the mutations instead of delivering them to the second replica
+                // a restart waits for a limited time only: every node must see the other up again, or the replay below would hint
+                // the mutations instead of delivering them to the second replica
                 for (IInvokableInstance node : cluster)
                     ClusterUtils.awaitRingHealthy(node);
             }

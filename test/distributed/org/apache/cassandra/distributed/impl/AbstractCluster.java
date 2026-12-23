@@ -65,7 +65,9 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.Constants;
+import org.apache.cassandra.distributed.action.GossipHelper;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IClassTransformer;
@@ -89,6 +91,7 @@ import org.apache.cassandra.distributed.shared.Metrics;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.ShutdownException;
 import org.apache.cassandra.distributed.shared.Versions;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.utils.FBUtilities;
@@ -102,6 +105,7 @@ import org.reflections.util.ConfigurationBuilder;
 import org.reflections.util.NameHelper;
 
 import static java.util.stream.Stream.of;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SUPERUSER_SETUP_DELAY_MS;
 import static org.apache.cassandra.distributed.impl.IsolatedExecutor.DEFAULT_SHUTDOWN_EXECUTOR;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.addressAndPort;
 import static org.apache.cassandra.utils.Shared.Recursive.ALL;
@@ -169,6 +173,7 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
     private final IInstanceInitializer instanceInitializer;
     private final int datadirCount;
     private volatile Thread.UncaughtExceptionHandler previousHandler = null;
+    private final WithProperties properties = new WithProperties();
     private volatile BiPredicate<Integer, Throwable> ignoreUncaughtThrowable = null;
     private final List<Throwable> uncaughtExceptions = new CopyOnWriteArrayList<>();
 
@@ -571,6 +576,10 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
             if (null != prev)
                 throw new IllegalStateException("Cluster cannot have multiple nodes with same InetAddressAndPort: " + instance.broadcastAddress() + " vs " + prev.broadcastAddress());
         }
+
+        // see Instance#postStartup
+        if (this instanceof Cluster && !SUPERUSER_SETUP_DELAY_MS.isPresent() && instances.stream().anyMatch(i -> i.config().has(Feature.GOSSIP)))
+            properties.set(SUPERUSER_SETUP_DELAY_MS, Instance.ROLE_SETUP_DELAY_MS);
     }
 
     public InstanceConfig newInstanceConfig()
@@ -1055,6 +1064,13 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
             }, 0, null);
             monitor.waitForCompletion();
         }
+
+        // nodes that started in parallel only waited for the ones before them
+        if (this instanceof Cluster)
+            GossipHelper.waitToSettle(() -> instances.stream()
+                                                     .filter(i -> i.config().has(Feature.GOSSIP))
+                                                     .map(i -> (IInvokableInstance) i)
+                                                     .collect(Collectors.toList()));
     }
 
     private void uncaughtExceptions(Thread thread, Throwable error)
@@ -1087,11 +1103,14 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
     {
         logger.info("Closing cluster {}", this.clusterId);
         FBUtilities.closeQuietly(instanceInitializer);
-        FBUtilities.waitOnFutures(instances.stream()
-                                           .filter(i -> !i.isShutdown())
-                                           .map(IInstance::shutdown)
-                                           .collect(Collectors.toList()),
-                                  1L, TimeUnit.MINUTES);
+        try (properties)
+        {
+            FBUtilities.waitOnFutures(instances.stream()
+                                               .filter(i -> !i.isShutdown())
+                                               .map(IInstance::shutdown)
+                                               .collect(Collectors.toList()),
+                                      1L, TimeUnit.MINUTES);
+        }
 
         instances.clear();
         instanceMap.clear();
