@@ -279,16 +279,10 @@ public class TrieBackedPartitionStage3 implements Partition
         {
             if (content instanceof RowData)
                 return toRow((RowData) content,
-                             getClustering(bytes, byteLength));
+                             getClustering(bytes, byteLength),
+                             DeletionTime.LIVE);
             if (content instanceof Row)
-            {
-                BTreeRow row = (BTreeRow) content;
-                return BTreeRow.create(getClustering(bytes, byteLength),
-                                       row.primaryKeyLivenessInfo(),
-                                       row.deletion(),
-                                       row.getBTree(),
-                                       row.getMinLocalDeletionTime());
-            }
+                return toRow((Row) content, getClustering(bytes, byteLength));
 
             TrieTombstoneMarker marker = (TrieTombstoneMarker) content;
             DeletionTime pointDeletion = marker.pointDeletion();
@@ -313,9 +307,15 @@ public class TrieBackedPartitionStage3 implements Partition
 
     /// Conversion from [RowData] to [Row]. [WithEnsureOnHeap] overrides this to do the necessary copying
     /// (hence the non-static method).
-    Row toRow(RowData data, Clustering<?> clustering)
+    Row toRow(RowData data, Clustering<?> clustering, DeletionTime deletion)
     {
-        return data.toRow(clustering, DeletionTime.LIVE);
+        return data.toRow(clustering, deletion);
+    }
+
+    /// Gives a row returned by [#combineDataAndDeletion] its clustering.
+    private Row toRow(Row row, Clustering<?> clustering)
+    {
+        return toRow(rowToData(row), clustering, row.deletion().time());
     }
 
     /// Put the given unfiltered in the trie, used by methods to build stand-alone partitions.
@@ -439,7 +439,7 @@ public class TrieBackedPartitionStage3 implements Partition
     {
         // Static rows can only be deleted via the partition deletion. There is no need to check and apply that here.
         RowData staticRow = (RowData) trie.get(STATIC_CLUSTERING_PATH);
-        return staticRow != null ? staticRow.toRow(Clustering.STATIC_CLUSTERING, DeletionTime.LIVE) : Rows.EMPTY_STATIC_ROW;
+        return staticRow != null ? toRow(staticRow, Clustering.STATIC_CLUSTERING, DeletionTime.LIVE) : Rows.EMPTY_STATIC_ROW;
     }
 
     public boolean isEmpty()
@@ -498,7 +498,7 @@ public class TrieBackedPartitionStage3 implements Partition
         RowData data = (RowData) trie.get(path);
         DeletionTime deletion = TrieTombstoneMarker.applicableDeletionOrLive(trie, true, path);
         if (data != null)
-            return data.toRow(clustering, deletion);
+            return toRow(data, clustering, deletion);
         else if (!deletion.isLive())
             return BTreeRow.emptyDeletedRow(clustering, Row.Deletion.regular(deletion));
         else
@@ -580,18 +580,12 @@ public class TrieBackedPartitionStage3 implements Partition
         {
             if (content instanceof RowData)
                 return toRow((RowData) content,
-                             getClustering(bytes, byteLength))    // deletion is given as range tombstone
+                             getClustering(bytes, byteLength),
+                             DeletionTime.LIVE)    // deletion is given as range tombstone
                        .filter(selection, metadata());
             if (content instanceof Row)
-            {
-                BTreeRow row = (BTreeRow) content;
-                return BTreeRow.create(getClustering(bytes, byteLength),
-                                       row.primaryKeyLivenessInfo(),
-                                       row.deletion(),
-                                       row.getBTree(),
-                                       row.getMinLocalDeletionTime())
+                return toRow((Row) content, getClustering(bytes, byteLength))
                        .filter(selection, metadata());
-            }
 
             TrieTombstoneMarker marker = (TrieTombstoneMarker) content;
             DeletionTime pointDeletion = marker.pointDeletion();
@@ -735,9 +729,9 @@ public class TrieBackedPartitionStage3 implements Partition
         }
 
         @Override
-        public Row toRow(RowData data, Clustering<?> clustering)
+        Row toRow(RowData data, Clustering<?> clustering, DeletionTime deletion)
         {
-            return ensureOnHeap.applyToRow(super.toRow(data, clustering));
+            return ensureOnHeap.applyToRow(super.toRow(data, clustering, deletion));
         }
     }
 
