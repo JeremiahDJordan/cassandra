@@ -427,8 +427,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     {
         if (!internodeMessagingStarted)
         {
-            inInstancelogger.debug("Dropping inbound message {} to {} as internode messaging has not been started yet",
-                                   message, config().broadcastAddress());
+            if (inInstancelogger != null)
+                inInstancelogger.debug("Dropping inbound message {} to {} as internode messaging has not been started yet",
+                                       message, config().broadcastAddress());
             return;
         }
         if (message.version() > MessagingService.current_version)
@@ -460,7 +461,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     {
         if (DatabaseDescriptor.isDaemonInitialized())
             MessagingService.instance().versions.set(toCassandraInetAddressAndPort(endpoint), version);
-        else
+        else if (inInstancelogger != null)
             inInstancelogger.warn("Skipped setting messaging version for {} to {} as daemon not initialized yet. Stacktrace attached for debugging.",
                                   endpoint, version, new RuntimeException());
     }
