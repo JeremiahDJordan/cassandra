@@ -20,6 +20,7 @@ package org.apache.cassandra.distributed.test;
 
 import java.net.InetAddress;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.After;
 import org.junit.Before;
@@ -27,9 +28,11 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
+import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.Schema;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.BROADCAST_INTERVAL_MS;
@@ -39,6 +42,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_AD
 import static org.apache.cassandra.config.CassandraRelevantProperties.RING_DELAY;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 public class MigrationCoordinatorTest extends TestBaseImpl
 {
@@ -127,6 +132,35 @@ public class MigrationCoordinatorTest extends TestBaseImpl
             config.set("auto_bootstrap", true);
             withProperties.set(IGNORED_SCHEMA_CHECK_VERSIONS, initialVersion.toString() + ',' + oldVersion);
             cluster.bootstrap(config).startup();
+        }
+    }
+
+    /**
+     * A node adds tables to system_auth when it leaves HCD_1, before it sees the other node as up. The other node gets
+     * them without a pull, which it would delay in a real cluster.
+     */
+    @Test
+    public void schemaChangeAtStartupBeforePeerIsUp() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(2)
+                                      .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                  .set("storage_compatibility_mode", "HCD_1"))
+                                      .start())
+        {
+            UUID initialVersion = cluster.get(2).callOnInstance(() -> Schema.instance.getVersion());
+
+            cluster.get(1).shutdown().get();
+            cluster.get(1).config().set("storage_compatibility_mode", "UPGRADING");
+            cluster.filters().verbs(Verb.SCHEMA_PULL_REQ.id).from(2).to(1).drop();
+            IMessageFilters.Filter noEcho = cluster.filters().verbs(Verb.ECHO_RSP.id).from(2).to(1).drop();
+            cluster.get(1).startup();
+            UUID version = cluster.get(1).callOnInstance(() -> Schema.instance.getVersion());
+            assertThat(version).isNotEqualTo(initialVersion);
+            assertThat(cluster.get(2).callOnInstance(() -> Schema.instance.getVersion())).isEqualTo(initialVersion);
+
+            noEcho.off();
+            await().atMost(1, TimeUnit.MINUTES)
+                   .untilAsserted(() -> assertThat(cluster.get(2).callOnInstance(() -> Schema.instance.getVersion())).isEqualTo(version));
         }
     }
 }

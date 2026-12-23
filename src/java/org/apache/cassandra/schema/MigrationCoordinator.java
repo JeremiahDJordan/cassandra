@@ -230,6 +230,8 @@ public class MigrationCoordinator
     private final Supplier<UUID> schemaVersion;
     private final BiConsumer<InetAddressAndPort, Collection<Mutation>> schemaUpdateCallback;
     private final Set<InetAddressAndPort> lastPullFailures = new HashSet<>();
+    /** The changes made at startup, by the endpoints that were not up yet; only used on the executor. */
+    private final Map<InetAddressAndPort, List<Mutation>> startupMutations = new HashMap<>();
 
     final Stage executor;
 
@@ -757,7 +759,10 @@ public class MigrationCoordinator
         Set<InetAddressAndPort> schemaDestinationEndpoints = new HashSet<>();
         Set<InetAddressAndPort> schemaEndpointsIgnored = new HashSet<>();
         Message<Collection<Mutation>> message = Message.out(SCHEMA_PUSH_REQ, schemaMutations);
-        for (InetAddressAndPort endpoint : gossiper.getLiveMembers())
+        // before the live ones, as an endpoint that comes up is added to those first
+        Set<InetAddressAndPort> unreachableEndpoints = ImmutableSet.copyOf(gossiper.getUnreachableMembers());
+        Set<InetAddressAndPort> liveEndpoints = gossiper.getLiveMembers();
+        for (InetAddressAndPort endpoint : liveEndpoints)
         {
             if (shouldPushSchemaTo(endpoint))
             {
@@ -771,7 +776,29 @@ public class MigrationCoordinator
             }
         }
 
+        if (!StorageService.instance.isDaemonSetupCompleted())
+        {
+            for (InetAddressAndPort endpoint : Sets.difference(unreachableEndpoints, liveEndpoints))
+                startupMutations.computeIfAbsent(endpoint, ignored -> new ArrayList<>()).addAll(schemaMutations);
+        }
+
         return Pair.create(schemaDestinationEndpoints, schemaEndpointsIgnored);
+    }
+
+    /**
+     * Pushes the changes that this node made at startup, before it saw the endpoint as up. The endpoint would otherwise
+     * pull them only after {@link #MIGRATION_DELAY_IN_MS}.
+     */
+    void reportEndpointAlive(InetAddressAndPort endpoint)
+    {
+        submitToMigrationIfNotShutdown(() -> {
+            List<Mutation> schemaMutations = startupMutations.remove(endpoint);
+            if (schemaMutations != null && shouldPushSchemaTo(endpoint))
+            {
+                logger.debug("Pushing schema mutations made at startup to {}: {}", endpoint, schemaMutations);
+                messagingService.send(Message.out(SCHEMA_PUSH_REQ, schemaMutations), endpoint);
+            }
+        });
     }
 
     /**

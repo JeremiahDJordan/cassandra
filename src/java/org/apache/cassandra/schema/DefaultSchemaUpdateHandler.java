@@ -209,7 +209,7 @@ public class DefaultSchemaUpdateHandler implements SchemaUpdateHandler, IEndpoin
     @Override
     public void onAlive(InetAddressAndPort endpoint, EndpointState state)
     {
-        // no-op
+        migrationCoordinator.reportEndpointAlive(endpoint);
     }
 
     @Override

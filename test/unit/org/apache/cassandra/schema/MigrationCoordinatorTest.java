@@ -538,4 +538,24 @@ public class MigrationCoordinatorTest
             DatabaseDescriptor.setStorageCompatibilityMode(original);
         }
     }
+
+    @Test
+    public void pushOfChangeAtStartupToEndpointThatComesUp() throws UnknownHostException
+    {
+        Wrapper wrapper = new Wrapper();
+        EndpointState state = mock(EndpointState.class);
+        InetAddressAndPort olderNode = wrapper.configureMocksForEndpoint("10.0.0.2:8000", state, MessagingService.VERSION_40, false);
+        InetAddressAndPort node = wrapper.configureMocksForEndpoint("10.0.0.3:8000", state, MessagingService.current_version, false);
+        when(wrapper.gossiper.getUnreachableMembers()).thenReturn(Sets.newHashSet(olderNode, node));
+        ArgumentCaptor<InetAddressAndPort> target = ArgumentCaptor.forClass(InetAddressAndPort.class);
+        doNothing().when(wrapper.messagingService).send(any(), target.capture());
+
+        wrapper.coordinator.pushSchemaMutations(Arrays.asList(mock(Mutation.class)));
+        assertThat(target.getAllValues()).isEmpty();
+
+        wrapper.coordinator.reportEndpointAlive(olderNode);
+        wrapper.coordinator.reportEndpointAlive(node);
+        wrapper.coordinator.reportEndpointAlive(node);
+        assertThat(target.getAllValues()).containsExactly(node);
+    }
 }
