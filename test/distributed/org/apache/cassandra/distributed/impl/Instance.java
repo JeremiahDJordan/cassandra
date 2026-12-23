@@ -27,6 +27,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.security.Permission;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -54,6 +55,7 @@ import org.slf4j.LoggerFactory;
 import io.netty.util.concurrent.GlobalEventExecutor;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.auth.AuthCache;
+import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.batchlog.Batch;
 import org.apache.cassandra.batchlog.BatchlogManager;
 import org.apache.cassandra.concurrent.ExecutorFactory;
@@ -184,6 +186,8 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
  */
 public class Instance extends IsolatedExecutor implements IInvokableInstance
 {
+    static final long ROLE_SETUP_DELAY_MS = 500; // down from 10s default
+
     private Logger inInstancelogger; // Defer creation until running in the instance context
     public final IInstanceConfig config;
     private volatile boolean initialized = false;
@@ -761,7 +765,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                     }
                     JVMStabilityInspector.removeShutdownHooks();
 
-                    Gossiper.waitToSettle();
+                    // by name, as this instance's class loader has its own Cluster
+                    if (cluster.getClass().getName().equals(Cluster.class.getName()))
+                        waitForGossipToSettle(cluster);
+                    else
+                        Gossiper.waitToSettle();
                 }
                 else
                 {
@@ -817,6 +825,22 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         initialized = true;
     }
 
+    /**
+     * As {@link Gossiper#waitToSettle()}, but over as soon as this node and the nodes that finished their startup have
+     * the same gossip state.
+     */
+    private void waitForGossipToSettle(ICluster<? extends IInstance> cluster)
+    {
+        GossipHelper.waitToSettle(() -> {
+            List<IInvokableInstance> nodes = new ArrayList<>();
+            nodes.add(this);
+            cluster.stream()
+                   .filter(peer -> peer.config().num() != config.num() && !peer.isShutdown() && peer.liveMemberCount() > 0)
+                   .forEach(peer -> nodes.add((IInvokableInstance) peer));
+            return nodes;
+        });
+    }
+
     private synchronized void startJmx()
     {
         this.isolatedJmx = new IsolatedJmx(this, inInstancelogger);
@@ -862,9 +886,14 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     @Override
     public void postStartup()
     {
-        sync(() ->
-            StorageService.instance.doAuthSetup(false)
-        ).run();
+        sync(() -> {
+            StorageService.instance.doAuthSetup(false);
+
+            // the reads and writes of the default role's setup would disturb a test: wait for its first run, on the same thread
+            if (config.has(GOSSIP) && AuthKeyspace.SUPERUSER_SETUP_DELAY <= ROLE_SETUP_DELAY_MS)
+                FBUtilities.waitOnFuture(ScheduledExecutors.optionalTasks.schedule(() -> {}, AuthKeyspace.SUPERUSER_SETUP_DELAY, TimeUnit.MILLISECONDS),
+                                         Duration.ofMinutes(1));
+        }).run();
     }
 
     private Config loadConfig(IInstanceConfig overrides)
