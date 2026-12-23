@@ -377,21 +377,21 @@ public class DirectCompressedSequentialWriterTest
     {
         CompressionParams params = CompressionParams.lz4();
         int chunk = params.chunkLength();
+        int blockSize = FileUtils.getBlockSize(FileUtils.getTempDir());
 
         // Smallest warning-free buffer (worst-case chunk + CRC + one block), so a few incompressible
         // chunks overflow it and force flushCompleteBlocks to write whole blocks to the channel.
         int max = params.getSstableCompressor().initialCompressedBufferLength(chunk);
-        int minRequired = max + Integer.BYTES + 4096;
+        int minRequired = max + Integer.BYTES + blockSize;
         int bufferKiB = roundUpToKiB(minRequired) / 1024;
 
         withDirectWriteBufferSize(bufferKiB, () ->
         withTempDataFile("abort_after_flush", (dataFile, metadataFile) ->
         {
-            int blockSize = FileUtils.getBlockSize(dataFile.parent());
-
             // Random bytes don't compress under LZ4, so each chunk stays ~chunk-sized and
-            // several of them overflow the small buffer, forcing flushCompleteBlocks.
-            byte[] testData = new byte[chunk * 4];
+            // several of them overflow the small buffer, forcing flushCompleteBlocks. The writer
+            // aligns the buffer to blockSize, so it holds less than minRequired + blockSize.
+            byte[] testData = new byte[chunk * 4 + blockSize * 2];
             new Random(99).nextBytes(testData);
 
             MetadataCollector collector = newCollector();
@@ -1173,10 +1173,8 @@ public class DirectCompressedSequentialWriterTest
         CompressionParams params = CompressionParams.lz4(chunk);
 
         int max = params.getSstableCompressor().initialCompressedBufferLength(chunk);
-        // 4 KiB is the common-case filesystem block; the writer rounds up to the actual
-        // blockSize at runtime, so these sizes remain valid lower bounds on 8 KiB FSes too.
-        int blockProxy = 4096;
-        int minRequired = max + Integer.BYTES + blockProxy;
+        int blockSize = FileUtils.getBlockSize(FileUtils.getTempDir());
+        int minRequired = max + Integer.BYTES + blockSize;
 
         // Three buffer regimes pin different flushCompleteBlocks branches:
         //   exactly minRequired           → clear path dominates
@@ -1191,7 +1189,7 @@ public class DirectCompressedSequentialWriterTest
         // Each case is proven byte-identical to the standard CompressedSequentialWriter (not just a
         // self round-trip), so flush-boundary corruption under small buffers cannot slip through.
         int[] bufferSizesBytes = { roundUpToKiB(minRequired),
-                                   roundUpToKiB(minRequired + blockProxy),
+                                   roundUpToKiB(minRequired + blockSize),
                                    1024 * 1024 };
         int[] dataSizes = { chunk - 1, chunk * 3, chunk * 3 + 137, 1024 * 1024 + chunk + 137 };
 
