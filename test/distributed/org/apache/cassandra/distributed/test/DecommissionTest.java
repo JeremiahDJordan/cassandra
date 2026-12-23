@@ -34,6 +34,7 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
@@ -41,6 +42,8 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import net.bytebuddy.ByteBuddy;
@@ -55,6 +58,7 @@ import org.apache.cassandra.utils.concurrent.Future;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static java.util.concurrent.TimeUnit.DAYS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.RING_DELAY;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.db.SystemKeyspace.BootstrapState.COMPLETED;
 import static org.apache.cassandra.db.SystemKeyspace.BootstrapState.DECOMMISSIONED;
@@ -74,6 +78,21 @@ import static org.junit.Assert.fail;
 
 public class DecommissionTest extends TestBaseImpl
 {
+    private static WithProperties properties;
+
+    @BeforeClass
+    public static void shortenDelays()
+    {
+        // a decommission sleeps for it before it streams and after it leaves the ring
+        properties = new WithProperties().set(RING_DELAY, 5000); // down from 30s default
+    }
+
+    @AfterClass
+    public static void resetDelays()
+    {
+        properties.close();
+    }
+
     @Test
     public void testDecommission() throws Throwable
     {
