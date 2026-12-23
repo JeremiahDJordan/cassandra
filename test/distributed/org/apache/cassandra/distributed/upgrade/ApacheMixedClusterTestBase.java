@@ -50,6 +50,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.awaitRingJoin;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -116,7 +117,7 @@ public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
     }
 
     /**
-     * Adds a node running {@code version} and bootstraps it into the ring.
+     * Adds a node running {@code version}, bootstraps it and waits until every running node has it in the ring.
      */
     protected static IUpgradeableInstance bootstrapNode(UpgradeableCluster cluster, Version version)
     {
@@ -125,6 +126,7 @@ public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
         config.set("auto_bootstrap", true);
         IUpgradeableInstance instance = cluster.bootstrap(config, version);
         instance.startup(cluster);
+        cluster.stream().filter(i -> !i.isShutdown()).forEach(i -> awaitRingJoin(i, instance));
         return instance;
     }
 

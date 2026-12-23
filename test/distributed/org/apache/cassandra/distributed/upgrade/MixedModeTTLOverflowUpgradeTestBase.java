@@ -226,6 +226,7 @@ public abstract class MixedModeTTLOverflowUpgradeTestBase extends UpgradeTestBas
         cluster.get(node).shutdown().get();
         cluster.get(node).config().set("storage_compatibility_mode", mode.toString());
         cluster.get(node).startup();
+        awaitLiveMembers(cluster);
     }
 
     private static void assertPolicyTriggersAt2038(ICoordinator coordinator, String query)
