@@ -363,7 +363,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
     }
 
     // notify sstable flush observer about sstable writer switched
-    public final void onSSTableWriterSwitched()
+    public void onSSTableWriterSwitched()
     {
         observers.forEach(SSTableFlushObserver::onSSTableWriterSwitched);
     }

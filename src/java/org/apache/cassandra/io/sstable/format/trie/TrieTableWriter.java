@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -79,6 +80,7 @@ import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.CompressedSequentialWriter;
 import org.apache.cassandra.io.compress.CompressionMetadata;
@@ -193,7 +195,6 @@ public class TrieTableWriter extends SSTableWriter
     private long dataLength;
     private boolean footerWritten;
     private TrieTableFooter writtenFooter;
-    private boolean observerFailed;
 
     // The partition being written through startPartition/addUnfiltered/endPartition or startCompactedPartition.
     private DecoratedKey activeKey;
@@ -210,6 +211,8 @@ public class TrieTableWriter extends SSTableWriter
     private List<Row> activeObserverRows;
     /// For [#copyPartition].
     private byte[] copyBuffer = new byte[0];
+    /// The partitions written by a trie compaction whose rows the observers have not been given yet.
+    private final List<WrittenPartition> unobservedPartitions = new ArrayList<>();
 
     // Mark state for resetAndTruncate().
     private DataPosition dataMark;
@@ -364,12 +367,6 @@ public class TrieTableWriter extends SSTableWriter
                 return false;
         }
         return true;
-    }
-
-    /// Whether an observer failed while given the rows of a partition written by [#append] or [#endPartition].
-    public boolean observerFailed()
-    {
-        return observerFailed;
     }
 
     /// Writes the partitions of a multi-partition deletion-aware trie (e.g. a [TrieMemtable] subtrie) without converting
@@ -851,9 +848,12 @@ public class TrieTableWriter extends SSTableWriter
             }
             if (hasOnDiskCellMarkers)
                 setHasOnDiskCellMarkers();
-            finishPartition(partitionData, deletionBranch);
+            DecoratedKey key = activeKey;
+            long frameStart = activeFrameStart;
+            long root = finishPartition(partitionData, deletionBranch);
             clearActive();
             maybeCompleteEarlyOpen();
+            observeLater(key, frameStart, root);
         }
         catch (IOException e)
         {
@@ -929,8 +929,7 @@ public class TrieTableWriter extends SSTableWriter
     /// Whether [#copyPartition] can copy the partitions of `source`: their content is numbered as this writer's.
     public boolean canCopyPartitionsOf(TrieTableReader source)
     {
-        return observers.isEmpty()
-               && !source.needsSchemaNormalization(writeMetadata)
+        return !source.needsSchemaNormalization(writeMetadata)
                && source.header.columns().equals(header.columns())
                && Arrays.equals(source.footer().staticIndexes, staticIndexes)
                && Arrays.equals(source.footer().regularIndexes, regularIndexes);
@@ -988,6 +987,7 @@ public class TrieTableWriter extends SSTableWriter
         {
             frameTrailer.write(dataWriter, frameLength, checksum != null ? (int) checksum.getValue() : 0);
             addPartition(key, frameStart, frameStart + frameLength, partitionData);
+            observeLater(key, frameStart, frameStart + frameLength);
         }
         catch (IOException e)
         {
@@ -1089,6 +1089,7 @@ public class TrieTableWriter extends SSTableWriter
             return false;
         }
         checkKeyOrder(key);
+        notifyObserversOfWrittenPartitions();
 
         activeFrameMark = dataWriter.mark();
         activeKey = key;
@@ -1335,27 +1336,70 @@ public class TrieTableWriter extends SSTableWriter
         // Observers only see partitions once written, so that resetAndTruncate() never leaves them rows it removed.
         if (!observers.isEmpty())
         {
-            try
+            if (observerRows != null)
             {
-                for (SSTableFlushObserver observer : observers)
-                    observer.startPartition(key, frameStart, frameStart);
-                if (observerRows != null)
-                {
-                    for (Row row : observerRows)
-                        notifyObservers(row);
-                }
-                else
-                {
-                    notifyObserversOfWrittenRows(root);
-                }
+                notifyObserversOfPartition(key, frameStart);
+                for (Row row : observerRows)
+                    notifyObservers(row);
             }
-            catch (Throwable t)
+            else
             {
-                observerFailed = true;
-                throw t;
+                notifyObserversOfWrittenRows(Collections.singletonList(new WrittenPartition(key, frameStart, root)));
             }
         }
         return new TrieTableReader.TrieRowIndexEntry(frameStart);
+    }
+
+    /// A partition for the observers.
+    private static final class WrittenPartition
+    {
+        private final DecoratedKey key;
+        private final long frameStart;
+        private final long root;
+
+        private WrittenPartition(DecoratedKey key, long frameStart, long root)
+        {
+            this.key = key;
+            this.frameStart = frameStart;
+            this.root = root;
+        }
+    }
+
+    /// Has the rows of a partition that is written given to the observers, with those of others once there is enough to read
+    /// back.
+    private void observeLater(DecoratedKey key, long frameStart, long root)
+    {
+        if (observers.isEmpty())
+            return;
+        unobservedPartitions.add(new WrittenPartition(key, frameStart, root));
+        if (dataWriter.position() - unobservedPartitions.get(0).frameStart >= MAX_HELD_ROWS_BYTES)
+            notifyObserversOfWrittenPartitions();
+    }
+
+    /// Gives the observers the rows of the partitions that [#observeLater] has kept.
+    private void notifyObserversOfWrittenPartitions()
+    {
+        if (unobservedPartitions.isEmpty())
+            return;
+        try
+        {
+            notifyObserversOfWrittenRows(unobservedPartitions);
+        }
+        catch (IOException e)
+        {
+            throw new FSReadError(e, getFilename());
+        }
+        finally
+        {
+            unobservedPartitions.clear();
+        }
+    }
+
+    @Override
+    public void onSSTableWriterSwitched()
+    {
+        notifyObserversOfWrittenPartitions();
+        super.onSSTableWriterSwitched();
     }
 
     private void notifyObservers(Row row)
@@ -1364,34 +1408,48 @@ public class TrieTableWriter extends SSTableWriter
             notifyRow(observer, row);
     }
 
-    /// Gives the observers the rows of the partition whose root is at `root`, reading them back from what is written.
-    private void notifyObserversOfWrittenRows(long root) throws IOException
+    private void notifyObserversOfPartition(DecoratedKey key, long frameStart)
+    {
+        for (SSTableFlushObserver observer : observers)
+            observer.startPartition(key, frameStart, frameStart);
+    }
+
+    /// Gives the observers `partitions` and their rows, reading them back from what is written.
+    private void notifyObserversOfWrittenRows(List<WrittenPartition> partitions) throws IOException
     {
         ByteBuffer unflushed = dataWriter.unflushedContent();
         long flushedLength = dataWriter.position() - unflushed.remaining();
-        try (CompressionMetadata compressionMetadata = compression ? ((CompressedSequentialWriter) dataWriter).open(flushedLength) : null;
-             FileHandle flushed = StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.DATA)
-                                                          .withCompressionMetadata(compressionMetadata)
-                                                          .withCrcCheckChance(crcCheckChanceSupplier)
-                                                          .bufferSize(WrittenDataRebufferer.BLOCK_SIZE)
-                                                          .withLengthOverride(flushedLength)
-                                                          .complete();
-             RandomAccessReader reader = flushed.createReader())
+        // Nothing can be opened before the first flush.
+        boolean isFlushed = flushedLength > 0;
+        try (CompressionMetadata compressionMetadata = isFlushed && compression ? ((CompressedSequentialWriter) dataWriter).open(flushedLength) : null;
+             FileHandle flushed = !isFlushed ? null
+                                             : StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.DATA)
+                                                                       .withCompressionMetadata(compressionMetadata)
+                                                                       .withCrcCheckChance(crcCheckChanceSupplier)
+                                                                       .bufferSize(WrittenDataRebufferer.BLOCK_SIZE)
+                                                                       .withLengthOverride(flushedLength)
+                                                                       .complete();
+             RandomAccessReader reader = isFlushed ? flushed.createReader() : null)
         {
-            new TrieBackedPartition.RowWalker()
+            WrittenDataRebufferer written = new WrittenDataRebufferer(reader, flushedLength, unflushed);
+            for (WrittenPartition partition : partitions)
             {
-                @Override
-                protected void onPartition(byte[] path, int keyLength)
+                notifyObserversOfPartition(partition.key, partition.frameStart);
+                new TrieBackedPartition.RowWalker()
                 {
-                }
+                    @Override
+                    protected void onPartition(byte[] path, int keyLength)
+                    {
+                    }
 
-                @Override
-                protected void onRow(byte[] path, int rowStart, int rowEnd)
-                {
-                    Clustering<?> clustering = TrieBackedPartition.clusteringFromPath(writeMetadata.comparator, path, rowStart, rowEnd);
-                    notifyObservers(TrieBackedRow.toBTreeRow(writeMetadata, clustering, rowTrie(), null));
-                }
-            }.walk(TrieTableReader.openPartitionTrie(new WrittenDataRebufferer(reader, flushedLength, unflushed), root, header, writeMetadata, descriptor));
+                    @Override
+                    protected void onRow(byte[] path, int rowStart, int rowEnd)
+                    {
+                        Clustering<?> clustering = TrieBackedPartition.clusteringFromPath(writeMetadata.comparator, path, rowStart, rowEnd);
+                        notifyObservers(TrieBackedRow.toBTreeRow(writeMetadata, clustering, rowTrie(), null));
+                    }
+                }.walk(TrieTableReader.openPartitionTrie(written, partition.root, header, writeMetadata, descriptor));
+            }
         }
     }
 
@@ -1399,6 +1457,7 @@ public class TrieTableWriter extends SSTableWriter
     public void mark()
     {
         checkState(activeKey == null, "mark() cannot be called while a partition is being written");
+        notifyObserversOfWrittenPartitions();
         dataMark = dataWriter.mark();
         partitionsMark = partitionIndex.mark();
         markedPartitionCount = partitionCount;
@@ -1422,6 +1481,7 @@ public class TrieTableWriter extends SSTableWriter
         long partitionsFlushed = partitionsWriter.getLastFlushOffset();
         dataWriter.resetAndTruncate(dataMark);
         partitionIndex.resetAndTruncate(partitionsMark);
+        unobservedPartitions.clear();
         afterTruncation(dataFlushed, partitionsFlushed);
         if (activeKey != null)
             clearActive();
@@ -1567,6 +1627,7 @@ public class TrieTableWriter extends SSTableWriter
         if (footerWritten)
             return;
         checkState(activeKey == null, "A partition is still being written");
+        notifyObserversOfWrittenPartitions();
         pendingEarlyOpen = null;
         try
         {

@@ -55,6 +55,8 @@ import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.ScannerList;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -323,7 +325,7 @@ public class CompactionTask extends AbstractCompactionTask
         if (allTrieInputs
             && DatabaseDescriptor.getSelectedSSTableFormat().supportsTrieAccess()
             && !controller.shouldProvideTombstoneSources()
-            && !realm.getIndexManager().hasIndexes()
+            && hasOnlyStorageAttachedIndexes(realm)
             && !realm.metadata().enforceStrictLiveness()
             // Counter tombstones always supersede live counter cells regardless of timestamp (CASSANDRA-7346),
             // so counter tables must use the iterator compaction path rather than timestamp-ordered Kind.CELL markers.
@@ -971,6 +973,20 @@ public class CompactionTask extends AbstractCompactionTask
         {
             return compactionCursor.mergedRowsHistogram();
         }
+    }
+
+    /**
+     * The trie compaction gives the rows it writes to the index writers of the new sstables, but doesn't tell the indexes
+     * which data it drops, which storage-attached ones have no use for.
+     */
+    private static boolean hasOnlyStorageAttachedIndexes(CompactionRealm realm)
+    {
+        for (Index index : realm.getIndexManager().listIndexes())
+        {
+            if (!(index instanceof StorageAttachedIndex))
+                return false;
+        }
+        return true;
     }
 
     /**

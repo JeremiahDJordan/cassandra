@@ -16,22 +16,35 @@
 
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.compaction.CompactionRealm;
+import org.apache.cassandra.db.compaction.CompactionTask;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
+import org.apache.cassandra.db.compaction.writers.MaxSSTableSizeWriter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
@@ -43,8 +56,13 @@ import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.IVerifier;
@@ -227,6 +245,237 @@ public class TrieTableSaiTest extends SAITester
             assertEquals(rows - 4, execute("SELECT ck FROM %s WHERE s = 1").size());
             assertEquals(6, execute("SELECT ck FROM %s WHERE s = 2").size());
         }
+    }
+
+    /// What the indexes of a compacted sstable give must be what a scan of the table does.
+    @Test
+    public void testRandomCompactions() throws Throwable
+    {
+        long seed = System.nanoTime();
+        for (int i = 0; i < 20; i++)
+        {
+            try
+            {
+                compactRandomRows(new Random(seed + i));
+            }
+            catch (Throwable t)
+            {
+                throw new AssertionError("failed with seed " + (seed + i), t);
+            }
+        }
+    }
+
+    private void compactRandomRows(Random random) throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, a int, b int, m map<int, int>, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy'} AND gc_grace_seconds = " + (random.nextBoolean() ? 0 : 864000));
+        disableCompaction();
+        createIndex("CREATE INDEX ON %s(a) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(entries(m)) USING 'sai'");
+
+        int partitions = 1 + random.nextInt(60);
+        int rows = 1 + random.nextInt(30);
+        int values = 1 + random.nextInt(50);
+        int sstables = 1 + random.nextInt(4);
+        for (int i = 0; i < sstables; i++)
+        {
+            for (int j = random.nextInt(400); j >= 0; j--)
+            {
+                int pk = random.nextInt(partitions);
+                int ck = random.nextInt(rows);
+                int value = random.nextInt(values);
+                switch (random.nextInt(12))
+                {
+                    case 0: execute("DELETE FROM %s WHERE pk = ?", pk); break;
+                    case 1: execute("DELETE FROM %s WHERE pk = ? AND ck = ?", pk, ck); break;
+                    case 2: execute("DELETE FROM %s WHERE pk = ? AND ck >= ? AND ck < ?", pk, ck, ck + 1 + random.nextInt(5)); break;
+                    case 3: execute("DELETE a FROM %s WHERE pk = ? AND ck = ?", pk, ck); break;
+                    case 4: execute("DELETE s FROM %s WHERE pk = ?", pk); break;
+                    case 5: execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, value); break;
+                    case 6: execute("UPDATE %s SET m = m + ? WHERE pk = ? AND ck = ?", map(random.nextInt(3), value), pk, ck); break;
+                    case 7: execute("INSERT INTO %s (pk, ck, m) VALUES (?, ?, ?)", pk, ck, map(random.nextInt(3), value)); break;
+                    case 8: execute("UPDATE %s SET b = ? WHERE pk = ? AND ck = ?", value, pk, ck); break;
+                    default: execute("INSERT INTO %s (pk, ck, a, b) VALUES (?, ?, ?, ?)", pk, ck, value, value); break;
+                }
+            }
+            flush();
+        }
+        compact();
+        assertIndexesMatchScan();
+        // copies partitions
+        compact();
+        assertIndexesMatchScan();
+    }
+
+    private void assertIndexesMatchScan() throws Throwable
+    {
+        Map<Integer, List<Object[]>> byA = new HashMap<>();
+        Map<Integer, List<Object[]>> byS = new HashMap<>();
+        Map<List<Integer>, List<Object[]>> byM = new HashMap<>();
+        for (UntypedResultSet.Row row : execute("SELECT pk, ck, s, a, m FROM %s"))
+        {
+            Object[] key = row(row.getInt("pk"), row.has("ck") ? row.getInt("ck") : null);
+            if (row.has("a"))
+                byA.computeIfAbsent(row.getInt("a"), a -> new ArrayList<>()).add(key);
+            if (row.has("s"))
+                byS.computeIfAbsent(row.getInt("s"), s -> new ArrayList<>()).add(key);
+            if (row.has("m"))
+                for (Map.Entry<Integer, Integer> entry : row.getMap("m", Int32Type.instance, Int32Type.instance).entrySet())
+                    byM.computeIfAbsent(List.of(entry.getKey(), entry.getValue()), m -> new ArrayList<>()).add(key);
+        }
+        for (int value = 0; value < 50; value++)
+        {
+            assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE a = ?", value), byA.getOrDefault(value, List.of()).toArray(new Object[0][]));
+            assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE s = ?", value), byS.getOrDefault(value, List.of()).toArray(new Object[0][]));
+            for (int key = 0; key < 3; key++)
+                assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE m[" + key + "] = ?", value), byM.getOrDefault(List.of(key, value), List.of()).toArray(new Object[0][]));
+        }
+    }
+
+    @Test
+    public void testIndexesDecideHowToCompact() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, a int, b int, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compression = {'class': 'LZ4Compressor'} AND crc_check_chance = 0.0");
+        disableCompaction();
+        for (int i = 0; i < 100; i++)
+        {
+            execute("INSERT INTO %s (pk, ck, a, b) VALUES (?, 0, ?, ?)", i, i, i);
+            if (i == 50)
+                flush();
+        }
+        flush();
+        assertTrue(compactionChecksEveryChunk());
+        createIndex("CREATE INDEX ON %s(a) USING 'sai'");
+        assertTrue(compactionChecksEveryChunk());
+        String other = createIndex("CREATE INDEX ON %s(b) USING 'legacy_local_table'");
+        assertFalse(compactionChecksEveryChunk());
+
+        flush();
+        compact();
+        assertRows(execute("SELECT pk FROM %s WHERE a = 40"), row(40));
+        assertRows(execute("SELECT pk FROM %s WHERE b = 60"), row(60));
+        dropIndex("DROP INDEX %s." + other);
+        assertTrue(compactionChecksEveryChunk());
+    }
+
+    /// Whether compacting the table fails when a chunk has a wrong checksum but valid data. Only merging the tries does, as
+    /// the table's crc_check_chance is 0.
+    private boolean compactionChecksEveryChunk() throws IOException
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        invertLastByte(sstable);
+        try
+        {
+            cfs.forceMajorCompaction();
+            return false;
+        }
+        catch (Throwable t)
+        {
+            assertTrue(sstable.isMarkedSuspect());
+            sstable.unmarkSuspect();
+            invertLastByte(sstable);
+            return true;
+        }
+    }
+
+    private static void invertLastByte(SSTableReader sstable) throws IOException
+    {
+        try (RandomAccessFile file = new RandomAccessFile(sstable.getFilename(), "rw"))
+        {
+            file.seek(file.length() - 1);
+            int last = file.read();
+            file.seek(file.length() - 1);
+            file.write(~last);
+        }
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFileNow(sstable.getDataFile());
+    }
+
+    /// The rows of small partitions are given to the index writers some at a time, and the rest when an sstable is complete.
+    @Test
+    public void testCompactionToSeveralSSTables() throws Throwable
+    {
+        for (String compression : new String[]{ "{'enabled': false}", "{'class': 'LZ4Compressor'}" })
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, s int static, a int, v blob, m map<int, int>, PRIMARY KEY (pk, ck)) " +
+                        "WITH memtable = 'trie' AND compression = " + compression);
+            disableCompaction();
+            String index = createIndex("CREATE INDEX ON %s(a) USING 'sai'");
+            createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+            createIndex("CREATE INDEX ON %s(entries(m)) USING 'sai'");
+            Random random = new Random(1);
+            byte[] value = new byte[4000];
+            int partitions = 5 * TrieTableWriter.MAX_HELD_ROWS_BYTES / value.length;
+            for (int i = 0; i < 2 * partitions; i++)
+            {
+                random.nextBytes(value);
+                execute("INSERT INTO %s (pk, ck, s, a, v, m) VALUES (?, ?, ?, ?, ?, ?)",
+                        i % partitions, i / partitions, i % 50, i % 50, ByteBuffer.wrap(value), map(i % 3, i % 50));
+                if (i % 7 == 0)
+                    execute("DELETE FROM %s WHERE pk = ? AND ck = 0", random.nextInt(partitions));
+                if (i == partitions)
+                    flush();
+            }
+            flush();
+
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            LifecycleTransaction txn = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION);
+            new CompactionTask(cfs, txn, 0, false, null)
+            {
+                @Override
+                public CompactionAwareWriter getCompactionAwareWriter(CompactionRealm realm, Directories directories, Set<SSTableReader> nonExpiredSSTables)
+                {
+                    return new MaxSSTableSizeWriter(realm, directories, transaction, nonExpiredSSTables, 3 * TrieTableWriter.MAX_HELD_ROWS_BYTES, 0);
+                }
+            }.execute();
+            assertTrue(cfs.getLiveSSTables().size() > 1);
+            assertIndexesMatchScan();
+
+            dropIndex("DROP INDEX %s." + index);
+            createIndex("CREATE INDEX ON %s(a) USING 'sai'");
+            assertIndexesMatchScan();
+        }
+    }
+
+    @Test
+    public void testFailureToIndexCompactedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, a int, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        createIndex("CREATE INDEX ON %s(a) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(entries(m)) USING 'sai'");
+        for (int i = 0; i < 100; i++)
+        {
+            execute("INSERT INTO %s (pk, ck, s, a, m) VALUES (?, 0, ?, ?, ?)", i, i % 50, i % 50, map(i % 3, i % 50));
+            if (i == 50)
+                flush();
+        }
+        flush();
+
+        Injection failure = Injections.newCustom("fail_to_index_row_" + System.nanoTime())
+                                      .add(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndexWriter.class).onMethod("nextUnfilteredCluster").atEntry())
+                                      .add(ActionBuilder.newActionBuilder().actions().doThrow(RuntimeException.class, "\"Injected failure\""))
+                                      .build();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        try
+        {
+            Injections.inject(failure);
+            assertThrows(Throwable.class, cfs::forceMajorCompaction);
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+        assertEquals(sstables, cfs.getLiveSSTables());
+        assertIndexesMatchScan();
+        compact();
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertIndexesMatchScan();
     }
 
     @Test

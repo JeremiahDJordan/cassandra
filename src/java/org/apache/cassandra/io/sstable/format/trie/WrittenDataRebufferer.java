@@ -21,6 +21,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.io.util.ByteBufferRebufferer;
 import org.apache.cassandra.io.util.RandomAccessReader;
@@ -34,6 +35,7 @@ final class WrittenDataRebufferer extends ByteBufferRebufferer
     static final int BLOCK_SIZE = 1 << 16;
     private static final int HELD_BLOCKS = 4;
 
+    @Nullable
     private final RandomAccessReader flushed;
     private final BufferHolder unflushed;
     private final long flushedLength;
@@ -47,8 +49,9 @@ final class WrittenDataRebufferer extends ByteBufferRebufferer
         }
     };
 
+    /// @param flushed   what is flushed, or null if nothing is
     /// @param unflushed what follows the `flushedLength` bytes that can be read from `flushed`
-    WrittenDataRebufferer(RandomAccessReader flushed, long flushedLength, ByteBuffer unflushed)
+    WrittenDataRebufferer(@Nullable RandomAccessReader flushed, long flushedLength, ByteBuffer unflushed)
     {
         super(unflushed);
         this.flushed = flushed;
