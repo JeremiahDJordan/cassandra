@@ -25,7 +25,7 @@ combination of two primary options:
   lead to data loss or deleted data re-appearing, going beyond what
   unchecked_tombstone_compaction does for single sstable
   compaction. Due to the risk the jvm must also be started with
-  `-Dcassandra.unsafe_aggressive_sstable_expiration=true`.
+  `-Dcassandra.allow_unsafe_aggressive_sstable_expiration=true`.
 
 Taken together, the operator can specify windows of virtually any size,
 and `TimeWindowCompactionStrategy` will work to create a
