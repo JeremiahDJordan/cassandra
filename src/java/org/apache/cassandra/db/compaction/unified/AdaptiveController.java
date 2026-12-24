@@ -229,8 +229,8 @@ public class AdaptiveController extends Controller
         {
             logger.info("Unable to read scaling_parameters. Using starting value instead.");
             scalingParameters = new int[UnifiedCompactionStrategy.MAX_LEVELS];
-            String staticScalingParameters = options.remove(SCALING_PARAMETERS_OPTION);
-            String staticScalingFactors = options.remove(STATIC_SCALING_FACTORS_OPTION);
+            String staticScalingParameters = options.get(SCALING_PARAMETERS_OPTION);
+            String staticScalingFactors = options.get(STATIC_SCALING_FACTORS_OPTION);
 
             if (staticScalingParameters != null)
             {
