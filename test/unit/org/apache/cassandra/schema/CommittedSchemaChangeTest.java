@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -163,28 +164,37 @@ public class CommittedSchemaChangeTest extends CQLTester
     @Test
     public void testUnsafeAggressiveSSTableExpiration() throws Throwable
     {
-        testCompactionOption("TimeWindowCompactionStrategy", "unsafe_aggressive_sstable_expiration", "true",
+        testCompactionOption("TimeWindowCompactionStrategy", Map.of("unsafe_aggressive_sstable_expiration", "true"),
                              "unsafe_aggressive_sstable_expiration is requested but not allowed");
     }
 
     @Test
     public void testAdaptiveCompactionOption() throws Throwable
     {
-        testCompactionOption("UnifiedCompactionStrategy", "adaptive_min_scaling_parameter", "-5",
+        testCompactionOption("UnifiedCompactionStrategy", Map.of("adaptive_min_scaling_parameter", "-5"),
                              "Properties specified [adaptive_min_scaling_parameter] are not understood by UnifiedCompactionStrategy");
     }
 
-    /** A compaction option that needs a system property, which only the node that committed the change has. */
-    private void testCompactionOption(String strategy, String option, String value, String message) throws Throwable
+    @Test
+    public void testTimeBucketWithTabsOfAdaptiveController() throws Throwable
     {
-        String compaction = String.format(" WITH compaction = {'class': '%s', '%s': '%s'}", strategy, option, value);
+        testCompactionOption("UnifiedCompactionStrategy", Map.of("adaptive", "true", "scaling_parameters", "T4\tevery\t1d"),
+                             "Scaling parameter T4\tevery\t1d must match");
+    }
+
+    /** Compaction options that this node refuses, but not a node with other system properties. */
+    private void testCompactionOption(String strategy, Map<String, String> options, String message) throws Throwable
+    {
+        StringBuilder compaction = new StringBuilder(" WITH compaction = {'class': '").append(strategy).append('\'');
+        options.forEach((option, value) -> compaction.append(String.format(", '%s': '%s'", option, value)));
+        compaction.append('}');
         createTableName();
         assertAppliedOnlyWhenCommitted("CREATE TABLE %s (pk int PRIMARY KEY)" + compaction, message);
         assertAppliedOnlyWhenCommitted("CREATE TABLE %s_copy LIKE %<s", message);
 
         createTable("CREATE TABLE %s (pk int PRIMARY KEY)");
         assertAppliedOnlyWhenCommitted("ALTER TABLE %s" + compaction, message);
-        assertThat(currentTableMetadata().params.compaction.options()).containsEntry(option, value);
+        assertThat(currentTableMetadata().params.compaction.options()).containsAllEntriesOf(options);
     }
 
     /**
