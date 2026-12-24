@@ -47,21 +47,27 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.utils.OutputHandler;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeFalse;
 
 /**
  * Compaction, verification, key iteration for a scan, filter rebuilds and index builds read sstables with scan readers,
- * which bypass the chunk cache; range reads and key readers use it. Index files are read through the chunk
- * cache too (standard access mode), and the table has partitions with and without a row index entry.
+ * which bypass the chunk cache; range reads and, except for trie sstables, key readers use it. Index files are read
+ * through the chunk cache too (standard access mode), and the table has partitions with and without a row index entry.
  */
 @RunWith(Parameterized.class)
 public class ScanReaderChunkCacheTest extends CQLTester
 {
+    /** Enough for the partition index of a trie sstable to have several chunks. */
+    private static final int PARTITIONS = 3000;
+
     private static Config.DiskAccessMode savedIndexAccessMode;
     private static SSTableFormat<?, ?> savedSSTableFormat;
 
@@ -113,7 +119,7 @@ public class ScanReaderChunkCacheTest extends CQLTester
         for (int pk = 0; pk < 100; pk++)
             for (int ck = 0; ck < 50; ck++)
                 execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, ByteBuffer.wrap(new byte[200]));
-        for (int pk = 100; pk < 400; pk++)
+        for (int pk = 100; pk < PARTITIONS; pk++)
             execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, 0, ByteBuffer.wrap(new byte[200]));
         flush();
         sstable = cfs.getLiveSSTables().iterator().next();
@@ -125,6 +131,8 @@ public class ScanReaderChunkCacheTest extends CQLTester
     @Test
     public void testCompactionCursorBypassesChunkCache()
     {
+        // trie sstables are compacted by TrieCompactionMerger or by iterators
+        assumeFalse(format instanceof TrieTableFormat);
         readAll(new IteratorFromCursor(sstable.metadata(), new SortedStringTableCursor(sstable)));
         assertEquals(0, ChunkCache.instance.sizeOfFile(sstable.getDataFile()));
     }
@@ -150,13 +158,13 @@ public class ScanReaderChunkCacheTest extends CQLTester
             verifier.verify();
         }
         assertEquals(0, ChunkCache.instance.sizeOfFile(sstable.getDataFile()));
-        assertEquals(0, ChunkCache.instance.sizeOfFile(indexFile()));
+        assertIndexNotScannedThroughChunkCache();
     }
 
     @Test
     public void testKeyReaderForScanBypassesChunkCache() throws IOException
     {
-        assertEquals(400, readAll(sstable.keyReaderForScan()));
+        assertEquals(PARTITIONS, readAll(sstable.keyReaderForScan()));
         assertEquals(0, ChunkCache.instance.sizeOfFile(sstable.getDataFile()));
         assertEquals(0, ChunkCache.instance.sizeOfFile(indexFile()));
     }
@@ -164,7 +172,9 @@ public class ScanReaderChunkCacheTest extends CQLTester
     @Test
     public void testKeyReaderUsesChunkCache() throws IOException
     {
-        assertEquals(400, readAll(sstable.keyReader()));
+        // the only key reader of trie sstables is the one for scans
+        assumeFalse(format instanceof TrieTableFormat);
+        assertEquals(PARTITIONS, readAll(sstable.keyReader()));
         if (format instanceof BtiFormat)
             assertTrue(ChunkCache.instance.sizeOfFile(sstable.getDataFile()) > 0);
         assertTrue(ChunkCache.instance.sizeOfFile(indexFile()) > 0);
@@ -197,7 +207,7 @@ public class ScanReaderChunkCacheTest extends CQLTester
         {
             assertTrue(sstable.descriptor.fileFor(SSTableFormat.Components.FILTER).exists());
             assertEquals(0, ChunkCache.instance.sizeOfFile(sstable.getDataFile()));
-            assertEquals(0, ChunkCache.instance.sizeOfFile(indexFile()));
+            assertIndexNotScannedThroughChunkCache();
         }
         finally
         {
@@ -244,6 +254,22 @@ public class ScanReaderChunkCacheTest extends CQLTester
         assertTrue(ChunkCache.instance.sizeOfFile(sstable.getDataFile()) > 0);
     }
 
+    /**
+     * Verifying a trie sstable reads the footer at the end of its partition index through the chunk cache, and opening
+     * one the samples before the footer too. They take a small part of a chunk, but can be on both sides of a chunk
+     * boundary.
+     */
+    private void assertIndexNotScannedThroughChunkCache()
+    {
+        int maxChunks = 0;
+        if (format instanceof TrieTableFormat)
+        {
+            maxChunks = 2;
+            assertThat(indexFile().length()).isGreaterThan((long) maxChunks * RandomAccessReader.DEFAULT_BUFFER_SIZE);
+        }
+        assertThat(ChunkCache.instance.sizeOfFile(indexFile())).isLessThanOrEqualTo(maxChunks);
+    }
+
     private File indexFile()
     {
         return indexFile(sstable);
@@ -251,8 +277,13 @@ public class ScanReaderChunkCacheTest extends CQLTester
 
     private File indexFile(SSTableReader reader)
     {
-        return reader.descriptor.fileFor(format instanceof BigFormat ? BigFormat.Components.PRIMARY_INDEX
-                                                                     : BtiFormat.Components.ROW_INDEX);
+        if (format instanceof BigFormat)
+            return reader.descriptor.fileFor(BigFormat.Components.PRIMARY_INDEX);
+        if (format instanceof BtiFormat)
+            return reader.descriptor.fileFor(BtiFormat.Components.ROW_INDEX);
+        if (format instanceof TrieTableFormat)
+            return reader.descriptor.fileFor(TrieTableFormat.Components.PARTITION_INDEX);
+        throw new AssertionError("Unknown sstable format " + format);
     }
 
     private static int readAll(KeyReader reader) throws IOException
