@@ -22,6 +22,7 @@ package org.apache.cassandra.stress.operations.userdefined;
 
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -30,6 +31,7 @@ import com.datastax.driver.core.BatchStatement;
 import com.datastax.driver.core.BoundStatement;
 import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.Statement;
+import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.io.sstable.StressCQLSSTableWriter;
@@ -114,20 +116,65 @@ public class SchemaInsert extends SchemaStatement
     private class OfflineRun extends Runner
     {
         final StressCQLSSTableWriter writer;
+        final int[] weights;
+        final int totalWeight;
+        /** For each statement, the generator column of each bind variable. */
+        final int[][] argumentIndexes;
+        final boolean[] oncePerPartition;
+        final FasterRandom random = new FasterRandom();
 
-        OfflineRun(StressCQLSSTableWriter writer)
+        /** @param weights how often the insert and each other statement of the writer applies to a partition */
+        OfflineRun(StressCQLSSTableWriter writer, int[] weights)
         {
             this.writer = writer;
+            this.weights = weights;
+            int total = 0;
+            argumentIndexes = new int[weights.length][];
+            oncePerPartition = new boolean[weights.length];
+            for (int s = 0; s < weights.length; s++)
+            {
+                total += weights[s];
+                List<ColumnSpecification> names = writer.boundNames(s);
+                argumentIndexes[s] = new int[names.size()];
+                oncePerPartition[s] = true;
+                for (int i = 0; i < names.size(); i++)
+                {
+                    String name = names.get(i).name.toString();
+                    argumentIndexes[s][i] = spec.partitionGenerator.indexOf(name);
+                    if (writer.isClusteringColumn(name))
+                        oncePerPartition[s] = false;
+                }
+            }
+            oncePerPartition[0] = false;
+            totalWeight = total;
+            random.setSeed(System.nanoTime());
+        }
+
+        private int nextStatement()
+        {
+            int next = (int) ((random.nextLong() >>> 33) % totalWeight);
+            int statement = 0;
+            while (next >= weights[statement])
+                next -= weights[statement++];
+            return statement;
         }
 
         public boolean run() throws Exception
         {
             for (PartitionIterator iterator : partitions)
             {
+                int statement = nextStatement();
+                boolean applied = false;
                 while (iterator.hasNext())
                 {
                     Row row = iterator.next();
-                    writer.rawAddRow(rowArgs(row));
+                    if (applied && oncePerPartition[statement])
+                        continue;
+                    List<ByteBuffer> args = new ArrayList<>();
+                    for (int i : argumentIndexes[statement])
+                        args.add(spec.partitionGenerator.convert(i, row.get(i)));
+                    writer.rawApply(statement, args);
+                    applied = true;
                     rowCount += 1;
                 }
             }
@@ -147,20 +194,21 @@ public class SchemaInsert extends SchemaStatement
         return true;
     }
 
-    public StressCQLSSTableWriter createWriter(ColumnFamilyStore cfs, int bufferSize, boolean makeRangeAware)
+    public StressCQLSSTableWriter createWriter(ColumnFamilyStore cfs, int bufferSize, boolean makeRangeAware, List<String> otherStatements)
     {
         return StressCQLSSTableWriter.builder()
                                .withCfs(cfs)
                                .withBufferSizeInMiB(bufferSize)
                                .forTable(tableSchema)
                                .using(insertStatement)
+                               .withStatements(otherStatements)
                                .rangeAware(makeRangeAware)
                                .build();
     }
 
-    public void runOffline(StressCQLSSTableWriter writer, WorkManager workManager) throws Exception
+    public void runOffline(StressCQLSSTableWriter writer, WorkManager workManager, int[] weights) throws Exception
     {
-        OfflineRun offline = new OfflineRun(writer);
+        OfflineRun offline = new OfflineRun(writer, weights);
 
         while (true)
         {
