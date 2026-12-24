@@ -103,11 +103,13 @@ import org.apache.cassandra.tcm.transformations.PrepareJoin;
 import org.apache.cassandra.tcm.transformations.PrepareReplace;
 import org.apache.cassandra.tcm.transformations.UnsafeJoin;
 import org.apache.cassandra.tcm.transformations.cms.Initialize;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.tcm.ClusterMetadataService.State.LOCAL;
+import static org.apache.cassandra.tcm.ClusterMetadataService.State.REMOTE;
 import static org.apache.cassandra.tcm.compatibility.GossipHelper.emptyWithSchemaFromSystemTables;
 import static org.apache.cassandra.tcm.compatibility.GossipHelper.fromEndpointStates;
 import static org.apache.cassandra.tcm.membership.NodeState.JOINED;
@@ -149,7 +151,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 // note: if this node was a member of the CMS, log replay will put it back into that state
                 initializeAsNonCmsNode(wrapProcessor);
                 UUID localHostId = SystemKeyspace.getLocalHostId();
-                checkMetadataMode(ClusterMetadata.current().directory, DatabaseDescriptor.getStorageCompatibilityMode(), localHostId != null);
+                checkMetadataMode(ClusterMetadata.current().directory, DatabaseDescriptor.getStorageCompatibilityMode(), localHostId);
                 // If null, this node has not yet registered so there will be more nothing to do here
                 if (localHostId == null)
                 {
@@ -171,6 +173,8 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                         ClusterMetadataService.instance().log().unpause();
 
 
+                        // the committed change also has this node's version
+                        checkApacheNodesHaveV11(localHostId);
                         logger.info("Detected change in local node addresses, committing update to Cluster Metadata Service");
                         Transformation transform = new org.apache.cassandra.tcm.transformations.Startup(nodeId,
                                                                                                         NodeAddresses.current(),
@@ -311,7 +315,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
      * can be higher than the version this node would write, which is capped by its own compatibility mode.
      */
     @VisibleForTesting
-    public static void checkMetadataMode(Directory directory, StorageCompatibilityMode mode, boolean bootedBefore)
+    public static void checkMetadataMode(Directory directory, StorageCompatibilityMode mode, @Nullable UUID localHostId)
     {
         org.apache.cassandra.tcm.transformations.Startup.checkApacheMetadataVersions(directory);
         int minimum = directory.minSerializationVersion();
@@ -323,7 +327,63 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                                             "until every node runs DataStax 6.0, then restart all nodes in UPGRADING before NONE. " +
                                             "If every node already runs in UPGRADING or NONE and only this node's log is behind, " +
                                             "restart in UPGRADING to catch up before NONE." +
-                                            (bootedBefore ? Admission.APACHE_6_ROLLBACK : ""));
+                                            (localHostId != null ? Admission.APACHE_6_ROLLBACK : ""));
+    }
+
+    /**
+     * Refuses to start next to an Apache Cassandra 6.0 node that registered a metadata version before V11, before this
+     * node registers its own version. That node may have been upgraded while this one was down, so what the local log
+     * says is only used if it can't be updated from the CMS.
+     */
+    public static void checkApacheNodesHaveV11(@Nullable UUID localHostId)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        if (apacheNodeWithoutV11(metadata.directory, localHostId) == null)
+            return;
+
+        try
+        {
+            // a remote fetch has no time limit without an epoch, and a local one has to find the epoch it's given
+            Epoch waitFor = ClusterMetadataService.state(metadata) == REMOTE ? metadata.nextEpoch() : null;
+            metadata = ClusterMetadataService.instance().processor().fetchLogAndWait(waitFor);
+        }
+        catch (RuntimeException e)
+        {
+            logger.warn("Could not update the cluster metadata log before checking the versions of Apache Cassandra 6.0 nodes", e);
+        }
+
+        NodeId peer = apacheNodeWithoutV11(metadata.directory, localHostId);
+        if (peer == null)
+            return;
+        NodeVersion version = metadata.directory.version(peer);
+        throw new IllegalStateException(String.format("Cannot start node: node %s runs Apache Cassandra %s, whose cluster metadata " +
+                                                      "serialization version is V%d. Upgrade it first to an Apache Cassandra 6.0 " +
+                                                      "release that has V11, or remove it from the cluster if it can't be started. " +
+                                                      "If it already runs such a release, this node couldn't get the current metadata " +
+                                                      "log. Start this node again when the members of the cluster metadata service are up",
+                                                      metadata.directory.endpoint(peer), version.cassandraVersion, version.serializationVersion));
+    }
+
+    /**
+     * DataStax builds that share metadata with Apache nodes can have a version before V11 too, and may be upgraded one by
+     * one. A node without a version ran a release before 6.0 when the metadata service was initialized without it. It has
+     * to be upgraded in any case, which can be to a release that has V11.
+     */
+    @VisibleForTesting
+    @Nullable
+    public static NodeId apacheNodeWithoutV11(Directory directory, @Nullable UUID localHostId)
+    {
+        for (NodeId peer : directory.peerIds())
+        {
+            NodeVersion version = directory.version(peer);
+            boolean isSelf = peer.toUUID().equals(localHostId) || directory.hostId(peer).equals(localHostId);
+            boolean isDataStax = Version.dataStaxLevel(version.serializationVersion) > 0 || version.cassandraVersion.hotfix != CassandraVersion.NO_HOTFIX;
+            if (isSelf || isDataStax || !version.isUpgraded() || directory.peerState(peer) == LEFT)
+                continue;
+            if (!Version.isAtLeast(version.serializationVersion, Version.V11.asInt()))
+                return peer;
+        }
+        return null;
     }
 
     /**
@@ -611,7 +671,8 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         }
 
         assert ClusterMetadata.current().epoch.isAfter(Epoch.FIRST);
-        checkMetadataMode(ClusterMetadata.current().directory, DatabaseDescriptor.getStorageCompatibilityMode(), SystemKeyspace.getLocalHostId() != null);
+        checkMetadataMode(ClusterMetadata.current().directory, DatabaseDescriptor.getStorageCompatibilityMode(), SystemKeyspace.getLocalHostId());
+        checkApacheNodesHaveV11(SystemKeyspace.getLocalHostId());
         Election.instance.migrated();
     }
 

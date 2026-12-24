@@ -20,6 +20,7 @@ package org.apache.cassandra.tcm.transformations;
 
 import java.io.IOException;
 import java.net.UnknownHostException;
+import java.util.UUID;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -38,10 +39,13 @@ import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.tcm.Startup.apacheNodeWithoutV11;
 import static org.apache.cassandra.tcm.Startup.checkMetadataMode;
 import static org.apache.cassandra.tcm.membership.MembershipUtils.futureVersion;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -80,33 +84,55 @@ public class StartupTest
     {
         NodeId one = new NodeId(1);
         NodeId two = new NodeId(2);
-        NodeVersion apache = new NodeVersion(NodeVersion.CURRENT.cassandraVersion, Version.V10);
+        NodeVersion apache = new NodeVersion(new CassandraVersion("6.0.0"), Version.V11);
+        UUID localHostId = UUID.randomUUID();
         Directory mixed = Directory.EMPTY
                            .unsafeWithNodeForTesting(one, new NodeAddresses(InetAddressAndPort.getByName("127.0.0.1")), LOCATION, apache)
                            .withNodeState(one, NodeState.JOINED)
                            .unsafeWithNodeForTesting(two, new NodeAddresses(InetAddressAndPort.getByName("127.0.0.2")), LOCATION, NodeVersion.CURRENT)
                            .withNodeState(two, NodeState.JOINED);
-        checkMetadataMode(mixed, StorageCompatibilityMode.CASSANDRA_6, true);
-        checkMetadataMode(mixed, StorageCompatibilityMode.UPGRADING, true);
-        assertThatThrownBy(() -> checkMetadataMode(mixed, StorageCompatibilityMode.NONE, true)).hasMessageContaining("CASSANDRA_6");
-
-        Directory earlier = Directory.EMPTY.unsafeWithNodeForTesting(one, new NodeAddresses(InetAddressAndPort.getByName("127.0.0.1")),
-                                                                    LOCATION, new NodeVersion(NodeVersion.CURRENT.cassandraVersion, Version.V9))
-                                           .withNodeState(one, NodeState.JOINED);
-        assertThatThrownBy(() -> checkMetadataMode(earlier, StorageCompatibilityMode.NONE, true))
+        checkMetadataMode(mixed, StorageCompatibilityMode.CASSANDRA_6, localHostId);
+        checkMetadataMode(mixed, StorageCompatibilityMode.UPGRADING, localHostId);
+        assertThatThrownBy(() -> checkMetadataMode(mixed, StorageCompatibilityMode.NONE, localHostId))
         .hasMessageContaining("If every node already runs in UPGRADING or NONE")
         .hasMessageContaining("restart in UPGRADING to catch up")
         .hasMessageContaining("start once in CASSANDRA_6")
         .hasMessageContaining("nodetool drain");
 
-        assertThatThrownBy(() -> checkMetadataMode(mixed, StorageCompatibilityMode.NONE, false))
+        assertThatThrownBy(() -> checkMetadataMode(mixed, StorageCompatibilityMode.NONE, null))
         .hasMessageContaining("Start in CASSANDRA_6")
         .hasMessageNotContaining("nodetool drain");
 
         Directory upgraded = mixed.withNodeState(one, NodeState.LEFT);
-        checkMetadataMode(upgraded, StorageCompatibilityMode.UPGRADING, true);
-        checkMetadataMode(upgraded, StorageCompatibilityMode.NONE, true);
-        assertThatThrownBy(() -> checkMetadataMode(upgraded, StorageCompatibilityMode.CASSANDRA_6, true)).hasMessageContaining("1011");
+        checkMetadataMode(upgraded, StorageCompatibilityMode.UPGRADING, localHostId);
+        checkMetadataMode(upgraded, StorageCompatibilityMode.NONE, localHostId);
+        assertThatThrownBy(() -> checkMetadataMode(upgraded, StorageCompatibilityMode.CASSANDRA_6, localHostId)).hasMessageContaining("1011");
+    }
+
+    @Test
+    public void findsApacheNodesWithoutV11() throws UnknownHostException
+    {
+        NodeId peer = new NodeId(1);
+        NodeId self = new NodeId(2);
+        NodeVersion withoutV11 = new NodeVersion(new CassandraVersion("6.0.0-alpha3"), Version.V10);
+        NodeVersion withV11 = new NodeVersion(new CassandraVersion("6.0.0"), Version.V11);
+        Directory directory = Directory.EMPTY
+                              .unsafeWithNodeForTesting(peer, new NodeAddresses(InetAddressAndPort.getByName("127.0.0.1")), LOCATION, withoutV11)
+                              .withNodeState(peer, NodeState.JOINED)
+                              .unsafeWithNodeForTesting(self, new NodeAddresses(InetAddressAndPort.getByName("127.0.0.2")), LOCATION, withoutV11)
+                              .withNodeState(self, NodeState.JOINED);
+
+        // this node may come from any Apache version
+        for (UUID localHostId : new UUID[]{ self.toUUID(), null })
+            assertThat(apacheNodeWithoutV11(directory, localHostId)).isEqualTo(peer);
+        assertThat(apacheNodeWithoutV11(directory.withNodeVersion(peer, withV11), self.toUUID())).isNull();
+        assertThat(apacheNodeWithoutV11(directory.withNodeState(peer, NodeState.LEFT), self.toUUID())).isNull();
+
+        // a DataStax node in CASSANDRA_6, one with another release name, and a 5.0 node that was down when the service was initialized
+        for (NodeVersion other : new NodeVersion[]{ new NodeVersion(new CassandraVersion("6.0.0.0"), Version.V10),
+                                                    new NodeVersion(new CassandraVersion("6.0.0"), Version.DS_1),
+                                                    new NodeVersion(new CassandraVersion("5.0.4"), Version.OLD) })
+            assertThat(apacheNodeWithoutV11(directory.withNodeVersion(peer, other), self.toUUID())).isNull();
     }
 
     /**

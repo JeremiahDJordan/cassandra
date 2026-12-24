@@ -107,9 +107,9 @@ and system_schema.views is text, as in Apache Cassandra 4.1, 5.0 and 6.0.
 CLUSTER METADATA WITH APACHE CASSANDRA 6.0 NODES
 ================================================
 
-Nodes use Apache metadata version V11 while any member runs Apache Cassandra 6.0 or CASSANDRA_6, or V10 if one of the
-Apache nodes doesn't have V11. Replacing the last Apache binary leaves the cluster at V11. While the log uses Apache
-metadata, the following schema changes are refused, including on nodes in UPGRADING.
+Nodes use Apache metadata version V11 while any member runs Apache Cassandra 6.0 or CASSANDRA_6.
+Replacing the last Apache binary leaves the cluster at V11. While the log uses Apache metadata, the following
+schema changes are refused, including on nodes in UPGRADING.
     - DETERMINISTIC or MONOTONIC functions, DETERMINISTIC aggregates, DROPPED COLUMN RECORD and dropping
       a non-frozen user-defined type column.
     - OR, GEO_DISTANCE or a parenthesized group of conditions in a materialized view's WHERE clause.
@@ -129,7 +129,7 @@ Nodes expand custom index aliases to class names in the log. Install those class
 Nodes remove the obsolete graph_engine option from keyspace changes and the nodesync and vertex and edge
 label options from table changes, including CREATE TABLE ... LIKE. Apache 6.0 options such as parallelize_output_shards
 for unified compaction and shards for SAI remain available. A node refuses to start if a member advertises an
-Apache metadata version later than this release reads.
+Apache metadata version later than this release reads, or if an Apache node advertises one before V11.
 
 When the last member advertising V11 restarts in UPGRADING or leaves the ring, the cluster switches to
 1011 and can store function and aggregate flags. Nodes cannot restart in CASSANDRA_6. An Apache
@@ -634,12 +634,17 @@ Upgrading
       nodes back in place. Once the metadata service is initialized the cluster cannot roll back to Apache 5.0.
     - Upgrading from Apache Cassandra 6.0. Start with every Apache node in NONE and the cluster metadata
       service (CMS) initialized. If the cluster still uses gossip for metadata, complete initialization and
-      configure the CMS on Apache first. Check membership with `nodetool cms describe`, take a backup and
-      keep a quorum of CMS members available. Preserve the data directories, cluster identity, topology,
-      tokens, memtable configurations and default_compaction, including whether it was set. Without a configured
-      default, a table created without a compaction clause uses STCS on an Apache coordinator and UCS on a
-      DataStax coordinator. Specify the strategy explicitly during the roll. Consider taking a CMS snapshot on
-      Apache with `nodetool cms snapshot` to limit the log each node must replay.
+      configure the CMS on Apache first. Every Apache node needs a release with metadata version V11. If
+      serialization_version in system_views.cluster_metadata_directory is below 11 for an Apache node, upgrade
+      that node on Apache first, or remove it from the cluster if it can't be started. This release refuses to
+      start next to an Apache 6.0 node without V11. A node that was ignored when the CMS was initialized and
+      still runs an earlier release needs a release with V11 too, to join again. Check membership with
+      `nodetool cms describe`, take a backup and keep a quorum of CMS members available. Preserve the data
+      directories, cluster identity, topology, tokens, memtable configurations and default_compaction,
+      including whether it was set. Without a configured default, a table created without a compaction
+      clause uses STCS on an Apache coordinator and UCS on a DataStax coordinator. Specify the strategy
+      explicitly during the roll. Consider taking a CMS snapshot on Apache with `nodetool cms snapshot` to
+      limit the log each node must replay.
         1. Drain and restart one node at a time on this release with storage_compatibility_mode CASSANDRA_6.
            We recommend starting with the CMS members. Other orders work too. Check that each node rejoins
            and catches up before continuing. Use CASSANDRA_6 for new nodes and offline writers too.
@@ -660,7 +665,8 @@ Upgrading
            again. Schema and ring changes remain available throughout the upgrade.
            See CLUSTER METADATA WITH APACHE CASSANDRA 6.0 NODES above for the schema restrictions.
     - Rolling back to Apache Cassandra 6.0. While the cluster uses V11, a node that has run only in
-      CASSANDRA_6 can go back in place. A refused first start in HCD_2 or NONE can leave commit log segments
+      CASSANDRA_6 can go back in place, to an Apache release with V11. Apache releases without V11 can't read
+      the metadata log any more. A refused first start in HCD_2 or NONE can leave commit log segments
       Apache cannot read. Start once in CASSANDRA_6 to replay and remove them before rolling back.
       Run `nodetool drain`, stop the node and restore its Apache configuration in NONE. This release writes
       UUID identifiers by default. Set uuid_sstable_identifiers_enabled to true on Apache to open those files.
