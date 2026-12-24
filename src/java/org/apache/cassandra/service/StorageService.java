@@ -174,6 +174,7 @@ import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.AsyncOneResponse;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.ApacheNodeTables;
 import org.apache.cassandra.nodes.BootstrapState;
 import org.apache.cassandra.nodes.LocalInfo;
 import org.apache.cassandra.nodes.NodeInfo;
@@ -696,6 +697,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         InetAddressAndPort replaceAddress = DatabaseDescriptor.getReplaceAddress();
         logger.info("Gathering node replacement information for {}", replaceAddress);
         Map<InetAddressAndPort, EndpointState> epStates = Gossiper.instance.doShadowRound();
+        ApacheUpgradePath.instance.onShadowRound(epStates);
         // as we've completed the shadow round of gossip, we should be able to find the node we're replacing
         EndpointState state = epStates.get(replaceAddress);
         if (state == null)
@@ -820,6 +822,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
         logger.debug("Starting shadow gossip round to check for endpoint collision");
         Map<InetAddressAndPort, EndpointState> epStates = Gossiper.instance.doShadowRound(peers);
+        ApacheUpgradePath.instance.onShadowRound(epStates);
 
         if (epStates.isEmpty() && DatabaseDescriptor.getSeeds().contains(FBUtilities.getBroadcastAddressAndPort()))
             logger.info("Unable to gossip with any peers but continuing anyway since node is in its own seed list. Broadcast address: {}, seeds: {}", FBUtilities.getBroadcastAddressAndPort(), DatabaseDescriptor.getSeeds());
@@ -1186,9 +1189,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             appStates.put(ApplicationState.RPC_ADDRESS, valueFactory.rpcaddress(FBUtilities.getJustBroadcastNativeAddress()));
             appStates.put(ApplicationState.RELEASE_VERSION, valueFactory.releaseVersion());
             appStates.put(ApplicationState.SSTABLE_VERSIONS, valueFactory.sstableVersions(sstablesTracker.versionsInUse()));
+            ApacheUpgradePath.instance.beforeGossipStart(appStates);
 
             logger.debug("Starting up server gossip");
             Gossiper.instance.register(this);
+            Gossiper.instance.register(ApacheUpgradePath.instance);
             Gossiper.instance.start(Nodes.local().incrementAndGetGeneration(), appStates); // needed for node-ring gathering.
             gossipActive = true;
 
@@ -2660,14 +2665,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                         break;
                     case RPC_ADDRESS:
                     case NATIVE_ADDRESS_AND_PORT:
-                        try
-                        {
-                            Nodes.nodes().update(endpoint, InetAddressAndPort.getByName(value.value), NodeInfo::setNativeTransportAddressAndPort);
-                        }
-                        catch (UnknownHostException e)
-                        {
-                            throw new RuntimeException(e);
-                        }
+                        Nodes.nodes().update(endpoint, getNativeAddressAndPort(endpoint), NodeInfo::setNativeTransportAddressAndPort);
                         break;
                     case SCHEMA:
                         Nodes.nodes().update(endpoint, UUID.fromString(value.value), NodeInfo::setSchemaVersion);
@@ -2706,6 +2704,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         try
         {
             MessagingService.instance().versions.set(endpoint, Integer.parseInt(value.value));
+            MessagingService.instance().reconnectBelowLearnedVersion(endpoint);
         }
         catch (NumberFormatException e)
         {
@@ -5432,6 +5431,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             // Interrupt ongoing compactions and shutdown CM to prevent further compactions.
             CompactionManager.instance.forceShutdown();
+            // Apache Cassandra 4.0's node tables are written with the node files: wait for the saves submitted by the gossip
+            // handlers that ran before messaging stopped
+            if (ApacheNodeTables.areKept())
+            {
+                Gossiper.runInGossipStageBlocking(() -> {});
+                Nodes.nodes().awaitInflightUpdateCompletion();
+            }
             // Flush the system tables after all other tables are flushed, just in case flushing modifies any system state
             // like CASSANDRA-5151. Don't bother with progress tracking since system data is tiny.
             // Flush system tables after stopping compactions since they modify

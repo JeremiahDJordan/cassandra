@@ -45,9 +45,11 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.MessagingMetrics;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.AbstractWriteResponseHandler;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.util.Collections.synchronizedList;
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -236,6 +238,10 @@ public class MessagingService extends MessagingServiceMBeanImpl
     @Deprecated // remove when cndb no longer supports bdp/6.8-cndb
     private static int currentVersion()
     {
+        // per node rather than per JVM, so that in-JVM tests can run nodes in several modes
+        if (DatabaseDescriptor.isDaemonInitialized() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4)
+            return VERSION_40;
+
         int version = CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.getInt();
         for (Version v : Version.values())
         {
@@ -243,6 +249,15 @@ public class MessagingService extends MessagingServiceMBeanImpl
                 return version;
         }
         throw new IllegalArgumentException("Unsupported current messaging version: " + version);
+    }
+
+    /**
+     * The messaging version whose features this node uses for its own requests: {@link #VERSION_40} while the Apache
+     * upgrade path is active, as Apache Cassandra 4.0 nodes may share the cluster, {@link #current_version} otherwise.
+     */
+    public static int featureVersion()
+    {
+        return ApacheUpgradePath.isActive() ? VERSION_40 : current_version;
     }
 
     /**
@@ -494,6 +509,17 @@ public class MessagingService extends MessagingServiceMBeanImpl
     }
 
     /**
+     * Reconnects the connections to the peer that are on a version before 4.0 while the version learned for it is 4.0 or
+     * later, other than a DSE 6.x version, on that version
+     */
+    public void reconnectBelowLearnedVersion(InetAddressAndPort to)
+    {
+        OutboundConnections pool = channelManagers.get(to);
+        if (pool != null)
+            pool.reconnectBelowLearnedVersion();
+    }
+
+    /**
      * Reconnect to the peer using the given {@code addr}. Outstanding messages in each channel will be sent on the
      * current channel. Typically this function is used for something like EC2 public IP addresses which need to be used
      * for communication between EC2 regions.
@@ -687,7 +713,8 @@ public class MessagingService extends MessagingServiceMBeanImpl
     /**
      * Returns the endpoints for the given keyspace that are known to be alive and have a connection whose
      * messaging version is older than the given version. To be used for example when we want to be sure a message
-     * can be serialized to all endpoints, according to their negotiated version at connection time.
+     * can be serialized to all endpoints, according to the version their connections negotiated or, for those that
+     * aren't connected, the version they announced.
      *
      * @param keyspace a keyspace
      * @param version a messaging version
@@ -701,7 +728,18 @@ public class MessagingService extends MessagingServiceMBeanImpl
             ConnectionType.MESSAGING_TYPES.forEach(type -> {
                 OutboundConnections connections = getOutbound(node, false);
                 OutboundConnection connection = connections != null ? connections.connectionFor(type) : null;
-                if (connection != null && connection.messagingVersion() < version)
+                if (connection == null)
+                    return;
+
+                // a connection that isn't connected keeps the version of its last connection, or the one known when it
+                // was created, until it connects again and negotiates its version: count it with the version the node
+                // announced, capped to ours, unless that isn't known or is a DSE 6.x one, which connects on an older
+                // version
+                Integer announced = versions.getRawIfKnown(node);
+                int connectionVersion = connection.isConnected() || announced == null || announced >= VERSION_DSE_68
+                                        ? connection.messagingVersion()
+                                        : Math.min(announced, current_version);
+                if (connectionVersion < version)
                     nodes.add(node);
             });
         }

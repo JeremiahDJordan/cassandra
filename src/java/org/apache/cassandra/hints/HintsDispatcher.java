@@ -79,9 +79,11 @@ final class HintsDispatcher implements AutoCloseable
                                   RateLimiter rateLimiter,
                                   InetAddressAndPort address,
                                   UUID hostId,
-                                  int messagingVersion,
+                                  int peerMessagingVersion,
                                   BooleanSupplier abortRequested)
     {
+        // hints go at the version of the connection to the peer, the lower of the peer's and ours
+        int messagingVersion = Math.min(peerMessagingVersion, MessagingService.current_version);
         HintsDispatcher dispatcher = new HintsDispatcher(HintsReader.open(file, rateLimiter), hostId, address, messagingVersion, abortRequested);
         HintDiagnostics.dispatcherCreated(dispatcher);
         return dispatcher;

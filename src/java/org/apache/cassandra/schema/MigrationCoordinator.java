@@ -68,6 +68,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -378,7 +379,8 @@ public class MigrationCoordinator
             return false;
         }
 
-        if (messagingService.versions.getRaw(endpoint) != MessagingService.current_version)
+        int version = messagingService.versions.getRaw(endpoint);
+        if (version != MessagingService.current_version && !ApacheUpgradePath.bridges(endpoint, version))
         {
             logger.debug("Not pulling schema from {} because their schema format is incompatible", endpoint);
             return false;
@@ -606,9 +608,22 @@ public class MigrationCoordinator
 
     void announce(UUID schemaVersion)
     {
+        // not synchronized as a whole: gossip notifications take this coordinator's lock while holding the gossiper's
+        markLocalVersionReceived(schemaVersion);
         if (gossiper.isEnabled())
             gossiper.addLocalApplicationState(ApplicationState.SCHEMA, StorageService.instance.valueFactory.schema(schemaVersion));
         SchemaDiagnostics.versionAnnounced(Schema.instance);
+    }
+
+    /**
+     * Marks the local schema version as received if endpoints we have not pulled from reported it before it became ours,
+     * for example after merging the schema of an endpoint with another version.
+     */
+    private synchronized void markLocalVersionReceived(UUID schemaVersion)
+    {
+        VersionInfo info = versionInfo.get(schemaVersion);
+        if (info != null)
+            info.markReceived();
     }
 
     private CompletableFuture<Void> submitToMigrationIfNotShutdown(Runnable task)
@@ -794,10 +809,11 @@ public class MigrationCoordinator
 
     private boolean shouldPushSchemaTo(InetAddressAndPort endpoint)
     {
-        // only push schema to nodes with known and equal versions
-        return !endpoint.equals(FBUtilities.getBroadcastAddressAndPort())
-               && messagingService.versions.knows(endpoint)
-               && messagingService.versions.getRaw(endpoint) == MessagingService.current_version;
+        // only push schema to nodes with known and equal versions, or across the Apache upgrade path's bridge
+        if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) || !messagingService.versions.knows(endpoint))
+            return false;
+        int version = messagingService.versions.getRaw(endpoint);
+        return version == MessagingService.current_version || ApacheUpgradePath.bridges(endpoint, version);
     }
 
 }

@@ -67,6 +67,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.SimpleSnitch;
+import org.apache.cassandra.nodes.ApacheNodeTables;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -77,6 +78,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JavaUtils;
 import org.apache.cassandra.utils.INativeLibrary;
 import org.apache.cassandra.utils.SigarLibrary;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.COM_SUN_MANAGEMENT_JMXREMOTE_PORT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JAVA_VERSION;
@@ -371,7 +373,7 @@ public class StartupChecks
                 logger.warn("num_tokens {} too high. Values over 16 poorly impact repairs and node bootstrapping/decommissioning. {}",
                             DatabaseDescriptor.getNumTokens(), WARN_SUFFIX);
 
-            if(SSTableFormat.Type.BTI != SSTableFormat.Type.current())
+            if (!ApacheUpgradePath.isActive() && SSTableFormat.Type.BTI != SSTableFormat.Type.current())
                 logger.warn("Trie-based SSTables (bti) should always be the default (current is {}). {}", SSTableFormat.Type.current(), WARN_SUFFIX);
 
             // ServerTestUtils.prepare() enables transient replication, so we have to skip this when we're inside a unit test
@@ -475,6 +477,7 @@ public class StartupChecks
             final Set<String> invalid = new HashSet<>();
             final Set<String> nonSSTablePaths = new HashSet<>();
             final List<String> withIllegalGenId = new ArrayList<>();
+            final boolean cassandra4Mode = DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4;
             nonSSTablePaths.add(FileUtils.getCanonicalPath(DatabaseDescriptor.getCommitLogLocation()));
             nonSSTablePaths.add(FileUtils.getCanonicalPath(DatabaseDescriptor.getSavedCachesLocation()));
             nonSSTablePaths.add(FileUtils.getCanonicalPath(DatabaseDescriptor.getHintsDirectory()));
@@ -493,7 +496,8 @@ public class StartupChecks
                         if (!desc.isCompatible())
                             invalid.add(file.toString());
 
-                        if (!DatabaseDescriptor.isUUIDSSTableIdentifiersEnabled() && desc.id instanceof UUIDBasedSSTableId)
+                        // in storage_compatibility_mode CASSANDRA_4, sstables with UUID identifiers are warned of later in startup, after commit log replay
+                        if (!cassandra4Mode && !DatabaseDescriptor.isUUIDSSTableIdentifiersEnabled() && desc.id instanceof UUIDBasedSSTableId)
                             withIllegalGenId.add(file.toString());
                     }
                     catch (Exception e)
@@ -556,6 +560,8 @@ public class StartupChecks
 
             for (TableMetadata cfm : Schema.instance.getTablesAndViews(SchemaConstants.SYSTEM_KEYSPACE_NAME))
                 ColumnFamilyStore.scrubDataDirectories(cfm);
+
+            ApacheNodeTables.loadNodeFiles();
 
             try
             {
