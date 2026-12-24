@@ -693,7 +693,7 @@ public class TriePartitionUpdateSerializer
         private void checkCellPath(ColumnMetadata column, byte[] key, int keyLength) throws IOException
         {
             ByteSource.Peekable bytes = ByteSource.preencoded(key, columnKeyEnd, keyLength - columnKeyEnd);
-            if (bytes.peek() != ByteSource.NEXT_COMPONENT && bytes.peek() != ByteSource.NEXT_COMPONENT_NULL)
+            if (bytes.peek() != ByteSource.NEXT_COMPONENT && bytes.peek() != ByteSource.NEXT_CLUSTERING_NULL)
                 throw new IOException("Cell of complex column " + column.name + " without a cell path");
             CellPath path = decodeKey(() -> TrieBackedRow.cellPath(column, bytes), "cell path");
             if (path.get(0) == null)
