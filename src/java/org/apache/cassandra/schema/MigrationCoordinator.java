@@ -500,6 +500,8 @@ public class MigrationCoordinator
         {
             Map.Entry<UUID, VersionInfo> entry = it.next();
             it.remove();
+            // so that a pull in flight isn't retried when it fails
+            entry.getValue().endpoints.clear();
             entry.getValue().waitQueue.signal();
         }
     }
