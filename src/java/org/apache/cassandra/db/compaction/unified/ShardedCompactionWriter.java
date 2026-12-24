@@ -96,6 +96,7 @@ public class ShardedCompactionWriter extends CompactionAwareWriter
                          .setTableMetadataRef(realm.metadataRef())
                          .setMetadataCollector(metadataCollector(txn.originals()))
                          .setSerializationHeader(serializationHeader())
+                         .setCompressionParams(compressionParams())
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
                          .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
                          .build(txn, realm);

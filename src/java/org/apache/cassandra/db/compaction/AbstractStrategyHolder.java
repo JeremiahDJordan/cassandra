@@ -24,6 +24,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
 
@@ -39,6 +40,7 @@ import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.CompactionParams;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.TimeUUID;
 
 /**
@@ -199,6 +201,7 @@ public abstract class AbstractStrategyHolder
                                                                 IntervalSet<CommitLogPosition> commitLogPositions,
                                                                 int sstableLevel,
                                                                 SerializationHeader header,
+                                                                @Nullable CompressionParams compressionParams,
                                                                 Collection<Index.Group> indexGroups,
                                                                 LifecycleNewTracker lifecycleNewTracker);
 

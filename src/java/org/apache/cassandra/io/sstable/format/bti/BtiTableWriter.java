@@ -43,7 +43,6 @@ import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
-import org.apache.cassandra.io.sstable.format.DataComponent;
 import org.apache.cassandra.io.sstable.format.IndexComponent;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader.OpenReason;
@@ -535,11 +534,7 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         {
             checkState(!dataWriterOpened, "Data writer has been already opened.");
 
-            SequentialWriter sequentialWriter = DataComponent.buildWriter(descriptor,
-                    getCompressionParams(),
-                    getIOOptions().writerOptions,
-                    getMetadataCollector(),
-                    ensuringInBuildInternalContext(operationType));
+            SequentialWriter sequentialWriter = buildDataWriter(getIOOptions().writerOptions, ensuringInBuildInternalContext(operationType));
             dataWriterOpened = true;
 
             return sequentialWriter;

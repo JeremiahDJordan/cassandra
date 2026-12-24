@@ -20,6 +20,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
@@ -34,6 +35,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.ScannerList;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.TimeUUID;
 
 /**
@@ -214,6 +216,27 @@ public interface CompactionStrategy extends CompactionObserver
                                                 SerializationHeader header,
                                                 Collection<Index.Group> indexGroups,
                                                 LifecycleNewTracker lifecycleNewTracker);
+
+    /**
+     * Create an sstable writer that is suitable for the strategy. The default implementation ignores the compression.
+     *
+     * @param compressionParams the compression of the sstables, or null to use the compression of the table
+     */
+    default SSTableMultiWriter createSSTableMultiWriter(Descriptor descriptor,
+                                                        long keyCount,
+                                                        long repairedAt,
+                                                        TimeUUID pendingRepair,
+                                                        boolean isTransient,
+                                                        IntervalSet<CommitLogPosition> commitLogPositions,
+                                                        int sstableLevel,
+                                                        SerializationHeader header,
+                                                        @Nullable CompressionParams compressionParams,
+                                                        Collection<Index.Group> indexGroups,
+                                                        LifecycleNewTracker lifecycleNewTracker)
+    {
+        return createSSTableMultiWriter(descriptor, keyCount, repairedAt, pendingRepair, isTransient, commitLogPositions,
+                                        sstableLevel, header, indexGroups, lifecycleNewTracker);
+    }
 
     /**
      * @return true if the strategy supports early open

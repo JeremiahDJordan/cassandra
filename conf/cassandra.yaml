@@ -723,6 +723,26 @@ commitlog_disk_access_mode: legacy
 #
 # flush_compression: fast
 
+# Choose the compression chunk length of every SSTable from the data written to it, instead of using the
+# chunk_length_in_kb of the table: 4 KiB if the rows have 4 KiB or less on average, 16 KiB otherwise. SSTables that
+# compression would make less than 12.5% smaller are not compressed, whatever uncompressed_tables_enabled is. A flush
+# measures the rows and their compressibility on the first 64 KiB it writes, in token order, and a compaction on the
+# statistics and a sample of the SSTables it reads.
+#
+# The offsets of the chunks are kept off-heap: chunks of 4 KiB take 2 GiB per TiB of uncompressed data, chunks of 16
+# KiB 0.5 GiB. The checksums of SSTables that are not compressed are not checked by reads, nor by compactions of bti
+# and big SSTables. A compaction checks those of trie SSTables only for the partitions that it copies unchanged.
+# nodetool verify checks the digest of the whole data file and, with -e or if there is no digest, the checksum of every
+# partition of trie SSTables. nodetool scrub checks the checksum of every partition of trie SSTables.
+#
+# This does not apply to tables with compression disabled, with NoopCompressor or with a compressor that encrypts, nor
+# to the SSTables written by streaming or by CQLSSTableWriter.
+#
+# A table overrides this setting with extensions = {'adaptive_sstable_chunk_length_enabled': 0x01}, or 0x00 to be
+# written with its own compression options. ALTER TABLE ... WITH extensions replaces all the extensions of the table,
+# so repeat the others it has, such as DSE_RLACA, which holds the row-level access control of DSE.
+# adaptive_sstable_chunk_length_enabled: false
+
 # any class that implements the SeedProvider interface and has a
 # constructor that takes a Map<String, String> of parameters will do.
 seed_provider:

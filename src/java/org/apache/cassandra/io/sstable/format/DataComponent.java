@@ -58,10 +58,26 @@ public class DataComponent
                                                MetadataCollector metadataCollector,
                                                OperationType operationType)
     {
+        return buildWriter(descriptor, compression, options, metadataCollector, operationType, true);
+    }
+
+    /**
+     * @param applySelector whether {@code compression} is the one of the table, which the
+     *                      {@link CompressionParams.Selector} can change for the operation, or the one to write with
+     */
+    static SequentialWriter buildWriter(Descriptor descriptor,
+                                        CompressionParams compression,
+                                        SequentialWriterOption options,
+                                        MetadataCollector metadataCollector,
+                                        OperationType operationType,
+                                        boolean applySelector)
+    {
         DseCompatibilityConfig.checkToolSSTableOutput();
         if (compression.isEnabled())
         {
-            CompressionParams compressionParams = buildCompressionParams(compression, descriptor.ksname, operationType);
+            CompressionParams compressionParams = applySelector
+                                                  ? buildCompressionParams(compression, descriptor.ksname, operationType)
+                                                  : compression;
             boolean pre40Layout = descriptor.version.hasPre40Encoding();
             // 3.x readers decompress every chunk: a table's min_compress_ratio does not apply
             if (pre40Layout)

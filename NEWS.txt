@@ -321,6 +321,22 @@ cluster that mixes it with this version. All but the last affect which schemas a
 
 New features
 ------------
+    - The new cassandra.yaml setting adaptive_sstable_chunk_length_enabled (false by default) chooses the compression
+      chunk length of every SSTable from the data that a flush or a compaction writes to it, instead of using the
+      chunk_length_in_kb of the table: 4 KiB if the rows have 4 KiB or less on average, 16 KiB otherwise. SSTables that
+      compression would make less than 12.5% smaller, such as those of most vectors, are not compressed, whatever
+      uncompressed_tables_enabled is. A flush measures the first 64 KiB it writes, in token order.
+      The offsets of the chunks are kept off-heap: chunks of 4 KiB take 2 GiB per TiB of uncompressed data, chunks of
+      16 KiB 0.5 GiB. The checksums of SSTables that are not compressed are not checked by reads, nor by compactions of
+      bti and big SSTables. A compaction checks those of trie SSTables only for the partitions that it copies unchanged.
+      nodetool verify checks the digest of the whole data file and, with -e or if there is no digest, the checksum of
+      every partition of trie SSTables. nodetool scrub checks the checksum of every partition of trie SSTables.
+      The setting does not apply to tables with compression disabled, with NoopCompressor or with a compressor that
+      encrypts, nor to the SSTables written by streaming or by CQLSSTableWriter. Existing SSTables change when they are
+      compacted, or with nodetool recompress_sstables. sstablemetadata prints the chunk length.
+      A table overrides the setting with extensions = {'adaptive_sstable_chunk_length_enabled': 0x01}, or 0x00 to be
+      written with its own compression options. ALTER TABLE ... WITH extensions replaces all the extensions of the table,
+      so repeat the others it has, such as DSE_RLACA, which holds the row-level access control of DSE.
     - Compaction threads run at a lower priority than the threads serving requests again, as they did before Apache
       Cassandra 4.1, so that requests take precedence when the CPUs are busy. This covers compactions, repair
       validations, materialized view builds, cache cleanups and secondary index builds. The new cassandra.yaml setting

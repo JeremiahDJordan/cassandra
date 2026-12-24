@@ -1661,6 +1661,14 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         return dfile.createReaderForScan(limiter);
     }
 
+    /**
+     * Opens a reader for a few reads far from each other, which bypasses the chunk cache and does not read ahead.
+     */
+    public RandomAccessReader openUncachedDataReader()
+    {
+        return dfile.createUncachedReader(0);
+    }
+
     public void trySkipFileCacheBefore(DecoratedKey key)
     {
         long position = getPosition(key, SSTableReader.Operator.GE);

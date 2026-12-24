@@ -20,11 +20,13 @@ package org.apache.cassandra.io.sstable;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -34,6 +36,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.google.common.collect.Iterables;
 import org.apache.commons.io.FileUtils;
 import org.junit.After;
 import org.junit.Before;
@@ -50,6 +53,8 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -68,16 +73,20 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.format.TOCComponent;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiTableReader;
 import org.apache.cassandra.io.sstable.format.bti.ScrubPartitionIterator;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -97,17 +106,22 @@ public class SSTableWithZeroCopyMetadataTest
 
     private static final String KEYSPACE = "ZeroCopyStreamingTest";
     private static final String TABLE = "Standard1";
+    private static final int TABLE_CHUNK_LENGTH = 32 << 10;
 
     private static final Path UNCOMPRESSED_DATA_DIR = Paths.get("test/data/zcs/uncompressed");
     private static final Path COMPRESSED_DATA_DIR = Paths.get("test/data/zcs/compressed");
 
-    @Parameterized.Parameters(name = "compressed={0}, diskAccessMode={1}")
+    @Parameterized.Parameters(name = "compressed={0}, diskAccessMode={1}, adaptiveChunkLength={2}")
     public static Object[] parameters()
     {
-        return new Object[][]{ { false, Config.DiskAccessMode.standard },
-                               { false, Config.DiskAccessMode.mmap },
-                               { true, Config.DiskAccessMode.standard },
-                               { true, Config.DiskAccessMode.mmap } };
+        return new Object[][]{ { false, Config.DiskAccessMode.standard, false },
+                               { false, Config.DiskAccessMode.mmap, false },
+                               { true, Config.DiskAccessMode.standard, false },
+                               { true, Config.DiskAccessMode.mmap, false },
+                               { false, Config.DiskAccessMode.standard, true },
+                               { false, Config.DiskAccessMode.mmap, true },
+                               { true, Config.DiskAccessMode.standard, true },
+                               { true, Config.DiskAccessMode.mmap, true } };
     }
 
     @Parameterized.Parameter(0)
@@ -115,6 +129,9 @@ public class SSTableWithZeroCopyMetadataTest
 
     @Parameterized.Parameter(1)
     public Config.DiskAccessMode diskAccessMode;
+
+    @Parameterized.Parameter(2)
+    public boolean adaptiveChunkLength;
 
     private Path dataDir;
     private Path tableDataDir;
@@ -132,7 +149,7 @@ public class SSTableWithZeroCopyMetadataTest
         SchemaLoader.prepareServer();
         SchemaLoader.createKeyspace(KEYSPACE,
                                     KeyspaceParams.simple(1),
-                                    SchemaLoader.standardCFMD(KEYSPACE, TABLE));
+                                    SchemaLoader.standardCFMD(KEYSPACE, TABLE).compression(CompressionParams.lz4(TABLE_CHUNK_LENGTH)));
         StorageService.instance.initServer();
     }
 
@@ -140,6 +157,7 @@ public class SSTableWithZeroCopyMetadataTest
     public void beforeTest() throws IOException
     {
         DatabaseDescriptor.setDiskAccessMode(diskAccessMode);
+        DatabaseDescriptor.setAdaptiveSSTableChunkLengthEnabled(adaptiveChunkLength);
         dataDir = Files.createTempDirectory("zcs-" + (compressed ? "compressed" : "uncompressed"));
         FileUtils.copyDirectory((compressed ? COMPRESSED_DATA_DIR : UNCOMPRESSED_DATA_DIR).toFile(), dataDir.toFile());
         tableDataDir = dataDir.resolve(KEYSPACE).resolve(TABLE);
@@ -151,6 +169,7 @@ public class SSTableWithZeroCopyMetadataTest
     @After
     public void afterTest() throws IOException
     {
+        DatabaseDescriptor.setAdaptiveSSTableChunkLengthEnabled(false);
         realm.truncateBlockingWithoutSnapshot();
         LifecycleTransaction.waitForDeletions();
         FileUtils.deleteDirectory(dataDir.toFile());
@@ -228,6 +247,55 @@ public class SSTableWithZeroCopyMetadataTest
                 }
             }).describedAs(sstable.toString()).doesNotThrowAnyException();
         });
+    }
+
+    /** A slice that starts where the original sstable does also has the statistics of all of it. */
+    @Test
+    public void testCompactionOfSliceFromStart() throws Exception
+    {
+        List<DecoratedKey> keys = new ArrayList<>();
+        for (int i = 0; i < 2000; i++)
+            keys.add(metadataRef.get().partitioner.decorateKey(ByteBufferUtil.bytes("key" + i)));
+        Collections.sort(keys);
+
+        Descriptor desc = new Descriptor("bb", new File(tableDataDir), KEYSPACE, TABLE, new SequenceBasedSSTableId(100), BtiFormat.getInstance());
+        long length;
+        try (SSTableTxnWriter writer = SSTableTxnWriter.create(metadataRef, desc, keys.size(), ActiveRepairService.UNREPAIRED_SSTABLE,
+                                                               ActiveRepairService.NO_PENDING_REPAIR, false,
+                                                               SerializationHeader.makeWithoutStats(metadataRef.get()),
+                                                               Collections.emptyList(), realm))
+        {
+            for (DecoratedKey key : keys)
+                writer.append(new RowUpdateBuilder(metadataRef.get(), 0, key.getKey()).clustering("c").add("val", "v".repeat(100)).buildUpdate().unfilteredIterator());
+            length = writer.getFilePointer();
+            writer.finish(false, null);
+        }
+
+        ZeroCopyMetadata slice = new ZeroCopyMetadata(0, length, TABLE_CHUNK_LENGTH, keys.size(), keys.get(0).getKey(), keys.get(keys.size() - 1).getKey());
+        Field zeroCopyMetadata = StatsMetadata.class.getDeclaredField("zeroCopyMetadata");
+        zeroCopyMetadata.setAccessible(true);
+        desc.getMetadataSerializer().mutate(desc, "slice", stats -> {
+            try
+            {
+                zeroCopyMetadata.set(stats, slice);
+                return stats;
+            }
+            catch (IllegalAccessException e)
+            {
+                throw new AssertionError(e);
+            }
+        });
+
+        SSTableReader sstable = desc.getFormat().getReaderFactory().loadingBuilder(desc, metadataRef, desc.discoverComponents()).build(realm, true, true);
+        assertThat(sstable.getDataFileSliceDescriptor().exists()).isTrue();
+        assertThat(sstable.getDataFileSliceDescriptor().dataStart).isZero();
+        realm.addSSTables(Collections.singletonList(sstable));
+        realm.forceMajorCompaction();
+
+        SSTableReader compacted = Iterables.getOnlyElement(realm.getLiveSSTables());
+        assertThat(compacted).isNotEqualTo(sstable);
+        assertThat(compacted.getCompressionMetadata().chunkLength()).isEqualTo(TABLE_CHUNK_LENGTH);
+        assertThat(keys(compacted)).isEqualTo(keys);
     }
 
     /**

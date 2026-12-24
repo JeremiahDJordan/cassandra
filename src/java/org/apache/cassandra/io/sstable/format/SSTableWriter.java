@@ -40,6 +40,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.writers.SSTableDataSink;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
@@ -63,6 +64,8 @@ import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
+import org.apache.cassandra.io.util.SequentialWriter;
+import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
@@ -584,6 +587,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
         private SerializationHeader serializationHeader;
         private List<Index.Group> indexGroups;
         private CompressionParams compressionParams;
+        private boolean isTableCompression = true;
 
         public B setMetadataCollector(MetadataCollector metadataCollector)
         {
@@ -622,6 +626,22 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
                                        ? null
                                        : serializationHeader.forSSTableVersion(descriptor.version);
             return (B) this;
+        }
+
+        /**
+         * @param compressionParams the compression of the sstable, used as it is, or null to use the compression of the
+         *                          table, which the {@link CompressionParams.Selector} can change
+         */
+        public B setCompressionParams(@Nullable CompressionParams compressionParams)
+        {
+            this.compressionParams = compressionParams;
+            this.isTableCompression = compressionParams == null;
+            return (B) this;
+        }
+
+        public SequentialWriter buildDataWriter(SequentialWriterOption options, OperationType operationType)
+        {
+            return DataComponent.buildWriter(descriptor, getCompressionParams(), options, metadataCollector, operationType, isTableCompression);
         }
 
         /**

@@ -3128,6 +3128,17 @@ public class DatabaseDescriptor
         conf.flush_compression = compression;
     }
 
+    public static boolean getAdaptiveSSTableChunkLengthEnabled()
+    {
+        return conf.adaptive_sstable_chunk_length_enabled;
+    }
+
+    @VisibleForTesting
+    public static void setAdaptiveSSTableChunkLengthEnabled(boolean enabled)
+    {
+        conf.adaptive_sstable_chunk_length_enabled = enabled;
+    }
+
     /**
     * Number of commit log segment buffers kept for reuse. The default value is 3, it should not be set lower than that
     * (one segment in compression, one written to, one in reserve). How many buffers may be in use is set by

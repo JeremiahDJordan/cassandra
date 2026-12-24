@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.cql3.statements.schema;
 
+import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
@@ -248,10 +249,14 @@ public final class TableAttributes extends PropertyDefinitions
 
         // extensions in CQL are strings, but are stored as a frozen map<string,bytes>
         if (hasOption(EXTENSIONS))
-            builder.extensions(getMap(EXTENSIONS)
-                               .entrySet()
-                               .stream()
-                               .collect(Collectors.toMap(Map.Entry::getKey, entry -> Bytes.fromHexString(entry.getValue()))));
+        {
+            Map<String, ByteBuffer> extensions = getMap(EXTENSIONS)
+                                                 .entrySet()
+                                                 .stream()
+                                                 .collect(Collectors.toMap(Map.Entry::getKey, entry -> Bytes.fromHexString(entry.getValue())));
+            TableParams.validateExtensions(extensions);
+            builder.extensions(extensions);
+        }
 
         if (hasOption(GC_GRACE_SECONDS))
             builder.gcGraceSeconds(getInt(GC_GRACE_SECONDS));

@@ -43,6 +43,7 @@ import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.io.sstable.AdaptiveChunkLength;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IScrubber;
@@ -172,6 +173,7 @@ public class TrieTableScrubber implements IScrubber
                                                                       .commitLogIntervals(sstable.getSSTableMetadata().commitLogIntervals)
                                                                       .sstableLevel(sstable.getSSTableLevel()))
                                                 .setSerializationHeader(header)
+                                                .setCompressionParams(AdaptiveChunkLength.forCompaction(cfs.metadata.getLocal(), Collections.singleton(sstable)))
                                                 .addDefaultComponents(cfs.indexManager.listIndexGroups())
                                                 .setSecondaryIndexGroups(cfs.indexManager.listIndexGroups())
                                                 .build(transaction, cfs);

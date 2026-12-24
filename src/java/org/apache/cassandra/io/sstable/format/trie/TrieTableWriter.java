@@ -91,7 +91,6 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.StorageHandler;
-import org.apache.cassandra.io.sstable.format.DataComponent;
 import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.IndexComponent;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -262,11 +261,7 @@ public class TrieTableWriter extends SSTableWriter
         {
             this.staticIndexes = TrieSchemaNormalizer.staticColumnIndexesFor(writeMetadata, header.columns().statics);
             this.regularIndexes = TrieSchemaNormalizer.regularColumnIndexesFor(writeMetadata, header.columns().regulars);
-            dw = DataComponent.buildWriter(descriptor,
-                                           builder.getCompressionParams(),
-                                           ioOptions.writerOptions,
-                                           metadataCollector,
-                                           opType);
+            dw = builder.buildDataWriter(ioOptions.writerOptions, opType);
             checkNotNull(dw);
             // Encrypted as the data file is, whose parameters are the ones stored in the compression info file.
             CompressionParams params = dw instanceof CompressedSequentialWriter ? ((CompressedSequentialWriter) dw).parameters()

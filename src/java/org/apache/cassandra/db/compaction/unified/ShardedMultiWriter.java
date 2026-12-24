@@ -51,6 +51,7 @@ import org.apache.cassandra.io.sstable.StorageHandler;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -81,6 +82,8 @@ public class ShardedMultiWriter implements SSTableMultiWriter
     private final boolean isTransient;
     private final IntervalSet<CommitLogPosition> commitLogPositions;
     private final SerializationHeader header;
+    @Nullable
+    private final CompressionParams compressionParams;
     private final Collection<Index.Group> indexGroups;
     private final LifecycleNewTracker lifecycleNewTracker;
     private final ShardTracker boundaries;
@@ -99,6 +102,23 @@ public class ShardedMultiWriter implements SSTableMultiWriter
                                 LifecycleNewTracker lifecycleNewTracker,
                                 ShardTracker boundaries)
     {
+        this(realm, descriptor, keyCount, repairedAt, pendingRepair, isTransient, commitLogPositions, header, null,
+             indexGroups, lifecycleNewTracker, boundaries);
+    }
+
+    public ShardedMultiWriter(CompactionRealm realm,
+                                Descriptor descriptor,
+                                long keyCount,
+                                long repairedAt,
+                                TimeUUID pendingRepair,
+                                boolean isTransient,
+                                IntervalSet<CommitLogPosition> commitLogPositions,
+                                SerializationHeader header,
+                                @Nullable CompressionParams compressionParams,
+                                Collection<Index.Group> indexGroups,
+                                LifecycleNewTracker lifecycleNewTracker,
+                                ShardTracker boundaries)
+    {
         this.realm = realm;
         this.descriptor = descriptor;
         this.keyCount = keyCount;
@@ -107,6 +127,7 @@ public class ShardedMultiWriter implements SSTableMultiWriter
         this.isTransient = isTransient;
         this.commitLogPositions = commitLogPositions;
         this.header = header;
+        this.compressionParams = compressionParams;
         this.indexGroups = indexGroups;
         this.lifecycleNewTracker = lifecycleNewTracker;
         this.boundaries = boundaries;
@@ -133,6 +154,7 @@ public class ShardedMultiWriter implements SSTableMultiWriter
                .setTableMetadataRef(realm.metadataRef())
                .setMetadataCollector(new MetadataCollector(realm.metadata().comparator).commitLogIntervals(commitLogPositions))
                .setSerializationHeader(header)
+               .setCompressionParams(compressionParams)
                .addDefaultComponents(indexGroups)
                .setSecondaryIndexGroups(indexGroups)
                .build(lifecycleNewTracker, realm);

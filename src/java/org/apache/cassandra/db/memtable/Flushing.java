@@ -45,6 +45,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.FSDiskFullWriteError;
+import org.apache.cassandra.io.sstable.AdaptiveChunkLength;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -359,9 +360,11 @@ public class Flushing
                                             false,
                                             new IntervalSet<>(flushSet.commitLogLowerBound(),
                                                               flushSet.commitLogUpperBound()),
+                                            0,
                                             SerializationHeader.make(flushSet.metadata(),
                                                                      flushSet.columns(),
                                                                      flushSet.encodingStats()),
+                                            AdaptiveChunkLength.forFlush(cfs.metadata.getLocal(), flushSet),
                                             txn);
     }
 }

@@ -115,6 +115,7 @@ public class MajorLeveledCompactionWriter extends CompactionAwareWriter
                          .setTableMetadataRef(realm.metadataRef())
                          .setMetadataCollector(new MetadataCollector(txn.originals(), realm.metadata().comparator, currentLevel))
                          .setSerializationHeader(SerializationHeader.make(realm.metadata(), txn.originals()))
+                         .setCompressionParams(compressionParams())
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
                          .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
                          .build(txn, realm);

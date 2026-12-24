@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.utils.Throwables;
 import org.slf4j.Logger;
@@ -39,12 +40,14 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.AdaptiveChunkLength;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Transactional;
@@ -74,6 +77,9 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     protected Directories.DataDirectory currentDirectory;
     /** The header of a scrub's output, see {@link #forScrub}. */
     private SerializationHeader scrubHeader;
+    private boolean compressionChosen;
+    @Nullable
+    private CompressionParams compressionParams;
 
     protected CompactionAwareWriter(CompactionRealm realm,
                                     Directories directories,
@@ -216,6 +222,20 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     }
 
     /**
+     * The compression of all output sstables, or null if it is the compression of the table.
+     */
+    @Nullable
+    protected CompressionParams compressionParams()
+    {
+        if (!compressionChosen)
+        {
+            compressionParams = AdaptiveChunkLength.forCompaction(realm.metadataRef().getLocal(), nonExpiredSSTables);
+            compressionChosen = true;
+        }
+        return compressionParams;
+    }
+
+    /**
      * Write a partition without considering location change.
      * Exposed for TieredCompactionStrategy which needs to control the location itself.
      */
@@ -312,6 +332,7 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
                          .setTableMetadataRef(realm.metadataRef())
                          .setMetadataCollector(metadataCollector(txn.originals()))
                          .setSerializationHeader(serializationHeader())
+                         .setCompressionParams(compressionParams())
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
                          .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
                          .build(txn, realm);
@@ -386,6 +407,7 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
                          .setTransientSSTable(isTransient)
                          .setRepairedAt(minRepairedAt)
                          .setPendingRepair(pendingRepair)
+                         .setCompressionParams(compressionParams())
                          .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups());
     }

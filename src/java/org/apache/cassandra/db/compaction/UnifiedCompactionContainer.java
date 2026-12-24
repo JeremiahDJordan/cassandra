@@ -41,6 +41,7 @@ import org.apache.cassandra.io.sstable.ScannerList;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.notifications.INotification;
 import org.apache.cassandra.schema.CompactionParams;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.TimeUUID;
 
 public class UnifiedCompactionContainer implements CompactionStrategyContainer
@@ -388,6 +389,32 @@ public class UnifiedCompactionContainer implements CompactionStrategyContainer
                                                  commitLogPositions,
                                                  sstableLevel,
                                                  header,
+                                                 indexGroups,
+                                                 lifecycleNewTracker);
+    }
+
+    @Override
+    public SSTableMultiWriter createSSTableMultiWriter(Descriptor descriptor,
+                                                       long keyCount,
+                                                       long repairedAt,
+                                                       TimeUUID pendingRepair,
+                                                       boolean isTransient,
+                                                       IntervalSet<CommitLogPosition> commitLogPositions,
+                                                       int sstableLevel,
+                                                       SerializationHeader header,
+                                                       @Nullable CompressionParams compressionParams,
+                                                       Collection<Index.Group> indexGroups,
+                                                       LifecycleNewTracker lifecycleNewTracker)
+    {
+        return strategy.createSSTableMultiWriter(descriptor,
+                                                 keyCount,
+                                                 repairedAt,
+                                                 pendingRepair,
+                                                 isTransient,
+                                                 commitLogPositions,
+                                                 sstableLevel,
+                                                 header,
+                                                 compressionParams,
                                                  indexGroups,
                                                  lifecycleNewTracker);
     }

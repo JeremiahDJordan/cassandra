@@ -25,6 +25,7 @@ import com.google.common.collect.Sets;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.io.sstable.AdaptiveChunkLength;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.ScannerList;
@@ -73,6 +74,7 @@ public class Upgrader
                          .setTableMetadataRef(realm.metadataRef())
                          .setMetadataCollector(sstableMetadataCollector)
                          .setSerializationHeader(SerializationHeader.make(realm.metadata(), Sets.newHashSet(sstable)))
+                         .setCompressionParams(AdaptiveChunkLength.forCompaction(realm.metadataRef().getLocal(), transaction.originals()))
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
                          .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
                          .build(transaction, realm);
