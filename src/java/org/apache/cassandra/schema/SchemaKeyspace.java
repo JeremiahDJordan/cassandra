@@ -1588,6 +1588,15 @@ public final class SchemaKeyspace
                     throw exc;
                 }
             }
+            catch (InvalidRequestException exc)
+            {
+                // HCD 1.2 before 1.2.6 deleted the types of DSE's tables in system_distributed but kept the tables
+                if (!SchemaConstants.DISTRIBUTED_KEYSPACE_NAME.equals(keyspaceName)
+                    || SystemDistributedKeyspace.getTableNames().contains(tableName))
+                    throw exc;
+
+                logger.warn("Not loading table {}.{}: {}", keyspaceName, tableName, exc.getMessage());
+            }
         }
         return tables.build();
     }
