@@ -369,7 +369,10 @@ public class SortedStringTableCursor implements SSTableCursor
                             complexDeletion = DeletionTime.LIVE;
                     }
 
-                    cellsLeftInColumn = (int) dataFile.readUnsignedVInt();
+                    long cellCount = dataFile.readUnsignedVInt();
+                    if (cellCount < 0 || cellCount > Integer.MAX_VALUE)
+                        throw new IOException("Invalid cell count: " + cellCount);
+                    cellsLeftInColumn = (int) cellCount;
 
                     currentType = Type.COMPLEX_COLUMN;
                     complexColumnDeletion = complexDeletion;
