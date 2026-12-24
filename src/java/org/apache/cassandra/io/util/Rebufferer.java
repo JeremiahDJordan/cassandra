@@ -71,6 +71,14 @@ public interface Rebufferer extends ReaderFileProxy
         long offset();
 
         /**
+         * Whether all of the data in the buffer was checked with its checksums when it was read.
+         */
+        default boolean isCrcVerified()
+        {
+            return false;
+        }
+
+        /**
          * To be called when this buffer is no longer in use. Must be called for all BufferHolders, or ChunkCache
          * will not be able to free blocks.
          */

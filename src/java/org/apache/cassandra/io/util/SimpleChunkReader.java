@@ -42,7 +42,7 @@ public class SimpleChunkReader extends AbstractReaderFileProxy implements ChunkR
     }
 
     @Override
-    public void readChunk(long position, ByteBuffer buffer)
+    public boolean readChunk(long position, ByteBuffer buffer)
     {
         long readPosition = position - startOffset;
         if (readPosition < 0)
@@ -51,6 +51,7 @@ public class SimpleChunkReader extends AbstractReaderFileProxy implements ChunkR
         buffer.clear();
         channel.read(buffer, readPosition);
         buffer.flip();
+        return false;
     }
 
     @Override

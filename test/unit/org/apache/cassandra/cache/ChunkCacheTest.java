@@ -42,6 +42,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.util.ChannelProxy;
+import org.apache.cassandra.io.util.ChunkReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
@@ -49,6 +50,7 @@ import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.SequentialWriter;
+import org.apache.cassandra.io.util.SimpleChunkReader;
 import org.apache.cassandra.io.util.SliceDescriptor;
 import org.apache.cassandra.metrics.ChunkCacheMetrics;
 import org.apache.cassandra.utils.memory.BufferPool;
@@ -624,6 +626,65 @@ public class ChunkCacheTest
         }
 
         assertEquals(0, ChunkCache.instance.sizeOfFile(file1));
+    }
+
+    @Test
+    public void testChunksKeepWhetherTheyWereVerified()
+    {
+        // sizes of a chunk in a part of a page, a page and several pages, with and without one buffer for all of them
+        for (int chunkSize : new int[]{ PageAware.PAGE_SIZE / 2, PageAware.PAGE_SIZE, 4 * PageAware.PAGE_SIZE })
+        {
+            BufferPool pool = spy(new BufferPool("verified_chunks_test", 8 * 1024 * 1024, true));
+            testChunksKeepWhetherTheyWereVerified(pool, chunkSize);
+            doAnswer(invocation -> {
+                ByteBuffer[] buffers = new ByteBuffer[(int) invocation.getArgument(0) / (int) invocation.getArgument(1)];
+                for (int i = 0; i < buffers.length; i++)
+                    buffers[i] = pool.get(invocation.getArgument(1), BufferType.OFF_HEAP);
+                return buffers;
+            }).when(pool).getMultiple(anyInt(), anyInt(), any(BufferType.class));
+            testChunksKeepWhetherTheyWereVerified(pool, chunkSize);
+        }
+    }
+
+    private static void testChunksKeepWhetherTheyWereVerified(BufferPool pool, int chunkSize)
+    {
+        ChunkCache chunkCache = new ChunkCache(pool, 512, ChunkCacheMetrics::create);
+        File file = FileUtils.createTempFile("verified", ".tmp");
+        // every other chunk is verified
+        try (ChannelProxy channel = new ChannelProxy(file);
+             ChunkReader source = new SimpleChunkReader(channel, 10L * chunkSize, BufferType.OFF_HEAP, chunkSize)
+             {
+                 @Override
+                 public boolean readChunk(long position, ByteBuffer buffer)
+                 {
+                     buffer.clear();
+                     buffer.putLong(0, position);
+                     return position / chunkSize % 2 == 0;
+                 }
+             })
+        {
+            Rebufferer reader = chunkCache.wrap(source).instantiateRebufferer(false);
+            // the second time from the cache
+            for (int i = 0; i < 2; i++)
+            {
+                for (long position = 0; position < 10L * chunkSize; position += chunkSize / 2)
+                {
+                    long chunk = position - position % chunkSize;
+                    Rebufferer.BufferHolder holder = reader.rebuffer(position);
+                    assertEquals(chunk / chunkSize % 2 == 0, holder.isCrcVerified());
+                    assertTrue(holder.offset() >= chunk && holder.offset() <= position);
+                    assertTrue(position < holder.offset() + holder.buffer().limit());
+                    if (holder.offset() == chunk)
+                        assertEquals(chunk, holder.buffer().getLong(0));
+                    holder.release();
+                }
+            }
+            assertEquals(10, chunkCache.size());
+        }
+        finally
+        {
+            chunkCache.close();
+        }
     }
 
     /**

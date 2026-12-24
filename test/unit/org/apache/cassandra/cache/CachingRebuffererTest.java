@@ -54,7 +54,6 @@ import static org.junit.Assume.assumeNotNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -103,8 +102,9 @@ public class CachingRebuffererTest
 
         class EmptyAllocatingChunkReader implements ChunkReader
         {
-            public void readChunk(long chunkOffset, ByteBuffer toBuffer)
+            public boolean readChunk(long chunkOffset, ByteBuffer toBuffer)
             {
+                return false;
             }
 
             public int chunkSize()
@@ -201,8 +201,6 @@ public class CachingRebuffererTest
     public void testRebufferInSamePage()
     {
         when(chunkReader.chunkSize()).thenReturn(PAGE_SIZE);
-        doNothing().when(chunkReader).readChunk(anyLong(), any());
-
         Rebufferer rebufferer = ChunkCache.instance.maybeWrap(chunkReader).instantiateRebufferer(false);
         assertNotNull(rebufferer);
 
@@ -223,8 +221,6 @@ public class CachingRebuffererTest
     {
         Rebufferer rebufferer = ChunkCache.instance.maybeWrap(chunkReader).instantiateRebufferer(false);
         assertNotNull(rebufferer);
-
-        doNothing().when(chunkReader).readChunk(anyLong(), any());
 
         final int numPages = 10;
 
@@ -254,7 +250,7 @@ public class CachingRebuffererTest
 
         doAnswer(i -> {
             numBuffers.incrementAndGet();
-            return null;
+            return false;
         }).when(chunkReader).readChunk(anyLong(), any());
 
         Rebufferer rebufferer = ChunkCache.instance.maybeWrap(chunkReader).instantiateRebufferer(false);

@@ -82,6 +82,12 @@ public final class ChunkWindow implements RebuffererFactory, Rebufferer
         }
 
         @Override
+        public boolean isCrcVerified()
+        {
+            return data.isCrcVerified();
+        }
+
+        @Override
         public void release()
         {
             if (--references > 0)

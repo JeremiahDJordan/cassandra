@@ -38,6 +38,7 @@ public abstract class BufferManagingRebufferer implements Rebufferer, Rebufferer
     protected final ChunkReader source;
     protected final ByteBuffer buffer;
     protected long offset = 0;
+    private boolean crcVerified;
 
     abstract long alignedPosition(long position);
 
@@ -85,7 +86,7 @@ public abstract class BufferManagingRebufferer implements Rebufferer, Rebufferer
     public BufferHolder rebuffer(long position)
     {
         offset = alignedPosition(position);
-        source.readChunk(offset, buffer);
+        crcVerified = source.readChunk(offset, buffer);
         return this;
     }
 
@@ -129,6 +130,12 @@ public abstract class BufferManagingRebufferer implements Rebufferer, Rebufferer
     public long offset()
     {
         return offset;
+    }
+
+    @Override
+    public boolean isCrcVerified()
+    {
+        return crcVerified;
     }
 
     @Override

@@ -131,6 +131,12 @@ public abstract class WrappingRebufferer implements Rebufferer, Rebufferer.Buffe
     }
 
     @Override
+    public boolean isCrcVerified()
+    {
+        return bufferHolder != null && bufferHolder.isCrcVerified();
+    }
+
+    @Override
     public void release()
     {
         assert buffer != null;

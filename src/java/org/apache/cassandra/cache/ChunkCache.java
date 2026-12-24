@@ -353,8 +353,11 @@ public class ChunkCache
      */
     abstract static class Chunk
     {
-        /** The offset in the file where the chunk is read */
-        final long offset;
+        /** Set in {@link #offset} if the data was checked with its checksums, so that it takes no space. */
+        private static final long CRC_VERIFIED_BIT = Long.MIN_VALUE;
+
+        /** The offset in the file where the chunk is read, and {@link #CRC_VERIFIED_BIT}, which is set before the chunk is published */
+        private long offset;
 
         private volatile int references;
         private static final AtomicIntegerFieldUpdater<Chunk> referencesUpdater = AtomicIntegerFieldUpdater.newUpdater(Chunk.class, "references");
@@ -399,7 +402,12 @@ public class ChunkCache
 
         public long offset()
         {
-            return offset;
+            return offset & ~CRC_VERIFIED_BIT;
+        }
+
+        public boolean isCrcVerified()
+        {
+            return (offset & CRC_VERIFIED_BIT) != 0;
         }
 
         /**
@@ -418,7 +426,18 @@ public class ChunkCache
          * The chunk must not be published or used before a read operation completes, including if the read throws an
          * exception, because its buffers may contain stale data and/or invalid limits.
          */
-        abstract void read(ChunkReader file);
+        void read(ChunkReader file)
+        {
+            if (readData(file))
+                offset |= CRC_VERIFIED_BIT;
+        }
+
+        /**
+         * Read the data into the buffers of this chunk.
+         *
+         * @return whether it was checked, see {@link ChunkReader#readChunk}
+         */
+        abstract boolean readData(ChunkReader file);
 
         /**
          * Return the correct buffer depending on the position requested by the client. The returned buffer cannot be
@@ -464,7 +483,7 @@ public class ChunkCache
                 bufferPool.put(buffers[i]);
         }
 
-        void read(ChunkReader file)
+        boolean readData(ChunkReader file)
         {
             // Note: We cannot use ThreadLocalByteBufferHolder because readChunk uses it for its temporary buffer.
             // Note: This uses the "Networking" buffer pool, which is meant to serve short-term buffers. Using
@@ -473,7 +492,7 @@ public class ChunkCache
             ByteBuffer scratchBuffer = BufferPools.forNetworking().get(capacity(), file.preferredBufferType());
             try
             {
-                file.readChunk(offset, scratchBuffer);
+                boolean crcVerified = file.readChunk(offset(), scratchBuffer);
                 int limit = scratchBuffer.limit();
                 int idx = 0;
                 int pageStart;
@@ -489,6 +508,7 @@ public class ChunkCache
                 }
                 while (idx < buffers.length)
                     buffers[idx++].limit(0);
+                return crcVerified;
             }
             finally
             {
@@ -499,7 +519,7 @@ public class ChunkCache
         @Nullable
         Buffer getBuffer(long position)
         {
-            int index = PageAware.pageNum(position - offset);
+            int index = PageAware.pageNum(position - offset());
             Preconditions.checkArgument(index >= 0 && index < buffers.length, "Invalid position: %s, index: %s", position, index);
 
             long pageAlignedPosition = PageAware.pageStart(position);
@@ -538,6 +558,12 @@ public class ChunkCache
             }
 
             @Override
+            public boolean isCrcVerified()
+            {
+                return MultiRegionChunk.this.isCrcVerified();
+            }
+
+            @Override
             public void release()
             {
                 MultiRegionChunk.this.release();
@@ -572,19 +598,14 @@ public class ChunkCache
             return buffer.duplicate();
         }
 
-        public long offset()
-        {
-            return offset;
-        }
-
         void releaseBuffers()
         {
             bufferPool.put(buffer);
         }
 
-        void read(ChunkReader file)
+        boolean readData(ChunkReader file)
         {
-            file.readChunk(offset, buffer);
+            return file.readChunk(offset(), buffer);
         }
 
         @Nullable
@@ -630,11 +651,12 @@ public class ChunkCache
         }
 
         @Override
-        void read(ChunkReader file)
+        boolean readData(ChunkReader file)
         {
             ByteBuffer slicedBuf = buffer.slice(); // We were given a limit when the buffer was passed. Make sure we don't read more.
-            file.readChunk(offset, slicedBuf);
+            boolean crcVerified = file.readChunk(offset(), slicedBuf);
             buffer.limit(slicedBuf.limit()); // apply the number of bytes read to all buffers we return
+            return crcVerified;
         }
     }
 

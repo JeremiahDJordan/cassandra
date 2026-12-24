@@ -60,10 +60,10 @@ public class ChunkWindowTest
             ChunkReader source = new SimpleChunkReader(channel, content.length, BufferType.OFF_HEAP, CHUNK_SIZE)
             {
                 @Override
-                public void readChunk(long position, ByteBuffer buffer)
+                public boolean readChunk(long position, ByteBuffer buffer)
                 {
                     ++reads[0];
-                    super.readChunk(position, buffer);
+                    return super.readChunk(position, buffer);
                 }
             };
             ChunkWindow window = new ChunkWindow(source);
