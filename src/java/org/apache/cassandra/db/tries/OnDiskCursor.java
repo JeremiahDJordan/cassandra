@@ -285,6 +285,13 @@ public class OnDiskCursor<T> implements Cursor<T>
         ((OnDiskCursor<T>.SharedStream) rdr).deserializer = deserializer;
     }
 
+    /// Copies `length` bytes that start at `position`, which [#position] gave for `rdr` before.
+    public static ByteBuffer readAt(DataInputPlus rdr, long position, int length) throws IOException
+    {
+        ((OnDiskCursor<?>.SharedStream) rdr).seekTo(position);
+        return ByteBufferUtil.read(rdr, length);
+    }
+
     /// Reads `length` bytes from `rdr`, returning a read-only zero-copy view of the cursor's current direct rebufferer
     /// buffer when all `length` bytes lie within it, or a fresh heap buffer if the buffer is on-heap or the value spans
     /// a chunk boundary. Safe only for leaf values with no nested deletion branch (e.g. cell values), because loading a

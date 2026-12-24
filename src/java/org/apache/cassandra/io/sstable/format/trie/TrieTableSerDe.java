@@ -27,6 +27,7 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.CurrentCellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.PackedCells;
@@ -258,6 +259,11 @@ public final class TrieTableSerDe
         private final DeserializationHelper desHelper;
         private final boolean isCounterTable;
         private final boolean zeroCopyValueSlices;
+        /// Whether all cells of a partition are the same [CurrentCellData].
+        private final boolean reusesCell;
+        /// What the cells of the partition are read into, or null to make a new one for each.
+        @Nullable
+        private final CurrentCellData currentCell;
         /// The one to use outside of the partitions that have their own stats.
         private final ContentSerDe outer;
         /// The key of the partition to write, whose root has it.
@@ -284,10 +290,17 @@ public final class TrieTableSerDe
 
         public ContentSerDe(SerializationHeader header, DeserializationHelper desHelper, boolean isCounterTable, boolean zeroCopyValueSlices)
         {
+            this(header, desHelper, isCounterTable, zeroCopyValueSlices, false);
+        }
+
+        private ContentSerDe(SerializationHeader header, DeserializationHelper desHelper, boolean isCounterTable, boolean zeroCopyValueSlices, boolean reusesCell)
+        {
             this.header = header;
             this.desHelper = desHelper;
             this.isCounterTable = isCounterTable;
             this.zeroCopyValueSlices = zeroCopyValueSlices && !isCounterTable;
+            this.reusesCell = reusesCell && !isCounterTable;
+            this.currentCell = null;
             this.outer = this;
             this.partitionKey = null;
             this.partition = this;
@@ -299,6 +312,8 @@ public final class TrieTableSerDe
             this.desHelper = outer.desHelper;
             this.isCounterTable = outer.isCounterTable;
             this.zeroCopyValueSlices = outer.zeroCopyValueSlices;
+            this.reusesCell = outer.reusesCell;
+            this.currentCell = reusesCell ? new CurrentCellData() : null;
             this.outer = outer;
             this.partitionKey = partitionKey;
             this.partition = this;
@@ -310,10 +325,18 @@ public final class TrieTableSerDe
             this.desHelper = partition.desHelper;
             this.isCounterTable = partition.isCounterTable;
             this.zeroCopyValueSlices = partition.zeroCopyValueSlices;
+            this.reusesCell = partition.reusesCell;
+            this.currentCell = partition.currentCell;
             this.outer = partition.outer;
             this.partitionKey = null;
             this.partition = partition;
             this.rowTimes = rowTimes;
+        }
+
+        /// Like this, for readers that are done with a cell when they move on, see [CurrentCellData].
+        ContentSerDe withReusedCell()
+        {
+            return new ContentSerDe(header, desHelper, isCounterTable, zeroCopyValueSlices, true);
         }
 
         /// The one to write the live content of the partition `key` with, encoded against `stats`.
@@ -454,6 +477,8 @@ public final class TrieTableSerDe
         @Override
         public Object deserialize(int first, DataInputPlus in, int length) throws IOException
         {
+            if (currentCell != null && first == TrieCellCodec.LIVE_CELL_WITH_ROW_TIMES)
+                return TrieCellCodec.readLiveCellWithRowTimes(in, length, rowTimes, currentCell);
             return deserialize(first, in, OnDiskCursor.position(in) - 1, length + 1);
         }
 
@@ -461,7 +486,9 @@ public final class TrieTableSerDe
         Object deserialize(int first, DataInputPlus in, long start, int length) throws IOException
         {
             Object content = deserializeContent(first, in, start + length);
-            checkReadToEnd(in, start, length);
+            // The value of a cell is all that is left of its payload.
+            if (!(content instanceof CellData))
+                checkReadToEnd(in, start, length);
             return content;
         }
 
@@ -482,7 +509,7 @@ public final class TrieTableSerDe
                     OnDiskCursor.replaceDeserializer(in, new ContentSerDe(outer, partitionData.encodingStats, null));
                     return partitionData;
                 case TrieCellCodec.TYPE_CELL:
-                    return TrieCellCodec.deserializeCell(first, in, end, header.stats(), rowTimes, desHelper, isCounterTable, zeroCopyValueSlices);
+                    return TrieCellCodec.deserializeCell(first, in, end, header.stats(), rowTimes, desHelper, isCounterTable, zeroCopyValueSlices, currentCell);
                 case TrieCellCodec.TYPE_PACKED_CELLS:
                     return TrieCellCodec.deserializePackedCells(first, in, end, header.stats(), rowTimes, desHelper);
                 case TrieCellCodec.TYPE_LIVENESS:

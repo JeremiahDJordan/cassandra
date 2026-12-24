@@ -353,7 +353,7 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
     {
         if (isSimpleScanner && scan == null)
             scan = sstable.openScan();
-        return isSimpleScanner ? scan.partitions(bounds) : sstable.partitions(bounds, false);
+        return isSimpleScanner ? scan.partitions(bounds) : sstable.partitionsForRows(bounds, metadata);
     }
 
     @Override

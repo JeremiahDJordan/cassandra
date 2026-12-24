@@ -30,6 +30,7 @@ import java.util.Set;
 import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.Row;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.assertj.core.api.Assertions;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -47,6 +48,7 @@ import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
@@ -730,6 +732,42 @@ public class TrieCoordinatorReadTest extends CQLTester
                         assertRows(execute("SELECT " + elements + " FROM %s WHERE pk = ? ORDER BY ck " + order, pk), expectedRow, expectedRow);
                 }
             }
+        }
+    }
+
+    /// Values above max_value_size only fail the reads that select them.
+    @Test
+    public void testReadsNextToValuesAboveMaxValueSize() throws Throwable
+    {
+        DatabaseDescriptor.setTrieReadPathEnabled(false);
+        createTable("CREATE TABLE %s (pk int, ck int, a blob, m map<int, blob>, z text, PRIMARY KEY (pk, ck))");
+        int maxValueSize = 1 << 20;
+        ByteBuffer small = ByteBufferUtil.bytes(1);
+        ByteBuffer large = ByteBuffer.allocate(maxValueSize + 1);
+        execute("INSERT INTO %s (pk, ck, a, m, z) VALUES (1, 1, ?, ?, 'z1')", large, map(1, small, 2, small));
+        execute("INSERT INTO %s (pk, ck, a, m, z) VALUES (1, 2, ?, ?, 'z2')", small, map(1, large, 2, small));
+        flush();
+
+        int savedMaxValueSize = DatabaseDescriptor.getMaxValueSize();
+        DatabaseDescriptor.setMaxValueSize(maxValueSize);
+        try
+        {
+            for (String restriction : List.of("", " WHERE pk = 1", " WHERE pk = 1 AND ck IN (1, 2)"))
+            {
+                assertRows(execute("SELECT ck, m[2], z FROM %s" + restriction), row(1, small, "z1"), row(2, small, "z2"));
+                assertRows(execute("SELECT z FROM %s" + restriction), row("z1"), row("z2"));
+                for (String selection : List.of("a", "m[1]", "*"))
+                {
+                    Assertions.assertThatThrownBy(() -> execute("SELECT " + selection + " FROM %s" + restriction))
+                              .as(selection + restriction)
+                              .isInstanceOf(CorruptSSTableException.class)
+                              .hasStackTraceContaining("exceeds max_value_size");
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaxValueSize(savedMaxValueSize);
         }
     }
 

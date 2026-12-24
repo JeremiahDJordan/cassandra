@@ -271,7 +271,8 @@ public final class TrieCellCodec
 
     /// Reads the rest of a cell that starts with the unsigned byte `header` and ends at the position `end`. `rowTimes` are
     /// what [#deserializeRowTimes] gave for its row, or null if it has none. The value of the cell is a slice of the data if
-    /// `zeroCopyValueSlices` is set and it is in one buffer.
+    /// `zeroCopyValueSlices` is set and it is in one buffer. If `currentCell` is given, the cell is that, which leaves the value
+    /// unread. It must not be given for counter tables.
     public static CellData<?, ?> deserializeCell(int header,
                                                  DataInputPlus in,
                                                  long end,
@@ -279,7 +280,8 @@ public final class TrieCellCodec
                                                  @Nullable LivenessInfo rowTimes,
                                                  @Nullable DeserializationHelper desHelper,
                                                  boolean isCounterTable,
-                                                 boolean zeroCopyValueSlices) throws IOException
+                                                 boolean zeroCopyValueSlices,
+                                                 @Nullable CurrentCellData currentCell) throws IOException
     {
         checkFlags(header);
         long timestamp;
@@ -303,15 +305,30 @@ public final class TrieCellCodec
         }
 
         int valueLength = valueLength(in, end);
-        int maxValueSize = DatabaseDescriptor.getMaxValueSize();
-        if (valueLength > maxValueSize)
-            throw new IOException("Cell value size " + valueLength + " exceeds max_value_size " + maxValueSize);
+        if (currentCell != null)
+            return currentCell.set(in, valueLength, timestamp, CellData.deletionTimeLongToUnsignedInteger(localDeletionTime), ttl);
+        checkValueLength(valueLength);
         boolean isCounter = isCounterTable && (header & IS_DELETED) == 0;
         ByteBuffer value = zeroCopyValueSlices && !isCounter ? OnDiskCursor.readSliceOrCopy(in, valueLength)
                                                              : ByteBufferUtil.read(in, valueLength);
         if (isCounter && valueLength > 0 && desHelper != null)
             value = desHelper.maybeClearCounterValue(value, ByteBufferAccessor.instance);
         return new BufferCellData(value, timestamp, localDeletionTime, ttl, isCounter);
+    }
+
+    /// Reads a live cell with the times of its row that was written without its first byte, all of which is its value of
+    /// `length` bytes.
+    public static CellData<?, ?> readLiveCellWithRowTimes(DataInputPlus in, int length, @Nullable LivenessInfo rowTimes, CurrentCellData currentCell) throws IOException
+    {
+        checkRowTimes(rowTimes != null);
+        return currentCell.set(in, length, rowTimes.timestamp(), CellData.deletionTimeLongToUnsignedInteger(rowTimes.localExpirationTime()), rowTimes.ttl());
+    }
+
+    static void checkValueLength(int valueLength) throws IOException
+    {
+        int maxValueSize = DatabaseDescriptor.getMaxValueSize();
+        if (valueLength > maxValueSize)
+            throw new IOException("Cell value size " + valueLength + " exceeds max_value_size " + maxValueSize);
     }
 
     /// Reads the rest of the payload of a row that starts with the unsigned byte `header`. Returns the times its cells can
