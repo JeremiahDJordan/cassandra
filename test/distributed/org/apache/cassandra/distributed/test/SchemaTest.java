@@ -73,6 +73,8 @@ import static java.time.Duration.ofSeconds;
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -120,6 +122,40 @@ public class SchemaTest extends TestBaseImpl
             cluster.get(2).shutdown().get();
             cluster.get(2).startup();
             cluster.get(2).forceCompact(KEYSPACE, "tbl");
+        }
+    }
+
+    @Test
+    public void unsafeAggressiveSSTableExpirationNotAllowedAfterRestart() throws Throwable
+    {
+        String compaction = " WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'unsafe_aggressive_sstable_expiration': 'true'}";
+        String error = "unsafe_aggressive_sstable_expiration is requested but not allowed";
+        try (Cluster cluster = Cluster.build(1).createWithoutStarting())
+        {
+            IInvokableInstance node = cluster.get(1);
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION, true))
+            {
+                node.startup();
+                init(cluster);
+                cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)" + compaction));
+                node.executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (1, 1)"));
+                node.shutdown().get();
+            }
+
+            node.startup();
+            assertFalse(node.logs().grep("Ignoring unsafe_aggressive_sstable_expiration").getResult().isEmpty());
+            cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH comment = 'altered'"));
+            node.flush(KEYSPACE);
+            node.forceCompact(KEYSPACE, "tbl");
+            assertRows(node.executeInternal(withKeyspace("SELECT * FROM %s.tbl")), row(1, 1));
+
+            Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl2 (pk int PRIMARY KEY)" + compaction)))
+                      .hasMessageContaining(error);
+            Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl" + compaction)))
+                      .hasMessageContaining(error);
+            Assertions.assertThatThrownBy(() -> node.runOnInstance(() -> ColumnFamilyStore.getIfExists(KEYSPACE, "tbl").setCompactionParametersJson(
+                      "{\"class\": \"TimeWindowCompactionStrategy\", \"unsafe_aggressive_sstable_expiration\": \"true\"}")))
+                      .hasMessageContaining(error);
         }
     }
 
