@@ -56,6 +56,7 @@ import javax.annotation.concurrent.GuardedBy;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+import org.apache.commons.lang3.StringUtils;
 import org.junit.Assume;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -306,7 +307,11 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
         {
             ++generation;
             IClassTransformer transformer = classTransformer == null ? null : classTransformer.initialise();
-            ClassLoader classLoader = new InstanceClassLoader(generation, config.num(), version.classpath, sharedClassLoader, sharedClassPredicate, transformer);
+            // JNA keeps every native library class that registered its methods, and with it the class loader of the node
+            Predicate<String> sharedClasses = isCurrentRelease(version)
+                                              ? sharedClassPredicate.or(name -> name.startsWith("org.apache.cassandra.utils.NativeLibrary") && SHARED_PREDICATE.test(name))
+                                              : sharedClassPredicate;
+            ClassLoader classLoader = new InstanceClassLoader(generation, config.num(), version.classpath, sharedClassLoader, sharedClasses, transformer);
             ThreadGroup threadGroup = new ThreadGroup(clusterThreadGroup, "node" + config.num() + (generation > 1 ? "_" + generation : ""));
             if (instanceInitializer != null)
                 instanceInitializer.initialise(classLoader, threadGroup, config.num(), generation);
@@ -343,6 +348,13 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
                 instanceInitializer.beforeStartup(instance);
 
             return instance;
+        }
+
+        // the dtest jar of the current release is another Version than CURRENT_VERSION, without its -SNAPSHOT
+        private boolean isCurrentRelease(Versions.Version version)
+        {
+            return StringUtils.removeEnd(version.version.getOriginalValue(), "-SNAPSHOT")
+                              .equals(StringUtils.removeEnd(CURRENT_VERSION.version.getOriginalValue(), "-SNAPSHOT"));
         }
 
         public Executor executorFor(int verb)
