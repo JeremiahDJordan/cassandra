@@ -698,6 +698,15 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                     ReplaceSameAddress.streamData(self, metadata, shouldBootstrap, finishJoiningRing);
                 }
 
+                MultiStepOperation<?> sequence = metadata.inProgressSequences.get(self);
+                if (sequence != null && InProgressSequences.isLeave(sequence))
+                {
+                    // the state is LEAVING only once the first step has been executed
+                    logger.info("Node is currently being decommissioned, resume with `nodetool decommission`");
+                    StorageService.instance.markDecommissionFailed();
+                    break;
+                }
+
                 // JOINED appears before BOOTSTRAPPING & BOOT_REPLACE so we can fall
                 // through when we start as REGISTERED/LEFT and complete a full startup
                 logger.info("{}", StorageService.Mode.NORMAL);
