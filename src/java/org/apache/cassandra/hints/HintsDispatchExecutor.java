@@ -37,6 +37,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.JMXEnabledThreadPoolExecutor;
 import org.apache.cassandra.concurrent.NamedThreadFactory;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -57,6 +58,7 @@ final class HintsDispatchExecutor
     private final AtomicBoolean isPaused;
     private final Predicate<UUID> isAlive;
     private final Map<UUID, Future> scheduledDispatches;
+    private int dispatchedFiles; // files taken from their store whose dispatch isn't done, guarded by this
 
     HintsDispatchExecutor(File hintsDirectory, int maxThreads, AtomicBoolean isPaused, Predicate<UUID> isAlive)
     {
@@ -131,6 +133,44 @@ final class HintsDispatchExecutor
         }
     }
 
+    private synchronized HintsDescriptor pollFile(HintsStore store)
+    {
+        HintsDescriptor descriptor = store.poll();
+        if (descriptor != null)
+            dispatchedFiles++;
+        return descriptor;
+    }
+
+    private synchronized void onFileDispatched()
+    {
+        dispatchedFiles--;
+        notifyAll();
+    }
+
+    /*
+     * Will return true once a store has files, false once none has and no file is being dispatched. After the deadline
+     * it waits for one more dispatched file at most, and returns true if others are still being dispatched then.
+     */
+    private synchronized boolean awaitFiles(HintsCatalog catalog, long deadline)
+    {
+        try
+        {
+            while (!catalog.hasFiles())
+            {
+                if (dispatchedFiles == 0)
+                    return false;
+                wait();
+                if (dispatchedFiles > 0 && System.nanoTime() - deadline > 0)
+                    return true;
+            }
+            return true;
+        }
+        catch (InterruptedException e)
+        {
+            throw new RuntimeException(e);
+        }
+    }
+
     void interruptDispatch(UUID hostId)
     {
         Future future = scheduledDispatches.remove(hostId);
@@ -186,11 +226,22 @@ final class HintsDispatchExecutor
 
         private boolean transfer(UUID hostId)
         {
-            catalog.stores()
-                   .map(store -> new DispatchHintsTask(store, hostId, true))
-                   .forEach(Runnable::run);
+            // go on with the files that an ordinary dispatch puts back, but not without end: hints can keep arriving
+            // for hosts that are up
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DatabaseDescriptor.getMaxHintWindow());
+            boolean delivered;
+            do
+            {
+                delivered = true;
+                for (HintsStore store : (Iterable<HintsStore>) catalog.stores()::iterator)
+                    delivered &= new DispatchHintsTask(store, hostId, true).dispatch();
 
-            return !catalog.hasFiles();
+                if (!awaitFiles(catalog, deadline))
+                    return true;
+            }
+            while (delivered && System.nanoTime() - deadline < 0);
+
+            return false;
         }
     }
 
@@ -226,21 +277,24 @@ final class HintsDispatchExecutor
             }
         }
 
-        private void dispatch()
+        /*
+         * Will return true if all files were dispatched, false if dispatch is paused or we hit a failure.
+         */
+        private boolean dispatch()
         {
             while (true)
             {
                 if (isPaused.get())
-                    break;
+                    return false;
 
-                HintsDescriptor descriptor = store.poll();
+                HintsDescriptor descriptor = pollFile(store);
                 if (descriptor == null)
-                    break;
+                    return true;
 
                 try
                 {
                     if (!dispatch(descriptor))
-                        break;
+                        return false;
                 }
                 catch (FSReadError e)
                 {
@@ -249,13 +303,17 @@ final class HintsDispatchExecutor
                     {
                         logger.info("Dispatch of hints file {} was interrupted", descriptor.fileName());
                         store.offerFirst(descriptor);
-                        break;
+                        return false;
                     }
 
                     logger.error(String.format("Failed to dispatch hints file %s: file is corrupted", descriptor.fileName()), e);
                     store.cleanUp(descriptor);
                     store.markCorrupted(descriptor);
                     throw e;
+                }
+                finally
+                {
+                    onFileDispatched();
                 }
             }
         }
