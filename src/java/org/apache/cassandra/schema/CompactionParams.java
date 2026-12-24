@@ -98,8 +98,8 @@ public final class CompactionParams
         {
             DEFAULT = create(classFromName(defaultCompaction.class_name),
                              defaultCompaction.parameters);
-            DEFAULT.validateAllowed();
         }
+        DEFAULT.validateAllowed();
     }
 
     private final CompactionStrategyOptions strategyOptions;
