@@ -187,6 +187,14 @@ final class TrieTablePartitionWriter implements AutoCloseable
         return root;
     }
 
+    /// Writes the root of a partition with the content `rootContent` when what is below it was copied to the output. Returns
+    /// the position of the root.
+    long writeRootOfCopy(Object rootContent) throws IOException
+    {
+        live.addBranch(pathBuffer, 0, rootContent, o -> {});
+        return live.finish();
+    }
+
     /// Drops the partition being written; what was written of it must be truncated by the caller.
     void abort()
     {

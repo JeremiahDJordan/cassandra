@@ -129,6 +129,8 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     private OnDiskNodeWriterPageAware(DataOutputPlus out, OnDiskTrieWriter.DataSerializer<T> serializer, boolean foldChains, boolean isNested)
     {
         super(out, serializer);
+        if (serializer.isCompact())
+            throw new IllegalArgumentException("Compact nodes are not written page-aware");
         this.maxBytesPerPage = out.maxBytesInPage();
         this.foldChains = foldChains;
         this.isNested = isNested;

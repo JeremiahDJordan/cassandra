@@ -52,6 +52,10 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         Object content;
         /// Whether the node was written when its entry was added; only the chain that leads to it remains to write.
         boolean written;
+        /// The length of the content if the node is a compact leaf of which only that is written, or -1.
+        int leafLength;
+        /// Whether that content was written without its first byte.
+        boolean leafOmitsByte;
         long[] childPositions = new long[4];
         byte[] childTransitions = new byte[4];
         int childCount;
@@ -63,6 +67,7 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             contentLength = 0;
             content = null;
             written = false;
+            leafLength = -1;
             childCount = 0;
         }
 
@@ -73,6 +78,8 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             contentLength = other.contentLength;
             content = other.content;
             written = other.written;
+            leafLength = other.leafLength;
+            leafOmitsByte = other.leafOmitsByte;
             childPositions = Arrays.copyOf(other.childPositions, other.childPositions.length);
             childTransitions = Arrays.copyOf(other.childTransitions, other.childTransitions.length);
             childCount = other.childCount;
@@ -94,6 +101,7 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
     private final DataOutputPlus out;
     private final OnDiskTrieWriter.DataSerializer<T> serializer;
     private final boolean reverseOrder;
+    private final boolean isCompact;
 
     /// The key of the last entry; its first [#keyLength] bytes, or none while the latter is -1.
     private byte[] key = new byte[64];
@@ -113,6 +121,23 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
                 o.write(buf);
         };
 
+    private final OnDiskTrieWriter.DataSerializer<ByteBuffer> rawLeafWriter = new OnDiskTrieWriter.DataSerializer<>()
+    {
+        @Override
+        public void serialize(DataOutputPlus out, ByteBuffer payload) throws IOException
+        {
+            rawSliceWriter.serialize(out, payload);
+        }
+
+        @Override
+        public boolean serializeLeaf(DataOutputPlus out, ByteBuffer payload) throws IOException
+        {
+            boolean omitsByte = payload.hasRemaining() && payload.get(payload.position()) == OnDiskCompactNodes.OMITTED_BYTE;
+            serialize(out, omitsByte ? slice(payload, payload.position() + 1, payload.remaining() - 1) : payload);
+            return omitsByte;
+        }
+    };
+
     private long[] scratchPositions = new long[0];
     private byte[] scratchTransitions = new byte[0];
 
@@ -126,6 +151,7 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         this.out = out;
         this.serializer = serializer;
         this.reverseOrder = direction == Direction.REVERSE;
+        this.isCompact = serializer.isCompact();
     }
 
     /// Add the entry `key[0, keyLength)` with the given content, serialized directly into the off-heap staging buffer,
@@ -157,8 +183,21 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         PathNode node = startEntry(key, keyLength);
         if (node.childCount > 0)
             throw new IllegalStateException("Cannot write leaf payload on a node that already has children");
-        OnDiskWriteNodeType.writePayload(out, serializer, value, null, 0, false);
+        writeLeaf(node, serializer, value);
         node.written = true;
+    }
+
+    /// Write a leaf. If it is a compact one, its length and code follow with the path that leads to it (see [#completeTo]).
+    private <V> void writeLeaf(PathNode node, OnDiskTrieWriter.DataSerializer<V> payloadSerializer, V value) throws IOException
+    {
+        if (!isCompact)
+        {
+            OnDiskWriteNodeType.writePayload(out, payloadSerializer, value, null, 0, false);
+            return;
+        }
+        long start = out.position();
+        node.leafOmitsByte = payloadSerializer.serializeLeaf(out, value);
+        node.leafLength = Math.toIntExact(out.position() - start);
     }
 
     /// Writes a branch to the output, its root last.
@@ -220,14 +259,15 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
     }
 
     /// Add a guaranteed leaf entry `key[0, keyLength)` with already-encoded payload `raw[offset, offset + length)`,
-    /// writing it directly to `out` in a single copy without staging.
+    /// writing it directly to `out` in a single copy without staging. In a trie with compact nodes the payload is that of a
+    /// leaf whose first byte can be left out, see [OnDiskTrieWriter.DataSerializer#serializeLeaf].
     public void addRawLeaf(byte[] key, int keyLength, ByteBuffer raw, int offset, int length) throws IOException
     {
         PathNode node = startEntry(key, keyLength);
         if (node.childCount > 0)
             throw new IllegalStateException("Cannot write leaf payload on a node that already has children");
         ByteBuffer payload = slice(raw, offset, length);
-        OnDiskWriteNodeType.writePayload(out, rawSliceWriter, payload, null, 0, false);
+        writeLeaf(node, rawLeafWriter, payload);
         node.written = true;
     }
 
@@ -244,10 +284,15 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
     /// below it.
     private <V> void writeNow(PathNode node, OnDiskTrieWriter.DataSerializer<V> payloadSerializer, V value) throws IOException
     {
-        boolean hasChildren = node.childCount > 0;
-        if (hasChildren)
+        if (node.childCount > 0)
+        {
             writeChildren(node);
-        OnDiskWriteNodeType.writePayload(out, payloadSerializer, value, null, 0, hasChildren);
+            OnDiskWriteNodeType.writePayload(out, payloadSerializer, value, null, 0, true);
+        }
+        else
+        {
+            writeLeaf(node, payloadSerializer, value);
+        }
         node.written = true;
     }
 
@@ -322,7 +367,12 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
             int stopDepth = parent != null ? Math.max(parent.depth, depth) : depth;
             int nodeDepth = node.depth;
             writeNode(node);
-            OnDiskWriteNodeType.writeChain(out, key, stopDepth + 1, nodeDepth);
+            if (node.leafLength >= 0)
+                OnDiskCompactNodes.writeLeafEnd(out, node.leafLength, node.leafOmitsByte, key, stopDepth + 1, nodeDepth);
+            else if (isCompact)
+                OnDiskCompactNodes.writeChain(out, key, stopDepth + 1, nodeDepth);
+            else
+                OnDiskWriteNodeType.writeChain(out, key, stopDepth + 1, nodeDepth);
             position = out.position();
             if (stopDepth < 0)
                 break;
@@ -353,13 +403,19 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         {
             @SuppressWarnings("unchecked")
             T content = (T) node.content;
-            OnDiskWriteNodeType.writePayload(out, serializer, content, null, 0, hasChildren);
+            if (hasChildren)
+                OnDiskWriteNodeType.writePayload(out, serializer, content, null, 0, true);
+            else
+                writeLeaf(node, serializer, content);
             return;
         }
 
         if (hasContent)
         {
-            OnDiskWriteNodeType.writePayload(out, contentWriter, node, null, 0, hasChildren);
+            if (hasChildren)
+                OnDiskWriteNodeType.writePayload(out, contentWriter, node, null, 0, true);
+            else
+                writeLeaf(node, contentWriter, node);
             assert contentBuffer.getLength() == node.contentStart + node.contentLength;
             contentBuffer.truncateTo(node.contentStart);
         }
@@ -369,13 +425,20 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
     {
         int count = node.childCount;
         long base = out.position();
+        if (isCompact && count == 1)
+        {
+            OnDiskCompactNodes.writeOnlyChild(out, node.childPositions[0], node.childTransitions, base);
+            return;
+        }
+        if (isCompact && OnDiskCompactNodes.writeSparse(out, node.childPositions, node.childTransitions, count, base, !reverseOrder))
+            return;
         if (reverseOrder)
         {
             // Children were already written in descending transition order; the last child written is the smallest
             // transition and closest to base, and the first child written is the furthest.
             long furthest = node.childPositions[0];
             long first = node.childPositions[count - 1];
-            OnDiskWriteNodeType type = OnDiskWriteNodeType.selectChildrenType(base - furthest, base - first, count, false);
+            OnDiskWriteNodeType type = selectType(base - furthest, base - first, count);
             type.writeChildren(out, node.childPositions, node.childTransitions, count, base);
             return;
         }
@@ -393,8 +456,14 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         // The first child is written first, so of the others the furthest is the second.
         long furthest = count > 1 ? scratchPositions[count - 2] : base;
         long first = scratchPositions[count - 1];
-        OnDiskWriteNodeType type = OnDiskWriteNodeType.selectChildrenType(base - furthest, base - first, count, false);
+        OnDiskWriteNodeType type = selectType(base - furthest, base - first, count);
         type.writeChildren(out, scratchPositions, scratchTransitions, count, base);
+    }
+
+    private OnDiskWriteNodeType selectType(long furthestDelta, long firstDelta, int count)
+    {
+        return isCompact ? OnDiskWriteNodeType.selectIndexedType(furthestDelta, firstDelta, count)
+                         : OnDiskWriteNodeType.selectChildrenType(furthestDelta, firstDelta, count, false);
     }
 
     /// Write the nodes still on the path. Returns the position of the root, which is where the output is left, or 0 if
@@ -433,7 +502,16 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         boolean hasChildren = root != null && root.childCount > 0;
         if (hasChildren)
             writeChildren(root);
-        OnDiskWriteNodeType.writePayload(out, serializer, rootContent, null, alternateBranch, hasChildren);
+        if (isCompact && !hasChildren && alternateBranch <= 0)
+        {
+            long start = out.position();
+            serializer.serialize(out, rootContent);
+            OnDiskCompactNodes.writeLeafEnd(out, Math.toIntExact(out.position() - start), false, key, 0, 0);
+        }
+        else
+        {
+            OnDiskWriteNodeType.writePayload(out, serializer, rootContent, null, alternateBranch, hasChildren);
+        }
         assert contentBuffer == null || contentBuffer.getLength() == 0;
         keyLength = -1;
         return out.position();

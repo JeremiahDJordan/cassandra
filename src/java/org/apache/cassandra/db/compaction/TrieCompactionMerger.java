@@ -334,7 +334,7 @@ public final class TrieCompactionMerger implements AutoCloseable
             || !partitionData.liveSummary.isAllLiveAt(nowInSec)
             || !writer.canCopyPartitionsOf(source.sstable))
             return false;
-        writer.copyPartition(source.currentKey, source.scan, source.currentRoot, source.partitions.trie(), partitionData);
+        writer.copyPartition(source.currentKey, source.scan, source.currentRoot, source.partitions.rootChildrenEnd(), source.partitions.trie(), partitionData);
         return true;
     }
 

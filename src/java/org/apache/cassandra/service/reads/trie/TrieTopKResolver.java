@@ -40,6 +40,7 @@ import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrie;
+import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -437,7 +438,7 @@ public final class TrieTopKResolver
         {
             int size = (int) Math.min(rsp.liveTrieLength(), 256 + 2L * rsp.liveTrieLength() * paths.length / rsp.rowCount);
             try (PooledDirectDataOutputBuffer buffer = new PooledDirectDataOutputBuffer(Math.max(256, size));
-                 ForwardOnDiskTrieWriter<ByteBuffer> writer = new ForwardOnDiskTrieWriter<>(buffer, (out, v) -> out.write(v));
+                 ForwardOnDiskTrieWriter<ByteBuffer> writer = new ForwardOnDiskTrieWriter<>(buffer, OnDiskTrieWriter.DataSerializer.compact((out, v) -> out.write(v)));
                  RowWalk walk = new RowWalk(rsp))
             {
                 int next = 0;
@@ -462,7 +463,7 @@ public final class TrieTopKResolver
                             scoreTimestamps[rowCount] = rsp.rowScoreTimestamps[index];
                         }
                         ++rowCount;
-                        writer.addBranch(walk.path.keyBytes, walk.path.keyPos, walk);
+                        walk.copyRow(writer);
                     }
                     else if (walk.isInPartitionOf(paths[next]))
                     {
@@ -473,7 +474,7 @@ public final class TrieTopKResolver
                         }
                         else
                         {
-                            writer.addBranch(walk.path.keyBytes, walk.path.keyPos, walk);
+                            walk.copyRow(writer);
                         }
                     }
                     else if (walk.isPartition() && (scores == null || hasOneRowPerPartition()))
@@ -654,11 +655,28 @@ public final class TrieTopKResolver
         }
 
         @Override
+        public boolean isCompact()
+        {
+            return true;
+        }
+
+        @Override
         public RowWalk deserialize(DataInputPlus in, int length) throws IOException
         {
             payloadStart = OnDiskCursor.position(in);
             payloadEnd = payloadStart + length;
-            int header = in.readUnsignedByte();
+            return readHeader(in.readUnsignedByte(), in);
+        }
+
+        @Override
+        public RowWalk deserialize(int first, DataInputPlus in, int length) throws IOException
+        {
+            payloadEnd = OnDiskCursor.position(in) + length;
+            return readHeader(first, in);
+        }
+
+        private RowWalk readHeader(int header, DataInputPlus in) throws IOException
+        {
             payloadType = TrieCellCodec.type(header);
             if (payloadType == TrieCellCodec.TYPE_CELL)
             {
@@ -763,7 +781,21 @@ public final class TrieTopKResolver
             }
         }
 
-        /// Copies the current row.
+        /// Copies the current row to `writer`.
+        void copyRow(ForwardOnDiskTrieWriter<ByteBuffer> writer) throws IOException
+        {
+            if (cursor.isAtLeafWithPath())
+            {
+                // a row without cells
+                ByteBuffer content = cursor.dataAt(payloadStart, payloadEnd);
+                writer.addRaw(path.keyBytes, path.keyPos, content, content.position(), content.remaining());
+            }
+            else
+            {
+                writer.addBranch(path.keyBytes, path.keyPos, this);
+            }
+        }
+
         @Override
         public void writeTo(DataOutputPlus out) throws IOException
         {

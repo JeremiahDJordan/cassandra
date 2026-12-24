@@ -25,6 +25,8 @@ import java.util.List;
 import java.util.Random;
 import java.util.TreeSet;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -61,10 +63,22 @@ public class OnDiskRangeTrieTest
     @Parameterized.Parameter
     public TrieUtil.OnDiskWriterKind kind = TrieUtil.IMMEDIATE;
 
+    @Before
+    public void useNodes()
+    {
+        TrieUtil.useNodesOf(kind);
+    }
+
+    @After
+    public void useDefaultNodes()
+    {
+        TrieUtil.useNodesOf(TrieUtil.IMMEDIATE);
+    }
+
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> kinds()
     {
-        return TrieUtil.asParameters(TrieUtil.ON_DISK_WRITER_KINDS);
+        return TrieUtil.asParameters(TrieUtil.withCompact(TrieUtil.ON_DISK_WRITER_KINDS));
     }
 
     @BeforeClass
@@ -350,7 +364,9 @@ public class OnDiskRangeTrieTest
     private static void walkRandomly(Random rand, byte[] bytes, int maxSteps)
     {
         ByteBuffer buffer = ByteBuffer.wrap(bytes);
-        OnDiskRangeTrie<TestRangeState> trie = OnDiskRangeTrie.open(buffer, RANGE_UNTRUSTED, VERSION, buffer.limit());
+        OnDiskCursor.DataDeserializer<TestRangeState> deserializer = TrieUtil.compactNodes ? OnDiskCursor.DataDeserializer.compact(RANGE_UNTRUSTED)
+                                                                                           : RANGE_UNTRUSTED;
+        OnDiskRangeTrie<TestRangeState> trie = OnDiskRangeTrie.open(buffer, deserializer, VERSION, buffer.limit());
         Direction direction = rand.nextBoolean() ? Direction.FORWARD : Direction.REVERSE;
         // Not verified: corrupt bytes can list transitions out of order, which the reader does not check.
         TrieUtil.walkRandomlyAndClose(rand, trie.makeCursor(direction), new int[1], maxSteps, (cursor, position) -> cursor.state());

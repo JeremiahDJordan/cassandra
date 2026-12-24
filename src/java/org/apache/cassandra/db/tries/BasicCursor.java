@@ -18,6 +18,8 @@ package org.apache.cassandra.db.tries;
 
 import javax.annotation.Nullable;
 
+import java.nio.ByteBuffer;
+
 import org.agrona.DirectBuffer;
 import org.apache.cassandra.utils.Closeable;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -175,6 +177,12 @@ public interface BasicCursor<T> extends Closeable
         void addPathByte(int nextByte);
         /// Add the count bytes from position pos in the given buffer.
         void addPathBytes(DirectBuffer buffer, int pos, int count);
+        /// Add the count bytes from the absolute position pos in the given buffer.
+        default void addPathBytes(ByteBuffer buffer, int pos, int count)
+        {
+            for (int i = 0; i < count; ++i)
+                addPathByte(buffer.get(pos + i) & 0xFF);
+        }
 
         /// Called when the current position is on the return path. Sets and ranges use these positions to return
         /// end-inclusive ranges.

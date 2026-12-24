@@ -58,8 +58,8 @@ final class TrieRowsEncoder
     /// Below the size of humongous objects for all region sizes of G1.
     private static final int MAX_BUFFER_SIZE = 128 * 1024;
     private static final int NULL_LENGTH = -1;
-    /// Stands for a missing cell: a value never starts at 0, where the header of the first cell is.
-    private static final long NO_CELL = 0;
+    /// Stands for a missing cell. An empty value can be at the start of the data.
+    private static final long NO_CELL = -1;
 
     private final TableMetadata table;
     private final ColumnMetadata[] columns;
@@ -363,10 +363,26 @@ final class TrieRowsEncoder
         long value;
 
         @Override
+        public boolean isCompact()
+        {
+            return true;
+        }
+
+        @Override
         public Content deserialize(DataInputPlus in, int length) throws IOException
         {
             long end = OnDiskCursor.position(in) + length;
-            int header = in.readUnsignedByte();
+            return deserialize(in.readUnsignedByte(), in, end);
+        }
+
+        @Override
+        public Content deserialize(int first, DataInputPlus in, int length) throws IOException
+        {
+            return deserialize(first, in, OnDiskCursor.position(in) + length);
+        }
+
+        private Content deserialize(int header, DataInputPlus in, long end) throws IOException
+        {
             type = TrieCellCodec.type(header);
             if (type == TrieCellCodec.TYPE_CELL)
             {
@@ -409,6 +425,7 @@ final class TrieRowsEncoder
             }
             this.byIndex = new ColumnMetadata[end];
             this.simple = new long[end];
+            Arrays.fill(simple, NO_CELL);
             boolean hasComplex = false;
             for (int i = 0; i < columns.length; i++)
             {

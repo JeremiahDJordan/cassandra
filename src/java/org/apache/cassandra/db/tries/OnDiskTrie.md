@@ -45,7 +45,7 @@ nothing, and its root is reported as 0, which the readers take as the empty trie
 When nodes are packed into pages, runs of padding can separate them; no pointer leads into padding.
 
 The node code determines the type of node, and it also includes bits that specify length, features and/or bytes per
-pointer. The seven node types we currently use are detailed below.
+pointer. The seven node types we currently use are detailed below, followed by the ones of tries with compact nodes.
 
 The trie is meant to be read in reverse; constructing on-disk tries in this way greatly simplifies the construction
 process. The position of a node is thus given by the file position immediately following it. For example, the
@@ -230,6 +230,86 @@ Example: `... 11 01 F9 03 62 61 80` ending at position `0x1235` is a sparse node
 relay with a two-byte pointer. The sparse node starts at `0x1231`, where it expects to find its first child `a`. This
 is the position of the relay, which starts at `0x122E` and gives the child's actual position as
 `0x122E - 0x0111 = 0x111D`. The second child `b` is at `0x1231 - 0x03 = 0x122E`, immediately before the relay.
+
+### Compact nodes
+
+Tries whose serializers and deserializers return true from `isCompact` have another set of nodes, which takes less space
+for tries with many short branches, such as the elements of collections and the cells of rows. Trie sstables (`Data.db`
+with its deletion branches, and `Partitions.db`) and the responses of trie reads have these. Messages with updates and the
+commit log have the nodes above, which their versions are defined with. Nothing in a trie says which nodes it has. The
+page-aware construction only writes the nodes above.
+
+| codes | node |
+|---|---|
+| `00`-`0F` | leaf without a path, with content of 0-15 bytes |
+| `10`-`1F` | the same, whose content starts with a `48` that is left out |
+| `20`-`6F` | leaf with a path |
+| `70`-`7F` | chain |
+| `80`-`C3` | sparse |
+| `E0`-`FF` | bitmap, dense, prefix and relay nodes as above |
+
+The bytes of paths are in the order they are taken in, unlike in the chain nodes above, as they are then found again by
+the compression of the file. A cursor that stops inside a path is at the position of the node, with the number of bytes it
+has taken kept above the byte of the node code.
+
+#### Leaves
+
+`<content> <varint-encoded content length> <path> [<path length>] <code>`
+
+A leaf has the end of the path that leads to it, up to the closest node with other children or content. The code gives the
+length of the path in the node, or that it is in the byte before the code, and one of eight kinds:
+
+| kind | codes | lengths in the code | first byte `48` left out | end of the path left out | content length |
+|---|---|---|---|---|---|
+| 0 | `20`-`23` | 0-2 | no | - | yes |
+| 1 | `24`-`29` | 0-4 | no | `38` | yes |
+| 2 | `2A`-`31` | 0-6 | no | `00 38` | yes |
+| 3 | `32`-`35` | 0-2 | yes | - | yes |
+| 4 | `36`-`43` | 0-12 | yes | `38` | yes |
+| 5 | `44`-`53` | 0-14 | yes | `00 38` | yes |
+| 6 | `54`-`5F` | 0-10 | yes | `38` | no, there is no more content |
+| 7 | `60`-`6F` | 0-14 | yes | `00 38` | no, there is no more content |
+
+The last code of each kind stands for a length in the byte before the code. `38` ends the byte-comparable form of values
+with components, and `00 38` if the last component has a variable length. `48` is the first byte of a live cell with the
+times of its row in trie sstables (see `TrieCellCodec`). The deserializer is given this byte separately. Only unordered
+tries can leave it out. A path that is longer than 255 bytes continues in chain nodes above the leaf.
+
+Example: `62 6C 75 65 04 6C 6F 72 47` is an element of a `map<text, text>` with the value `blue` below a node that has the
+first letters of its key: the path is `6C 6F 72 00 38`, and the content is `48 62 6C 75 65`. With the nodes above this takes
+12 bytes, `48 62 6C 75 65 05 38 00 72 6F 6C 44`.
+
+#### Chains
+
+`<transition 0> ... <transition n> [<n>] 0111nnnn`
+
+If all bits of `n` are set in the code, `n` is in the byte before it. A chain has up to 256 transitions.
+
+#### Sparse nodes
+
+`<size n-1> ... <size 1> <transition n-1> ... <transition 0> [<n-2>] <code>`
+
+The codes are `10dbllll`, for `b+1` bytes per size and `l+2` children, and `110000db` for `b+3` bytes per size. If all bits
+of `l` are set, or there is no `l`, the number of children less two is in the byte before the code. There are up to 32.
+
+`d` says which child is next to the node: the last one if it is set, as in tries written in ascending order, and otherwise
+the first. The others follow it towards the start of the file, and `size i` is the distance between the children `i-1` and
+`i`, stored reversed. The distance of a child from the node is the sum of the sizes of the children between them. A walk
+keeps the distance of the next child and changes it by one size at a time, and a skip adds up to 32 small numbers,
+eight or four at a time. As the sizes are those of single children, they are small also in nodes with large branches below
+them, and tries written in ascending order need no relay for the first child.
+
+If the closest child does not end where the node starts, a relay takes its place. This is the case for the children of the
+root of a partition with a deletion branch, which is written between them.
+
+Example: `05 09 63 62 61 A1` has the children `a`, `b` and `c`. If it is at position `0x20E`, it starts at `0x208`:
+```
+c -> 0x208
+b -> 0x208 - 0x05 = 0x203
+a -> 0x203 - 0x09 = 0x1FA
+```
+
+Nodes with more than 32 children are bitmap or dense nodes as above, which find a child without adding up sizes.
 
 ### Versioning
 

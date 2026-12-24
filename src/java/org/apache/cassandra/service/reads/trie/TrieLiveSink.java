@@ -405,6 +405,12 @@ abstract class TrieLiveSink implements AutoCloseable
         void copyRow(@Nullable byte[] prefix, byte[] keyBytes, int keyLen, OnDiskCursor<?> cursor)
         {
             assert fallback == null && !suppressed;
+            if (cursor.isAtLeafWithPath())
+            {
+                // a row without cells
+                putRaw(prefix, keyBytes, keyLen, (ByteBuffer) cursor.content(), false);
+                return;
+            }
             hasAnyOutput = true;
             byte[] key = combineKey(prefix, keyBytes, keyLen);
             int fullLen = prefix != null ? prefix.length + keyLen : keyLen;

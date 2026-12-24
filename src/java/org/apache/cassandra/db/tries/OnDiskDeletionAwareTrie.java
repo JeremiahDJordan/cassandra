@@ -106,8 +106,9 @@ implements DeletionAwareTrie<T, D>
     {
         if (root == 0)
             return;
-        // A return-path position can present a payload without a node of its own, hence twice the length.
-        long maxWork = 2 * sizeInBytes();
+        // A return-path position can present a payload without a node of its own, hence twice the length. A compact leaf of one
+        // byte can also have two transitions that take no space.
+        long maxWork = (deserializer.isCompact() ? 4 : 2) * sizeInBytes();
         long work = 0;
         byte[] key = new byte[32];
         // The length of the key the walk has kept since the last content: it goes down as the walk moves to a new byte
@@ -405,6 +406,12 @@ implements DeletionAwareTrie<T, D>
         public T rootContent()
         {
             return cursor.content();
+        }
+
+        /// See [OnDiskCursor#currentNodeChildrenEnd].
+        public long rootChildrenEnd()
+        {
+            return cursor.currentNodeChildrenEnd();
         }
 
         /// The live content at `path` in the current trie, or null. This moves away from the root, so only

@@ -19,7 +19,6 @@ package org.apache.cassandra.io.sstable.format.trie;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -68,7 +67,6 @@ import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -1076,18 +1074,6 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         {
             DatabaseDescriptor.setMaxValueSize(maxValueSize);
         }
-
-        // a cell with the times of its row that is expiring when the row is not, and the other way around
-        for (String times : new String[]{ "USING TIMESTAMP 1", "USING TIMESTAMP 1 AND TTL 10000" })
-        {
-            SSTableReader sstable = Iterables.getOnlyElement(flushOverlapping(times, "a value to look for"));
-            byte[] data = Files.readAllBytes(sstable.getDataFile().toPath());
-            int header = new String(data, StandardCharsets.ISO_8859_1).indexOf("a value to look for") - 1;
-            data[header] ^= 0x02;
-            assertTrue(TrieCellCodec.isLiveCellWithRowTimes(data[header] & 0xFF, !times.contains("TTL")));
-            writeWithChecksum(sstable, data);
-            assertCompactionBlames(sstable);
-        }
     }
 
     /// Makes two sstables with rows of a partition, and returns the one that has a row with `value`.
@@ -1110,7 +1096,7 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
     /// Replaces the data of an uncompressed sstable that has one partition.
     private static void writeWithChecksum(SSTableReader sstable, byte[] data) throws IOException
     {
-        int root = data.length - FrameTrailer.WITH_CHECKSUM.size;
+        int root = data.length - FrameTrailer.WITH_CHECKSUM.size(1);
         CRC32C checksum = new CRC32C();
         checksum.update(data, 0, root);
         ByteBuffer.wrap(data).putInt(root, (int) checksum.getValue());
@@ -1156,7 +1142,7 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
             {
                 byte[] valid = Files.readAllBytes(sstable.getDataFile().toPath());
                 int corrupted = 0;
-                for (int position = 0; position < valid.length - FrameTrailer.WITH_CHECKSUM.size; position++)
+                for (int position = 0; position < valid.length - FrameTrailer.WITH_CHECKSUM.size(1); position++)
                 {
                     byte[] data = valid.clone();
                     data[position] ^= (byte) 0xFF;

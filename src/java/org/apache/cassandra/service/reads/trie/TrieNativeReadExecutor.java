@@ -52,6 +52,7 @@ import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
@@ -796,7 +797,7 @@ public final class TrieNativeReadExecutor
         if (rsp.liveTrieLength() == 0 || rsp.liveTrieRootPos <= 0)
             return false;
         OnDiskTrie<Object> trie = OnDiskTrie.open(rsp.liveTrieBuffer(),
-                                                  (in, len) -> null,
+                                                  OnDiskCursor.DataDeserializer.compact((in, len) -> null),
                                                   TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                                   false,
                                                   rsp.liveTrieRootPos);

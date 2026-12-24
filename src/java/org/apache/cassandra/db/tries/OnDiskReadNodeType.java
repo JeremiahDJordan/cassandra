@@ -62,6 +62,12 @@ enum OnDiskReadNodeType
         }
 
         @Override
+        long dataStart(OnDiskCursor<?> state, int nodeCode, long postCodePos)
+        {
+            return maybeSkipOverContent(state, postCodePos + 1, true);
+        }
+
+        @Override
         public String dump(OnDiskCursor<?> state)
         {
             return "Leaf: " + state.content;
@@ -714,6 +720,13 @@ enum OnDiskReadNodeType
         }
 
         @Override
+        long dataStart(OnDiskCursor<?> state, int nodeCode, long postCodePos)
+        {
+            long pos = maybeSkipOverContent(state, postCodePos, (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) != 0);
+            return maybeSkipOverContent(state, pos, (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0);
+        }
+
+        @Override
         public long getAlternateBranch(OnDiskCursor<?> state, int nodeCode, long postCodePos)
         {
             if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) == 0)
@@ -854,7 +867,470 @@ enum OnDiskReadNodeType
         {
             return relayTarget(state, postCodePos, nodeCode);
         }
+    },
+
+    /// The leaf of the compact format, see [OnDiskCompactNodes]. The number of bytes of its path the cursor has taken is in the
+    /// node code, above the byte of the code. While some remain, `nodeImplData` has the length of the path in the node, that of
+    /// its terminator and the number of bytes that the former takes before the code.
+    PATH_LEAF
+    {
+        private static final int TERMINATOR_SHIFT = 16;
+        private static final int LENGTH_BYTES_SHIFT = 20;
+
+        @Override
+        public void load(OnDiskCursor<?> state)
+        {
+            int nodeCode = state.nodeCode;
+            long postCodePos = state.postCodePos;
+            int info = OnDiskCompactNodes.LEAVES[nodeCode & CODE_MASK];
+            int length = info & OnDiskCompactNodes.PATH_LENGTH_MASK;
+            int lengthBytes = 0;
+            if (length == OnDiskCompactNodes.LENGTH_IN_BYTE)
+            {
+                length = state.readByteBefore(postCodePos);
+                lengthBytes = 1;
+            }
+            int terminator = (info >> OnDiskCompactNodes.TERMINATOR_SHIFT) & OnDiskCompactNodes.TERMINATOR_MASK;
+            if (nodeCode >>> CODE_BITS < length + terminator)
+            {
+                state.nodeImplData = length | terminator << TERMINATOR_SHIFT | lengthBytes << LENGTH_BYTES_SHIFT;
+                return;
+            }
+            state.nodeImplData = 0;
+            if (state.currentFullNodePostCodePos != postCodePos)
+                throw OnDiskCursor.corrupt("chained prefix to leaf nodes at " + state.currentFullNodePostCodePos);
+            loadContent(state, info, postCodePos - lengthBytes - length, postCodePos);
+        }
+
+        private void loadContent(OnDiskCursor<?> state, int info, long contentEnd, long postCodePos)
+        {
+            if ((info & OnDiskCompactNodes.OMITS_BYTE) != 0)
+                state.getLeafContent(contentEnd, info);
+            else
+                presentLeaf(state, false, lengthPosition(info, contentEnd, postCodePos));
+        }
+
+        /// The position of the length of the content of a leaf that leaves nothing of it out, or that of its code if the leaf has
+        /// no length.
+        private long lengthPosition(int info, long contentEnd, long postCodePos)
+        {
+            return (info & OnDiskCompactNodes.HAS_CONTENT_LENGTH) != 0 ? contentEnd : postCodePos + 1;
+        }
+
+        private long contentEnd(OnDiskCursor<?> state, int info, long postCodePos)
+        {
+            int length = info & OnDiskCompactNodes.PATH_LENGTH_MASK;
+            return length == OnDiskCompactNodes.LENGTH_IN_BYTE ? postCodePos - 1 - state.readByteBefore(postCodePos)
+                                                               : postCodePos - length;
+        }
+
+        /// The length of the whole path.
+        private int pathLength(long data)
+        {
+            return ((int) data & 0xFFFF) + ((int) data >> TERMINATOR_SHIFT & 0xF);
+        }
+
+        private int pathByte(OnDiskCursor<?> state, long data, int index)
+        {
+            int length = (int) data & 0xFFFF;
+            if (index < length)
+                return state.readByteBefore(pathStart(state.postCodePos, data) + index + 1);
+            return index == pathLength(data) - 1 ? 0x38 : 0x00;
+        }
+
+        @Override
+        public long advance(OnDiskCursor<?> state)
+        {
+            long data = state.nodeImplData;
+            int taken = state.nodeCode >>> CODE_BITS;
+            if (taken >= pathLength(data))
+                return OnDiskCursor.NO_CHILD;
+            return descend(state, data, taken + 1, pathByte(state, data, taken));
+        }
+
+        /// Move to the position below the first `taken` bytes of the path, the last of which is `lastByte`. This does what
+        /// [#load] would for that position.
+        private long descend(OnDiskCursor<?> state, long data, int taken, int lastByte)
+        {
+            long postCodePos = state.postCodePos;
+            int nodeCode = state.nodeCode & CODE_MASK;
+            long encodedPosition = state.currentEncodedPosition + Cursor.DEPTH_ADJUSTMENT_ONE * (taken - 1 - (state.nodeCode >>> CODE_BITS));
+            state.descendInside(Cursor.positionForDescentWithByte(encodedPosition, lastByte), nodeCode | taken << CODE_BITS);
+            if (taken == pathLength(data))
+            {
+                state.nodeImplData = 0;
+                loadContent(state, OnDiskCompactNodes.LEAVES[nodeCode], pathStart(postCodePos, data), postCodePos);
+            }
+            return state.currentEncodedPosition;
+        }
+
+        private long pathStart(long postCodePos, long data)
+        {
+            return postCodePos - ((int) data >> LENGTH_BYTES_SHIFT) - ((int) data & 0xFFFF);
+        }
+
+        @Override
+        public long advanceMultiple(OnDiskCursor<?> state, TransitionsReceiver receiver)
+        {
+            long data = state.nodeImplData;
+            int taken = state.nodeCode >>> CODE_BITS;
+            int last = pathLength(data) - 1;
+            if (taken > last)
+                return OnDiskCursor.NO_CHILD;
+            if (receiver != null)
+            {
+                int toLast = Math.min((int) data & 0xFFFF, last);
+                if (taken < toLast)
+                    state.addPathBytes(receiver, pathStart(state.postCodePos, data) + taken, toLast - taken);
+                for (int i = Math.max(taken, toLast); i < last; ++i)
+                    receiver.addPathByte(0x00);
+            }
+            return descend(state, data, last + 1, pathByte(state, data, last));
+        }
+
+        @Override
+        public long skipTo(OnDiskCursor<?> state, int transition)
+        {
+            long data = state.nodeImplData;
+            int taken = state.nodeCode >>> CODE_BITS;
+            if (taken >= pathLength(data))
+                return OnDiskCursor.NO_CHILD;
+            int nextByte = pathByte(state, data, taken);
+            if (Cursor.direction(state.currentEncodedPosition).lt(nextByte, transition))
+                return OnDiskCursor.NO_CHILD;
+            return descend(state, data, taken + 1, nextByte);
+        }
+
+        @Override
+        public <T> T getContent(OnDiskCursor<T> state, Direction direction, int nodeCode, long postCodePos)
+        {
+            int info = OnDiskCompactNodes.LEAVES[nodeCode & CODE_MASK];
+            if ((info & OnDiskCompactNodes.OMITS_BYTE) != 0)
+                throw OnDiskCursor.corrupt("range trie leaf without the start of its content at " + postCodePos);
+            return state.readContentAtPos(lengthPosition(info, contentEnd(state, info, postCodePos), postCodePos));
+        }
+
+        @Override
+        public long getFirstChild(OnDiskCursor<?> state, Direction direction, int nodeCode, long postCodePos)
+        {
+            return OnDiskCursor.NO_CHILD;
+        }
+
+        @Override
+        long dataStart(OnDiskCursor<?> state, int nodeCode, long postCodePos)
+        {
+            int info = OnDiskCompactNodes.LEAVES[nodeCode & CODE_MASK];
+            long contentEnd = contentEnd(state, info, postCodePos);
+            return state.leafContentStart(contentEnd, info);
+        }
+
+        @Override
+        public String dump(OnDiskCursor<?> state)
+        {
+            StringBuilder s = new StringBuilder("Leaf: ");
+            for (int i = state.nodeCode >>> CODE_BITS; i < pathLength(state.nodeImplData); ++i)
+                s.append(String.format("%02x", pathByte(state, state.nodeImplData, i)));
+            return s.append(" ").append(state.content).toString();
+        }
+    },
+
+    /// The chain of the compact format, with its transitions in the order they are taken. The number of them the cursor has
+    /// taken is in the node code, above the byte of the code. `nodeImplData` has the length and above it the number of bytes
+    /// that it takes before the code.
+    FORWARD_CHAIN
+    {
+        private static final int LENGTH_BYTES_SHIFT = 16;
+
+        private int length(OnDiskCursor<?> state, int nodeCode, long postCodePos)
+        {
+            int length = (nodeCode & CODE_MASK) - OnDiskCompactNodes.CHAIN_CODES + 1;
+            return length <= OnDiskCompactNodes.CHAIN_LENGTHS_IN_CODE ? length : lengthInByte(state, postCodePos);
+        }
+
+        private int lengthInByte(OnDiskCursor<?> state, long postCodePos)
+        {
+            return state.readByteBefore(postCodePos) + 1 | 1 << LENGTH_BYTES_SHIFT;
+        }
+
+        /// The number of bytes of the node before the code.
+        private int size(int length)
+        {
+            return (length & 0xFFFF) + (length >> LENGTH_BYTES_SHIFT);
+        }
+
+        @Override
+        public void load(OnDiskCursor<?> state)
+        {
+            state.nodeImplData = length(state, state.nodeCode, state.postCodePos);
+        }
+
+        @Override
+        public long advance(OnDiskCursor<?> state)
+        {
+            return descend(state, nextByte(state));
+        }
+
+        private int nextByte(OnDiskCursor<?> state)
+        {
+            return state.readByteBefore(state.postCodePos - size((int) state.nodeImplData) + (state.nodeCode >>> CODE_BITS) + 1);
+        }
+
+        private long descend(OnDiskCursor<?> state, int nextByte)
+        {
+            long nextPos = Cursor.positionForDescentWithByte(state.currentEncodedPosition, nextByte);
+            int length = (int) state.nodeImplData;
+            int taken = (state.nodeCode >>> CODE_BITS) + 1;
+            if (taken < (length & 0xFFFF))
+            {
+                state.descendInside(nextPos, (state.nodeCode & CODE_MASK) | taken << CODE_BITS);
+                return nextPos;
+            }
+            return state.descendInto(nextPos, state.postCodePos - size(length));
+        }
+
+        @Override
+        public long advanceMultiple(OnDiskCursor<?> state, TransitionsReceiver receiver)
+        {
+            int length = (int) state.nodeImplData;
+            long child = state.postCodePos - size(length);
+            int last = (length & 0xFFFF) - 1;
+            int taken = state.nodeCode >>> CODE_BITS;
+            if (receiver != null && taken < last)
+                state.addPathBytes(receiver, child + taken, last - taken);
+            long encodedPosition = state.currentEncodedPosition + Cursor.DEPTH_ADJUSTMENT_ONE * (last - taken);
+            int nextByte = state.readByteBefore(child + last + 1);
+            return state.descendInto(Cursor.positionForDescentWithByte(encodedPosition, nextByte), child);
+        }
+
+        @Override
+        public long skipTo(OnDiskCursor<?> state, int transition)
+        {
+            int nextByte = nextByte(state);
+            if (Cursor.direction(state.currentEncodedPosition).lt(nextByte, transition))
+                return OnDiskCursor.NO_CHILD;
+            return descend(state, nextByte);
+        }
+
+        @Override
+        public long getFirstChild(OnDiskCursor<?> state, Direction direction, int nodeCode, long postCodePos)
+        {
+            return postCodePos - size(length(state, nodeCode, postCodePos));
+        }
+
+        @Override
+        public String dump(OnDiskCursor<?> state)
+        {
+            StringBuilder s = new StringBuilder("Chain: ");
+            int length = (int) state.nodeImplData;
+            long child = state.postCodePos - size(length);
+            for (int i = state.nodeCode >>> CODE_BITS; i < (length & 0xFFFF); ++i)
+                s.append(String.format("%02x", state.readByteBefore(child + i + 1)));
+            return s.append(" --> ").append(child).toString();
+        }
+    },
+
+    /// The sparse node of the compact format, which has the distances between consecutive children. The one written last is at
+    /// the start of the node. While the cursor is on the node, `nodeCode` has the result of [#decode], and `nodeImplData` the
+    /// index of the next child and above it its distance from the start of the node.
+    SIZED_SPARSE
+    {
+        private static final int INDEX_BITS = 8;
+        private static final int INDEX_MASK = 0xFF;
+
+        /// The code with what it stands for above it: the number of children, the number of bytes that takes before the code,
+        /// the bytes of each distance, and whether the last child is the one at the start of the node, or else the first.
+        private int decode(OnDiskCursor<?> state, int nodeCode, long postCodePos)
+        {
+            int code = nodeCode & CODE_MASK;
+            int bytes;
+            int length;
+            int isLastNear;
+            int lengthBytes = 0;
+            if (code < OnDiskCompactNodes.WIDE_SPARSE_CODES)
+            {
+                bytes = 1 + (code >> 4 & 1);
+                isLastNear = code >> 5 & 1;
+                length = code & OnDiskCompactNodes.SPARSE_LENGTHS_IN_CODE;
+            }
+            else
+            {
+                bytes = 3 + (code & 1);
+                isLastNear = code >> 1 & 1;
+                length = OnDiskCompactNodes.SPARSE_LENGTHS_IN_CODE;
+            }
+            if (length == OnDiskCompactNodes.SPARSE_LENGTHS_IN_CODE)
+            {
+                length = state.readByteBefore(postCodePos);
+                if (length > OnDiskCompactNodes.MAX_SPARSE_LENGTH)
+                    throw OnDiskCursor.corrupt("sparse node with too many children before position " + postCodePos);
+                lengthBytes = 1;
+            }
+            return code | length + 2 << 8 | lengthBytes << 16 | bytes << 17 | isLastNear << 20;
+        }
+
+        private int length(int node)
+        {
+            return node >> 8 & 0xFF;
+        }
+
+        private int bytes(int node)
+        {
+            return node >> 17 & 7;
+        }
+
+        private boolean isLastNear(int node)
+        {
+            return (node & 1 << 20) != 0;
+        }
+
+        /// The end of the transitions, which are read backwards from there. The distances follow.
+        private long transitionsEnd(long postCodePos, int node)
+        {
+            return postCodePos - (node >> 16 & 1);
+        }
+
+        private long base(long postCodePos, int node)
+        {
+            int length = length(node);
+            return transitionsEnd(postCodePos, node) - length - (length - 1) * bytes(node);
+        }
+
+        /// The distance of a child from the start of the node.
+        private long distance(OnDiskCursor<?> state, long postCodePos, int node, int index)
+        {
+            int length = length(node);
+            int bytes = bytes(node);
+            long end = transitionsEnd(postCodePos, node) - length;
+            return isLastNear(node) ? state.sumSizedInts(end - index * bytes, length - 1 - index, bytes)
+                                    : state.sumSizedInts(end, index, bytes);
+        }
+
+        @Override
+        public void load(OnDiskCursor<?> state)
+        {
+            int node = decode(state, state.nodeCode, state.postCodePos);
+            state.nodeCode = node;
+            int index = Cursor.direction(state.currentEncodedPosition).isForward() ? 0 : length(node) - 1;
+            state.nodeImplData = index | distance(state, state.postCodePos, node, index) << INDEX_BITS;
+        }
+
+        @Override
+        public long advance(OnDiskCursor<?> state)
+        {
+            long data = state.nodeImplData;
+            int index = (int) data & INDEX_MASK;
+            return descend(state, index, data >> INDEX_BITS, transition(state, index));
+        }
+
+        private int transition(OnDiskCursor<?> state, int index)
+        {
+            return state.readByteBefore(transitionsEnd(state.postCodePos, state.nodeCode) - index);
+        }
+
+        private long descend(OnDiskCursor<?> state, int index, long distance, int transition)
+        {
+            Direction direction = Cursor.direction(state.currentEncodedPosition);
+            long postCodePos = state.postCodePos;
+            int node = state.nodeCode;
+            int length = length(node);
+            int next = index + direction.increase;
+            if (direction.inLoop(next, 0, length - 1))
+            {
+                // The distance between two children is listed for the later one.
+                int bytes = bytes(node);
+                long size = state.readSizedInt(transitionsEnd(postCodePos, node) - length - (Math.max(index, next) - 1) * bytes, bytes);
+                long nextDistance = isLastNear(node) == direction.isForward() ? distance - size : distance + size;
+                state.addBacktrack(postCodePos, node, next | nextDistance << INDEX_BITS);
+            }
+            long base = base(postCodePos, node);
+            return state.descendInto(Cursor.positionForDescentWithByte(state.currentEncodedPosition, transition),
+                                     OnDiskCursor.checkChild(base - distance, base));
+        }
+
+        @Override
+        public long skipTo(OnDiskCursor<?> state, int transition)
+        {
+            Direction direction = Cursor.direction(state.currentEncodedPosition);
+            int first = (int) state.nodeImplData & INDEX_MASK;
+            int length = length(state.nodeCode);
+            int index = first;
+            int next;
+            while (direction.lt(next = transition(state, index), transition))
+            {
+                index += direction.increase;
+                if (!direction.inLoop(index, 0, length - 1))
+                    return OnDiskCursor.NO_CHILD;
+            }
+            long distance = index == first ? state.nodeImplData >> INDEX_BITS
+                                           : distance(state, state.postCodePos, state.nodeCode, index);
+            return descend(state, index, distance, next);
+        }
+
+        @Override
+        public long getFirstChild(OnDiskCursor<?> state, Direction direction, int nodeCode, long postCodePos)
+        {
+            int node = decode(state, nodeCode, postCodePos);
+            long base = base(postCodePos, node);
+            return OnDiskCursor.checkChild(base - distance(state, postCodePos, node, direction.select(0, length(node) - 1)), base);
+        }
+
+        @Override
+        public String dump(OnDiskCursor<?> state)
+        {
+            int node = decode(state, state.nodeCode, state.postCodePos);
+            long base = base(state.postCodePos, node);
+            StringBuilder s = new StringBuilder("Sized sparse").append(bytes(node));
+            for (int i = 0; i < length(node); ++i)
+                s.append(String.format("\n%02x --> %d",
+                                       state.readByteBefore(transitionsEnd(state.postCodePos, node) - i),
+                                       base - distance(state, state.postCodePos, node, i)));
+            return s.toString();
+        }
+    },
+
+    /// Codes of the compact format that stand for nothing.
+    UNUSED
+    {
+        @Override
+        public void load(OnDiskCursor<?> state)
+        {
+            throw unused(state.nodeCode, state.postCodePos);
+        }
+
+        private RuntimeException unused(int nodeCode, long postCodePos)
+        {
+            return OnDiskCursor.corrupt("invalid node code " + (nodeCode & CODE_MASK) + " at position " + postCodePos);
+        }
+
+        @Override
+        public long advance(OnDiskCursor<?> state)
+        {
+            throw unused(state.nodeCode, state.postCodePos);
+        }
+
+        @Override
+        public long skipTo(OnDiskCursor<?> state, int transition)
+        {
+            throw unused(state.nodeCode, state.postCodePos);
+        }
+
+        @Override
+        public long getFirstChild(OnDiskCursor<?> state, Direction direction, int nodeCode, long postCodePos)
+        {
+            throw unused(nodeCode, postCodePos);
+        }
+
+        @Override
+        public String dump(OnDiskCursor<?> state)
+        {
+            return "Unused";
+        }
     };
+
+    /// The bits of a node code that are in the file. The types that a cursor goes through without moving to another node in the
+    /// file keep how far it is in the bits above them.
+    static final int CODE_BITS = 8;
+    static final int CODE_MASK = 0xFF;
 
     /// The position where the bytes of the branch rooted at the given node start, if the branch was written without
     /// anything else in between. That is where its furthest leaf starts: the furthest child of a node is its first or its
@@ -863,18 +1339,13 @@ enum OnDiskReadNodeType
     {
         while (true)
         {
-            OnDiskReadNodeType type = selectNodeImpl(nodeCode);
+            OnDiskReadNodeType type = state.nodeType(nodeCode);
             long child = type.getFirstChild(state, Direction.FORWARD, nodeCode, postCodePos);
             if (child == OnDiskCursor.NO_CHILD)
-            {
-                if (type == LEAF)
-                    return maybeSkipOverContent(state, postCodePos + 1, true);
-                long pos = maybeSkipOverContent(state, postCodePos, (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) != 0);
-                return maybeSkipOverContent(state, pos, (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0);
-            }
+                return type.dataStart(state, nodeCode, postCodePos);
             OnDiskCursor.checkChild(child, postCodePos);
             int childCode = state.readByteBefore(child);
-            if (selectNodeImpl(childCode) == RELAY)
+            if (state.nodeType(childCode) == RELAY)
                 child = RELAY.getFirstChild(state, Direction.FORWARD, childCode, child - 1);
             child = Math.min(child, type.getFirstChild(state, Direction.REVERSE, nodeCode, postCodePos));
             OnDiskCursor.checkChild(child, postCodePos);
@@ -943,6 +1414,12 @@ enum OnDiskReadNodeType
         return null; // overridden by leaf and prefix
     }
 
+    /// Where the data of a node without children starts.
+    long dataStart(OnDiskCursor<?> state, int nodeCode, long postCodePos)
+    {
+        throw new AssertionError(); // overridden by the types that can be without children
+    }
+
     /// Return the position of the first child in the given direction of the node described by `nodeCode` and
     /// `postCodePos`; the child in question may be a no-transition one, such as the child of a prefix or relay node.
     /// This is used to descend to the nearest content of a branch and is called for nodes other than
@@ -990,6 +1467,17 @@ enum OnDiskReadNodeType
         SPARSE, SPARSE, SPARSE, SPARSE, SPARSE, SPARSE, SPARSE, SPARSE,
         SPARSE, SPARSE, SPARSE, SPARSE, BITMAP, DENSE, PREFIX, RELAY
     };
+
+    /// The node types by the whole code, of the format above and of the compact one.
+    static final OnDiskReadNodeType[] TYPES = new OnDiskReadNodeType[256];
+    static final OnDiskReadNodeType[] COMPACT_TYPES;
+
+    static
+    {
+        for (int code = 0; code < TYPES.length; ++code)
+            TYPES[code] = selectNodeImpl(code);
+        COMPACT_TYPES = OnDiskCompactNodes.nodeTypes(TYPES);
+    }
 
     /// Selects the appropriate OnDiskReadNodeType based on the node code.
     static OnDiskReadNodeType selectNodeImpl(int nodeCode)

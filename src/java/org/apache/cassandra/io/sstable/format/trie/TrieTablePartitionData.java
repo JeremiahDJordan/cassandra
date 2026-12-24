@@ -24,10 +24,10 @@ import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.EncodingStats;
 
-/// On-disk payload of the root of each partition in a [TrieTableFormat] SSTable (`TYPE_PARTITION_DATA`).
+/// What the root of a partition in a [TrieTableFormat] SSTable has in its payload, see [TrieTableSerDe].
 ///
-/// Carries the exact row, tombstone, and deletion-branch metadata needed by both legacy [TrieBackedPartition] reads
-/// and tombstone-independent reads without walking the partition's deletion branch.
+/// The numbers of rows, tombstones and deletion markers are exact, so reads don't have to walk the deletion branch of the
+/// partition for them.
 public final class TrieTablePartitionData implements TrieBackedPartition.PartitionMarker
 {
     /// The partition key, if this was read from an sstable.

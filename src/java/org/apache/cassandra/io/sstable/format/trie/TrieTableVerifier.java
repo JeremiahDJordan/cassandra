@@ -270,7 +270,7 @@ public class TrieTableVerifier implements IVerifier
                         throw corrupt("TrieTable partition " + key + " is not indexed by its key");
                     if (filter != null && !filter.isPresent(key))
                         throw corrupt("TrieTable partition " + key + " is not in the Bloom filter");
-                    end = root + sstable.frameTrailerSize();
+                    end = sstable.frameEnd(start, root);
                     if (count++ == 0)
                         first = key;
                     last = key;

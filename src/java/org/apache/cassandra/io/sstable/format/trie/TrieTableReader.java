@@ -229,7 +229,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
     /// The key of the partition whose root is at `root` in the `Data.db` read through `dataFile`.
     static ByteBuffer partitionKeyAt(RebuffererFactory dataFile, long root)
     {
-        try (OnDiskCursor<ByteBuffer> cursor = new OnDiskCursor<>(TrieTableSerDe::deserializePartitionKey,
+        try (OnDiskCursor<ByteBuffer> cursor = new OnDiskCursor<>(OnDiskCursor.DataDeserializer.compact(TrieTableSerDe::deserializePartitionKey),
                                                                   dataFile,
                                                                   TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                                                   Direction.FORWARD,
@@ -391,10 +391,10 @@ public class TrieTableReader extends SSTableReaderWithFilter
         }
     }
 
-    /// The size of the trailer that follows the root of a partition.
-    int frameTrailerSize()
+    /// The position in `Data.db` where the frame ends that starts at `start` and has its root at `root`.
+    long frameEnd(long start, long root)
     {
-        return FrameTrailer.of(dfile).size;
+        return root + FrameTrailer.of(dfile).size(root - start);
     }
 
     /// Checks the frame of the partition whose root is at `root` with its checksum or, if the data is compressed, those of
@@ -418,9 +418,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
                     crc.update(buffer, 0, chunk);
                 position += chunk;
             }
-            byte[] trailer = new byte[trailerFormat.size];
-            in.readFully(trailer);
-            trailerFormat.check(ByteBuffer.wrap(trailer), start, root, crc);
+            trailerFormat.check(in, start, root, crc);
             return start;
         }
         catch (IOException e)

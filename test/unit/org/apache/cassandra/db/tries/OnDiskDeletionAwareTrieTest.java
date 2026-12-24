@@ -26,6 +26,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -65,10 +67,22 @@ public class OnDiskDeletionAwareTrieTest
     @Parameterized.Parameter
     public TrieUtil.OnDiskWriterKind kind = TrieUtil.IMMEDIATE;
 
+    @Before
+    public void useNodes()
+    {
+        TrieUtil.useNodesOf(kind);
+    }
+
+    @After
+    public void useDefaultNodes()
+    {
+        TrieUtil.useNodesOf(TrieUtil.IMMEDIATE);
+    }
+
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> kinds()
     {
-        return TrieUtil.asParameters(TrieUtil.ON_DISK_WRITER_KINDS);
+        return TrieUtil.asParameters(TrieUtil.withCompact(TrieUtil.ON_DISK_WRITER_KINDS));
     }
 
     @BeforeClass
@@ -83,6 +97,12 @@ public class OnDiskDeletionAwareTrieTest
     /// serialized alongside the values for the round trip to compare equal.
     static class LiveSerDe implements OnDiskTrieWriter.DataSerializer<LivePoint>, OnDiskCursor.DataDeserializer<LivePoint>
     {
+        @Override
+        public boolean isCompact()
+        {
+            return TrieUtil.compactNodes;
+        }
+
         @Override
         public void serialize(DataOutputPlus out, LivePoint value) throws IOException
         {
@@ -104,6 +124,12 @@ public class OnDiskDeletionAwareTrieTest
 
     static class MarkerSerDe implements OnDiskTrieWriter.DataSerializer<DeletionMarker>, OnDiskCursor.DataDeserializer<DeletionMarker>
     {
+        @Override
+        public boolean isCompact()
+        {
+            return TrieUtil.compactNodes;
+        }
+
         @Override
         public void serialize(DataOutputPlus out, DeletionMarker value) throws IOException
         {
@@ -1109,6 +1135,12 @@ public class OnDiskDeletionAwareTrieTest
     static class UntrustedLiveSerDe implements OnDiskTrieWriter.DataSerializer<LivePoint>, OnDiskCursor.DataDeserializer<LivePoint>
     {
         @Override
+        public boolean isCompact()
+        {
+            return TrieUtil.compactNodes;
+        }
+
+        @Override
         public void serialize(DataOutputPlus out, LivePoint value) throws IOException
         {
             out.writeInt(value.timestamp);
@@ -1123,6 +1155,12 @@ public class OnDiskDeletionAwareTrieTest
 
     static class UntrustedMarkerSerDe implements OnDiskTrieWriter.DataSerializer<DeletionMarker>, OnDiskCursor.DataDeserializer<DeletionMarker>
     {
+        @Override
+        public boolean isCompact()
+        {
+            return TrieUtil.compactNodes;
+        }
+
         @Override
         public void serialize(DataOutputPlus out, DeletionMarker value) throws IOException
         {

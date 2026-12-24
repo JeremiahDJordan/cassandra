@@ -310,9 +310,21 @@ public class TrieTableWriter extends SSTableWriter
                 {
                     partitionSerDe.serialize(out, content);
                 }
+
+                @Override
+                public boolean isCompact()
+                {
+                    return true;
+                }
+
+                @Override
+                public boolean serializeLeaf(DataOutputPlus out, Object content) throws IOException
+                {
+                    return partitionSerDe.serializeLeaf(out, content);
+                }
             };
             this.markerSerDe = new TrieTableSerDe.MarkerSerDe(header);
-            OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> markerSerializer = (out, marker) -> partitionMarkerSerDe.serialize(out, marker);
+            OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> markerSerializer = OnDiskTrieWriter.DataSerializer.compact((out, marker) -> partitionMarkerSerDe.serialize(out, marker));
             this.trieWriter = OnDiskDeletionAwareTrieWriter.create(contentSerializer, markerSerializer, dataOut, OnDiskNodeWriter.Type.IMMEDIATE,
                                                                    (content, path, length) -> length == 0 ? flushedPartitionData : content);
             partWriter = new TrieTablePartitionWriter(dataOut, contentSerializer, markerSerializer, liveSummary);
@@ -935,10 +947,11 @@ public class TrieTableWriter extends SSTableWriter
                && Arrays.equals(source.footer().regularIndexes, regularIndexes);
     }
 
-    /// Copies the frame of the partition `key` of the sstable `scan` reads, whose root is at `sourceRoot`, as it is. The
+    /// Copies what is below the root of the partition `key` of the sstable `scan` reads, whose root is at `sourceRoot` and has
+    /// its children at `sourceChildrenEnd`, and writes a new root, whose stats are encoded against those of this sstable. The
     /// sstable must pass [#canCopyPartitionsOf], and the partition must have a [LiveSummary] and nothing to purge. The
     /// frame is checked as it is copied, for which the scan must be a [verifying][TrieTableReader#openVerifyingScan] one.
-    public void copyPartition(DecoratedKey key, TrieTableReader.Scan scan, long sourceRoot,
+    public void copyPartition(DecoratedKey key, TrieTableReader.Scan scan, long sourceRoot, long sourceChildrenEnd,
                               DeletionAwareTrie<Object, TrieTombstoneMarker> sourcePartition, TrieTablePartitionData partitionData)
     {
         checkState(activeKey == null, "A partition is being written");
@@ -948,19 +961,18 @@ public class TrieTableWriter extends SSTableWriter
         if (sourceRoot <= 0)
             throw source.corrupt(new CorruptSSTableException(new IOException("Invalid TrieTable partition root position " + sourceRoot),
                                                              source.dataFileHandle().path()));
-        long frameStart = dataWriter.position();
-        liveStats.start();
-        liveSummary.start();
-        long sourceStart;
-        long frameLength;
+        long frameStart = beginFrame();
         FrameTrailer sourceTrailer = FrameTrailer.of(source.dataFileHandle());
-        CRC32C checksum = sourceTrailer.hasChecksum || frameTrailer.hasChecksum ? new CRC32C() : null;
+        CRC32C checksum = sourceTrailer.hasChecksum ? new CRC32C() : null;
         try (FileDataInput in = scan.data().createReader())
         {
             collectCopiedPartitionStats(sourcePartition, partitionData.liveSummary, partitionData.encodingStats);
             in.seek(sourceRoot);
-            sourceStart = sourceTrailer.readStart(in, sourceRoot);
-            frameLength = sourceRoot - sourceStart;
+            long sourceStart = sourceTrailer.readStart(in, sourceRoot);
+            long frameLength = sourceRoot - sourceStart;
+            long branchLength = sourceChildrenEnd - sourceStart;
+            if (branchLength <= 0 || branchLength >= frameLength)
+                throw new IOException("Invalid TrieTable partition frame trailer at " + sourceRoot);
             in.seek(sourceStart);
             int bufferLength = (int) Math.min(frameLength, 1 << 16);
             if (copyBuffer.length < bufferLength)
@@ -972,12 +984,11 @@ public class TrieTableWriter extends SSTableWriter
                 in.readFully(buffer, 0, chunk);
                 if (checksum != null)
                     checksum.update(buffer, 0, chunk);
-                writeCopied(buffer, chunk);
+                if (copied < branchLength)
+                    writeCopied(buffer, (int) Math.min(chunk, branchLength - copied));
                 copied += chunk;
             }
-            byte[] trailer = new byte[sourceTrailer.size];
-            in.readFully(trailer);
-            sourceTrailer.check(ByteBuffer.wrap(trailer), sourceStart, sourceRoot, checksum);
+            sourceTrailer.check(in, sourceStart, sourceRoot, checksum);
         }
         catch (IOException | CorruptSSTableException e)
         {
@@ -985,9 +996,10 @@ public class TrieTableWriter extends SSTableWriter
         }
         try
         {
-            frameTrailer.write(dataWriter, frameLength, checksum != null ? (int) checksum.getValue() : 0);
-            addPartition(key, frameStart, frameStart + frameLength, partitionData);
-            observeLater(key, frameStart, frameStart + frameLength);
+            encodeAgainst(key, partitionData.encodingStats);
+            long root = partitionWriter.writeRootOfCopy(partitionData);
+            endFrame(key, frameStart, root, partitionData);
+            observeLater(key, frameStart, root);
         }
         catch (IOException e)
         {
@@ -1039,7 +1051,7 @@ public class TrieTableWriter extends SSTableWriter
     {
         try
         {
-            dataWriter.write(buffer, 0, length);
+            dataOut.write(buffer, 0, length);
         }
         catch (IOException e)
         {

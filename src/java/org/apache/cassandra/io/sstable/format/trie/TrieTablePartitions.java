@@ -151,6 +151,13 @@ public final class TrieTablePartitions implements AutoCloseable
         return root;
     }
 
+    /// The position in `Data.db` that the children of the root of the current partition end at. Only for one with a
+    /// [LiveSummary], and before the walk of a trie that [#trieForWalk] gives.
+    public long rootChildrenEnd()
+    {
+        return partitions.rootChildrenEnd();
+    }
+
     /// The content of the root of the current partition.
     public TrieTablePartitionData partitionData()
     {

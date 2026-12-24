@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db.tries;
 
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 import org.agrona.DirectBuffer;
@@ -41,6 +42,18 @@ public class TriePathReconstructor implements Cursor.ResettingTransitionsReceive
         if (newPos > keyBytes.length)
             keyBytes = Arrays.copyOf(keyBytes, Math.max(newPos + 16, keyBytes.length * 2));
         buffer.getBytes(pos, keyBytes, keyPos, count);
+        keyPos = newPos;
+    }
+
+    @Override
+    public void addPathBytes(ByteBuffer buffer, int pos, int count)
+    {
+        int newPos = keyPos + count;
+        if (newPos > keyBytes.length)
+            keyBytes = Arrays.copyOf(keyBytes, Math.max(newPos + 16, keyBytes.length * 2));
+        byte[] bytes = keyBytes;
+        for (int i = keyPos; i < newPos; ++i)
+            bytes[i] = buffer.get(pos++);
         keyPos = newPos;
     }
 

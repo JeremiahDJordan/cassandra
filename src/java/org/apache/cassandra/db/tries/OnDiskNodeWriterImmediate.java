@@ -42,10 +42,12 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
     /// The root of the trie last written, to be given to the node the trie is attached to if this is a nested writer.
     /// 0 if there is none.
     private long lastRoot = 0;
+    private final boolean isCompact;
 
     public OnDiskNodeWriterImmediate(DataOutputPlus out, OnDiskTrieWriter.DataSerializer<T> serializer)
     {
         super(out, serializer);
+        this.isCompact = serializer.isCompact();
     }
 
     /// A node on the current path, with the children that have been completed and written so far. One instance per
@@ -117,6 +119,15 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
         boolean hasPayload = node.descentContent != null || node.ascentContent != null || node.alternateBranch > 0;
         assert hasChildren || hasPayload;
 
+        if (isCompact && !hasChildren && node.ascentContent == null && node.alternateBranch <= 0)
+        {
+            long contentStart = out.position();
+            boolean omitsByte = serializer.serializeLeaf(out, node.descentContent);
+            node.reset();
+            OnDiskCompactNodes.writeLeafEnd(out, (int) (out.position() - contentStart), omitsByte, path, chainStart, chainEnd);
+            return;
+        }
+
         if (hasChildren)
             writeChildren(node);
 
@@ -125,7 +136,10 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
 
         node.reset();
 
-        OnDiskWriteNodeType.writeChain(out, path, chainStart, chainEnd);
+        if (isCompact)
+            OnDiskCompactNodes.writeChain(out, path, chainStart, chainEnd);
+        else
+            OnDiskWriteNodeType.writeChain(out, path, chainStart, chainEnd);
     }
 
     private void writeChildren(PathNode<T> node) throws IOException
@@ -137,9 +151,17 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
         if (node.childPositions[count - 1] != basePos)
             throw new IllegalStateException("Last written child at " + node.childPositions[count - 1] +
                                             " does not immediately precede its parent at " + basePos);
+        if (isCompact && count == 1)
+        {
+            OnDiskCompactNodes.writeOnlyChild(out, basePos, node.childTransitions, basePos);
+            return;
+        }
+        if (isCompact && OnDiskCompactNodes.writeSparse(out, node.childPositions, node.childTransitions, count, basePos, false))
+            return;
         long furthestDelta = basePos - node.childPositions[0];
         assert furthestDelta >= 0;
-        OnDiskWriteNodeType type = OnDiskWriteNodeType.selectChildrenType(furthestDelta, count);
+        OnDiskWriteNodeType type = isCompact ? OnDiskWriteNodeType.selectIndexedType(furthestDelta, 0, count)
+                                             : OnDiskWriteNodeType.selectChildrenType(furthestDelta, count);
         type.writeChildren(out, node.childPositions, node.childTransitions, count, basePos);
     }
 

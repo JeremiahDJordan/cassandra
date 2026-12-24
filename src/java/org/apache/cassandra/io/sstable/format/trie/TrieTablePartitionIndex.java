@@ -30,7 +30,9 @@ import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
+import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrie;
+import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.compress.CompressionMetadata;
@@ -60,12 +62,12 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 /// ```
 /// the partition's deletion-aware trie, its root last
 /// int crc32c                                                     (at the position of the root, if the data is not compressed)
-/// 40 bits frameLength, 24 bits magic                             (after the checksum, or at the position of the root)
+/// short frameLength, 24 bits magic                               (after the checksum, or at the position of the root)
 /// ```
 /// where `frameLength` is the distance from the start of the frame to the position of the root, and the checksum covers
-/// these bytes (see [FrameTrailer]). The root's content has the partition key and what the cells are encoded against (see
-/// [TrieTablePartitionData]), and all pointers of the trie are distances back from a node, so a frame stays valid
-/// wherever it is placed.
+/// these bytes. A length that does not fit is written as `short 0, long frameLength, short 0` (see [FrameTrailer]). The
+/// root's content has the partition key and what the cells are encoded against (see [TrieTablePartitionData]), and all
+/// pointers of the trie are distances back from a node, so what is below the root stays valid wherever it is placed.
 ///
 /// `Partitions.db` starts with a trie that leads to the root of each partition, written as the partitions are finished.
 /// As in the index of [org.apache.cassandra.io.sstable.format.bti.BtiFormat], the entry of a partition is at the shortest
@@ -199,7 +201,7 @@ public final class TrieTablePartitionIndex
 
     static OnDiskTrie<Entry> openTrie(RebuffererFactory partitions, long root)
     {
-        return OnDiskTrie.open(partitions, Entry::read, TrieBackedPartition.BYTE_COMPARABLE_VERSION, false, root);
+        return OnDiskTrie.open(partitions, OnDiskCursor.DataDeserializer.compact(Entry::read), TrieBackedPartition.BYTE_COMPARABLE_VERSION, false, root);
     }
 
     /// The position of the root of the only partition that can have the given key, or -1 if none can.
@@ -250,7 +252,7 @@ public final class TrieTablePartitionIndex
             this.file = file;
             this.layout = PageLayout.of(file);
             this.out = new TrieTableOutput(file, layout, 0, false);
-            this.trie = new ForwardOnDiskTrieWriter<>(out, Entry::write);
+            this.trie = new ForwardOnDiskTrieWriter<>(out, OnDiskTrieWriter.DataSerializer.compact(Entry::write));
             this.samples = new SamplesBuilder(Math.max(1, sampleInterval), maxSampleKeyBytes());
         }
 

@@ -23,6 +23,7 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskCursor;
+import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 
 /// Copies what is below the root of a partition that has a [LiveSummary] from its frame (see [TrieTablePartitionIndex])
@@ -52,11 +53,23 @@ public final class LivePartitionCopy implements ForwardOnDiskTrieWriter.BranchWr
         this.root = cursor.currentNodePosition();
         this.childrenEnd = cursor.currentNodeChildrenEnd();
         this.trailerFormat = FrameTrailer.of(reader.dataFileHandle());
-        long lengthPosition = root + trailerFormat.size - Long.BYTES;
-        long frameLength = FrameTrailer.length(read(lengthPosition, Long.BYTES).getLong());
-        this.frameStart = root - frameLength;
-        if (frameLength < 0 || frameStart < 0 || frameStart >= childrenEnd)
-            throw reader.corrupt(new IOException("Invalid TrieTable partition frame trailer at " + root));
+        try
+        {
+            this.frameStart = trailerFormat.readStart(trailer(), root);
+            if (frameStart >= childrenEnd)
+                throw new IOException("Invalid TrieTable partition frame trailer at " + root);
+        }
+        catch (IOException e)
+        {
+            throw reader.corrupt(e);
+        }
+    }
+
+    /// What is after the root, as much of it as a trailer can take.
+    private DataInputBuffer trailer()
+    {
+        int length = (int) Math.min(trailerFormat.maxSize(), reader.uncompressedLength() - root);
+        return new DataInputBuffer(read(root, length), false);
     }
 
     private ByteBuffer read(long position, int length)
@@ -93,7 +106,7 @@ public final class LivePartitionCopy implements ForwardOnDiskTrieWriter.BranchWr
         copy(childrenEnd, root, null, checksum);
         try
         {
-            trailerFormat.check(read(root, trailerFormat.size), frameStart, root, checksum);
+            trailerFormat.check(trailer(), frameStart, root, checksum);
         }
         catch (IOException e)
         {

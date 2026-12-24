@@ -130,6 +130,7 @@ public class OnDiskCursor<T> implements Cursor<T>
         this.rdr = new SharedStream(deserializer);
         this.byteComparableVersion = byteComparableVersion;
         this.contentStyle = contentStyle;
+        this.nodeTypes = deserializer.isCompact() ? OnDiskReadNodeType.COMPACT_TYPES : OnDiskReadNodeType.TYPES;
         this.swapContentSides = (contentStyle == ContentStyle.ORDERED || contentStyle == ContentStyle.RANGE) && !direction.isForward();
     }
 
@@ -180,13 +181,30 @@ public class OnDiskCursor<T> implements Cursor<T>
             buffer = Rebufferer.EMPTY.buffer();
         }
 
-        @SuppressWarnings("unchecked")
         public T deserialize(long startPos, int len)
+        {
+            return deserialize(startPos, len, false);
+        }
+
+        /// Reads the content of `len` bytes at `startPos`, before which [OnDiskCompactNodes#OMITTED_BYTE] comes if `omitsByte`.
+        @SuppressWarnings("unchecked")
+        T deserialize(long startPos, int len, boolean omitsByte)
         {
             payloadBytes += len;
             seekTo(startPos);
             try
             {
+                if (omitsByte)
+                {
+                    if (!rawPayloadMode)
+                        return deserializer.deserialize(OnDiskCompactNodes.OMITTED_BYTE, this, len);
+                    if (len >= maxRawPayloadLength)
+                        throw new IOException("Payload of " + len + " bytes at " + startPos + " exceeds the limit of " + maxRawPayloadLength);
+                    byte[] payload = new byte[len + 1];
+                    payload[0] = OnDiskCompactNodes.OMITTED_BYTE;
+                    readFully(payload, 1, len);
+                    return (T) ByteBuffer.wrap(payload);
+                }
                 if (rawPayloadMode)
                 {
                     if (len > maxRawPayloadLength)
@@ -210,9 +228,35 @@ public class OnDiskCursor<T> implements Cursor<T>
         }
     }
 
-    public interface DataDeserializer<T>
+    public interface DataDeserializer<T> extends OnDiskTrieWriter.NodeFormat
     {
         T deserialize(DataInputPlus rdr, int length) throws IOException;
+
+        /// Reads content that was written without its first byte (see [OnDiskTrieWriter.DataSerializer#serializeLeaf]), which
+        /// is given as `first`. The rest of it is `length` bytes.
+        default T deserialize(int first, DataInputPlus rdr, int length) throws IOException
+        {
+            throw new IOException("Unexpected leaf without the first byte of its content");
+        }
+
+        /// `deserializer` for a trie with compact nodes, all of whose leaves have the first byte of their content.
+        static <T> DataDeserializer<T> compact(DataDeserializer<T> deserializer)
+        {
+            return new DataDeserializer<>()
+            {
+                @Override
+                public T deserialize(DataInputPlus rdr, int length) throws IOException
+                {
+                    return deserializer.deserialize(rdr, length);
+                }
+
+                @Override
+                public boolean isCompact()
+                {
+                    return true;
+                }
+            };
+        }
 
         /// If this is for deletions, the deserializer for the deletion branch of a node with the given live content.
         default DataDeserializer<T> forBranchOf(@Nullable Object nodeContent)
@@ -289,6 +333,7 @@ public class OnDiskCursor<T> implements Cursor<T>
     final ByteComparable.Version byteComparableVersion;
     final ContentStyle contentStyle;
     final boolean swapContentSides;
+    private final OnDiskReadNodeType[] nodeTypes;
 
 
     Rebufferer.BufferHolder currentBH;
@@ -325,6 +370,12 @@ public class OnDiskCursor<T> implements Cursor<T>
     long currentFullNodePostCodePos;   // for tails
     int currentFullNodeCode;
 
+    /// The type of the node with the given code, in which only the byte that is in the file counts.
+    OnDiskReadNodeType nodeType(int nodeCode)
+    {
+        return nodeTypes[nodeCode & OnDiskReadNodeType.CODE_MASK];
+    }
+
     long descendInto(long encodedPosition, long nodePos)
     {
         return descendInto(encodedPosition, nodePos - 1, readByteBefore(nodePos));
@@ -340,9 +391,19 @@ public class OnDiskCursor<T> implements Cursor<T>
         this.currentEncodedPosition = encodedPosition & ~(MAY_HAVE_CONTENT_BIT | MAY_HAVE_DELETION_BRANCH_BIT);
         this.postCodePos = postCodePos;
         this.nodeCode = nodeCode;
-        this.currentImpl = OnDiskReadNodeType.selectNodeImpl(nodeCode);
+        this.currentImpl = nodeType(nodeCode);
         this.currentImpl.load(this); // may modify currentEncodedPosition
         return currentEncodedPosition;
+    }
+
+    /// Moves the cursor further down inside the path of the current node of the file, to a position without content.
+    void descendInside(long encodedPosition, int nodeCode)
+    {
+        this.content = null;
+        this.currentFullNodePostCodePos = postCodePos;
+        this.currentFullNodeCode = nodeCode;
+        this.currentEncodedPosition = encodedPosition;
+        this.nodeCode = nodeCode;
     }
 
     void descendPostPrefix(long nodePos)
@@ -350,7 +411,7 @@ public class OnDiskCursor<T> implements Cursor<T>
         // leave content, encodedPosition and full node pos and code unchanged
         this.nodeCode = readByteBefore(nodePos);
         this.postCodePos = nodePos - 1;
-        this.currentImpl = OnDiskReadNodeType.selectNodeImpl(nodeCode);
+        this.currentImpl = nodeType(nodeCode);
         this.currentImpl.load(this); // may modify currentEncodedPosition
     }
 
@@ -364,7 +425,7 @@ public class OnDiskCursor<T> implements Cursor<T>
         this.nodeCode = readByteBefore(nodePos);
         this.postCodePos = nodePos - 1;
 
-        this.currentImpl = OnDiskReadNodeType.selectNodeImpl(nodeCode);
+        this.currentImpl = nodeType(nodeCode);
         if (currentImpl == OnDiskReadNodeType.RELAY)
             throw corrupt("relay chain detected from " + (currentFullNodePostCodePos + 1));
 
@@ -531,6 +592,13 @@ public class OnDiskCursor<T> implements Cursor<T>
         return currentFullNodePostCodePos + 1;
     }
 
+    /// Whether the current node is a leaf that has the end of the path that leads to it, so that its bytes are not those of the
+    /// branch below that path.
+    public boolean isAtLeafWithPath()
+    {
+        return nodeType(currentFullNodeCode) == OnDiskReadNodeType.PATH_LEAF;
+    }
+
     /// The position the bytes of the branch rooted at the current node start at, where [#currentNodePosition] is their
     /// end. Only for tries whose branches are written in one piece, as [ForwardOnDiskTrieWriter] and
     /// [OnDiskNodeWriterImmediate] do, and nodes with content.
@@ -544,7 +612,7 @@ public class OnDiskCursor<T> implements Cursor<T>
     public long currentNodeChildrenEnd()
     {
         int code = currentFullNodeCode;
-        if (OnDiskReadNodeType.selectNodeImpl(code) != OnDiskReadNodeType.PREFIX
+        if (nodeType(code) != OnDiskReadNodeType.PREFIX
             || (code & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0
             || (code & OnDiskWriteNodeType.PREFIX_HAS_CHILD) == 0)
             return NO_CHILD;
@@ -636,7 +704,7 @@ public class OnDiskCursor<T> implements Cursor<T>
     long alternateBranch()
     {
         assert contentStyle == ContentStyle.ALTERNATE_BRANCH;
-        return OnDiskReadNodeType.selectNodeImpl(currentFullNodeCode)
+        return nodeType(currentFullNodeCode)
                                  .getAlternateBranch(this, currentFullNodeCode, currentFullNodePostCodePos);
     }
 
@@ -649,6 +717,34 @@ public class OnDiskCursor<T> implements Cursor<T>
         if (content != null)
             currentEncodedPosition |= MAY_HAVE_CONTENT_BIT;
         return currentPos;
+    }
+
+    /// Reads the content of a leaf of the compact format without the start of its content, see [OnDiskCompactNodes#LEAVES].
+    void getLeafContent(long end, int info)
+    {
+        if (contentStyle == ContentStyle.ORDERED || contentStyle == ContentStyle.RANGE)
+            throw corrupt("ordered trie leaf without the start of its content before position " + end);
+        int length = info >> OnDiskCompactNodes.CONTENT_LENGTH_SHIFT;
+        if ((info & OnDiskCompactNodes.HAS_CONTENT_LENGTH) != 0)
+        {
+            int vintLength = readVIntLength(end);
+            length = readContentLength(end, vintLength);
+            end -= vintLength;
+        }
+        if (length > end)
+            throw corrupt("content length " + length + " before position " + end);
+        content = rdr.deserialize(end - length, length, true);
+        if (content != null)
+            currentEncodedPosition |= MAY_HAVE_CONTENT_BIT;
+    }
+
+    /// Where the content of a leaf of the compact format starts.
+    long leafContentStart(long end, int info)
+    {
+        if ((info & OnDiskCompactNodes.HAS_CONTENT_LENGTH) == 0)
+            return end - (info >> OnDiskCompactNodes.CONTENT_LENGTH_SHIFT);
+        int vintLength = readVIntLength(end);
+        return end - vintLength - readContentLength(end, vintLength);
     }
 
     final T readContentAtPos(long currentPos)
@@ -701,7 +797,7 @@ public class OnDiskCursor<T> implements Cursor<T>
         nodeImplData = getStackNodeImplData(stackIndex);
         postCodePos = getStackPostCodePos(stackIndex);
         currentEncodedPosition = Cursor.encode(getStackDepth(stackIndex), 0, Cursor.direction(currentEncodedPosition));
-        return OnDiskReadNodeType.selectNodeImpl(nodeCode);
+        return nodeType(nodeCode);
     }
 
     /// Read the first byte of a variable-length-encoded unsigned integer, positioned immediately before position `pos`
@@ -777,6 +873,33 @@ public class OnDiskCursor<T> implements Cursor<T>
             return readSizedIntByBytes(pos, bytes);
     }
 
+    /// The sum of `count` unsigned ints of up to four bytes each, the first of which ends before `pos` and the others before it.
+    long sumSizedInts(long pos, int count, int bytes)
+    {
+        long sum = 0;
+        int inLong = Long.BYTES / bytes;
+        for (; count > 0; count -= inLong)
+        {
+            int read = Math.min(count, inLong);
+            long ints = readSizedInt(pos, read * bytes);
+            pos -= read * bytes;
+            switch (bytes)
+            {
+                case 1:
+                    sum += ((ints & 0x00FF00FF00FF00FFL) + (ints >>> 8 & 0x00FF00FF00FF00FFL)) * 0x0001000100010001L >>> 48;
+                    break;
+                case 2:
+                    ints = (ints & 0x0000FFFF0000FFFFL) + (ints >>> 16 & 0x0000FFFF0000FFFFL);
+                    sum += (ints & 0xFFFFFFFFL) + (ints >>> 32);
+                    break;
+                default:
+                    int bits = bytes * Byte.SIZE;
+                    sum += (ints & (1L << bits) - 1) + (ints >>> bits);
+            }
+        }
+        return sum;
+    }
+
     /// [#readSizedInt] for an int that is within 8 bytes of the start of the buffer, where it cannot be read as a long.
     private long readSizedIntByBytes(long pos, int bytes)
     {
@@ -791,6 +914,20 @@ public class OnDiskCursor<T> implements Cursor<T>
     {
         seekTo(filePos);
         return currentBuffer.get((int) (filePos - 1 - currentBufferOffset)) & 0xFF;
+    }
+
+    /// Give `receiver` the bytes `[start, start + count)` of the file.
+    void addPathBytes(TransitionsReceiver receiver, long start, int count)
+    {
+        while (count > 0)
+        {
+            seekTo(start + 1);
+            int offset = (int) (start - currentBufferOffset);
+            int inBuffer = Math.min(count, currentBuffer.limit() - offset);
+            receiver.addPathBytes(currentBuffer, offset, inBuffer);
+            start += inBuffer;
+            count -= inBuffer;
+        }
     }
 
     /// Seek in the file to make the data preceding `pos` available in `currentBuffer`.

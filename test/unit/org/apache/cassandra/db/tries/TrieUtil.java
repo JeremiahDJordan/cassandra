@@ -928,8 +928,23 @@ public class TrieUtil
         }
     }
 
+    /// Whether the serializers and deserializers of the tests use the compact nodes. Set by the tests that run with
+    /// [#COMPACT], see [#useNodesOf].
+    static boolean compactNodes;
+
+    static void useNodesOf(OnDiskWriterKind kind)
+    {
+        compactNodes = kind == COMPACT;
+    }
+
     static class IntegerSerDe implements OnDiskTrieWriter.DataSerializer<Integer>, OnDiskCursor.DataDeserializer<Integer>
     {
+        @Override
+        public boolean isCompact()
+        {
+            return TrieUtil.compactNodes;
+        }
+
         @Override
         public void serialize(DataOutputPlus out, Integer value) throws IOException
         {
@@ -946,6 +961,12 @@ public class TrieUtil
 
     static class StringSerDe implements OnDiskTrieWriter.DataSerializer<String>, OnDiskCursor.DataDeserializer<String>
     {
+        @Override
+        public boolean isCompact()
+        {
+            return TrieUtil.compactNodes;
+        }
+
         @Override
         public void serialize(DataOutputPlus out, String value) throws IOException
         {
@@ -964,6 +985,12 @@ public class TrieUtil
 
     static class RangeSerDe implements OnDiskTrieWriter.DataSerializer<TestRangeState>, OnDiskCursor.DataDeserializer<TestRangeState>
     {
+        @Override
+        public boolean isCompact()
+        {
+            return TrieUtil.compactNodes;
+        }
+
         @Override
         public void serialize(DataOutputPlus out, TestRangeState value) throws IOException
         {
@@ -1088,6 +1115,16 @@ public class TrieUtil
                                                                               pageAware(256),
                                                                               pageAware(64),
                                                                               pageAware(32));
+
+    /// The immediate writer with compact nodes.
+    public static final OnDiskWriterKind COMPACT = new OnDiskWriterKind("COMPACT", OnDiskNodeWriter.Type.IMMEDIATE, 0);
+
+    public static List<OnDiskWriterKind> withCompact(List<OnDiskWriterKind> kinds)
+    {
+        List<OnDiskWriterKind> all = new ArrayList<>(kinds);
+        all.add(COMPACT);
+        return all;
+    }
 
     /// Serializes the trie in memory with the given kind of writer and returns a trie that reads it back.
     public static <T> OnDiskTrie<T> onDiskRoundtrip(Trie<T> trie, boolean isOrdered, OnDiskTrieWriter.DataSerializer<T> serializer, OnDiskCursor.DataDeserializer<T> deserializer, OnDiskWriterKind kind)

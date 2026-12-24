@@ -37,7 +37,18 @@ import org.apache.cassandra.io.util.SequentialWriter;
 /// so part of the trie may have been written by then.
 public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
 {
-    public interface DataSerializer<T>
+    /// What the serializers and the deserializers of a trie say about its nodes, as nothing in the trie does.
+    public interface NodeFormat
+    {
+        /// Whether the trie has the compact nodes of [OnDiskCompactNodes]. The ones of messages and the commit log do not,
+        /// because their nodes are defined by the versions of those.
+        default boolean isCompact()
+        {
+            return false;
+        }
+    }
+
+    public interface DataSerializer<T> extends NodeFormat
     {
         /// Writes `value` to `out`. The writer takes the content's length from how far `out` moved.
         ///
@@ -52,6 +63,40 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
         default boolean startBranch(T value)
         {
             return false;
+        }
+
+        /// Writes the content of a leaf of a trie with compact nodes. If it starts with [OnDiskCompactNodes#OMITTED_BYTE],
+        /// this can leave that out and return true. The reader then gives the rest to
+        /// [OnDiskCursor.DataDeserializer#deserialize(int, org.apache.cassandra.io.util.DataInputPlus, int)].
+        default boolean serializeLeaf(DataOutputPlus out, T value) throws IOException
+        {
+            serialize(out, value);
+            return false;
+        }
+
+        /// `serializer` for a trie with compact nodes.
+        static <T> DataSerializer<T> compact(DataSerializer<T> serializer)
+        {
+            return new DataSerializer<>()
+            {
+                @Override
+                public void serialize(DataOutputPlus out, T value) throws IOException
+                {
+                    serializer.serialize(out, value);
+                }
+
+                @Override
+                public boolean startBranch(T value)
+                {
+                    return serializer.startBranch(value);
+                }
+
+                @Override
+                public boolean isCompact()
+                {
+                    return true;
+                }
+            };
         }
     }
 

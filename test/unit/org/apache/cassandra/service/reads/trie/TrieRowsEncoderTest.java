@@ -41,6 +41,7 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
@@ -71,6 +72,23 @@ public class TrieRowsEncoderTest extends CQLTester
             expected.add(Arrays.asList(key.getKey(), null, Int32Type.instance.decompose(10 * pk)));
         }
         assertEquals(expected, encoder.build(null));
+    }
+
+    @Test
+    public void testEmptyAndMissingValuesOfFirstRow() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s text static, v text, w text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, '')");
+        execute("INSERT INTO %s (pk, ck, w) VALUES (0, 1, '')");
+        PartitionPosition minimum = currentTableMetadata().partitioner.getMinimumToken().minKeyBound();
+        TrieRowsEncoder encoder = encoder(false);
+        encoder.add(read(new Range<>(minimum, minimum)));
+        EncodedRows rows = encoder.build(null);
+        assertEquals(2, rows.size());
+        ByteBuffer empty = ByteBufferUtil.EMPTY_BYTE_BUFFER;
+        ByteBuffer pk = Int32Type.instance.decompose(0);
+        assertEquals(Arrays.asList(pk, Int32Type.instance.decompose(0), null, empty, null), rows.get(0));
+        assertEquals(Arrays.asList(pk, Int32Type.instance.decompose(1), null, null, empty), rows.get(1));
     }
 
     @Test

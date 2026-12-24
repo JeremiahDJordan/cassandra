@@ -20,15 +20,20 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
 
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.PooledDirectDataOutputBuffer;
@@ -41,13 +46,68 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
+@RunWith(Parameterized.class)
 public class ForwardOnDiskTrieWriterTest
 {
-    private static final OnDiskTrieWriter.DataSerializer<byte[]> SERIALIZER = (out, value) -> out.write(value);
-    private static final OnDiskCursor.DataDeserializer<byte[]> DESERIALIZER = (in, length) -> {
-        byte[] value = new byte[length];
-        in.readFully(value);
-        return value;
+    @Parameterized.Parameters(name = "compact={0}")
+    public static Collection<Object[]> parameters()
+    {
+        return Arrays.asList(new Object[]{ false }, new Object[]{ true });
+    }
+
+    private static boolean isCompact;
+
+    public ForwardOnDiskTrieWriterTest(boolean isCompact)
+    {
+        ForwardOnDiskTrieWriterTest.isCompact = isCompact;
+    }
+
+    private static final OnDiskTrieWriter.DataSerializer<byte[]> SERIALIZER = new OnDiskTrieWriter.DataSerializer<>()
+    {
+        @Override
+        public void serialize(DataOutputPlus out, byte[] value) throws IOException
+        {
+            out.write(value);
+        }
+
+        @Override
+        public boolean isCompact()
+        {
+            return isCompact;
+        }
+
+        @Override
+        public boolean serializeLeaf(DataOutputPlus out, byte[] value) throws IOException
+        {
+            boolean omitsByte = value.length > 0 && value[0] == OnDiskCompactNodes.OMITTED_BYTE;
+            out.write(value, omitsByte ? 1 : 0, value.length - (omitsByte ? 1 : 0));
+            return omitsByte;
+        }
+    };
+    private static final OnDiskCursor.DataDeserializer<byte[]> DESERIALIZER = new OnDiskCursor.DataDeserializer<>()
+    {
+        @Override
+        public byte[] deserialize(DataInputPlus in, int length) throws IOException
+        {
+            byte[] value = new byte[length];
+            in.readFully(value);
+            return value;
+        }
+
+        @Override
+        public boolean isCompact()
+        {
+            return isCompact;
+        }
+
+        @Override
+        public byte[] deserialize(int first, DataInputPlus in, int length) throws IOException
+        {
+            byte[] value = new byte[length + 1];
+            value[0] = (byte) first;
+            in.readFully(value, 1, length);
+            return value;
+        }
     };
 
     @BeforeClass
@@ -178,6 +238,8 @@ public class ForwardOnDiskTrieWriterTest
             for (; content != null; content = cursor.advanceToContent(path))
             {
                 byte[] prefix = Arrays.copyOf(path.keyBytes, path.keyPos);
+                if (cursor.isAtLeafWithPath())
+                    continue;
                 TreeMap<byte[], byte[]> branch = new TreeMap<>(Arrays::compareUnsigned);
                 for (Map.Entry<byte[], byte[]> e : entries.tailMap(prefix, true).entrySet())
                 {
@@ -228,6 +290,156 @@ public class ForwardOnDiskTrieWriterTest
         }
     }
 
+    /// Leaves with paths of any length and end, and content of any length that starts with the byte that can be left out or not.
+    @Test
+    public void testLeafPathsAndContent() throws Exception
+    {
+        int[] ends = { 0x38, 0x0038, 0x3800, 0x3838, 0x0000, 0x4142 };
+        int[] pathLengths = { 0, 1, 2, 3, 6, 7, 8, 9, 10, 12, 30, 31, 32, 33, 64, 65, 254, 255, 256, 257, 258, 511, 512, 513, 800 };
+        int[] contentLengths = { 0, 1, 2, 14, 15, 16, 17, 62, 63, 64, 65, 127, 128, 129, 300, 20000 };
+        TreeMap<byte[], byte[]> entries = new TreeMap<>(Arrays::compareUnsigned);
+        int first = 0;
+        for (int i = 0; i < pathLengths.length; ++i)
+        {
+            for (int j = 0; j < contentLengths.length; ++j)
+            {
+                int end = ends[(i + j) % ends.length];
+                byte[] key = value(i * 100 + j, 2 + pathLengths[i]);
+                key[0] = (byte) (first / 200);
+                key[1] = (byte) (first++ % 200);
+                key[key.length - 1] = (byte) end;
+                if (key.length > 3 && end != 0x38)
+                    key[key.length - 2] = (byte) (end >> 8);
+                byte[] content = value(j, contentLengths[j]);
+                if (content.length > 0 && (i + j) % 3 != 0)
+                    content[0] = OnDiskCompactNodes.OMITTED_BYTE;
+                entries.put(key, content);
+            }
+        }
+        checkForwardLeafRoundTrip(entries, false);
+        checkForwardLeafRoundTrip(entries, true);
+        checkReverseRoundTrip(entries, false);
+        checkReverseRoundTrip(entries, true);
+        checkRoundTrip(entries, false);
+        // a single leaf, whose path is that of the root
+        for (Map.Entry<byte[], byte[]> entry : entries.entrySet())
+            checkForwardLeafRoundTrip(entries(entry.getKey(), entry.getValue()), false);
+    }
+
+    /// Content of any length above children.
+    @Test
+    public void testPrefixContent() throws Exception
+    {
+        TreeMap<byte[], byte[]> entries = new TreeMap<>(Arrays::compareUnsigned);
+        for (int length = 0; length < 140; ++length)
+        {
+            entries.put(bytes(0x10, length), value(length, length));
+            entries.put(bytes(0x10, length, 0x40), value(length, 3));
+            entries.put(bytes(0x20, length), bytes(0x05));
+            if (length % 5 == 0)
+                continue;
+            entries.put(bytes(0x20, length, length % 5 == 1 ? 0x41 : 0x40, 0x01, 0x38), value(length, length % 7));
+            if (length % 5 > 2)
+                entries.put(bytes(0x20, length, length % 5 == 3 ? 0x41 : 0x40, 0x02), value(-length, 4));
+        }
+        for (boolean useRaw : new boolean[]{ false, true })
+        {
+            checkForwardLeafRoundTrip(entries, useRaw);
+            checkReverseRoundTrip(entries, useRaw);
+            checkRoundTrip(entries, useRaw);
+        }
+    }
+
+    /// The examples of compact nodes in OnDiskTrie.md.
+    @Test
+    public void testDocumentedCompactNodes() throws Exception
+    {
+        Assume.assumeTrue(isCompact);
+        // a leaf
+        assertWrites("626c7565046c6f7247", entries(bytes(0x6C, 0x6F, 0x72, 0x00, 0x38), bytes(0x48, 0x62, 0x6C, 0x75, 0x65)));
+        // a sparse node with children of 4, 9 and 5 bytes
+        assertWrites("00000003" + "0000000000000000" + "08" + "00000000" + "04" + "0509636261a1",
+                     entries(bytes('a'), new byte[3], bytes('b'), new byte[8], bytes('c'), new byte[4]));
+    }
+
+    private static void assertWrites(String expected, TreeMap<byte[], byte[]> entries) throws Exception
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer();
+             ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
+        {
+            for (Map.Entry<byte[], byte[]> e : entries.entrySet())
+            {
+                if (e.getKey().length > 0)
+                    writer.addLeaf(e.getKey(), e.getKey().length, e.getValue());
+                else
+                    writer.add(e.getKey(), 0, e.getValue());
+            }
+            long root = writer.finish();
+            assertEquals(expected, Hex.bytesToHex(out.toByteArray()));
+            checkEntries(out.toByteArray(), root, entries);
+        }
+    }
+
+    /// Skips and tails that stop inside the paths of leaves and chains.
+    @Test
+    public void testSkipsInsidePaths() throws Exception
+    {
+        TreeMap<byte[], byte[]> entries = new TreeMap<>(Arrays::compareUnsigned);
+        Random rand = new Random(7);
+        for (int i = 0; i < 60; ++i)
+        {
+            byte[] key = new byte[2 + rand.nextInt(i % 10 == 0 ? 60 : 12)];
+            for (int j = 0; j < key.length; ++j)
+                key[j] = (byte) (j < 2 ? 0x40 + rand.nextInt(4) : rand.nextInt(3) * 0x1C);
+            if (key.length > 4 && i % 2 == 0)
+            {
+                key[key.length - 2] = 0;
+                key[key.length - 1] = 0x38;
+            }
+            byte[] content = value(i, rand.nextInt(20));
+            if (content.length > 0 && i % 3 != 0)
+                content[0] = OnDiskCompactNodes.OMITTED_BYTE;
+            entries.put(key, content);
+        }
+        InMemoryTrie<byte[]> expected = InMemoryTrie.shortLived(VERSION);
+        for (Map.Entry<byte[], byte[]> e : entries.entrySet())
+            expected.putSingleton(ByteComparable.preencoded(VERSION, e.getKey()), e.getValue(), (x, y) -> y);
+        try (DataOutputBuffer out = new DataOutputBuffer();
+             ForwardOnDiskTrieWriter<byte[]> writer = new ForwardOnDiskTrieWriter<>(out, SERIALIZER))
+        {
+            for (Map.Entry<byte[], byte[]> e : entries.entrySet())
+                writer.add(e.getKey(), e.getKey().length, e.getValue());
+            long root = writer.finish();
+            OnDiskTrie<byte[]> trie = OnDiskTrie.open(ByteBuffer.wrap(out.toByteArray()), DESERIALIZER, VERSION, false, root);
+            for (Map.Entry<byte[], byte[]> entry : entries.entrySet())
+            {
+                byte[] key = entry.getKey();
+                for (int length = 0; length <= key.length; ++length)
+                {
+                    ByteComparable prefix = ByteComparable.preencoded(VERSION, Arrays.copyOf(key, length));
+                    for (Direction direction : Direction.values())
+                    {
+                        assertSameEntries(expected.tailTrie(prefix), trie.tailTrie(prefix), direction);
+                        assertSameEntries(expected.subtrie(prefix, null), trie.subtrie(prefix, null), direction);
+                        assertSameEntries(expected.subtrie(null, prefix), trie.subtrie(null, prefix), direction);
+                    }
+                    byte[] other = Arrays.copyOf(key, length + 1);
+                    other[length] = (byte) rand.nextInt(256);
+                    ByteComparable bound = ByteComparable.preencoded(VERSION, other);
+                    assertSameEntries(expected.subtrie(bound, null), trie.subtrie(bound, null), Direction.FORWARD);
+                    assertSameEntries(expected.subtrie(null, bound), trie.subtrie(null, bound), Direction.REVERSE);
+                    assertArrayEquals(expected.get(bound), trie.get(bound));
+                }
+                assertArrayEquals(entry.getValue(), trie.get(ByteComparable.preencoded(VERSION, key)));
+            }
+        }
+    }
+
+    private static void assertSameEntries(Trie<byte[]> expected, Trie<byte[]> actual, Direction direction)
+    {
+        assertEntries(expected.entrySet(direction), actual.entrySet(direction), -1);
+    }
+
     /// The serializer gives a prefix the number of entries written below it as its content.
     @Test
     public void testContentSerializedAfterItsBranch() throws Exception
@@ -235,6 +447,12 @@ public class ForwardOnDiskTrieWriterTest
         OnDiskTrieWriter.DataSerializer<byte[]> counting = new OnDiskTrieWriter.DataSerializer<>()
         {
             private int count;
+
+            @Override
+            public boolean isCompact()
+            {
+                return isCompact;
+            }
 
             @Override
             public boolean startBranch(byte[] value)
@@ -376,8 +594,9 @@ public class ForwardOnDiskTrieWriterTest
         List<String> actualEntries = new ArrayList<>();
         for (Map.Entry<ByteComparable.Preencoded, byte[]> e : actual)
             actualEntries.add(Hex.bytesToHex(e.getKey().asByteComparableArray(VERSION)) + '=' + Hex.bytesToHex(e.getValue()));
-        assertEquals(count, expectedEntries.size());
         assertEquals(expectedEntries, actualEntries);
+        if (count >= 0)
+            assertEquals(count, expectedEntries.size());
     }
 
     @Test

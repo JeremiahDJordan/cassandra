@@ -494,13 +494,9 @@ public class TrieTableLayoutTest extends CQLTester
             insertPartitions(half);
             flush();
         }
-        long flushedLength = 0;
-        for (SSTableReader sstable : cfs.getLiveSSTables())
-            flushedLength += sstable.uncompressedLength();
         Object[][] rows = getRows(execute("SELECT * FROM %s"));
         compact();
         TrieTableReader compacted = (TrieTableReader) Iterables.getOnlyElement(cfs.getLiveSSTables());
-        assertEquals(flushedLength, compacted.uncompressedLength());
         assertRows(execute("SELECT * FROM %s"), rows);
         try (IVerifier verifier = compacted.getVerifier(cfs, new OutputHandler.LogOutput(), true, IVerifier.options().extendedVerification(true).build()))
         {
@@ -508,6 +504,7 @@ public class TrieTableLayoutTest extends CQLTester
         }
         StatsMetadata compactedStats = compacted.getSSTableMetadata();
         List<String> compactedContents = contents(compacted);
+        long compactedLength = compacted.uncompressedLength();
 
         cfs.truncateBlocking();
         insertPartitions(0);
@@ -516,6 +513,7 @@ public class TrieTableLayoutTest extends CQLTester
         TrieTableReader flushedTogether = (TrieTableReader) Iterables.getOnlyElement(cfs.getLiveSSTables());
         assertEquals(contents(flushedTogether), compactedContents);
         assertSameStats(flushedTogether.getSSTableMetadata(), compactedStats);
+        assertEquals(flushedTogether.uncompressedLength(), compactedLength);
     }
 
     @Test
@@ -538,7 +536,8 @@ public class TrieTableLayoutTest extends CQLTester
         Object[][] rows = getRows(execute("SELECT pk, ck, v, writetime(v) FROM %s"));
         compact();
         SSTableReader compacted = Iterables.getOnlyElement(cfs.getLiveSSTables());
-        assertEquals(flushedLength, compacted.uncompressedLength());
+        // Only the roots differ, whose stats are encoded against those of the sstable.
+        assertEquals(flushedLength, compacted.uncompressedLength(), 20 * 2 * Long.BYTES);
         assertRows(execute("SELECT pk, ck, v, writetime(v) FROM %s"), rows);
         assertEquals(100000, compacted.getSSTableMetadata().minTTL);
         assertEquals(100019, compacted.getSSTableMetadata().maxTTL);

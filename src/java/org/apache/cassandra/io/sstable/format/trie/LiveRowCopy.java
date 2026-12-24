@@ -49,7 +49,6 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
     /// Where the data to copy starts and ends.
     private long start;
     private long end;
-    private boolean isRowExpiring;
     private int maxValueLength;
     private int valueLength;
     /// The depth of the complex column whose cells are walked, or 0 if none.
@@ -81,7 +80,6 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
 
         rowSerDe = (TrieTableSerDe.ContentSerDe) source.contentDeserializer();
         start = end;
-        isRowExpiring = liveness.isExpiring();
         maxValueLength = DatabaseDescriptor.getMaxValueSize();
         complexColumnDepth = 0;
         cellCount = 0;
@@ -95,6 +93,25 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
     }
 
     @Override
+    public boolean isCompact()
+    {
+        return true;
+    }
+
+    @Override
+    public Object deserialize(int first, DataInputPlus in, int length) throws IOException
+    {
+        start = Math.min(start, OnDiskCursor.position(in));
+        valueLength = length;
+        return isLiveCell(first);
+    }
+
+    private Object isLiveCell(int first)
+    {
+        return first == TrieCellCodec.LIVE_CELL_WITH_ROW_TIMES && valueLength <= maxValueLength ? CELL : OTHER_CELL;
+    }
+
+    @Override
     public Object deserialize(DataInputPlus in, int length) throws IOException
     {
         long position = OnDiskCursor.position(in);
@@ -104,7 +121,7 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
             case TrieCellCodec.TYPE_CELL:
                 start = Math.min(start, position);
                 valueLength = length - 1;
-                return TrieCellCodec.isLiveCellWithRowTimes(first, isRowExpiring) && valueLength <= maxValueLength ? CELL : OTHER_CELL;
+                return isLiveCell(first);
             case TrieCellCodec.TYPE_COMPLEX_MARKER:
                 start = Math.min(start, position);
                 return length == 1 ? TrieBackedRow.COMPLEX_COLUMN_MARKER : OTHER_CELL;

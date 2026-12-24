@@ -467,6 +467,19 @@ abstract class OnDiskWriteNodeType
             return DENSE[denseBytesPerPointer - 1];
     }
 
+    /// Choose between the bitmap and dense types, as above. Used for the nodes of the compact format that
+    /// [OnDiskCompactNodes#writeSparse] is not for.
+    static OnDiskWriteNodeType selectIndexedType(long furthestDelta, long firstDelta, int pointerCount)
+    {
+        int relayBytesPerPointer = firstDelta > 0 ? OnDiskBaseTrieWriter.bytesFor(firstDelta) : 0;
+        int relaySize = relayBytesPerPointer == 0 ? 0 : relayBytesPerPointer + 1;
+        int denseBytesPerPointer = OnDiskBaseTrieWriter.bytesFor(Math.max(firstDelta, furthestDelta) + 1);
+        int bytesPerPointer = OnDiskBaseTrieWriter.bytesFor(furthestDelta + relaySize);
+        if (relaySize + 32 + (pointerCount - 1) * bytesPerPointer < 256 * denseBytesPerPointer)
+            return BITMAP[relayBytesPerPointer * BITMAPS + bytesPerPointer - 1];
+        return DENSE[denseBytesPerPointer - 1];
+    }
+
     /// The size of the node [#writeChildren] writes for the given number of children.
     abstract int sizeChildren(int count);
 
