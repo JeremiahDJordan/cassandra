@@ -811,12 +811,25 @@ public class TrieTableLayoutTest extends CQLTester
                 || component.type == SSTableFormat.Components.Types.DIGEST_CRC64NVME || component.type == SSTableFormat.Components.Types.CRC)
                 assertTrue(reader.descriptor.fileFor(component).tryDelete());
         }
-        SSTableReader reopened = SSTableReader.open(cfs, reader.descriptor, reader.descriptor.discoverComponents(), cfs.metadata);
+        // A memory-mapped index has no buffers that a cursor left open would hold.
+        Config.DiskAccessMode indexAccessMode = DatabaseDescriptor.getIndexAccessMode();
+        DatabaseDescriptor.setIndexAccessMode(Config.DiskAccessMode.standard);
+        SSTableReader reopened;
+        try
+        {
+            reopened = SSTableReader.open(cfs, reader.descriptor, reader.descriptor.discoverComponents(), cfs.metadata);
+        }
+        finally
+        {
+            DatabaseDescriptor.setIndexAccessMode(indexAccessMode);
+        }
         try (IVerifier verifier = reopened.getVerifier(cfs, new OutputHandler.LogOutput(), true,
                                                        IVerifier.options().extendedVerification(true).build()))
         {
+            long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
             RuntimeException e = assertThrows(RuntimeException.class, verifier::verify);
             assertTrue(Throwables.getStackTraceAsString(e), Throwables.getStackTraceAsString(e).contains(expected));
+            assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
         }
         finally
         {

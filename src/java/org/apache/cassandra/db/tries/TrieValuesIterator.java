@@ -19,8 +19,11 @@ package org.apache.cassandra.db.tries;
 
 import java.util.Iterator;
 
+import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.Throwables;
+
 /// Ordered iterator of trie content.
-class TrieValuesIterator<T> implements Iterator<T>
+class TrieValuesIterator<T> implements CloseableIterator<T>
 {
     private final Cursor<T> cursor;
     T next;
@@ -29,9 +32,17 @@ class TrieValuesIterator<T> implements Iterator<T>
     protected TrieValuesIterator(Cursor<T> cursor)
     {
         this.cursor = cursor;
-        cursor.assertFresh();
-        next = cursor.content();
-        gotNext = next != null;
+        try
+        {
+            cursor.assertFresh();
+            next = cursor.content();
+            gotNext = next != null;
+        }
+        catch (Throwable t)
+        {
+            Throwables.closeNonNullAndAddSuppressed(t, cursor);
+            throw t;
+        }
     }
 
     public boolean hasNext()
@@ -45,6 +56,13 @@ class TrieValuesIterator<T> implements Iterator<T>
         }
 
         return next != null;
+    }
+
+    /// Release the cursor of an iterator that is not run to its end, which does so itself.
+    @Override
+    public void close()
+    {
+        cursor.close();
     }
 
     public T next()

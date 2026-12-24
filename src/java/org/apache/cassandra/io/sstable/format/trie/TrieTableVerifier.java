@@ -49,6 +49,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.TimeUUID;
@@ -253,11 +254,12 @@ public class TrieTableVerifier implements IVerifier
             long count = 0;
             DecoratedKey first = null;
             DecoratedKey last = null;
-            try (TrieTableReader.Scan scan = sstable.openScan())
+            try (TrieTableReader.Scan scan = sstable.openScan();
+                 CloseableIterator<TrieTablePartitionIndex.Entry> entries = scan.indexTrie().valueIterator(Direction.FORWARD))
             {
-                for (TrieTablePartitionIndex.Entry entry : scan.indexTrie().values(Direction.FORWARD))
+                while (entries.hasNext())
                 {
-                    long root = entry.root;
+                    long root = entries.next().root;
                     long start = sstable.verifyFrame(root);
                     DecoratedKey key = sstable.decorateKey(TrieTableReader.partitionKeyAt(scan.data(), root));
                     if (start != end)

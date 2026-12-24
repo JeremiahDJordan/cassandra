@@ -83,6 +83,23 @@ public class OnDiskCursorTest
         }
     }
 
+    /// An iterator over values takes the content of the root when it is made, and closes its cursor if that fails, as it
+    /// does here in the resolver of a merge.
+    @Test
+    public void testValueIteratorClosesItsCursorWhenContentOfTheRootFails() throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            long root = OnDiskTrieWriter.write(Trie.singleton(ByteComparable.EMPTY, VERSION, "value"), false, TrieUtil.STRING_SERDE, out);
+            TrieUtil.CountingRebuffererFactory factory = new TrieUtil.CountingRebuffererFactory(new ByteBufferRebufferer(out.asNewBuffer()));
+            Trie<String> onDisk = new OnDiskTrie<>(factory, TrieUtil.STRING_SERDE, VERSION, false, root);
+            Trie<String> merged = onDisk.mergeWith(onDisk, (left, right) -> { throw new IllegalStateException("Cannot merge"); });
+
+            assertThrows(IllegalStateException.class, merged::valueIterator);
+            assertEquals(0, factory.outstanding);
+        }
+    }
+
     /// One value per encoded length the writer can produce, on both sides of every length boundary,
     /// including the nine-byte encoding, which no content can be long enough to need but which a
     /// corrupt leading byte still asks the reader to decode.

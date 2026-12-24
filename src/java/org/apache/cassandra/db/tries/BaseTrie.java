@@ -232,19 +232,19 @@ public interface BaseTrie<T, C extends Cursor<T>, Q extends BaseTrie<T, C, Q>> e
     }
 
     /// Returns the ordered set of values of this trie in an iterator.
-    default Iterator<T> valueIterator()
+    default CloseableIterator<T> valueIterator()
     {
         return valueIterator(Direction.FORWARD);
     }
 
     /// Returns the inversely ordered set of values of this trie in an iterator.
-    default Iterator<T> reverseValueIterator()
+    default CloseableIterator<T> reverseValueIterator()
     {
         return valueIterator(Direction.REVERSE);
     }
 
     /// Returns the ordered set of values of this trie in an iterator.
-    default Iterator<T> valueIterator(Direction direction)
+    default CloseableIterator<T> valueIterator(Direction direction)
     {
         return new TrieValuesIterator<>(cursor(direction));
     }

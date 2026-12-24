@@ -2230,4 +2230,19 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         }
         assertEquals("Reads leaving rebufferers outstanding", new ArrayList<>(), leaking);
     }
+
+    /** The same for a partition without deletions and with no row counted, in which isEmpty looks for content. */
+    @Test
+    public void testIsEmptyOfLiveDataReleasesItsCursor() throws Throwable
+    {
+        createRichTable();
+        TriePartitionUpdate read = deserialize(serialize(build(builder -> builder.row(1).add("v", 11))));
+        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> trie =
+            (OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker>) TriePartitionUpdate.asMergableTrieWithoutPartitionPrefix(read);
+        TrieUtil.CountingRebuffererFactory factory = new TrieUtil.CountingRebuffererFactory(trie.rebuffererFactory());
+        TrieBackedPartition partition = new TrieBackedPartition(read.partitionKey(), read.columns(), read.stats(), 0, 0,
+                                                                TrieUtil.readThrough(trie, factory), read.metadata());
+        assertFalse(partition.isEmpty());
+        assertEquals(0, factory.outstanding);
+    }
 }

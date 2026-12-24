@@ -649,9 +649,12 @@ public class TrieBackedPartition implements Partition
     /// Whether the trie holds anything (row marker, cell, complex column marker) other than the partition marker.
     private boolean hasContentBelowRoot()
     {
-        for (Object content : trie.contentOnlyTrie().values())
-            if (!isPartitionBoundary(content))
-                return true;
+        try (CloseableIterator<Object> contents = trie.contentOnlyTrie().valueIterator())
+        {
+            while (contents.hasNext())
+                if (!isPartitionBoundary(contents.next()))
+                    return true;
+        }
         return false;
     }
 
