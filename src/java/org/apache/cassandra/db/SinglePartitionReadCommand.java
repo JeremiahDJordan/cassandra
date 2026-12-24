@@ -639,6 +639,11 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
             try
             {
+                // A change of rows_per_partition doesn't invalidate a sentinel that is added after it. This has to be
+                // checked before the partition is read, as writes don't invalidate it while the table caches no rows.
+                if (!caching.equals(cfs.metadata().params.caching))
+                    return queryMemtableAndDisk(cfs, executionController);
+
                 final int rowsToCache = caching.rowsPerPartitionToCache();
                 final boolean enforceStrictLiveness = metadata().enforceStrictLiveness();
 
