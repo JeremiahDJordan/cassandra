@@ -640,6 +640,7 @@ public class MigrationCoordinator
 
     private void pullSchema(Callback callback)
     {
+        inflightTasks.getAndIncrement();
         lastPullAttemptTimestamps.put(callback.endpoint, System.currentTimeMillis());
 
         if (!isAlive(callback.endpoint))
@@ -665,7 +666,6 @@ public class MigrationCoordinator
 
     protected void sendMigrationMessage(Callback callback)
     {
-        inflightTasks.getAndIncrement();
         Message message = Message.out(Verb.SCHEMA_PULL_REQ, NoPayload.noPayload);
         logger.info("Sending schema pull request to {}", callback.endpoint);
         MessagingService.instance().sendWithCallback(message, callback.endpoint, callback);

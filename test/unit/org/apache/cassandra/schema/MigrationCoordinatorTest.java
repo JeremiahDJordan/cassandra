@@ -273,6 +273,7 @@ public class MigrationCoordinatorTest
 
         Assert.assertTrue(coordinator.shouldPullFromEndpoint(EP1));
         assertNoContact(coordinator, EP1, V1, false);
+        Assert.assertEquals(0, coordinator.getInflightTasks());
     }
 
     @Test
