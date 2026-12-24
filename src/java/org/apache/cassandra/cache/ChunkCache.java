@@ -772,6 +772,12 @@ public class ChunkCache
         }
 
         @Override
+        public Rebufferer instantiateUncachedRebufferer()
+        {
+            return source.instantiateRebufferer(false);
+        }
+
+        @Override
         public RebuffererFactory verifying()
         {
             return source.verifying();

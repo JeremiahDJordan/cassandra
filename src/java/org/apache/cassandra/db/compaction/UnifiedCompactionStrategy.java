@@ -65,6 +65,7 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.service.ActiveRepairService;
@@ -717,6 +718,7 @@ public class UnifiedCompactionStrategy extends AbstractCompactionStrategy
                                                        IntervalSet<CommitLogPosition> commitLogPositions,
                                                        int sstableLevel,
                                                        SerializationHeader header,
+                                                       @Nullable CompressionParams compressionParams,
                                                        Collection<Index.Group> indexGroups,
                                                        LifecycleNewTracker lifecycleNewTracker)
     {
@@ -728,6 +730,7 @@ public class UnifiedCompactionStrategy extends AbstractCompactionStrategy
                                       isTransient,
                                       commitLogPositions,
                                       header,
+                                      compressionParams,
                                       indexGroups,
                                       lifecycleNewTracker,
                                       supportsL0Shards(sstableLevel, indexGroups)

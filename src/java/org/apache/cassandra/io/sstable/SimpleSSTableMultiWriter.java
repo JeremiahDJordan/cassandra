@@ -19,6 +19,7 @@ package org.apache.cassandra.io.sstable;
 
 import java.util.Collection;
 import java.util.Collections;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
@@ -29,6 +30,7 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.Throwables;
@@ -124,6 +126,24 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
                                             LifecycleNewTracker lifecycleNewTracker,
                                             SSTable.Owner owner)
     {
+        return create(descriptor, keyCount, repairedAt, pendingRepair, isTransient, metadata, commitLogPositions,
+                      sstableLevel, header, null, indexGroups, lifecycleNewTracker, owner);
+    }
+
+    public static SSTableMultiWriter create(Descriptor descriptor,
+                                            long keyCount,
+                                            long repairedAt,
+                                            TimeUUID pendingRepair,
+                                            boolean isTransient,
+                                            TableMetadataRef metadata,
+                                            IntervalSet<CommitLogPosition> commitLogPositions,
+                                            int sstableLevel,
+                                            SerializationHeader header,
+                                            @Nullable CompressionParams compressionParams,
+                                            Collection<Index.Group> indexGroups,
+                                            LifecycleNewTracker lifecycleNewTracker,
+                                            SSTable.Owner owner)
+    {
         MetadataCollector metadataCollector = new MetadataCollector(metadata.get().comparator)
                                               .commitLogIntervals(commitLogPositions != null ? commitLogPositions : IntervalSet.empty())
                                               .sstableLevel(sstableLevel);
@@ -135,6 +155,7 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
                                             .setTableMetadataRef(metadata)
                                             .setMetadataCollector(metadataCollector)
                                             .setSerializationHeader(header)
+                                            .setCompressionParams(compressionParams)
                                             .addDefaultComponents(indexGroups)
                                             .setSecondaryIndexGroups(indexGroups)
                                             .build(lifecycleNewTracker, owner);

@@ -30,6 +30,7 @@ import com.google.common.collect.ImmutableMap;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Attributes;
 import org.apache.cassandra.cql3.CqlBuilder;
+import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.service.reads.PercentileSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
@@ -72,6 +73,12 @@ public final class TableParams
             return name().toLowerCase();
         }
     }
+
+    /**
+     * The key in {@link #extensions} of a boolean that overrides the setting of the same name in cassandra.yaml. It is not
+     * an option of {@link #compression}, as versions that don't know such an option fail to load the table.
+     */
+    public static final String ADAPTIVE_SSTABLE_CHUNK_LENGTH_ENABLED = "adaptive_sstable_chunk_length_enabled";
 
     @VisibleForTesting
     public static StorageCompatibilityMode storageCompatibilityModeOverride = null;
@@ -212,6 +219,32 @@ public final class TableParams
             fail("CDC cannot work if writes skip the commit log. Check your memtable configuration.");
 
         autoRepair.validate();
+    }
+
+    /**
+     * Validates the extensions given in a CREATE or ALTER statement. The ones in the schema are not validated, as versions
+     * that don't know an extension accept any value for it.
+     */
+    public static void validateExtensions(Map<String, ByteBuffer> extensions)
+    {
+        ByteBuffer value = extensions.get(ADAPTIVE_SSTABLE_CHUNK_LENGTH_ENABLED);
+        if (value != null && !isBoolean(value))
+            fail("extension %s must be 0x01 (true) or 0x00 (false) (got 0x%s)",
+                 ADAPTIVE_SSTABLE_CHUNK_LENGTH_ENABLED,
+                 ByteBufferUtil.bytesToHex(value));
+    }
+
+    private static boolean isBoolean(ByteBuffer value)
+    {
+        return value.equals(BooleanType.instance.decompose(true)) || value.equals(BooleanType.instance.decompose(false));
+    }
+
+    /** The setting of cassandra.yaml if the table does not override it with a valid value. */
+    public boolean adaptiveSSTableChunkLengthEnabled()
+    {
+        ByteBuffer value = extensions.get(ADAPTIVE_SSTABLE_CHUNK_LENGTH_ENABLED);
+        return value != null && isBoolean(value) ? BooleanType.instance.compose(value)
+                                                 : DatabaseDescriptor.getAdaptiveSSTableChunkLengthEnabled();
     }
 
     private static void fail(String format, Object... args)

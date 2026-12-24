@@ -47,6 +47,7 @@ Duration: Days: 0 Hours: 0 Minutes: 0 Seconds: 10
 SSTable min local deletion time: 07/08/2023 09:11:52 (1688800312)
 SSTable max local deletion time: 07/08/2023 09:12:03 (1688800323)
 Compressor: org.apache.cassandra.io.compress.LZ4Compressor
+Compression chunk length: 16384 bytes
 Compression ratio: 0.553999337227618
 TTL min: 86400
 TTL max: 86400
@@ -313,6 +314,8 @@ deletion date, based on TTL, in epoch seconds
 time |maximum timestamp of deletion date, based on TTL, in epoch seconds
 |Compressor |blank (-) by default; if not blank, indicates type of
 compression enabled on the table
+|Compression chunk length |uncompressed size of the chunks the data is
+compressed in; not printed if the sstable is not compressed
 |TTL min |time-to-live in seconds;
 default 0 unless defined in the table definition
 |TTL max |time-to-live in

@@ -446,6 +446,15 @@ public final class CompressionParams
         return maxCompressedLength;
     }
 
+    /** These parameters with another chunk length, which must be a power of 2. */
+    public CompressionParams withChunkLength(int chunkLength)
+    {
+        if (chunkLength == this.chunkLength)
+            return this;
+        return new CompressionParams(sstableCompressor, chunkLength, calcMaxCompressedLength(chunkLength, minCompressRatio),
+                                     minCompressRatio, otherOptions);
+    }
+
     /** These parameters without {@link #MIN_COMPRESS_RATIO}: for big {@code m*}, whose readers decompress all. */
     public CompressionParams withEveryChunkCompressed()
     {

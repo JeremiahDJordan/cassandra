@@ -68,6 +68,7 @@ import org.apache.cassandra.notifications.SSTableDeletingNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
 import org.apache.cassandra.notifications.SSTableRepairStatusChanged;
 import org.apache.cassandra.schema.CompactionParams;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -1263,6 +1264,23 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
                                                        Collection<Index.Group> indexGroups,
                                                        LifecycleNewTracker lifecycleNewTracker)
     {
+        return createSSTableMultiWriter(descriptor, keyCount, repairedAt, pendingRepair, isTransient, commitLogPositions,
+                                        sstableLevel, header, null, indexGroups, lifecycleNewTracker);
+    }
+
+    @Override
+    public SSTableMultiWriter createSSTableMultiWriter(Descriptor descriptor,
+                                                       long keyCount,
+                                                       long repairedAt,
+                                                       TimeUUID pendingRepair,
+                                                       boolean isTransient,
+                                                       IntervalSet<CommitLogPosition> commitLogPositions,
+                                                       int sstableLevel,
+                                                       SerializationHeader header,
+                                                       @Nullable CompressionParams compressionParams,
+                                                       Collection<Index.Group> indexGroups,
+                                                       LifecycleNewTracker lifecycleNewTracker)
+    {
         SSTable.validateRepairedMetadata(repairedAt, pendingRepair, isTransient);
         maybeReloadDiskBoundaries();
         readLock.lock();
@@ -1276,6 +1294,7 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
                                                                                               commitLogPositions,
                                                                                               sstableLevel,
                                                                                               header,
+                                                                                              compressionParams,
                                                                                               indexGroups,
                                                                                               lifecycleNewTracker);
         }

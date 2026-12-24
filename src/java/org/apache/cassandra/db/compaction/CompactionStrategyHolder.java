@@ -21,6 +21,7 @@ package org.apache.cassandra.db.compaction;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
@@ -37,6 +38,7 @@ import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.CompactionParams;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -220,6 +222,7 @@ public class CompactionStrategyHolder extends AbstractStrategyHolder
                                                        IntervalSet<CommitLogPosition> commitLogPositions,
                                                        int sstableLevel,
                                                        SerializationHeader header,
+                                                       @Nullable CompressionParams compressionParams,
                                                        Collection<Index.Group> indexGroups,
                                                        LifecycleNewTracker lifecycleNewTracker)
     {
@@ -237,6 +240,9 @@ public class CompactionStrategyHolder extends AbstractStrategyHolder
                                     "CompactionStrategyHolder can't create sstable writer with pendingRepair id");
         // to avoid creating a compaction strategy for the wrong pending repair manager, we get the index based on where the sstable is to be written
         CompactionStrategy strategy = strategies.get(router.getIndexForSSTableDirectory(descriptor));
+        if (compressionParams == null)
+            return strategy.createSSTableMultiWriter(descriptor, keyCount, repairedAt, pendingRepair, isTransient, commitLogPositions,
+                                                     sstableLevel, header, indexGroups, lifecycleNewTracker);
         return strategy.createSSTableMultiWriter(descriptor,
                                                  keyCount,
                                                  repairedAt,
@@ -245,6 +251,7 @@ public class CompactionStrategyHolder extends AbstractStrategyHolder
                                                  commitLogPositions,
                                                  sstableLevel,
                                                  header,
+                                                 compressionParams,
                                                  indexGroups,
                                                  lifecycleNewTracker);
     }

@@ -91,6 +91,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
+import org.apache.cassandra.io.sstable.AdaptiveChunkLength;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.IScrubber;
@@ -111,6 +112,7 @@ import org.apache.cassandra.metrics.CompactionMetrics;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.repair.NoSuchRepairSessionException;
 import org.apache.cassandra.schema.CompactionParams.TombstoneOption;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
@@ -643,15 +645,17 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             if (sstable.getDataCreationTime() > skipIfOlderThanTimestamp)
                 return false;
 
-            TableMetadata metadata = cfs.metadata.get();
             // Skip if SSTable compression parameters match current ones
-            if (skipIfCompressionMatches &&
-                ((!sstable.compression && !metadata.params.compression.isEnabled()) ||
-                 (sstable.compression && metadata.params.compression.equals(sstable.getCompressionMetadata().parameters))))
-                return false;
-
-            return true;
+            return !skipIfCompressionMatches || !compressionMatches(cfs, sstable);
         }, jobs);
+    }
+
+    private static boolean compressionMatches(ColumnFamilyStore cfs, SSTableReader sstable)
+    {
+        CompressionParams params = AdaptiveChunkLength.forCompaction(cfs.metadata.getLocal(), Collections.singleton(sstable));
+        if (params == null)
+            params = cfs.metadata.get().params.compression;
+        return sstable.compression ? params.equals(sstable.getCompressionMetadata().parameters) : !params.isEnabled();
     }
 
     /**
@@ -1746,6 +1750,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                          .setTableMetadataRef(cfs.metadataRef())
                          .setMetadataCollector(new MetadataCollector(cfs.metadata().comparator).sstableLevel(sstable.getSSTableLevel()))
                          .setSerializationHeader(sstable.header)
+                         .setCompressionParams(AdaptiveChunkLength.forCompaction(cfs.metadataRef().getLocal(), Collections.singleton(sstable)))
                          .addDefaultComponents(cfs.getIndexManager().listIndexGroups())
                          .setSecondaryIndexGroups(cfs.getIndexManager().listIndexGroups())
                          .build(txn, cfs);
@@ -1786,6 +1791,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                          .setTableMetadataRef(cfs.metadata)
                          .setMetadataCollector(new MetadataCollector(sstables, cfs.metadata().comparator).sstableLevel(minLevel))
                          .setSerializationHeader(SerializationHeader.make(cfs.metadata(), sstables))
+                         .setCompressionParams(AdaptiveChunkLength.forCompaction(cfs.metadata.getLocal(), sstables))
                          .addDefaultComponents(cfs.indexManager.listIndexGroups())
                          .setSecondaryIndexGroups(cfs.indexManager.listIndexGroups())
                          .build(txn, cfs);

@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -47,6 +48,7 @@ import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.ScannerList;
 import org.apache.cassandra.io.sstable.SimpleSSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.Overlaps;
 
@@ -403,6 +405,7 @@ abstract class AbstractCompactionStrategy implements CompactionStrategy
         return groupedSSTables;
     }
 
+    @Override
     public SSTableMultiWriter createSSTableMultiWriter(Descriptor descriptor,
                                                        long keyCount,
                                                        long repairedAt,
@@ -411,6 +414,23 @@ abstract class AbstractCompactionStrategy implements CompactionStrategy
                                                        IntervalSet<CommitLogPosition> commitLogPositions,
                                                        int sstableLevel,
                                                        SerializationHeader header,
+                                                       Collection<Index.Group> indexGroups,
+                                                       LifecycleNewTracker lifecycleNewTracker)
+    {
+        return createSSTableMultiWriter(descriptor, keyCount, repairedAt, pendingRepair, isTransient, commitLogPositions,
+                                        sstableLevel, header, null, indexGroups, lifecycleNewTracker);
+    }
+
+    @Override
+    public SSTableMultiWriter createSSTableMultiWriter(Descriptor descriptor,
+                                                       long keyCount,
+                                                       long repairedAt,
+                                                       TimeUUID pendingRepair,
+                                                       boolean isTransient,
+                                                       IntervalSet<CommitLogPosition> commitLogPositions,
+                                                       int sstableLevel,
+                                                       SerializationHeader header,
+                                                       @Nullable CompressionParams compressionParams,
                                                        Collection<Index.Group> indexGroups,
                                                        LifecycleNewTracker lifecycleNewTracker)
     {
@@ -423,6 +443,7 @@ abstract class AbstractCompactionStrategy implements CompactionStrategy
                                                commitLogPositions,
                                                sstableLevel,
                                                header,
+                                               compressionParams,
                                                indexGroups,
                                                lifecycleNewTracker,
                                                realm);

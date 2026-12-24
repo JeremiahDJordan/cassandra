@@ -25,9 +25,11 @@ import com.google.common.base.CharMatcher;
 
 import org.apache.commons.lang3.tuple.Pair;
 
+import org.apache.commons.io.FileUtils;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.tools.ToolRunner.ToolResult;
 import org.assertj.core.api.Assertions;
 import org.hamcrest.CoreMatchers;
@@ -215,6 +217,23 @@ public class SSTableMetadataViewerTest extends OfflineToolUtils
                   assertTrue("Arg: [" + arg + "]\n" + tool.getCleanedStderr(), tool.getCleanedStderr().isEmpty());
                   assertEquals(0, tool.getExitCode());
               });
+    }
+
+    @Test
+    public void testCompressionChunkLength() throws IOException
+    {
+        ToolResult tool = ToolRunner.invokeClass(SSTableMetadataViewer.class, sstable);
+        tool.assertOnExitCode();
+        Assertions.assertThat(tool.getStdout()).contains("Compression chunk length: 65536 bytes");
+
+        // only an sstable without compression has no CompressionInfo component
+        File uncompressed = new File(new File(sstable).parent().parent(), "uncompressed");
+        FileUtils.copyDirectory(new File(sstable).parent().toJavaIOFile(), uncompressed.toJavaIOFile());
+        new File(uncompressed, new File(sstable).name().replace("-Data.db", "-CompressionInfo.db")).delete();
+        tool = ToolRunner.invokeClass(SSTableMetadataViewer.class, new File(uncompressed, new File(sstable).name()).absolutePath());
+        tool.assertOnExitCode();
+        Assertions.assertThat(tool.getStdout()).contains("Compressor: -").doesNotContain("Compression chunk length");
+        assertGoodEnvPostTest();
     }
 
     private void assertGoodEnvPostTest()

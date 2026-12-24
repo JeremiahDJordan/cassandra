@@ -31,6 +31,14 @@ public interface RebuffererFactory extends ReaderFileProxy
     Rebufferer instantiateRebufferer(boolean isScan);
 
     /**
+     * Returns a rebufferer that bypasses the chunk cache without enabling sequential read-ahead buffers.
+     */
+    default Rebufferer instantiateUncachedRebufferer()
+    {
+        return instantiateRebufferer(false);
+    }
+
+    /**
      * A factory for the same file that bypasses the chunk cache, and whose rebufferers check the checksum of every chunk
      * they read that has one, whatever {@code crc_check_chance} is. It is only valid while this factory is.
      */

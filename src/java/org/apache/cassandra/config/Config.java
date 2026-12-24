@@ -425,6 +425,7 @@ public class Config
     public DataStorageSpec.IntMebibytesBound commitlog_segment_size = new DataStorageSpec.IntMebibytesBound("32MiB");
     public ParameterizedClass commitlog_compression;
     public FlushCompression flush_compression;
+    public boolean adaptive_sstable_chunk_length_enabled = false;
     public int commitlog_max_compression_buffers_in_pool = 3;
     public DataStorageSpec.IntMebibytesBound commitlog_buffer_space;
     public DiskAccessMode commitlog_disk_access_mode = DiskAccessMode.legacy;

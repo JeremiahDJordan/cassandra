@@ -322,9 +322,14 @@ public class SSTableMetadataViewer
         CompactionMetadata compaction = statsComponent.compactionMetadata();
         SerializationHeader.Component header = statsComponent.serializationHeader();
         Class<? extends ICompressor> compressorClass = null;
+        int chunkLength = 0;
         try (CompressionMetadata compression = CompressionInfoComponent.loadIfExists(descriptor, stats.zeroCopyMetadata))
         {
-            compressorClass = compression != null ? compression.compressor().getClass() : null;
+            if (compression != null)
+            {
+                compressorClass = compression.compressor().getClass();
+                chunkLength = compression.chunkLength();
+            }
         }
 
         field("SSTable", descriptor);
@@ -347,7 +352,10 @@ public class SSTableMetadataViewer
             field("SSTable max local deletion time", deletion(stats.maxLocalDeletionTime), Long.toString(stats.maxLocalDeletionTime));
             field("Compressor", compressorClass != null ? compressorClass.getName() : "-");
             if (compressorClass != null)
+            {
+                field("Compression chunk length", chunkLength + " bytes");
                 field("Compression ratio", stats.compressionRatio);
+            }
             field("TTL min", stats.minTTL, toDurationString(stats.minTTL, TimeUnit.SECONDS));
             field("TTL max", stats.maxTTL, toDurationString(stats.maxTTL, TimeUnit.SECONDS));
 

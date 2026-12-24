@@ -41,7 +41,6 @@ import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.Downsampling;
 import org.apache.cassandra.io.sstable.SSTable;
-import org.apache.cassandra.io.sstable.format.DataComponent;
 import org.apache.cassandra.io.sstable.format.IndexComponent;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SortedTableWriter;
@@ -407,11 +406,7 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
         {
             checkState(!dataWriterOpened, "Data writer has been already opened.");
 
-            SequentialWriter dataWriter = DataComponent.buildWriter(descriptor,
-                                                                    getCompressionParams(),
-                                                                    getIOOptions().writerOptions,
-                                                                    getMetadataCollector(),
-                                                                    ensuringInBuildInternalContext(operationType));
+            SequentialWriter dataWriter = buildDataWriter(getIOOptions().writerOptions, ensuringInBuildInternalContext(operationType));
             this.dataWriterOpened = true;
             return dataWriter;
         }

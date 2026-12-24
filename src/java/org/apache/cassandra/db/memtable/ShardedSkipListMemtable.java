@@ -310,7 +310,6 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
         }
         long partitionKeySize = keySize;
         int partitionCount = keyCount;
-        Iterator<AtomicBTreePartition> toFlush = getPartitionIterator(from, true, to,false);
 
         return new AbstractFlushablePartitionSet<AtomicBTreePartition>()
         {
@@ -336,7 +335,7 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
 
             public Iterator<AtomicBTreePartition> iterator()
             {
-                return toFlush;
+                return getPartitionIterator(from, true, to, false);
             }
 
             public long partitionKeysSize()
