@@ -145,6 +145,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Score vector clustering columns of ANN queries on the coordinator (CASSANDRA-XXXXX)
  * Read the paging state of a result before its new metadata id (CASSANDRA-XXXXX)
  * Apply a native_transport_timeout set at runtime (CASSANDRA-XXXXX)
  * Copy to the heap the rows that a partition range read by clustering names reads from an off-heap skip list memtable (CASSANDRA-XXXXX)
