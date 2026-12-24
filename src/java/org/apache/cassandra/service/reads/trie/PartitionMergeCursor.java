@@ -85,6 +85,22 @@ final class PartitionMergeCursor implements Cursor<Object>
                 return;
             }
             path.resetPathLength(Cursor.depth(position) - 1);
+            takeContent(position);
+        }
+
+        /// Moves to the first content at or after `target`, which is after the current path.
+        void skipTo(byte[] target)
+        {
+            int common = Arrays.mismatch(path.keyBytes, 0, path.keyPos, target, 0, target.length);
+            long position = TrieReadMergeResolver.skipAlong(cursor, path, 0, target, common, false);
+            if (Cursor.isExhausted(position))
+                content = null;
+            else
+                takeContent(position);
+        }
+
+        private void takeContent(long position)
+        {
             path.addPathByte(Cursor.incomingTransition(position));
             content = BasicCursor.content(cursor, position);
             if (content == null)
@@ -317,6 +333,36 @@ final class PartitionMergeCursor implements Cursor<Object>
         if (matching > 0 && content == null)
             fetchNext();
         return matching > 0 ? descend() : exhausted();
+    }
+
+    /// Moves towards the first content at or after `target`, which is after the current position. Like [#advanceMultiple], this
+    /// takes several transitions only on the way down, so that the caller sees where it leaves a row.
+    ///
+    /// @param receiver has the path to the current position, and is given that to the new one without the last transition
+    long skipToContent(byte[] target, TriePathReconstructor receiver)
+    {
+        int moved = 0;
+        while (moved < active && Arrays.compareUnsigned(sources[moved].path.keyBytes, 0, sources[moved].path.keyPos, target, 0, target.length) < 0)
+            ++moved;
+        boolean isAtTarget = moved == 0;
+        for (int i = moved - 1; i >= 0; i--)
+        {
+            sources[i].skipTo(target);
+            if (removeIfExhausted(i))
+                --moved;
+        }
+        if (!isAtTarget)
+            selectNext(moved);
+        if (matching > 0 && content == null)
+            fetchNext();
+        if (matching == 0)
+            return exhausted();
+        receiver.resetPathLength(depth);
+        if (depth < Cursor.depth(position))
+            return descend();
+        for (; depth < pathLength - 1; depth++)
+            receiver.addPathByte(path[depth] & 0xFF);
+        return descend();
     }
 
     /// Whether the path of a source is before the one with the given length that ends with the given transition, and has the

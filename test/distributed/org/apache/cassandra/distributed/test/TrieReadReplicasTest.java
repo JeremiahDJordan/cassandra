@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
 
+import com.google.common.collect.ImmutableMap;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -99,6 +100,58 @@ public class TrieReadReplicasTest extends TestBaseImpl
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 3")), row(3, 1, 1));
         assertEquals(4, cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck FROM %s.t_keys"), ConsistencyLevel.ALL).length);
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 4")), row(4, 1, 1));
+    }
+
+    @Test
+    public void testReadsOfElementsThatReplicasDisagreeOn()
+    {
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_elements (pk int, ck int, m map<text, int>, o map<text, int>, v int, PRIMARY KEY (pk, ck))"));
+        // The elements of the maps of partition 2 are too large for one payload.
+        for (int pk = 1; pk <= 2; pk++)
+        {
+            StringBuilder elements = new StringBuilder();
+            for (int i = 10; i < (pk == 1 ? 15 : 60); i++)
+                elements.append(elements.length() == 0 ? "" : ", ").append(String.format("'%0" + 100 * pk + "d': %d", i, i));
+            String map = "{'a': 1, 'b': 2, 'c': 3, 'd': 4, " + elements + '}';
+            for (int ck = 1; ck <= 6; ck++)
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_elements (pk, ck, m, o, v) VALUES (?, ?, " + map + ", " + map + ", 1) USING TIMESTAMP 100"), ConsistencyLevel.ALL, pk, ck);
+            // rows without a liveness
+            cluster.coordinator(1).execute(withKeyspace("UPDATE %s.t_elements USING TIMESTAMP 100 SET m = m + " + map + " WHERE pk = ? AND ck = 7"), ConsistencyLevel.ALL, pk);
+            cluster.get(2).executeInternal(withKeyspace("UPDATE %s.t_elements USING TIMESTAMP 100 SET o['z'] = 1 WHERE pk = ? AND ck = 8"), pk);
+        }
+        cluster.forEach(node -> node.flush(KEYSPACE));
+        for (int pk = 1; pk <= 2; pk++)
+        {
+            cluster.get(1).executeInternal(withKeyspace("UPDATE %s.t_elements USING TIMESTAMP 200 SET m['b'] = 20 WHERE pk = ? AND ck = 1"), pk);
+            cluster.get(2).executeInternal(withKeyspace("DELETE m['b'] FROM %s.t_elements USING TIMESTAMP 200 WHERE pk = ? AND ck = 2"), pk);
+            cluster.get(3).executeInternal(withKeyspace("UPDATE %s.t_elements USING TIMESTAMP 200 SET m = {'c': 30} WHERE pk = ? AND ck = 3"), pk);
+            // The row only exists because of an element that is not queried.
+            cluster.get(1).executeInternal(withKeyspace("DELETE FROM %s.t_elements USING TIMESTAMP 200 WHERE pk = ? AND ck = 4"), pk);
+            cluster.get(2).executeInternal(withKeyspace("UPDATE %s.t_elements USING TIMESTAMP 300 SET o['y'] = 1 WHERE pk = ? AND ck = 4"), pk);
+            cluster.get(3).executeInternal(withKeyspace("DELETE FROM %s.t_elements USING TIMESTAMP 200 WHERE pk = ? AND ck >= 5 AND ck < 6"), pk);
+            cluster.get(1).executeInternal(withKeyspace("DELETE m FROM %s.t_elements USING TIMESTAMP 200 WHERE pk = ? AND ck = 7"), pk);
+        }
+        for (boolean isFlushed : new boolean[]{ false, true })
+        {
+            if (isFlushed)
+                cluster.forEach(node -> node.flush(KEYSPACE));
+            // Reads that no longer find a difference are answered from digests.
+            for (int pk = 1; pk <= 2; pk++)
+            {
+                Object[][] forward = { row(1, 20, ImmutableMap.of("b", 20, "c", 3), 1), row(2, null, ImmutableMap.of("c", 3), 1), row(3, null, ImmutableMap.of("c", 30), 1),
+                                       row(4, null, null, null), row(6, 2, ImmutableMap.of("b", 2, "c", 3), 1), row(8, null, null, null) };
+                String query = withKeyspace("SELECT ck, m['b'], m['b'..'c'], v FROM %s.t_elements WHERE pk = " + pk);
+                assertRows(cluster.coordinator(1).execute(query, ConsistencyLevel.ALL), forward);
+                assertRows(cluster.coordinator(2).execute(query + " AND ck IN (1, 4, 5, 8)", ConsistencyLevel.ALL), forward[0], forward[3], forward[5]);
+                assertRows(cluster.coordinator(3).execute(query + " ORDER BY ck DESC", ConsistencyLevel.ALL),
+                           forward[5], forward[4], forward[3], forward[2], forward[1], forward[0]);
+            }
+        }
+        // The queried elements were repaired.
+        for (int node = 1; node <= 3; node++)
+            for (int pk = 1; pk <= 2; pk++)
+                assertRows(cluster.get(node).executeInternal(withKeyspace("SELECT ck, m['b'] FROM %s.t_elements WHERE pk = ? AND ck IN (1, 2, 3, 6)"), pk),
+                           row(1, 20), row(2, null), row(3, null), row(6, 2));
     }
 
     @Test

@@ -88,6 +88,7 @@ import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.ExcludingBounds;
 import org.apache.cassandra.dht.IncludingExcludingBounds;
 import org.apache.cassandra.io.compress.DeflateCompressor;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -1076,6 +1077,43 @@ public class TrieLocalReadExecutorTest extends CQLTester
                                               ColumnFilter.selectionBuilder().select(map, CellPath.create(ByteBufferUtil.bytes(1))).build());
     }
 
+    @Test
+    public void testReadsOfElementsMatchCompactedSstable() throws Throwable
+    {
+        checkReadsOfElementsMatchCompactedSstable();
+    }
+
+    @Test
+    public void testReadsOfElementsThatAreNotPackedMatchCompactedSstable() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.TRIE_SSTABLE_MAX_PACKED_CELLS_SIZE, 0))
+        {
+            checkReadsOfElementsMatchCompactedSstable();
+        }
+    }
+
+    private void checkReadsOfElementsMatchCompactedSstable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, s map<int, int> static, a int, c set<int>, m map<int, int>, z int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        TableMetadata meta = getCurrentColumnFamilyStore().metadata();
+        ColumnMetadata a = meta.getColumn(ByteBufferUtil.bytes("a"));
+        ColumnMetadata z = meta.getColumn(ByteBufferUtil.bytes("z"));
+        ColumnMetadata s = meta.getColumn(ByteBufferUtil.bytes("s"));
+        ColumnMetadata m = meta.getColumn(ByteBufferUtil.bytes("m"));
+        checkReadsOfRowsMatchCompactedSstable(this::writeMoreColumnsAtRandom,
+                                              ColumnFilter.allRegularColumnsBuilder(meta, false).select(m, elementPath(1)).build(),
+                                              ColumnFilter.allRegularColumnsBuilder(meta, true).select(m, elementPath(0)).add(a).build(),
+                                              ColumnFilter.allRegularColumnsBuilder(meta, false).select(m, elementPath(0)).slice(m, elementPath(2), elementPath(6)).select(m, elementPath(7)).add(z).build(),
+                                              ColumnFilter.allRegularColumnsBuilder(meta, false).slice(m, CellPath.BOTTOM, elementPath(0)).slice(m, elementPath(2), CellPath.TOP).build(),
+                                              ColumnFilter.allRegularColumnsBuilder(meta, false).slice(m, elementPath(6), elementPath(1)).select(s, elementPath(1)).build(),
+                                              ColumnFilter.allRegularColumnsBuilder(meta, true).add(z).build());
+    }
+
+    private static CellPath elementPath(int key)
+    {
+        return CellPath.create(ByteBufferUtil.bytes(key));
+    }
+
     private interface RandomWriter
     {
         void write(Random random, long timestamp) throws Throwable;
@@ -1189,6 +1227,27 @@ public class TrieLocalReadExecutorTest extends CQLTester
     {
         Row queried = row.withOnlyQueriedData(columnFilter);
         return queried == null ? "[]" : cells(queried);
+    }
+
+    private void writeMoreColumnsAtRandom(Random random, long timestamp) throws Throwable
+    {
+        int pk = random.nextInt(3);
+        String ck = CLUSTERINGS[random.nextInt(4)];
+        int key = random.nextInt(3);
+        switch (random.nextInt(12))
+        {
+            case 0:
+                execute("UPDATE %s USING TIMESTAMP ? SET c = c + ?, z = ? WHERE pk = ? AND ck = ?", timestamp, set(key, 7), key, pk, ck);
+                break;
+            case 1:
+                execute("DELETE c[?], z FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", key, timestamp, pk, ck);
+                break;
+            case 2:
+                execute("UPDATE %s USING TIMESTAMP ? AND TTL 10000 SET c = ?, m[5] = 5 WHERE pk = ? AND ck = ?", timestamp, set(key), pk, ck);
+                break;
+            default:
+                writeCollectionsAtRandom(random, timestamp);
+        }
     }
 
     private void writeCollectionsAtRandom(Random random, long timestamp) throws Throwable
@@ -1351,16 +1410,52 @@ public class TrieLocalReadExecutorTest extends CQLTester
                                                                 ColumnFilter.selection(meta, RegularAndStaticColumns.of(meta.getColumn(ByteBufferUtil.bytes("b"))), true),
                                                                 RowFilter.none(), DataLimits.NONE, meta.partitioner.decorateKey(Int32Type.instance.decompose(0)),
                                                                 new ClusteringIndexSliceFilter(Slices.ALL, false));
+        ColumnMetadata map = meta.getColumn(ByteBufferUtil.bytes("m"));
+        ReadCommand elementCommand = SinglePartitionReadCommand.create(meta, FBUtilities.nowInSeconds(),
+                                                                       ColumnFilter.allRegularColumnsBuilder(meta, false).select(map, elementPath(2)).build(),
+                                                                       RowFilter.none(), DataLimits.NONE, meta.partitioner.decorateKey(Int32Type.instance.decompose(0)),
+                                                                       new ClusteringIndexSliceFilter(Slices.ALL, false));
         List<String> expected = Arrays.asList("ck=0 [b=00000001@10/0]", "ck=1 [c=@10/0]");
         assertEquals(expected, readCells(command, cfs));
+        assertEquals(Arrays.asList("ck=0 []", "ck=1 [c=@10/0]"), readCells(elementCommand, cfs));
         flush();
         assertEquals(expected, readCells(command, cfs));
+        assertEquals(Arrays.asList("ck=0 []", "ck=1 [c=@10/0]"), readCells(elementCommand, cfs));
 
         execute("UPDATE %s USING TIMESTAMP 20 SET a = 2, b = 2, m = {2: 2} WHERE pk = 0 AND ck = 0");
         expected = Arrays.asList("ck=0 [b=00000002@20/0]", "ck=1 [c=@10/0]");
         assertEquals(expected, readCells(command, cfs));
+        assertEquals(Arrays.asList("ck=0 [m[00000002]=00000002@20/0]", "ck=1 [c=@10/0]"), readCells(elementCommand, cfs));
         flush();
         assertEquals(expected, readCells(command, cfs));
+        assertEquals(Arrays.asList("ck=0 [m[00000002]=00000002@20/0]", "ck=1 [c=@10/0]"), readCells(elementCommand, cfs));
+    }
+
+    @Test
+    public void testSourceOfElementReadEndsBeforeTheElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, m map<int, int>) WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        execute("UPDATE %s USING TIMESTAMP 10 SET m = m + {1: 1, 5: 5, 9: 9} WHERE pk = 0");
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 20 SET m = m + {1: 10, 2: 20} WHERE pk = 0");
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 30 SET m[3] = 30 WHERE pk = 0");
+        for (int key = 0; key < 11; key++)
+        {
+            ColumnMetadata map = meta.getColumn(ByteBufferUtil.bytes("m"));
+            ReadCommand command = SinglePartitionReadCommand.create(meta, FBUtilities.nowInSeconds(),
+                                                                    ColumnFilter.allRegularColumnsBuilder(meta, false).select(map, elementPath(key)).build(),
+                                                                    RowFilter.none(), DataLimits.NONE, meta.partitioner.decorateKey(Int32Type.instance.decompose(0)),
+                                                                    new ClusteringIndexSliceFilter(Slices.ALL, false));
+            Integer value = new Integer[]{ null, 10, 20, 30, null, 5, null, null, null, 9, null }[key];
+            String expected = value == null ? "[]" : String.format("[m[%08x]=%08x@%d/0]", key, value, value == 5 || value == 9 ? 10 : value == 30 ? 30 : 20);
+            List<List<String>> actual = readQueriedData(Collections.singletonList(command), cfs, true);
+            assertEquals(1, actual.get(0).size());
+            assertTrue(key + ": " + actual, actual.get(0).get(0).endsWith("[] " + expected));
+        }
     }
 
     @Test

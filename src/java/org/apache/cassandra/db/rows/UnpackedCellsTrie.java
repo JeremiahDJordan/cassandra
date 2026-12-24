@@ -16,10 +16,7 @@
 
 package org.apache.cassandra.db.rows;
 
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.List;
 
 import javax.annotation.Nullable;
 
@@ -93,22 +90,65 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
         return source.deletionAtRoot();
     }
 
-    /// The paths of the given cells below their column, and the cells.
-    private static CellsCursor unpack(PackedCells cells, ColumnMetadata column, Direction direction)
+    /// The cells of a column in [PackedCells] with their paths below the column. A cell and its path are only made when a
+    /// cursor asks for them.
+    private static final class UnpackedCells
     {
-        List<byte[]> paths = new ArrayList<>(cells.count());
-        List<Object> contents = new ArrayList<>(cells.count());
-        for (PackedCells.Reader cell = cells.reader(); cell.next(); )
+        private final PackedCells cells;
+        private final ColumnMetadata column;
+        private final PackedCells.Reader reader;
+        /// Where each cell starts.
+        private final int[] starts;
+        private final int count;
+        private final byte[][] paths;
+        private int lastRead = -1;
+        private Object lastCell;
+
+        UnpackedCells(PackedCells cells, ColumnMetadata column)
         {
-            paths.add(PackedCells.triePath(column, cell.pathSlice()));
-            contents.add(cell.cell());
+            this.cells = cells;
+            this.column = column;
+            this.reader = cells.reader();
+            this.starts = new int[cells.count()];
+            int found = 0;
+            while (reader.next())
+                starts[found++] = reader.cellStart();
+            this.count = found;
+            this.paths = new byte[count][];
         }
-        if (!direction.isForward())
+
+        UnpackedCells(UnpackedCells other)
         {
-            Collections.reverse(paths);
-            Collections.reverse(contents);
+            this.cells = other.cells;
+            this.column = other.column;
+            this.reader = cells.reader();
+            this.starts = other.starts;
+            this.count = other.count;
+            this.paths = other.paths.clone();
+            // The times that all cells have in common are at the first one.
+            reader.next();
         }
-        return new CellsCursor(paths.toArray(new byte[0][]), contents.toArray(), 0, paths.size(), 0, true, direction);
+
+        byte[] path(int i)
+        {
+            if (paths[i] == null)
+            {
+                reader.goTo(starts[i]);
+                paths[i] = PackedCells.triePath(column, reader.pathSlice());
+            }
+            return paths[i];
+        }
+
+        Object cell(int i)
+        {
+            if (lastRead != i)
+            {
+                reader.goTo(starts[i]);
+                lastCell = reader.cell();
+                lastRead = i;
+            }
+            return lastCell;
+        }
     }
 
     /// Walks the source, and at each column with [PackedCells] a [CellsCursor].
@@ -147,7 +187,11 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
         @Nullable
         private TransitionsReceiver receiver;
 
-        /// The cells of the column where the source is, or null if it has no packed ones. Its positions are below `cellsDepth`.
+        /// The cells of the column where the source is and the column, or null if it has no packed ones.
+        @Nullable
+        private PackedCells packedCells;
+        private ColumnMetadata packedColumn;
+        /// Set once this is below the column. Its positions are below `cellsDepth`.
         @Nullable
         private CellsCursor cells;
         private int cellsDepth;
@@ -202,7 +246,8 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
                     ColumnMetadata column = columns.complex(isStaticRow, index);
                     if (column == null)
                         throw new IllegalStateException("Packed cells in a column that is not complex: " + index);
-                    cells = unpack((PackedCells) content, column, Cursor.direction(next));
+                    packedCells = (PackedCells) content;
+                    packedColumn = column;
                     cellsDepth = depth;
                 }
             }
@@ -215,12 +260,28 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
             return next;
         }
 
+        private CellsCursor cells()
+        {
+            if (cells == null)
+            {
+                UnpackedCells unpacked = new UnpackedCells(packedCells, packedColumn);
+                cells = new CellsCursor(unpacked, 0, unpacked.count - 1, 0, true, Cursor.direction(position));
+            }
+            return cells;
+        }
+
+        private void leaveCells()
+        {
+            packedCells = null;
+            cells = null;
+        }
+
         /// Takes the position that the cells have moved to, or if they have no more, moves on in the source.
         private long cellsAt(long next)
         {
             if (Cursor.isExhausted(next))
             {
-                cells = null;
+                leaveCells();
                 return sourceAt(source.advance());
             }
             return position = next + cellsDepth * Cursor.DEPTH_ADJUSTMENT_ONE;
@@ -250,14 +311,14 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
         @Override
         public long advance()
         {
-            return cells != null ? cellsAt(cells.advance()) : sourceAt(source.advance());
+            return packedCells != null ? cellsAt(cells().advance()) : sourceAt(source.advance());
         }
 
         @Override
         public long advanceMultiple(TransitionsReceiver receiver)
         {
-            if (cells != null)
-                return cellsAt(cells.advance());
+            if (packedCells != null)
+                return cellsAt(cells().advance());
             if (!isInRow)
                 return sourceAt(source.advanceMultiple(receiver));
             this.receiver = receiver;
@@ -268,11 +329,11 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
         @Override
         public long skipTo(long encodedSkipPosition)
         {
-            if (cells != null)
+            if (packedCells != null)
             {
                 if (Cursor.depth(encodedSkipPosition) > cellsDepth)
-                    return cellsAt(cells.skipTo(encodedSkipPosition - cellsDepth * Cursor.DEPTH_ADJUSTMENT_ONE));
-                cells = null;
+                    return cellsAt(cells().skipTo(encodedSkipPosition - cellsDepth * Cursor.DEPTH_ADJUSTMENT_ONE));
+                leaveCells();
             }
             return sourceAt(source.skipTo(encodedSkipPosition));
         }
@@ -280,7 +341,7 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
         @Override
         public RangeCursor<TrieTombstoneMarker> deletionBranchCursor(Direction direction)
         {
-            if (cells != null)
+            if (packedCells != null)
                 return null;
             if (!hasColumnDeletions || Cursor.depth(position) != 0)
                 return source.deletionBranchCursor(direction);
@@ -294,8 +355,8 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
         @Override
         public DeletionAwareCursor<Object, TrieTombstoneMarker> tailCursor(Direction direction)
         {
-            if (cells != null)
-                return cells.tailCursor(direction);
+            if (packedCells != null)
+                return cells().tailCursor(direction);
             int depth = Cursor.depth(position);
             DeletionAwareCursor<Object, TrieTombstoneMarker> tail = source.tailCursor(direction);
             if (!isInRow)
@@ -410,49 +471,50 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
         }
     }
 
-    /// Walks cells by their paths, none of which is a prefix of another, in the order of `direction`.
+    /// Walks cells by their paths, none of which is a prefix of another.
     private static final class CellsCursor implements DeletionAwareCursor<Object, TrieTombstoneMarker>
     {
-        private final byte[][] paths;
-        private final Object[] contents;
+        private final UnpackedCells cells;
+        /// The cells that this walks.
         private final int first;
-        private final int end;
+        private final int last;
         /// The length of the path that leads to the root of this cursor.
         private final int rootLength;
         private final boolean hasMarker;
         private final Direction direction;
 
-        /// The path the cursor is on, and how much of it below the root.
+        /// The cell whose path the cursor is on, and how much of it below the root.
         private int current;
         private int depth;
         private long position;
 
-        CellsCursor(byte[][] paths, Object[] contents, int first, int end, int rootLength, boolean hasMarker, Direction direction)
+        CellsCursor(UnpackedCells cells, int first, int last, int rootLength, boolean hasMarker, Direction direction)
         {
-            this.paths = paths;
-            this.contents = contents;
+            this.cells = cells;
             this.first = first;
-            this.end = end;
+            this.last = last;
             this.rootLength = rootLength;
             this.hasMarker = hasMarker;
             this.direction = direction;
-            this.current = first;
-            this.position = Cursor.rootPosition(direction) | (content() != null ? MAY_HAVE_CONTENT_BIT : 0);
+            this.current = direction.select(first, last);
+            this.position = Cursor.rootPosition(direction);
+            if (content() != null)
+                position |= MAY_HAVE_CONTENT_BIT;
         }
 
-        private long moveTo(int path, int newDepth)
+        private long moveTo(int cell, int newDepth)
         {
-            current = path;
+            current = cell;
             depth = newDepth;
-            position = Cursor.encode(depth, paths[path][rootLength + depth - 1] & 0xFF, direction);
-            if (rootLength + depth == paths[path].length)
+            byte[] path = cells.path(cell);
+            position = Cursor.encode(depth, path[rootLength + depth - 1] & 0xFF, direction);
+            if (rootLength + depth == path.length)
                 position |= MAY_HAVE_CONTENT_BIT;
             return position;
         }
 
         private long exhausted()
         {
-            current = end;
             return position = Cursor.exhaustedPosition(direction);
         }
 
@@ -467,7 +529,7 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
         {
             if (hasMarker && depth == 0)
                 return TrieBackedRow.COMPLEX_COLUMN_MARKER;
-            return current < end && rootLength + depth == paths[current].length ? contents[current] : null;
+            return !Cursor.isExhausted(position) && rootLength + depth == cells.path(current).length ? cells.cell(current) : null;
         }
 
         @Override
@@ -479,33 +541,48 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
         @Override
         public long advance()
         {
-            if (current >= end)
+            if (first > last)
                 return exhausted();
-            if (rootLength + depth < paths[current].length)
+            byte[] path = cells.path(current);
+            if (rootLength + depth < path.length)
                 return moveTo(current, depth + 1);
-            int next = current + 1;
-            return next < end ? moveTo(next, Arrays.mismatch(paths[current], paths[next]) - rootLength + 1) : exhausted();
+            int next = current + direction.increase;
+            return direction.inLoop(next, first, last) ? moveTo(next, Arrays.mismatch(path, cells.path(next)) - rootLength + 1) : exhausted();
         }
 
         @Override
         public long skipTo(long encodedSkipPosition)
         {
             int skipDepth = Cursor.depth(encodedSkipPosition);
+            if (skipDepth <= 0 || first > last)
+                return exhausted();
             int transition = Cursor.incomingTransition(encodedSkipPosition);
             int parentLength = rootLength + skipDepth - 1;
-            if (skipDepth <= 0 || current >= end)
-                return exhausted();
-            byte[] from = paths[current];
-            for (int i = current; i < end; i++)
+            byte[] from = cells.path(current);
+            // The number of cells to go over, which is most often none or one.
+            int low = 0;
+            int high = direction.select(last - current, current - first) + 1;
+            for (int middle = 0; low < high; middle = middle == 0 ? 1 : (low + high) >>> 1)
             {
-                int common = i == current ? from.length : Arrays.mismatch(from, paths[i]);
-                if (common < parentLength)
-                    return moveTo(i, common - rootLength + 1);
-                int next = parentLength < paths[i].length ? paths[i][parentLength] & 0xFF : -1;
-                if (next >= 0 && direction.le(transition, next))
-                    return moveTo(i, skipDepth);
+                if (isAtOrAfter(cells.path(current + middle * direction.increase), from, parentLength, transition))
+                    high = middle;
+                else
+                    low = middle + 1;
             }
-            return exhausted();
+            int found = current + low * direction.increase;
+            if (!direction.inLoop(found, first, last))
+                return exhausted();
+            int common = low == 0 ? from.length : Arrays.mismatch(from, cells.path(found));
+            return moveTo(found, Math.min(common - rootLength + 1, skipDepth));
+        }
+
+        /// Whether `path`, which is not before `from`, is at or after the path that has the first `parentLength` bytes of `from`
+        /// and then `transition`.
+        private boolean isAtOrAfter(byte[] path, byte[] from, int parentLength, int transition)
+        {
+            if (!Arrays.equals(path, 0, Math.min(path.length, parentLength), from, 0, parentLength))
+                return true;
+            return parentLength < path.length && direction.le(transition, path[parentLength] & 0xFF);
         }
 
         @Override
@@ -517,18 +594,14 @@ public final class UnpackedCellsTrie implements DeletionAwareTrie<Object, TrieTo
         @Override
         public DeletionAwareCursor<Object, TrieTombstoneMarker> tailCursor(Direction tailDirection)
         {
+            if (depth == 0)
+                return new CellsCursor(new UnpackedCells(cells), first, last, rootLength, hasMarker, tailDirection);
             int length = rootLength + depth;
-            int tailEnd = current;
-            while (tailEnd < end && (length == 0 || startsWith(paths[tailEnd], paths[current], length)))
-                tailEnd++;
-            boolean isMarked = hasMarker && depth == 0;
-            if (tailDirection == direction)
-                return new CellsCursor(paths, contents, current, tailEnd, length, isMarked, direction);
-            byte[][] reversedPaths = Arrays.copyOfRange(paths, current, tailEnd);
-            Object[] reversedContents = Arrays.copyOfRange(contents, current, tailEnd);
-            Collections.reverse(Arrays.asList(reversedPaths));
-            Collections.reverse(Arrays.asList(reversedContents));
-            return new CellsCursor(reversedPaths, reversedContents, 0, reversedPaths.length, length, isMarked, tailDirection);
+            byte[] path = cells.path(current);
+            int end = current;
+            for (int next = end + direction.increase; direction.inLoop(next, first, last) && startsWith(cells.path(next), path, length); next += direction.increase)
+                end = next;
+            return new CellsCursor(new UnpackedCells(cells), Math.min(current, end), Math.max(current, end), length, false, tailDirection);
         }
 
         /// Whether `path` starts with the first `length` bytes of `prefix`.

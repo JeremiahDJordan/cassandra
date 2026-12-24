@@ -339,6 +339,7 @@ public final class PackedCells
         private int remaining;
         private int position;
         private boolean hasCommonTimes;
+        private int cellStart;
 
         public boolean isTombstone;
         public long timestamp;
@@ -374,18 +375,41 @@ public final class PackedCells
             while (remaining > 0)
             {
                 --remaining;
-                if (!hasCommonTimes)
-                    readTimes();
-                pathLength = pathLengthOfAll >= 0 ? pathLengthOfAll : readLength();
-                pathStart = skip(pathLength);
-                valueLength = valueLengthOfAll >= 0 ? valueLengthOfAll : readValueLength();
-                valueStart = skip(valueLength);
+                readCell();
                 if (timestamp > cells.deletedUpTo || cells.deletedUpTo == Long.MIN_VALUE)
                     return true;
             }
             if (position != data.limit())
                 throw invalid("Packed cells with " + (data.limit() - position) + " bytes after the last cell");
             return false;
+        }
+
+        private void readCell()
+        {
+            cellStart = position;
+            if (!hasCommonTimes)
+            {
+                readTimes();
+                if (hasCommonTimes)
+                    cellStart = position;
+            }
+            pathLength = pathLengthOfAll >= 0 ? pathLengthOfAll : readLength();
+            pathStart = skip(pathLength);
+            valueLength = valueLengthOfAll >= 0 ? valueLengthOfAll : readValueLength();
+            valueStart = skip(valueLength);
+        }
+
+        /// Where the cell starts, for [#goTo].
+        int cellStart()
+        {
+            return cellStart;
+        }
+
+        /// Goes to a cell that this was at before. [#next] cannot be used after that.
+        void goTo(int cellStart)
+        {
+            position = cellStart;
+            readCell();
         }
 
         private void readTimes()

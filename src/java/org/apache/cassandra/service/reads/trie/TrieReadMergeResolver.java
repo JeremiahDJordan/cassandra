@@ -369,6 +369,32 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
         }
     }
 
+    /// Moves a forward cursor down along `target` as far as the trie has it, or to the first position after it.
+    ///
+    /// @param path           the path to the cursor, which becomes that to the new position without the last transition, unless
+    ///                       the cursor is exhausted
+    /// @param target         the bytes that follow the first `depth` ones of `path`
+    /// @param common         how many bytes of `target` are in `path`, which is less than its length. The next byte of
+    ///                       `path`, if there is one, is before that of `target`.
+    /// @param stopsAtContent whether to stop at a position on the way that can have content
+    static long skipAlong(Cursor<?> cursor, TriePathReconstructor path, int depth, byte[] target, int common, boolean stopsAtContent)
+    {
+        path.resetPathLength(depth + common);
+        long wanted = Cursor.encode(depth + common + 1, target[common] & 0xFF, Direction.FORWARD);
+        long reached = cursor.skipTo(wanted);
+        while (Cursor.compare(reached, wanted) == 0
+               && ++common < target.length
+               && !(stopsAtContent && (reached & Cursor.MAY_HAVE_CONTENT_BIT) != 0))
+        {
+            path.addPathByte(target[common - 1] & 0xFF);
+            wanted = Cursor.positionForDescentWithByte(reached, target[common] & 0xFF);
+            reached = cursor.skipTo(wanted);
+        }
+        if (!Cursor.isExhausted(reached))
+            path.resetPathLength(Math.min(path.keyPos, Math.max(0, Cursor.depth(reached) - 1)));
+        return reached;
+    }
+
     /// Splits a multi-partition OSS50 key into its partition key and the within-partition suffix.
     public static SplitKey splitPartitionKey(TableMetadata metadata, byte[] fullKey)
     {

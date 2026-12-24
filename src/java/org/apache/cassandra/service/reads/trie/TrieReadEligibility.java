@@ -115,6 +115,11 @@ public final class TrieReadEligibility
             // The SAI score column is carried as the response's row scores rather than as a cell.
             if (col.isSynthetic() && !command.isTopK())
                 return false;
+            // Selections of elements go through the cells of a trie in the order of their paths for the type.
+            if (col.isComplex()
+                && command.columnFilter().newTester(col) != null
+                && !col.hasExactCellPathOrderInTries())
+                return false;
         }
         return true;
     }

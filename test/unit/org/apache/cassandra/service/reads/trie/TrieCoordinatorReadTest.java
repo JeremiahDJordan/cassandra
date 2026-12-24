@@ -41,8 +41,13 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.CacheService;
@@ -558,6 +563,73 @@ public class TrieCoordinatorReadTest extends CQLTester
                 ByteBufferUtil.hexToBytes("ffc00000"), ByteBufferUtil.hexToBytes("00000008fff80000000000000000000400000001"));
     }
 
+    @Test
+    public void testElementsOfCollectionsWithNaNs() throws Throwable
+    {
+        createTableWithNaNs();
+        beforeAndAfterFlush(() -> {
+            for (boolean enabled : new boolean[]{ false, true })
+            {
+                DatabaseDescriptor.setTrieReadPathEnabled(enabled);
+                assertRowsNet(executeNet("SELECT m[1.0], t[(1.0, 1)] FROM %s WHERE pk = 1"), row("one", "one"));
+                assertRowsNet(executeNet("SELECT m[0.5..2.0] FROM %s"), row(map(1.0f, "one")));
+            }
+        });
+    }
+
+    /// The iterators of the default read path give the same cells for a digest, whatever the format of the sstables.
+    @Test
+    public void testDigestsOfReadsOfElementsDoNotDependOnFormat() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int, b text, c blob)");
+        DatabaseDescriptor.setSelectedSSTableFormat(BtiFormat.getInstance());
+        try
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, gone map<text, text>, m map<text, text>, s set<text>, l list<text>, u " + type
+                        + ", v text, sm map<text, text> static, PRIMARY KEY (pk, ck))");
+            disableCompaction();
+            writeCollections(0, false);
+            flush();
+            execute("ALTER TABLE %s DROP gone");
+            execute("ALTER TABLE %s ADD gone map<text, text>");
+            writeCollections(1, true);
+            flush();
+            deleteFromCollections();
+            flush();
+
+            List<ReadCommand> commands = new ArrayList<>();
+            for (String selection : List.of("m['key1'], m['key250']", "m['key1'..'key2'], v", "v", "s['element 3'], sm['key1']", "m[..'key3']", "*"))
+                for (String restriction : List.of("pk = 1", "pk = 1 AND ck IN (3, 9, 36, 47, 50, 51)", "pk = 1 ORDER BY ck DESC", "pk = 0"))
+                    commands.add(parseReadCommand("SELECT " + selection + " FROM %s WHERE " + restriction));
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            List<ByteBuffer> expected = digests(commands);
+            DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+            assertEquals(CompactionManager.AllSSTableOpStatus.SUCCESSFUL, cfs.sstablesRewrite(false, Long.MAX_VALUE, false, 1));
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+                assertEquals(TrieTableFormat.NAME, sstable.descriptor.getFormat().name());
+            assertEquals(3, cfs.getLiveSSTables().size());
+            assertEquals(expected, digests(commands));
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+        }
+    }
+
+    private static List<ByteBuffer> digests(List<ReadCommand> commands)
+    {
+        List<ByteBuffer> digests = new ArrayList<>();
+        for (ReadCommand command : commands)
+        {
+            try (ReadExecutionController controller = command.executionController();
+                 UnfilteredPartitionIterator partitions = command.executeLocally(controller))
+            {
+                digests.add(command.createResponse(partitions, controller.getRepairedDataInfo()).digest(command));
+            }
+        }
+        return digests;
+    }
+
     /// Writes 48 rows with every combination of one of three kinds of liveness and four sizes in two sstables.
     private void writeCollections(int sstable, boolean isAdded) throws Throwable
     {
@@ -617,6 +689,10 @@ public class TrieCoordinatorReadTest extends CQLTester
             }
         }
         execute("DELETE FROM %s USING TIMESTAMP 1999 WHERE pk = 1 AND ck > 20 AND ck < 24");
+        // rows that only exist because of one element
+        execute("UPDATE %s USING TIMESTAMP 1000 SET m['key1'] = null, m['key2'] = 'alive' WHERE pk = 1 AND ck = 50");
+        execute("UPDATE %s USING TIMESTAMP 1000 SET s = s + {'alive'}, v = null WHERE pk = 1 AND ck = 51");
+        execute("UPDATE %s USING TIMESTAMP 1000 SET m['key1'] = null WHERE pk = 1 AND ck = 52");
         execute("DELETE sm['key1'] FROM %s USING TIMESTAMP 3000 WHERE pk = 0");
         execute("DELETE sm FROM %s USING TIMESTAMP 3000 WHERE pk = 1");
         execute("DELETE m, l FROM %s USING TIMESTAMP 3000 WHERE pk = 1 AND ck = 100");
@@ -626,10 +702,12 @@ public class TrieCoordinatorReadTest extends CQLTester
     {
         List<List<Object>> read = new ArrayList<>();
         for (String selection : List.of("*", "ck, m", "ck, gone, v", "ck, m['key1'], m[''], m['key250']", "ck, m['key1'..'key2']", "ck, s['element 1'], s['']",
-                                        "ck, l, u", "ck, u.b, u.c", "ck, sm['key1']", "sm"))
+                                        "ck, l, u", "ck, u.b, u.c", "ck, sm['key1']", "sm", "ck, v", "v, m['key3'..'key5'], u.a",
+                                        "ck, m[..'key2'], m['key38'..]", "ck, m['none'], gone['key3']", "ck, s['element 3'..'element 39'], sm['key2'..]",
+                                        "ck, m['key2'], writetime(m['key2'])", "ck"))
         {
             for (String restriction : List.of("pk = 1", "pk = 1 AND ck = 47", "pk = 1 AND ck >= 13 AND ck < 40 ORDER BY ck DESC", "pk IN (0, 2, 3)",
-                                              "pk = 1 ORDER BY ck DESC LIMIT 7", "pk = 1 AND ck IN (0, 9, 36, 45, 100)"))
+                                              "pk = 1 ORDER BY ck DESC LIMIT 7", "pk = 1 AND ck IN (0, 9, 36, 45, 50, 51, 52, 100)"))
             {
                 List<Object> rows = new ArrayList<>();
                 rows.add(selection + " WHERE " + restriction);
