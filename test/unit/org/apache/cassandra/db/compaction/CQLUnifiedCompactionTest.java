@@ -18,6 +18,7 @@ package org.apache.cassandra.db.compaction;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -209,6 +210,21 @@ public class CQLUnifiedCompactionTest extends CQLTester
         assertEquals(0.25, controller.getThreshold(), 0.000001);
         assertEquals(1, controller.getMinCost());
         assertEquals(5, controller.getMaxRecentAdaptiveCompactions());
+    }
+
+    @Test
+    public void testAlterTableKeepsScalingParametersOfAdaptiveController() throws Throwable
+    {
+        for (String option : new String[]{ "scaling_parameters", "static_scaling_factors" })
+        {
+            createTable("create table %s (id int primary key, val text) with compaction = " +
+                        "{'class':'UnifiedCompactionStrategy', 'adaptive' : 'true', '" + option + "' : 'T8, N'}");
+            alterTable("alter table %s with comment = 'altered'");
+
+            Map<String, String> compaction = execute("SELECT compaction FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?",
+                                                     KEYSPACE, currentTable()).one().getFrozenTextMap("compaction");
+            assertEquals("T8, N", compaction.get(option));
+        }
     }
 
     @Test
