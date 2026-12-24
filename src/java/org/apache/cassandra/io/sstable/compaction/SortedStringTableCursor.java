@@ -75,6 +75,7 @@ public class SortedStringTableCursor implements SSTableCursor
     private DeletionTime partitionLevelDeletion;
     private DeletionTime activeRangeDeletion;
     private DeletionTime rowLevelDeletion;
+    private boolean rowLevelDeletionIsShadowable;
     private LivenessInfo rowLivenessInfo;
     private DeletionTime complexColumnDeletion;
 
@@ -277,7 +278,6 @@ public class SortedStringTableCursor implements SSTableCursor
         boolean hasTimestamp = (rowFlags & UnfilteredSerializer.HAS_TIMESTAMP) != 0;
         boolean hasTTL = (rowFlags & UnfilteredSerializer.HAS_TTL) != 0;
         boolean hasDeletion = (rowFlags & UnfilteredSerializer.HAS_DELETION) != 0;
-        // shadowable deletions are obsolete
         boolean hasAllColumns = (rowFlags & UnfilteredSerializer.HAS_ALL_COLUMNS) != 0;
         ColumnMetadata[] headerColumns = isStatic ? staticColumns : regularColumns;
 
@@ -297,11 +297,15 @@ public class SortedStringTableCursor implements SSTableCursor
         if (hasDeletion)
         {
             rowLevelDeletion = header.readDeletionTime(dataFile, helper.version);
+            rowLevelDeletionIsShadowable = UnfilteredSerializer.deletionIsShadowable(rowExtendedFlags);
             if (!rowLevelDeletion.validate())
                 UnfilteredValidation.handleInvalid(sstable.metadata(), partitionKey, sstable, "rowLevelDeletion="+rowLevelDeletion.toString());
         }
         else
+        {
             rowLevelDeletion = DeletionTime.LIVE;
+            rowLevelDeletionIsShadowable = false;
+        }
 
         if (hasAllColumns)
         {
@@ -472,6 +476,11 @@ public class SortedStringTableCursor implements SSTableCursor
     public DeletionTime rowLevelDeletion()
     {
         return rowLevelDeletion;
+    }
+
+    public boolean rowLevelDeletionIsShadowable()
+    {
+        return rowLevelDeletionIsShadowable;
     }
 
     public DeletionTime activeRangeDeletion()
