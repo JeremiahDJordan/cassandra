@@ -298,8 +298,9 @@ public final class StatementRestrictions
             {
                 // If there is an ANN restriction then it must be for a vector<float, n> column, and it must have an index
                 ColumnMetadata annColumn = annRestriction.get().getFirstColumn();
+                AbstractType<?> annType = annColumn.type.unwrap();
 
-                if (!annColumn.type.isVector() || !(((VectorType<?>)annColumn.type).elementType instanceof FloatType))
+                if (!annType.isVector() || !(((VectorType<?>) annType).elementType instanceof FloatType))
                     throw invalidRequest(StatementRestrictions.ANN_ONLY_SUPPORTED_ON_VECTOR_MESSAGE);
                 if (indexRegistry == null || indexRegistry.listIndexes().stream().noneMatch(i -> i.dependsOn(annColumn)))
                     throw invalidRequest(StatementRestrictions.ANN_REQUIRES_INDEX_MESSAGE);
