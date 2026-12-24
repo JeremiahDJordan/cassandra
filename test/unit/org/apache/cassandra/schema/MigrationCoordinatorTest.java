@@ -212,6 +212,25 @@ public class MigrationCoordinatorTest
     }
 
 
+    /**
+     * A failed pull isn't sent again for a version that was discarded by a reset
+     */
+    @Test
+    public void failedPullIsNotRetriedAfterReset()
+    {
+        InstrumentedCoordinator coordinator = new InstrumentedCoordinator();
+        coordinator.maxOutstandingRequests = 1;
+
+        getUnchecked(coordinator.reportEndpointVersion(EP1, V1));
+        getUnchecked(coordinator.reportEndpointVersion(EP2, V1));
+        MigrationCoordinator.Callback request = coordinator.requests.remove();
+        Assert.assertTrue(coordinator.requests.isEmpty());
+
+        coordinator.reset();
+        getUnchecked(request.fail());
+        Assert.assertTrue(coordinator.requests.isEmpty());
+    }
+
     private static void assertNoContact(InstrumentedCoordinator coordinator, InetAddressAndPort endpoint, UUID version, boolean startupShouldBeUnblocked)
     {
         Assert.assertTrue(coordinator.requests.isEmpty());
