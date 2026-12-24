@@ -72,10 +72,12 @@ public class AdaptiveController extends Controller
 
     /** The minimum valid value for the scaling parameter */
     static final String MIN_SCALING_PARAMETER = "adaptive_min_scaling_parameter";
+    static private final int STANDARD_MIN_SCALING_PARAMETER = Integer.parseInt(UCS_ADAPTIVE_MIN_SCALING_PARAMETER.getDefaultValue());
     static private final int DEFAULT_MIN_SCALING_PARAMETER = UCS_ADAPTIVE_MIN_SCALING_PARAMETER.getIntWithLegacyFalback();
 
     /** The maximum valid value for the scaling parameter */
     static final String MAX_SCALING_PARAMETER = "adaptive_max_scaling_parameter";
+    static private final int STANDARD_MAX_SCALING_PARAMETER = Integer.parseInt(UCS_ADAPTIVE_MAX_SCALING_PARAMETER.getDefaultValue());
     static private final int DEFAULT_MAX_SCALING_PARAMETER = UCS_ADAPTIVE_MAX_SCALING_PARAMETER.getIntWithLegacyFalback();
 
     /** The interval for periodically checking the optimal value for the scaling parameter */
@@ -195,6 +197,11 @@ public class AdaptiveController extends Controller
         int[] scalingParameters = null;
         long currentFlushSize = flushSizeOverride;
 
+        String configuredParameters = configuredScalingParameters(options);
+        if (configuredParameters != null && !parseScalingParameterGroups(configuredParameters).timeBuckets.isEmpty())
+            logger.warn("Ignoring the time buckets in '{}' for {}.{}, the adaptive controller doesn't use them",
+                        configuredParameters, metadata.keyspace, metadata.name);
+
         File f = getControllerConfigPath(metadata);
         try
         {
@@ -234,7 +241,7 @@ public class AdaptiveController extends Controller
 
             if (staticScalingParameters != null)
             {
-                int[] parameters = parseScalingParameters(staticScalingParameters);
+                int[] parameters = parseScalingParameterGroups(staticScalingParameters).baseScalingParameters;
                 for (int i = 0; i < scalingParameters.length; i++)
                 {
                     if (i < parameters.length)
@@ -245,7 +252,7 @@ public class AdaptiveController extends Controller
             }
             else if (staticScalingFactors != null)
             {
-                int[] factors = parseScalingParameters(staticScalingFactors);
+                int[] factors = parseScalingParameterGroups(staticScalingFactors).baseScalingParameters;
                 for (int i = 0; i < scalingParameters.length; i++)
                 {
                     if (i < factors.length)
@@ -268,8 +275,16 @@ public class AdaptiveController extends Controller
         }
         int[] previousScalingParameters = scalingParameters.clone();
 
-        int minScalingParameter = options.containsKey(MIN_SCALING_PARAMETER) ? Integer.parseInt(options.get(MIN_SCALING_PARAMETER)) : DEFAULT_MIN_SCALING_PARAMETER;
-        int maxScalingParameter = options.containsKey(MAX_SCALING_PARAMETER) ? Integer.parseInt(options.get(MAX_SCALING_PARAMETER)) : DEFAULT_MAX_SCALING_PARAMETER;
+        int minScalingParameter = getIntOption(options, MIN_SCALING_PARAMETER, DEFAULT_MIN_SCALING_PARAMETER);
+        int maxScalingParameter = getIntOption(options, MAX_SCALING_PARAMETER, DEFAULT_MAX_SCALING_PARAMETER);
+        if (!areValidBounds(minScalingParameter, maxScalingParameter))
+        {
+            minScalingParameter = getIntOption(options, MIN_SCALING_PARAMETER, STANDARD_MIN_SCALING_PARAMETER);
+            maxScalingParameter = getIntOption(options, MAX_SCALING_PARAMETER, STANDARD_MAX_SCALING_PARAMETER);
+            logger.warn("Using the scaling parameter bounds {} and {} for {}.{}, because -D{}={} and -D{}={} don't fit the options of the table",
+                        minScalingParameter, maxScalingParameter, metadata.keyspace, metadata.name,
+                        UCS_ADAPTIVE_MIN_SCALING_PARAMETER.getKey(), DEFAULT_MIN_SCALING_PARAMETER, UCS_ADAPTIVE_MAX_SCALING_PARAMETER.getKey(), DEFAULT_MAX_SCALING_PARAMETER);
+        }
         int intervalSec = options.containsKey(INTERVAL_SEC) ? Integer.parseInt(options.get(INTERVAL_SEC)) : DEFAULT_INTERVAL_SEC;
         double threshold = options.containsKey(THRESHOLD) ? Double.parseDouble(options.get(THRESHOLD)) : DEFAULT_THRESHOLD;
         int minCost = options.containsKey(MIN_COST) ? Integer.parseInt(options.get(MIN_COST)) : DEFAULT_MIN_COST;
@@ -331,28 +346,19 @@ public class AdaptiveController extends Controller
 
     public static Map<String, String> validateOptions(Map<String, String> options) throws ConfigurationException
     {
-        int scalingParameter = DEFAULT_STARTING_SCALING_PARAMETER;
-        int minScalingParameter = DEFAULT_MIN_SCALING_PARAMETER;
-        int maxScalingParameter = DEFAULT_MAX_SCALING_PARAMETER;
-
         String s;
         String staticScalingFactors = options.remove(STATIC_SCALING_FACTORS_OPTION);
         String staticScalingParameters = options.remove(SCALING_PARAMETERS_OPTION);
         if (staticScalingFactors != null && staticScalingParameters != null)
             throw new ConfigurationException(String.format("Either '%s' or '%s' should be used, not both", SCALING_PARAMETERS_OPTION, STATIC_SCALING_FACTORS_OPTION));
         else if (staticScalingFactors != null)
-            parseScalingParameters(staticScalingFactors);
+            parseScalingParameterGroups(staticScalingFactors);
         else if (staticScalingParameters != null)
-            parseScalingParameters(staticScalingParameters);
-        s = options.remove(MIN_SCALING_PARAMETER);
-        if (s != null)
-            minScalingParameter = Integer.parseInt(s);
-        s = options.remove(MAX_SCALING_PARAMETER);
-        if (s != null)
-            maxScalingParameter = Integer.parseInt(s);
+            parseScalingParameterGroups(staticScalingParameters);
 
-        if (minScalingParameter >= maxScalingParameter || scalingParameter < minScalingParameter || scalingParameter > maxScalingParameter)
-            throw new ConfigurationException(String.format("Invalid configuration for the scaling parameter: %d, min: %d, max: %d", scalingParameter, minScalingParameter, maxScalingParameter));
+        validateBounds(options, STANDARD_MIN_SCALING_PARAMETER, STANDARD_MAX_SCALING_PARAMETER);
+        options.remove(MIN_SCALING_PARAMETER);
+        options.remove(MAX_SCALING_PARAMETER);
 
         s = options.remove(INTERVAL_SEC);
         if (s != null)
@@ -385,6 +391,52 @@ public class AdaptiveController extends Controller
                 throw new ConfigurationException(String.format("Invalid configuration for maxAdaptiveCompactions, it should be >= -1 (-1 for no limit): %d", maxAdaptiveCompactions));
         }
         return options;
+    }
+
+    /**
+     * Refuses bounds that aren't valid together with the defaults of this node, and an {@code every} without spaces around
+     * it. The defaults have to be valid by themselves if they apply to tables that don't choose a controller. Only done
+     * where the options are set, because an existing table can have been created on a node with other defaults.
+     */
+    static void validateWithNodeDefaults(Map<String, String> options) throws ConfigurationException
+    {
+        if (DEFAULT_ADAPTIVE)
+            validateBounds(Collections.emptyMap(), DEFAULT_MIN_SCALING_PARAMETER, DEFAULT_MAX_SCALING_PARAMETER);
+        if (!isAdaptive(options))
+            return;
+
+        String scalingParameters = configuredScalingParameters(options);
+        if (scalingParameters != null)
+            parseScalingParameters(scalingParameters);
+        validateBounds(options, DEFAULT_MIN_SCALING_PARAMETER, DEFAULT_MAX_SCALING_PARAMETER);
+    }
+
+    @Nullable
+    private static String configuredScalingParameters(Map<String, String> options)
+    {
+        String scalingFactors = options.get(STATIC_SCALING_FACTORS_OPTION);
+        return scalingFactors == null ? options.get(SCALING_PARAMETERS_OPTION) : scalingFactors;
+    }
+
+    private static void validateBounds(Map<String, String> options, int defaultMin, int defaultMax)
+    {
+        int minScalingParameter = getIntOption(options, MIN_SCALING_PARAMETER, defaultMin);
+        int maxScalingParameter = getIntOption(options, MAX_SCALING_PARAMETER, defaultMax);
+        if (!areValidBounds(minScalingParameter, maxScalingParameter))
+            throw new ConfigurationException(String.format("Invalid configuration for the scaling parameter: %d, min: %d, max: %d", DEFAULT_STARTING_SCALING_PARAMETER, minScalingParameter, maxScalingParameter));
+    }
+
+    private static boolean areValidBounds(int minScalingParameter, int maxScalingParameter)
+    {
+        return minScalingParameter < maxScalingParameter
+               && minScalingParameter <= DEFAULT_STARTING_SCALING_PARAMETER
+               && maxScalingParameter >= DEFAULT_STARTING_SCALING_PARAMETER;
+    }
+
+    private static int getIntOption(Map<String, String> options, String option, int defaultValue)
+    {
+        String value = options.get(option);
+        return value == null ? defaultValue : Integer.parseInt(value);
     }
 
     @Override
