@@ -44,12 +44,14 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -599,8 +601,8 @@ public class TrieCoordinatorReadTest extends CQLTester
 
             List<ReadCommand> commands = new ArrayList<>();
             for (String selection : List.of("m['key1'], m['key250']", "m['key1'..'key2'], v", "v", "s['element 3'], sm['key1']", "m[..'key3']", "*"))
-                for (String restriction : List.of("pk = 1", "pk = 1 AND ck IN (3, 9, 36, 47, 50, 51)", "pk = 1 ORDER BY ck DESC", "pk = 0"))
-                    commands.add(parseReadCommand("SELECT " + selection + " FROM %s WHERE " + restriction));
+                for (String restriction : List.of(" WHERE pk = 1", " WHERE pk = 1 AND ck IN (3, 9, 36, 47, 50, 51)", " WHERE pk = 1 ORDER BY ck DESC", " WHERE pk = 0", ""))
+                    commands.add(parseReadCommand("SELECT " + selection + " FROM %s" + restriction));
             ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
             List<ByteBuffer> expected = digests(commands);
             DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
@@ -613,6 +615,121 @@ public class TrieCoordinatorReadTest extends CQLTester
         finally
         {
             DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+        }
+    }
+
+    /// Negative NaNs are before all numbers in a trie, although all NaNs are equal and after the numbers for the types.
+    /// They are merged and selected as they are with other formats.
+    @Test
+    public void testCollectionsWithNaNs() throws Throwable
+    {
+        List<ByteBuffer> floats = List.of(ByteBufferUtil.bytes(0xffc00000), ByteBufferUtil.bytes(0xffc00001),
+                                          ByteBufferUtil.bytes(0x7fc00000), ByteBufferUtil.bytes(0x7fc00001));
+        List<ByteBuffer> doubles = List.of(ByteBufferUtil.bytes(0xfff8000000000000L), ByteBufferUtil.bytes(0xfff8000000000001L),
+                                           ByteBufferUtil.bytes(0x7ff8000000000000L), ByteBufferUtil.bytes(0x7ff8000000000001L));
+        // The values decide between the two newest. Set elements have none, so each of those has a timestamp of its own.
+        long[] timestamps = { 201, 203, 203, 202 };
+        assertReadsDoNotDependOnFormat(
+            "m map<float, text>, s set<double>, t map<frozen<tuple<int, float>>, text>",
+            (pk, ck, size) ->
+            {
+                for (int i = 0; i < size; i++)
+                    execute("UPDATE %s USING TIMESTAMP 200 SET m[?] = ?, s = s + ?, t[?] = ? WHERE pk = ? AND ck = ?",
+                            (float) i, "value " + i, set((double) i), tuple(1, (float) i), "value " + i, pk, ck);
+                for (int i = 0; i < timestamps.length; i++)
+                {
+                    execute("UPDATE %s USING TIMESTAMP ? SET m[?] = ?, t[?] = ? WHERE pk = ? AND ck = ?",
+                            timestamps[i], floats.get(i), "NaN " + i, TupleType.buildValue(ByteBufferUtil.bytes(1), floats.get(i)), "NaN " + i, pk, ck);
+                    execute("UPDATE %s USING TIMESTAMP ? SET s = s + ? WHERE pk = ? AND ck = ?",
+                            210L - i, CollectionSerializer.pack(List.of(doubles.get(i)), 1), pk, ck);
+                }
+            },
+            List.of("m[1.0]", "m[NaN]", "m[0.5..]", "m[..1.0], v", "s[1.0]", "s[NaN]", "t[(1, 1.0)]", "t[(1, NaN)], m"),
+            "m[1.0], m[NaN], s[1.0], s[NaN], t[(1, 1.0)], t[(1, NaN)]",
+            row("value 1", "NaN 2", 1.0, Double.NaN, "value 1", "NaN 2"));
+    }
+
+    /// A null and an empty last component of a tuple have different paths in a trie, but are both read as null.
+    @Test
+    public void testCollectionsWithEmptyTupleComponents() throws Throwable
+    {
+        ByteBuffer one = ByteBufferUtil.bytes(1);
+        ByteBuffer withNull = TupleType.buildValue(one, null);
+        ByteBuffer withEmpty = TupleType.buildValue(one, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        assertReadsDoNotDependOnFormat(
+            "m map<frozen<tuple<int, int>>, text>, n map<frozen<tuple<frozen<tuple<int, int>>, int>>, text>",
+            (pk, ck, size) ->
+            {
+                for (int i = 0; i < size; i++)
+                    execute("UPDATE %s USING TIMESTAMP 200 SET m[?] = ?, n[?] = ? WHERE pk = ? AND ck = ?",
+                            tuple(1, i), "value " + i, tuple(tuple(1, i), 1), "value " + i, pk, ck);
+                execute("UPDATE %s USING TIMESTAMP 202 SET m[?] = 'null', n[?] = 'null, 2' WHERE pk = ? AND ck = ?",
+                        withNull, TupleType.buildValue(withNull, ByteBufferUtil.bytes(2)), pk, ck);
+                // This is after the one above in a trie, and before it once both are read.
+                execute("UPDATE %s USING TIMESTAMP 201 SET m[?] = 'empty', n[?] = 'empty, 1' WHERE pk = ? AND ck = ?",
+                        withEmpty, TupleType.buildValue(withEmpty, one), pk, ck);
+            },
+            List.of("m", "m[(1, null)]", "m[(1, 1)]", "n[((1, null), 1)]", "n[((1, null), 2)]", "n[((1, 1), 1)], v"),
+            "m[(1, null)], m[(1, 1)], n[((1, null), 1)], n[((1, null), 2)], n[((1, 1), 1)]",
+            row("null", "value 1", "empty, 1", "null, 2", "value 1"));
+    }
+
+    private interface RowWriter
+    {
+        void write(int pk, int ck, int size) throws Throwable;
+    }
+
+    /// Writes four rows to a table with BTI and one with trie sstables, and checks that the default read path gives the same
+    /// for both, before and after a flush.
+    ///
+    /// @param writer      writes the collections in `columns` of a row, with `size` elements and some more. In one of the rows of
+    ///                    each partition that is more than collections with other types of elements can have if they are packed.
+    /// @param selections  what digests are compared for, besides whole rows
+    /// @param elements    a selection that gives `expectedRow` for each row
+    private void assertReadsDoNotDependOnFormat(String columns, RowWriter writer, List<String> selections, String elements, Object[] expectedRow) throws Throwable
+    {
+        DatabaseDescriptor.setTrieReadPathEnabled(false);
+        List<ByteBuffer> expected = new ArrayList<>();
+        for (SSTableFormat<?, ?> format : List.of(BtiFormat.getInstance(), TrieTableFormat.getInstance()))
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(format);
+            createTable("CREATE TABLE %s (pk int, ck int, " + columns + ", v int, sm map<float, text> static, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+            disableCompaction();
+            for (int pk = 1; pk <= 2; pk++)
+            {
+                for (int ck = 0; ck < 2; ck++)
+                {
+                    execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, 1) USING TIMESTAMP 100", pk, ck);
+                    writer.write(pk, ck, ck == 0 ? 3 : PACKED_SIZE / Double.BYTES);
+                }
+                execute("UPDATE %s USING TIMESTAMP 200 SET sm[?] = 'NaN', sm[?] = 'number' WHERE pk = ?", ByteBufferUtil.bytes(0xffc00000), 1.0f, pk);
+            }
+            // Rows of partitions with deletions are built in another way.
+            execute("DELETE FROM %s USING TIMESTAMP 100 WHERE pk = 2 AND ck = 5");
+
+            List<String> allSelections = new ArrayList<>(selections);
+            allSelections.addAll(List.of("*", "v", "sm[1.0]"));
+            List<ReadCommand> commands = new ArrayList<>();
+            for (String selection : allSelections)
+                for (String restriction : List.of("", " WHERE pk = 1", " WHERE pk = 2", " WHERE pk = 1 AND ck = 1", " WHERE pk = 1 ORDER BY ck DESC", " WHERE pk = 2 ORDER BY ck DESC"))
+                    commands.add(parseReadCommand("SELECT " + selection + " FROM %s" + restriction));
+
+            for (boolean isFlushed : new boolean[]{ false, true })
+            {
+                if (isFlushed)
+                    flush();
+                List<ByteBuffer> digests = digests(commands);
+                if (expected.isEmpty())
+                    expected.addAll(digests);
+                for (int i = 0; i < digests.size(); i++)
+                    assertEquals(format.name() + " flushed=" + isFlushed + ' ' + commands.get(i), expected.get(i), digests.get(i));
+                for (int pk = 1; pk <= 2; pk++)
+                {
+                    assertRows(execute("SELECT sm[1.0], sm[NaN] FROM %s WHERE pk = ? LIMIT 1", pk), row("number", "NaN"));
+                    for (String order : List.of("ASC", "DESC"))
+                        assertRows(execute("SELECT " + elements + " FROM %s WHERE pk = ? ORDER BY ck " + order, pk), expectedRow, expectedRow);
+                }
+            }
         }
     }
 
@@ -643,9 +760,9 @@ public class TrieCoordinatorReadTest extends CQLTester
             List<String> l = new ArrayList<>();
             for (int i = 0; i < size; i++)
             {
-                // empty keys and values, and keys of both sstables
+                // empty keys and values, a value longer than a chunk, and keys of both sstables
                 int key = sstable * size / 2 + i;
-                m.put(key == 0 ? "" : "key" + key, key % 7 == 1 ? "" : "value " + key + " of " + sstable);
+                m.put(key == 0 ? "" : "key" + key, key % 7 == 1 ? "" : key == 250 ? "value".repeat(8000) : "value " + key + " of " + sstable);
                 s.add(key == 1 ? "" : "element " + key);
                 l.add(i == 1 ? "" : sstable + " item " + i);
             }

@@ -549,7 +549,13 @@ public final class PackedCells
 
         public Cell<?> toCell(ColumnMetadata column)
         {
-            return new BufferCell(column, timestamp, ttl, localDeletionTime, valueSlice(), CellPath.create(pathSlice()));
+            return toCell(column, CellPath.create(pathSlice()), false);
+        }
+
+        /// The cell with its path, and without its value if `skipsValue` is set.
+        public Cell<?> toCell(ColumnMetadata column, CellPath cellPath, boolean skipsValue)
+        {
+            return new BufferCell(column, timestamp, ttl, localDeletionTime, skipsValue ? ByteBufferUtil.EMPTY_BYTE_BUFFER : valueSlice(), cellPath);
         }
 
         /// The size of the cell as [Cell#dataSize] has it.

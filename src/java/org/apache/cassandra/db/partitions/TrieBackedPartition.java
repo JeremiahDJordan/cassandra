@@ -44,6 +44,7 @@ import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowBuildingFilter;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
@@ -426,6 +427,17 @@ public class TrieBackedPartition implements Partition
         return TrieBackedRow.toBTreeRow(metadata, clustering, rowContent, cloner());
     }
 
+    /// Like [#toRow], with only the columns selected. Returns null if nothing of the row is left.
+    ///
+    /// @param filter what the selection and the dropped columns leave, or null to filter the row after it is built
+    private Row toFilteredRow(DeletionAwareTrie<Object, TrieTombstoneMarker> rowContent, Clustering<?> clustering, @Nullable ColumnFilter selection, @Nullable RowBuildingFilter filter)
+    {
+        if (filter == null || !materializeRows())
+            return toRow(rowContent, clustering).filter(selection, droppedColumnsSource());
+        Row row = TrieBackedRow.toBTreeRow(metadata, clustering, rowContent, cloner(), filter);
+        return row.isEmpty() ? null : row;
+    }
+
     /// Whether rows are presented as [BTreeRow]s rather than views of the trie. A consumer that walks a row more than
     /// once (e.g. a flush, which collects statistics and serializes) then walks the trie only once.
     boolean materializeRows()
@@ -767,7 +779,13 @@ public class TrieBackedPartition implements Partition
         if (selection != null && selection.fetchedColumns().statics.isEmpty())
             return Rows.EMPTY_STATIC_ROW;
 
-        Row row = staticRow().filter(selection, droppedColumnsSource());
+        if (staticRowTrie == null)
+            return Rows.EMPTY_STATIC_ROW;
+
+        RowBuildingFilter buildingFilter = mayFilterColumns(selection, droppedColumnsSource())
+                                           ? RowBuildingFilter.create(selection, droppedColumnsSource(), metadata.staticColumns())
+                                           : null;
+        Row row = toFilteredRow(staticRowTrie, Clustering.STATIC_CLUSTERING, selection, buildingFilter);
         return row == null ? Rows.EMPTY_STATIC_ROW : row;
     }
 
@@ -795,6 +813,8 @@ public class TrieBackedPartition implements Partition
         final ColumnFilter selection;
         final Row staticRow;
         final boolean mayFilterColumns;
+        @Nullable
+        final RowBuildingFilter buildingFilter;
 
         protected UnfilteredIterator(ColumnFilter selection, DeletionAwareTrie<Object, TrieTombstoneMarker> trie, Row staticRow, boolean reversed)
         {
@@ -803,13 +823,7 @@ public class TrieBackedPartition implements Partition
             this.staticRow = staticRow;
             this.reversed = reversed;
             this.mayFilterColumns = mayFilterColumns(selection, droppedColumnsSource());
-        }
-
-        Row filter(Row row)
-        {
-            if (!mayFilterColumns || row == null)
-                return row;
-            return row.filter(selection, droppedColumnsSource());
+            this.buildingFilter = mayFilterColumns ? RowBuildingFilter.create(selection, droppedColumnsSource(), metadata.regularColumns()) : null;
         }
 
         @Override
@@ -819,7 +833,8 @@ public class TrieBackedPartition implements Partition
             if (content instanceof LivenessInfo)
             {
                 // Row.
-                return filter(toRow(tailTrie, getClustering(bytes, byteLength)));
+                Clustering<?> clustering = getClustering(bytes, byteLength);
+                return mayFilterColumns && tailTrie != null ? toFilteredRow(tailTrie, clustering, selection, buildingFilter) : toRow(tailTrie, clustering);
             }
             else
             {

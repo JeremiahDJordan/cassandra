@@ -34,6 +34,7 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.CounterColumnType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.MapType;
@@ -354,6 +355,47 @@ public class TrieBackedRowTest
                 assertTrue(cell.value() != original.value() || cell.valueSize() == 0);
             }
             assertNotSame(expected, actual);
+            assertFilteredToBTreeRow(table, trieRow);
+        }
+    }
+
+    /// A row that is filtered while it is built is the same as one that is filtered afterwards.
+    private static void assertFilteredToBTreeRow(TableMetadata table, TrieBackedRow trieRow)
+    {
+        List<ColumnFilter> filters = new ArrayList<>();
+        for (ColumnMetadata column : table.regularColumns())
+        {
+            filters.add(ColumnFilter.allRegularColumnsBuilder(table, false).add(column).build());
+            filters.add(ColumnFilter.selectionBuilder().add(column).build());
+            ComplexColumnData data = column.isComplex() ? trieRow.getComplexColumnData(column) : null;
+            if (data == null || !(column.type instanceof CollectionType))
+                continue;
+            for (Cell<?> cell : data)
+            {
+                filters.add(ColumnFilter.allRegularColumnsBuilder(table, false).select(column, cell.path()).build());
+                filters.add(ColumnFilter.allRegularColumnsBuilder(table, false).slice(column, cell.path(), CellPath.TOP).build());
+                filters.add(ColumnFilter.selectionBuilder().slice(column, CellPath.BOTTOM, cell.path()).build());
+            }
+        }
+        List<TableMetadata> sources = new ArrayList<>(List.of(table));
+        for (ColumnMetadata column : table.regularColumns())
+            for (long droppedTime : new long[]{ 100, 150, 200 })
+                sources.add(table.unbuild().recordColumnDrop(column, droppedTime).build());
+        for (ColumnFilter filter : filters)
+        {
+            for (TableMetadata droppedColumnsSource : sources)
+            {
+                for (ColumnFilter columnFilter : new ColumnFilter[]{ filter, filter.withOlderNotQueriedCellsKept() })
+                {
+                    Row expected = BTreeRow.asBTreeRow(trieRow).filter(columnFilter, droppedColumnsSource);
+                    Row actual = TrieBackedRow.toBTreeRow(table, trieRow.clustering(), trieRow.trie(), HeapCloner.instance,
+                                                          RowBuildingFilter.create(columnFilter, droppedColumnsSource, table.regularColumns()));
+                    if (expected == null)
+                        assertTrue(columnFilter.toString(), actual.isEmpty());
+                    else
+                        assertEquals(columnFilter.toString(), expected, actual);
+                }
+            }
         }
     }
 

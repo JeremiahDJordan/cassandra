@@ -31,6 +31,8 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
+import javax.annotation.Nullable;
+
 import com.google.common.base.Preconditions;
 import com.google.common.base.Predicates;
 import com.google.common.collect.Iterators;
@@ -1426,8 +1428,18 @@ public class TrieBackedRow extends AbstractRow
                                       DeletionAwareTrie<Object, TrieTombstoneMarker> data,
                                       HeapCloner cloner)
     {
+        return toBTreeRow(metadata, clustering, data, cloner, null);
+    }
+
+    /// Like the above, with only what `filter` includes if one is given. The row can be empty.
+    public static BTreeRow toBTreeRow(TableMetadata metadata,
+                                      Clustering<?> clustering,
+                                      DeletionAwareTrie<Object, TrieTombstoneMarker> data,
+                                      HeapCloner cloner,
+                                      @Nullable RowBuildingFilter filter)
+    {
         Columns columns = metadata.regularAndStaticColumns().columns(clustering == Clustering.STATIC_CLUSTERING);
-        return data.process(Direction.FORWARD, new BTreeRowCopier(columns, clustering, cloner));
+        return data.process(Direction.FORWARD, new BTreeRowCopier(columns, clustering, cloner, filter));
     }
 
     /// Walker over the deletion branch and the live data of a row, adding the row's liveness and deletion, every cell
@@ -1441,6 +1453,8 @@ public class TrieBackedRow extends AbstractRow
         private final Columns columns;
         private final BTreeRow.Builder builder;
         private final HeapCloner cloner;
+        @Nullable
+        private final RowBuildingFilter filter;
 
         private LivenessInfo livenessInfo = LivenessInfo.EMPTY;
         private TrieTombstoneMarker.Covering rowDeletionTime;
@@ -1457,11 +1471,12 @@ public class TrieBackedRow extends AbstractRow
         private List<byte[]> cellTombstonePaths;
         private int cellTombstonesAdded;
 
-        BTreeRowCopier(Columns columns, Clustering<?> clustering, HeapCloner cloner)
+        BTreeRowCopier(Columns columns, Clustering<?> clustering, HeapCloner cloner, @Nullable RowBuildingFilter filter)
         {
             this.columns = columns;
             this.builder = BTreeRow.sortedBuilder();
             this.cloner = cloner;
+            this.filter = filter;
             builder.newRow(clustering);
         }
 
@@ -1536,22 +1551,36 @@ public class TrieBackedRow extends AbstractRow
             int columnIndex = (int) ByteSourceInverse.getVariableLengthUnsignedInteger(pathBytes);
             addCellTombstonesBefore(bytes, byteLength);
             addComplexDeletionsUpTo(columnIndex);
+            ColumnMetadata column = columns.getSimple(columnIndex);
+            if (filter != null && !filter.includes(columnIndex, column))
+                return;
             if (content instanceof Cell)
             {
                 Cell<?> cell = (Cell<?>) content;
+                if (filter != null)
+                {
+                    if (!filter.includesCell(cell.timestamp(), cell.path()))
+                        return;
+                    if (filter.skipsValue())
+                        cell = cell.withSkippedValue();
+                }
                 builder.addCell(cloner != null ? cell.clone(cloner) : cell);
                 return;
             }
 
             // Make the cell directly from the trie's cell data, copying its value at most once.
-            ColumnMetadata column = columns.getSimple(columnIndex);
             CellData<?, ?> cellData = (CellData<?, ?>) content;
+            CellPath cellPath = column.isComplex() ? cellPath(column, pathBytes) : null;
+            if (filter != null && !filter.includesCell(cellData.timestamp(), cellPath))
+                return;
+            ByteBuffer value = filter != null && filter.skipsValue() ? ByteBufferUtil.EMPTY_BYTE_BUFFER
+                                                                     : cloner != null ? copyValue(cellData, cloner) : cellData.buffer();
             builder.addCell(new BufferCell(column,
                                            cellData.timestamp(),
                                            cellData.ttl(),
                                            cellData.localDeletionTimeAsUnsignedInt(),
-                                           cloner != null ? copyValue(cellData, cloner) : cellData.buffer(),
-                                           column.isComplex() ? cellPath(column, pathBytes) : null));
+                                           value,
+                                           cellPath));
         }
 
         /// Adds the deletion and the cells of the complex column at the given path, neither of which the deletion branch has.
@@ -1561,11 +1590,16 @@ public class TrieBackedRow extends AbstractRow
             ColumnMetadata column = columns.getSimple(columnIndex);
             addCellTombstonesBefore(bytes, byteLength);
             addComplexDeletionsUpTo(columnIndex);
-            if (!cells.deletion().isLive())
+            if (filter != null && !filter.includes(columnIndex, column))
+                return;
+            if (!cells.deletion().isLive() && (filter == null || filter.includesDeletion(cells.deletion())))
                 builder.addComplexDeletion(column, cells.deletion());
             for (PackedCells.Reader reader = cells.reader(); reader.next(); )
             {
-                Cell<?> cell = reader.toCell(column);
+                CellPath cellPath = CellPath.create(reader.pathSlice());
+                if (filter != null && !filter.includesCell(reader.timestamp, cellPath))
+                    continue;
+                Cell<?> cell = reader.toCell(column, cellPath, filter != null && filter.skipsValue());
                 builder.addCell(cloner != null ? cell.clone(cloner) : cell);
             }
         }
@@ -1580,6 +1614,8 @@ public class TrieBackedRow extends AbstractRow
             if (rowStarted)
                 return;
             rowStarted = true;
+            if (filter != null)
+                filter.startRow(livenessInfo);
             builder.addPrimaryKeyLivenessInfo(livenessInfo);
             // Same row deletion as computed by create(), as a plain DeletionTime rather than the trie's marker.
             if (rowDeletionTime != null)
@@ -1591,7 +1627,11 @@ public class TrieBackedRow extends AbstractRow
             startRow();
             while (complexDeletionsAdded < complexDeletionCount && complexDeletionColumns[complexDeletionsAdded] <= columnIndex)
             {
-                builder.addComplexDeletion(columns.getSimple(complexDeletionColumns[complexDeletionsAdded]), complexDeletions[complexDeletionsAdded]);
+                int index = complexDeletionColumns[complexDeletionsAdded];
+                ColumnMetadata column = columns.getSimple(index);
+                DeletionTime deletion = complexDeletions[complexDeletionsAdded];
+                if (filter == null || (filter.includes(index, column) && filter.includesDeletion(deletion)))
+                    builder.addComplexDeletion(column, deletion);
                 ++complexDeletionsAdded;
             }
         }
@@ -1607,8 +1647,11 @@ public class TrieBackedRow extends AbstractRow
                 byte[] tombstonePath = cellTombstonePaths.get(cellTombstonesAdded);
                 if (path != null && Arrays.compareUnsigned(tombstonePath, 0, tombstonePath.length, path, 0, length) >= 0)
                     return;
-                addComplexDeletionsUpTo(columnIndexFromPath(tombstonePath, tombstonePath.length));
-                builder.addCell(cellFromCellData(cellTombstones.get(cellTombstonesAdded), tombstonePath, tombstonePath.length, columns));
+                int columnIndex = columnIndexFromPath(tombstonePath, tombstonePath.length);
+                addComplexDeletionsUpTo(columnIndex);
+                Cell<?> tombstone = cellFromCellData(cellTombstones.get(cellTombstonesAdded), tombstonePath, tombstonePath.length, columns);
+                if (filter == null || (filter.includes(columnIndex, tombstone.column()) && filter.includesCell(tombstone.timestamp(), tombstone.path())))
+                    builder.addCell(tombstone);
             }
         }
 
