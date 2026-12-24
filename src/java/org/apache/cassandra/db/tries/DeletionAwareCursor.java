@@ -195,13 +195,13 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
         LiveAndDeletionsMergeCursor(BiFunction<T, D, Z> resolver, DeletionAwareCursor<T, D> c1)
         {
             super(resolver, c1);
-            postAdvance(currentPosition);
+            postConstruct();
         }
 
         LiveAndDeletionsMergeCursor(BiFunction<T, D, Z> resolver, DeletionAwareCursor<T, D> c1, RangeCursor<D> c2)
         {
             super(resolver, c1, c2);
-            postAdvance(currentPosition);
+            postConstruct();
         }
 
         @Override
@@ -432,7 +432,7 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
         DeletionsTrieCursor(DeletionAwareCursor<T, D> c1)
         {
             super(c1);
-            postAdvance(currentPosition);
+            postConstruct();
         }
 
         @Override
@@ -505,7 +505,7 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
         AsBasic(DeletionAwareCursor<T, D> c1)
         {
             super(c1);
-            postAdvance(currentPosition);
+            postConstruct();
         }
 
         @Override

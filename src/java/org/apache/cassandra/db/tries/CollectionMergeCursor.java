@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.function.BiFunction;
 import java.util.function.IntFunction;
 
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// A merged view of multiple trie cursors.
@@ -134,7 +135,13 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
     @Override
     public void close()
     {
-        applyToAllSources(Cursor::close);
+        Throwables.maybeFail(closeSources());
+    }
+
+    /// Closes all sources, even if some fail to close, and returns the failures or null.
+    Throwable closeSources()
+    {
+        return Throwables.close(Throwables.close(null, head), heap);
     }
 
     /// Interface for internal operations that can be applied to selected top elements of the heap.
@@ -638,23 +645,27 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
             else
                 sourcesWithNoDeletionBranch = null;
 
-            processRelevantDeletions(this.encodedPosition());
+            try
+            {
+                processRelevantDeletions(this.encodedPosition());
+            }
+            catch (Throwable t)
+            {
+                Throwables.closeNonNullAndAddSuppressed(t, this);
+                throw t;
+            }
         }
 
         @Override
         public void close()
         {
-            try
-            {
-                super.close();
-            }
-            finally
-            {
-                // Released, but not dropped: [Cursor#close] leaves `tailCursor` callable, and ours reads this to give
-                // the tail the deletions that cover it.
-                if (relevantDeletions != null)
-                    relevantDeletions.close();
-            }
+            Throwable failures = closeSources();
+            // Released, but not dropped: [Cursor#close] leaves `tailCursor` callable, and ours reads this to give
+            // the tail the deletions that cover it.
+            failures = Throwables.close(failures, relevantDeletions);
+            // Only has any if collecting them failed.
+            failures = Throwables.close(failures, collectedDeletionBranches);
+            Throwables.maybeFail(failures);
         }
 
         /// Drop the merged deletion branch when the walk leaves the branch it was introduced in. It is made here out

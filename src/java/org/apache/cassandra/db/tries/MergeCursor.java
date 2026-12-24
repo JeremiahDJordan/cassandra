@@ -20,6 +20,7 @@ package org.apache.cassandra.db.tries;
 
 import java.util.function.BiFunction;
 
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// A merged view of two trie cursors.
@@ -38,14 +39,7 @@ abstract class MergeCursor<T, C extends Cursor<T>, U, D extends Cursor<U>, R> im
     @Override
     public void close()
     {
-        try
-        {
-            c1.close();
-        }
-        finally
-        {
-            c2.close();
-        }
+        Throwables.maybeFail(Throwables.close(null, c1, c2));
     }
 
     boolean atC1;
@@ -457,8 +451,16 @@ abstract class MergeCursor<T, C extends Cursor<T>, U, D extends Cursor<U>, R> im
                  new DeletionAwareMergeSource<>(deleter, c1),
                  new DeletionAwareMergeSource<>(deleter, c2),
                  deletionsAtFixedPoints);
-            // We will add deletion sources to the above as we find them.
-            maybeAddDeletionsBranch(this.encodedPosition());
+            try
+            {
+                // We will add deletion sources to the above as we find them.
+                maybeAddDeletionsBranch(this.encodedPosition());
+            }
+            catch (Throwable t)
+            {
+                Throwables.closeNonNullAndAddSuppressed(t, this);
+                throw t;
+            }
         }
 
         DeletionAware(Trie.MergeResolver<T> mergeResolver,
