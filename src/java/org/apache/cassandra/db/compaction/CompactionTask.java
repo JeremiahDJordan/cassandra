@@ -30,6 +30,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import javax.annotation.Nullable;
 
@@ -89,6 +90,7 @@ public class CompactionTask extends AbstractCompactionTask
     @Nullable
     private final CompactionStrategy strategy;
     protected OperationTotals totals;
+    private LongSupplier nowInSecondsSupplier = FBUtilities::nowInSeconds;
     /** The tombstone option of a garbage collection, see {@link #setGarbageCollection}. */
     @Nullable
     private CompactionParams.TombstoneOption tombstoneOption;
@@ -120,6 +122,13 @@ public class CompactionTask extends AbstractCompactionTask
             addObserver(observer);
 
         logger.debug("Created compaction task with id {} and strategy {}", txn.opIdString(), strategy);
+    }
+
+    /** Test hook: overrides FBUtilities.nowInSeconds() for TTL-expiration decisions during this task's merge. */
+    public CompactionTask setNowInSecondsSupplier(LongSupplier nowInSecondsSupplier)
+    {
+        this.nowInSecondsSupplier = nowInSecondsSupplier;
+        return this;
     }
 
 
@@ -735,7 +744,7 @@ public class CompactionTask extends AbstractCompactionTask
             this.scanners = strategy != null ? strategy.getScanners(actuallyCompact, rangeList)
                                              : ScannerList.of(actuallyCompact, rangeList);
             // We use `this` rather than `sharedProgress()` because the `TableOperation` tracks individual compactions.
-            this.compactionIterator = new CompactionIterator(compactionType, scanners.scanners, controller, FBUtilities.nowInSeconds(), taskId, null, this);
+            this.compactionIterator = new CompactionIterator(compactionType, scanners.scanners, controller, nowInSecondsSupplier.getAsLong(), taskId, null, this);
             return compactionIterator.getOperation();
         }
 
@@ -845,7 +854,7 @@ public class CompactionTask extends AbstractCompactionTask
         @Override
         TableOperation initializeSource(Range<Token> tokenRange)
         {
-            this.compactionCursor = new CompactionCursor(compactionType, actuallyCompact, tokenRange, controller, limiter, FBUtilities.nowInSeconds());
+            this.compactionCursor = new CompactionCursor(compactionType, actuallyCompact, tokenRange, controller, limiter, nowInSecondsSupplier.getAsLong());
             // We use `this` rather than `sharedProgress()` because the `TableOperation` tracks individual compactions.
             return compactionCursor.createOperation(this);
         }
