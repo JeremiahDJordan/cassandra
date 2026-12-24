@@ -300,7 +300,7 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
 
             if (lowerbound.compareTo(latest.getLast()) >= 0)
             {
-                if (!transaction.isObsolete(latest))
+                if (!keepOriginals && !transaction.isObsolete(latest))
                     transaction.obsolete(latest);
                 continue;
             }
