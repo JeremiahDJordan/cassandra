@@ -41,7 +41,6 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.UnfilteredValidation;
 import org.apache.cassandra.db.filter.ColumnFilter;
-import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.BTreeRow;
@@ -524,7 +523,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
     /// the dropped columns of the sstable, whose data is kept if it is newer than the drop.
     public TableMetadata storedMetadata()
     {
-        return TrieMemtable.withDroppedColumns(metadata(), header.columns());
+        return TrieBackedPartition.withDroppedColumns(metadata(), header.columns());
     }
 
     /// The remapping of the partitions of this sstable to `targetMetadata`. The minimum timestamp is the one of the

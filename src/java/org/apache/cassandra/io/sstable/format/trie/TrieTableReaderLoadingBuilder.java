@@ -25,7 +25,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SerializationHeader;
-import org.apache.cassandra.db.memtable.TrieMemtable;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.compress.CompressionMetadata;
@@ -204,7 +204,7 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
                           .maxDeletionOrExpiringTimestamp(footer.hasMaxDeletionOrExpiringTimestamp, footer.maxDeletionOrExpiringTimestamp)
                           .partitionCount(footer.partitionCount)
                           .build();
-        TableMetadata writeMetadata = TrieMemtable.withDroppedColumns(metadata, header.columns());
+        TableMetadata writeMetadata = TrieBackedPartition.withDroppedColumns(metadata, header.columns());
         return builder.maxDeletionOrExpiringTimestamp(true, Long.MAX_VALUE)
                       .columnIndexes(TrieSchemaNormalizer.staticColumnIndexesFor(writeMetadata, header.columns().statics),
                                      TrieSchemaNormalizer.regularColumnIndexesFor(writeMetadata, header.columns().regulars))

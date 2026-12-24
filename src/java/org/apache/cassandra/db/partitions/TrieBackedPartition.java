@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.partitions;
 
 import java.util.Iterator;
+import java.util.Map;
 import java.util.NavigableSet;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
@@ -26,6 +27,7 @@ import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
 import com.google.common.base.Predicates;
+import com.google.common.collect.MapMaker;
 import com.google.common.primitives.Ints;
 
 import org.apache.cassandra.db.Clustering;
@@ -61,6 +63,8 @@ import org.apache.cassandra.db.tries.TrieSet;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -123,6 +127,8 @@ public class TrieBackedPartition implements Partition
     {
         return content instanceof TrieBackedPartition.PartitionMarker;
     }
+
+    private static final Map<TableMetadata, TableMetadata> withDroppedColumnsCache = new MapMaker().weakKeys().makeMap();
 
     protected final DeletionAwareTrie<Object, TrieTombstoneMarker> trie;
     protected final DecoratedKey partitionKey;
@@ -1021,6 +1027,49 @@ public class TrieBackedPartition implements Partition
     public static BiFunction<TrieTombstoneMarker, Object, Object> noExistingSelfDeletion()
     {
         return IGNORE_EXISTING;
+    }
+
+    /// The given metadata with the dropped columns that are not columns of the table any more put back as columns, so
+    /// that late writes of cells newer than the drop have a column id in a trie memtable. Reads and flushes filter the
+    /// dropped columns' data by drop time using the table's current metadata.
+    public static TableMetadata withDroppedColumns(TableMetadata metadata)
+    {
+        for (DroppedColumn dropped : metadata.droppedColumns.values())
+        {
+            if (metadata.getColumn(dropped.column.name) == null)
+                return withDroppedColumnsCache.computeIfAbsent(metadata, TrieBackedPartition::addDroppedColumns);
+        }
+        return metadata;
+    }
+
+    /// The metadata to number the columns of stored or sent data with, which has some of the given columns: the given
+    /// metadata, or the one [#withDroppedColumns(TableMetadata)] returns if one of `columns` is a dropped column.
+    public static TableMetadata withDroppedColumns(TableMetadata metadata, RegularAndStaticColumns columns)
+    {
+        if (metadata.droppedColumns.isEmpty())
+            return metadata;
+        for (ColumnMetadata column : columns)
+        {
+            if (metadata.getColumn(column.name) == null && metadata.getDroppedColumn(column.name.bytes, column.isStatic()) != null)
+                return withDroppedColumns(metadata);
+        }
+        return metadata;
+    }
+
+    private static TableMetadata addDroppedColumns(TableMetadata metadata)
+    {
+        TableMetadata.Builder builder = null;
+        for (DroppedColumn dropped : metadata.droppedColumns.values())
+        {
+            // re-added, or the name is now used by another column
+            if (metadata.getColumn(dropped.column.name) != null)
+                continue;
+            if (builder == null)
+                builder = metadata.unbuild();
+            ColumnMetadata column = dropped.column;
+            builder.addColumn(new ColumnMetadata(column.ksName, column.cfName, column.name, column.type, ColumnMetadata.NO_POSITION, column.kind, null, false));
+        }
+        return builder == null ? metadata : builder.build();
     }
 
     protected static InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> newTrieWithPartitionMarker()

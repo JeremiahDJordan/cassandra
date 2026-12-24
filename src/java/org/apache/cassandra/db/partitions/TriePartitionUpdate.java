@@ -46,7 +46,6 @@ import org.apache.cassandra.db.MutableDeletionInfo;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.filter.ColumnFilter;
-import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.CellPath;
@@ -223,7 +222,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     @SuppressWarnings("resource")
     public static TriePartitionUpdate fromIterator(UnfilteredRowIterator iterator)
     {
-        TableMetadata metadata = TrieMemtable.withDroppedColumns(iterator.metadata(), iterator.columns());
+        TableMetadata metadata = withDroppedColumns(iterator.metadata(), iterator.columns());
         ContentBuilder builder = build(iterator, metadata, true);
 
         return new TriePartitionUpdate(metadata,

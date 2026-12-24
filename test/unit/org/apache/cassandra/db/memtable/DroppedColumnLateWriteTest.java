@@ -53,7 +53,7 @@ import org.apache.cassandra.utils.FBUtilities;
  * <p>
  * Sstables and every memtable keep the data of the dropped column that is newer than the drop: it is not visible
  * while the column is dropped, and is visible again once the column is re-added. {@code TrieMemtable} gives the
- * dropped columns an id for this, see {@code TrieMemtable.withDroppedColumns}.
+ * dropped columns an id for this, see {@code TrieBackedPartition.withDroppedColumns}.
  */
 @RunWith(Parameterized.class)
 public class DroppedColumnLateWriteTest extends CQLTester

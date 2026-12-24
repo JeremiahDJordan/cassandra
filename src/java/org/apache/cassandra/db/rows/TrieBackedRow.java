@@ -1092,7 +1092,7 @@ public class TrieBackedRow extends AbstractRow
         Map<ByteBuffer, DroppedColumn> droppedColumns = droppedColumnsSource.droppedColumns;
 
         // The row can hold data of a dropped column that is not fetched even when all columns are, see
-        // TrieMemtable.withDroppedColumns.
+        // TrieBackedPartition.withDroppedColumns.
         boolean mayFilterColumns = filter != null && (!droppedColumns.isEmpty() || !filter.fetchesAllColumns(isStatic()) || !filter.allFetchedColumnsAreQueried());
         // When merging sstable data in Row.Merger#merge(), rowDeletion is removed if it doesn't supersede activeDeletion.
         boolean mayHaveDeleted = activeDeletion.supersedes(deletion.time());

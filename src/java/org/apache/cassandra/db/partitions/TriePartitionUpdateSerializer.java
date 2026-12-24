@@ -37,7 +37,6 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
-import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.rows.BufferCellData;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
@@ -316,7 +315,7 @@ public class TriePartitionUpdateSerializer
         // that is newer than the drop is kept, as in the other encoding, and the update then has the numbering of a
         // memtable of the table. A schema change can still come between reading an update and merging it, so the
         // memtable checks the numbering again (TrieMemtable.put).
-        TableMetadata localMetadata = TrieMemtable.withDroppedColumns(metadata, header.columns());
+        TableMetadata localMetadata = TrieBackedPartition.withDroppedColumns(metadata, header.columns());
         if (mayHoldDroppedData
             || !hasLocalIndexes(TrieBackedRow.columnIdsMap(localMetadata.regularAndStaticColumns().statics), statics, staticIndexes)
             || !hasLocalIndexes(TrieBackedRow.columnIdsMap(localMetadata.regularAndStaticColumns().regulars), regulars, regularIndexes))

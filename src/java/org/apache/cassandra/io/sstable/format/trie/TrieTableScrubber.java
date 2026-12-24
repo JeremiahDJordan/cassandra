@@ -30,7 +30,6 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
-import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
@@ -155,7 +154,7 @@ public class TrieTableScrubber implements IScrubber
                 throw new IOException("No writable directory available to scrub " + sstable.descriptor);
 
             // The partitions are written with the current columns of the table, and the dropped ones of the sstable.
-            TableMetadata metadata = TrieMemtable.withDroppedColumns(cfs.metadata(), sstable.header.columns());
+            TableMetadata metadata = TrieBackedPartition.withDroppedColumns(cfs.metadata(), sstable.header.columns());
             SerializationHeader header = new SerializationHeader(true,
                                                                  metadata,
                                                                  metadata.regularAndStaticColumns(),

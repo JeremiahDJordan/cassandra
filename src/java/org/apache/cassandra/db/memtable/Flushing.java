@@ -40,6 +40,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.partitions.Partition;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
@@ -304,7 +305,7 @@ public class Flushing
 
         private static boolean canDirectFlushTrie(TrieMemtable memtable, TableMetadata currentMetadata)
         {
-            return memtable.remapping(TrieMemtable.withDroppedColumns(currentMetadata)).isIdentity();
+            return memtable.remapping(TrieBackedPartition.withDroppedColumns(currentMetadata)).isIdentity();
         }
 
         @Override
