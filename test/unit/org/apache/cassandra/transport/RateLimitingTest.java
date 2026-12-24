@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import com.google.common.base.Ticker;
+import io.netty.buffer.PooledByteBufAllocator;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.service.StorageService;
 import org.junit.Before;
@@ -34,30 +35,28 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.exceptions.OverloadedException;
+import org.apache.cassandra.net.FrameEncoder;
 import org.apache.cassandra.transport.messages.QueryMessage;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import static org.apache.cassandra.Util.spinAssertEquals;
 import static org.apache.cassandra.transport.ProtocolVersion.V4;
 
 @SuppressWarnings("UnstableApiUsage")
 @RunWith(Parameterized.class)
-public class RateLimitingTest extends CQLTester
+public class RateLimitingTest extends NativeProtocolLimitsTestBase
 {
     public static final String BACKPRESSURE_WARNING_SNIPPET = "Request breached global limit";
     
     private static final int LARGE_PAYLOAD_THRESHOLD_BYTES = 1000;
     private static final int OVERLOAD_PERMITS_PER_SECOND = 1;
-
-    @Parameterized.Parameter
-    public ProtocolVersion version;
 
     @Parameterized.Parameters(name="{0}")
     public static Collection<Object[]> versions()
@@ -65,6 +64,11 @@ public class RateLimitingTest extends CQLTester
         return ProtocolVersion.SUPPORTED.stream()
                                         .map(v -> new Object[]{v})
                                         .collect(Collectors.toList());
+    }
+
+    public RateLimitingTest(ProtocolVersion version)
+    {
+        super(version);
     }
 
     private AtomicLong tick;
@@ -139,17 +143,65 @@ public class RateLimitingTest extends CQLTester
         testBytesInFlightOverload(LARGE_PAYLOAD_THRESHOLD_BYTES * 2);
     }
 
-    private void testBytesInFlightOverload(int payloadSize) throws Exception
+    @Test
+    public void shouldReleaseBuffersOfOverloadedMessages() throws Exception
     {
-        try (SimpleClient client = client().connect(false, true))
+        int payloadSize = FrameEncoder.Payload.MAX_SIZE * 3;
+        try (SimpleClient client = client(true))
         {
             StorageService.instance.setNativeTransportRateLimitingEnabled(false);
-            QueryMessage queryMessage = new QueryMessage("CREATE TABLE IF NOT EXISTS " + KEYSPACE + ".atable (pk int PRIMARY KEY, v text)", queryOptions());
-            client.execute(queryMessage);
+            createTable(client);
 
             StorageService.instance.setNativeTransportRateLimitingEnabled(true);
             ClientResourceLimits.GLOBAL_REQUEST_LIMITER.setRate(OVERLOAD_PERMITS_PER_SECOND, ticker);
-            ClientResourceLimits.setGlobalLimit(1);
+
+            // The first query takes the one available permit, and the others breach the limit.
+            client.execute(queryMessage(payloadSize));
+            long used = networkBytesInUse();
+            for (int i = 0; i < 10; i++)
+            {
+                try
+                {
+                    client.execute(queryMessage(payloadSize));
+                    fail();
+                }
+                catch (RuntimeException e)
+                {
+                    assertTrue(Throwables.anyCauseMatches(e, cause -> cause instanceof OverloadedException));
+                }
+            }
+            long usedAfter = networkBytesInUse();
+            assertTrue("network buffers in use grew from " + used + " to " + usedAfter, usedAfter < used + payloadSize);
+        }
+        finally
+        {
+            StorageService.instance.setNativeTransportRateLimitingEnabled(false);
+        }
+    }
+
+    /**
+     * Bytes in use by the allocator of pre-V5 connections and by the buffer pool of V5 connections.
+     */
+    private static long networkBytesInUse()
+    {
+        return ((PooledByteBufAllocator) CBUtil.allocator).pinnedDirectMemory() + BufferPools.forNetworking().usedSizeInBytes();
+    }
+
+    private void testBytesInFlightOverload(int payloadSize) throws Exception
+    {
+        int emulatedConcurrentMessageSize = payloadSize * 3 / 2;
+        try (SimpleClient client = client(true, LARGE_PAYLOAD_THRESHOLD_BYTES))
+        {
+            StorageService.instance.setNativeTransportRateLimitingEnabled(false);
+            createTable(client);
+
+            StorageService.instance.setNativeTransportRateLimitingEnabled(true);
+            ClientResourceLimits.GLOBAL_REQUEST_LIMITER.setRate(OVERLOAD_PERMITS_PER_SECOND, ticker);
+            // test message = 1x
+            // emulated concurrent message = 1.5x
+            // test message + emulated concurrent message = 2.5x > 2x set as a global limit
+            ClientResourceLimits.setGlobalLimit(payloadSize * 2);
+            emulateInFlightConcurrentMessage(emulatedConcurrentMessageSize);
 
             try
             {
@@ -164,18 +216,17 @@ public class RateLimitingTest extends CQLTester
         finally
         {
             // Sanity check bytes in flight limiter.
-            assertEquals(0, ClientResourceLimits.getCurrentGlobalUsage());
+            assertEquals(emulatedConcurrentMessageSize, ClientResourceLimits.getCurrentGlobalUsage());
             StorageService.instance.setNativeTransportRateLimitingEnabled(false);
         }
     }
 
     private void testOverload(int payloadSize, boolean throwOnOverload) throws Exception
     {
-        try (SimpleClient client = client().connect(false, throwOnOverload))
+        try (SimpleClient client = client(throwOnOverload, LARGE_PAYLOAD_THRESHOLD_BYTES))
         {
             StorageService.instance.setNativeTransportRateLimitingEnabled(false);
-            QueryMessage queryMessage = new QueryMessage("CREATE TABLE IF NOT EXISTS " + KEYSPACE + ".atable (pk int PRIMARY KEY, v text)", queryOptions());
-            client.execute(queryMessage);
+            createTable(client);
 
             StorageService.instance.setNativeTransportRateLimitingEnabled(true);
             ClientResourceLimits.GLOBAL_REQUEST_LIMITER.setRate(OVERLOAD_PERMITS_PER_SECOND, ticker);
@@ -271,39 +322,5 @@ public class RateLimitingTest extends CQLTester
         // (Note that we don't take one when we throw on overload.)
         tick.addAndGet(ClientResourceLimits.GLOBAL_REQUEST_LIMITER.getIntervalNanos());
         client.execute(queryMessage(payloadSize));
-    }
-
-    private QueryMessage queryMessage(int length)
-    {
-        StringBuilder query = new StringBuilder("INSERT INTO " + KEYSPACE + ".atable (pk, v) VALUES (1, '");
-        
-        for (int i = 0; i < length; i++)
-        {
-            query.append('a');
-        }
-        
-        query.append("')");
-        return new QueryMessage(query.toString(), queryOptions());
-    }
-
-    private SimpleClient client()
-    {
-        return SimpleClient.builder(nativeAddr.getHostAddress(), nativePort)
-                           .protocolVersion(version)
-                           .useBeta()
-                           .largeMessageThreshold(LARGE_PAYLOAD_THRESHOLD_BYTES)
-                           .build();
-    }
-
-    private QueryOptions queryOptions()
-    {
-        return QueryOptions.create(QueryOptions.DEFAULT.getConsistency(),
-                                   QueryOptions.DEFAULT.getValues(),
-                                   QueryOptions.DEFAULT.skipMetadata(),
-                                   QueryOptions.DEFAULT.getPageSize(),
-                                   QueryOptions.DEFAULT.getPagingState(),
-                                   QueryOptions.DEFAULT.getSerialConsistency(null),
-                                   version,
-                                   KEYSPACE);
     }
 }

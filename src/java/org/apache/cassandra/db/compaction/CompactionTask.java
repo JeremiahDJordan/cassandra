@@ -275,6 +275,15 @@ public class CompactionTask extends AbstractCompactionTask
             controller.refreshOverlaps();
         }
 
+        FullyExpiredSSTablesIndexNotifier.notifyIndexes(realm, fullyExpiredSSTables, tokenRange(), transaction.opId(), this::isAborted);
+        // Obsoleting them now keeps early open from moving their starts. Tasks that keep their originals or share them
+        // with other tasks must not drop them on their own.
+        if (!fullyExpiredSSTables.isEmpty() && !keepOriginals && tokenRange() == null)
+        {
+            logger.debug("Compaction {} dropping expired sstables: {}", transaction.opIdString(), fullyExpiredSSTables);
+            fullyExpiredSSTables.forEach(reader -> { if (reader instanceof SSTableReader) transaction.obsolete((SSTableReader) reader); });
+        }
+
         // Calculate the operation total sizes if not already set
         if (totals == null)
             totals = getOperationTotals(actuallyCompact, tokenRange());
@@ -546,10 +555,14 @@ public class CompactionTask extends AbstractCompactionTask
                     {
                         updateCompactionHistory(taskId, realm.getKeyspaceName(), realm.getTableName(), this);
                     }
-                    CompactionManager.instance.incrementRemovedExpiredSSTables(fullyExpiredSSTablesCount);
-                    if (!transaction.originals().isEmpty() && actuallyCompact.isEmpty())
-                        // this CompactionOperation only deleted fully expired SSTables without compacting anything
-                        CompactionManager.instance.incrementDeleteOnlyCompactions();
+                    // Tasks that keep their originals don't drop the fully expired SSTables
+                    if (!keepOriginals)
+                    {
+                        CompactionManager.instance.incrementRemovedExpiredSSTables(fullyExpiredSSTablesCount);
+                        if (!transaction.originals().isEmpty() && actuallyCompact.isEmpty())
+                            // this CompactionOperation only deleted fully expired SSTables without compacting anything
+                            CompactionManager.instance.incrementDeleteOnlyCompactions();
+                    }
                 }
 
                 if (logger.isDebugEnabled())

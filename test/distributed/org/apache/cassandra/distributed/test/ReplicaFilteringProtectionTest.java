@@ -58,7 +58,6 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
         cluster = init(Cluster.build()
                               .withNodes(REPLICAS)
                               .withConfig(config -> config.set("hinted_handoff_enabled", false)
-                                                          .set("commitlog_sync", "batch")
                                                           .set("num_tokens", 1)).start());
 
         // Make sure we start w/ the correct defaults:
@@ -69,7 +68,8 @@ public class ReplicaFilteringProtectionTest extends TestBaseImpl
     @AfterClass
     public static void teardown()
     {
-        cluster.close();
+        if (cluster != null)
+            cluster.close();
     }
 
     @Test

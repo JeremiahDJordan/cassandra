@@ -60,6 +60,42 @@ public class AlterTest extends CQLTester
     }
 
     @Test
+    public void testNonFrozenCollectionsAreIncompatibleWithBlob() throws Throwable
+    {
+        String[] collectionTypes = new String[] {"map<int, int>", "set<int>", "list<int>"};
+
+        for (String type : collectionTypes)
+        {
+            createTable("CREATE TABLE %s (a int, b " + type + ", PRIMARY KEY (a));");
+            alterTable("ALTER TABLE %s DROP b;");
+            assertInvalidMessage("Cannot add a column 'b' of type blob, incompatible with previously dropped column 'b' of type " + type,
+                                 "ALTER TABLE %s ADD b blob;");
+        }
+
+        for (String type : collectionTypes)
+        {
+            createTable("CREATE TABLE %s (a int, b blob, PRIMARY KEY (a));");
+            alterTable("ALTER TABLE %s DROP b;");
+            assertInvalidMessage("Cannot add a column 'b' of type " + type + ", incompatible with previously dropped column 'b' of type blob",
+                                 "ALTER TABLE %s ADD b " + type + ';');
+        }
+    }
+
+    @Test
+    public void testFrozenCollectionsAreNotCompatibleWithBlob() throws Throwable
+    {
+        String[] collectionTypes = new String[] {"frozen<map<int, int>>", "frozen<set<int>>", "frozen<list<int>>"};
+
+        for (String type : collectionTypes)
+        {
+            createTable("CREATE TABLE %s (a int, b " + type + ", PRIMARY KEY (a));");
+            alterTable("ALTER TABLE %s DROP b;");
+            assertInvalidMessage("Cannot add a column 'b' of type blob, incompatible with previously dropped column 'b' of type " + type,
+                                 "ALTER TABLE %s ADD b blob;");
+        }
+    }
+
+    @Test
     public void testAddList() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY, content text);");
@@ -498,6 +534,27 @@ public class AlterTest extends CQLTester
     {
         createTable("CREATE TABLE %s (k int, c1 int, v int, PRIMARY KEY (k, c1))");
         execute("ALTER TABLE %s RENAME c1 TO \"\"");
+    }
+
+    @Test
+    public void testInvalidDroppingAndAddingOfCollections() throws Throwable
+    {
+        for (String[] typePair : new String[][]
+                                 {
+                                 new String[] {"list<int>", "list<varint>"},
+                                 new String[] {"set<int>", "set<varint>"},
+                                 new String[] {"map<int, int>", "map<varint, varint>"},
+                                 new String[] {"list<int>", "frozen<list<varint>>"},
+                                 new String[] {"set<int>", "frozen<set<varint>>"},
+                                 new String[] {"map<int, int>", "frozen<map<varint, varint>>"},
+                                 })
+        {
+            createTable("create table %s (k int, c int, v " + typePair[0] + ", PRIMARY KEY (k, c))");
+            execute("alter table %s drop v");
+            assertInvalidMessage("Cannot add a column 'v' of type "
+                                 + typePair[1] + ", incompatible with previously dropped column 'v' of type " + typePair[0],
+                                 "alter table %s add v " + typePair[1]);
+        }
     }
 
     @Test
