@@ -18,6 +18,7 @@
 package org.apache.cassandra.repair;
 
 import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -153,10 +154,19 @@ public class RepairJobLoggingTest extends AbstractRepairTest
 
     private List<String> messagesAt(Level level)
     {
-        return appender.list.stream()
-                            .filter(e -> e.getLevel() == level)
-                            .map(ILoggingEvent::getFormattedMessage)
-                            .collect(Collectors.toList());
+        return events().stream()
+                       .filter(e -> e.getLevel() == level)
+                       .map(ILoggingEvent::getFormattedMessage)
+                       .collect(Collectors.toList());
+    }
+
+    private List<ILoggingEvent> events()
+    {
+        // callbacks of the repair may log on other threads: read the events under the appender's lock
+        synchronized (appender)
+        {
+            return new ArrayList<>(appender.list);
+        }
     }
 
     /**
@@ -497,7 +507,7 @@ public class RepairJobLoggingTest extends AbstractRepairTest
         job.get(10, TimeUnit.SECONDS);
 
         // No log line should contain " [entityId:" when session has no entityId
-        for (ILoggingEvent event : appender.list)
+        for (ILoggingEvent event : events())
         {
             assertFalse("log must not emit '[entityId:' when no entityId is set: " + event.getFormattedMessage(),
                         event.getFormattedMessage().contains("[entityId:"));
