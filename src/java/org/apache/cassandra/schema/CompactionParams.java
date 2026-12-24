@@ -36,6 +36,7 @@ import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategyOptions;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
+import org.apache.cassandra.db.compaction.unified.Controller;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.FBUtilities;
@@ -100,7 +101,7 @@ public final class CompactionParams
         {
             DEFAULT = create(classFromName(defaultCompaction.class_name),
                              defaultCompaction.parameters);
-            TimeWindowCompactionStrategyOptions.validateAllowed(DEFAULT);
+            DEFAULT.validateAllowed();
         }
     }
 
@@ -155,6 +156,17 @@ public final class CompactionParams
         TombstoneOption tombstoneOption = tombstoneOptional.get();
 
         return new CompactionParams(klass, new HashMap<>(options), isEnabled, tombstoneOption);
+    }
+
+    /**
+     * Refuses the options that the system properties of this node don't allow. Not done for a table that is loaded from
+     * the schema, because it can have been created with other properties.
+     */
+    public void validateAllowed() throws ConfigurationException
+    {
+        TimeWindowCompactionStrategyOptions.validateAllowed(this);
+        if (UnifiedCompactionStrategy.class.isAssignableFrom(klass()))
+            Controller.validateAllowed(options());
     }
 
     public static CompactionParams stcs(Map<String, String> options)
