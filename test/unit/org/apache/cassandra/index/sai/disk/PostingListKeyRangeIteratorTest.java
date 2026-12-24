@@ -67,6 +67,49 @@ public class PostingListKeyRangeIteratorTest
     }
 
     @Test
+    public void testSSTableRowIdEqualToEndOfStream() throws IOException
+    {
+        // the second row of the segment has the row id Integer.MAX_VALUE in the sstable
+        long offset = PostingList.END_OF_STREAM - 1L;
+        try (var iterator = createIterator(offset, 0, 1, 2))
+        {
+            assertEquals(pkm.primaryKeyFromRowId(offset), iterator.next());
+            assertEquals(pkm.primaryKeyFromRowId(offset + 1), iterator.next());
+            assertEquals(pkm.primaryKeyFromRowId(offset + 2), iterator.next());
+            assertFalse(iterator.hasNext());
+        }
+    }
+
+    @Test
+    public void testSkipToRowFarBeforeSegment() throws IOException
+    {
+        long offset = 2L * Integer.MAX_VALUE;
+        try (var iterator = createIterator(offset, 0, 1))
+        {
+            iterator.skipTo(pkm.primaryKeyFromRowId(1));
+            assertEquals(pkm.primaryKeyFromRowId(offset), iterator.next());
+            assertEquals(pkm.primaryKeyFromRowId(offset + 1), iterator.next());
+            assertFalse(iterator.hasNext());
+        }
+    }
+
+    private static PostingListKeyRangeIterator createIterator(long offset, int... postings) throws IOException
+    {
+        var mockIndexContext = mock(IndexContext.class);
+        var columnMetadata = ColumnMetadata.regularColumn("ks", "tbl", "col", Int32Type.instance);
+        when(mockIndexContext.getDefinition()).thenReturn(columnMetadata);
+        long maxRowId = offset + postings[postings.length - 1];
+        var context = new IndexSearcherContext(pkm.primaryKeyFromRowId(offset),
+                                               pkm.primaryKeyFromRowId(maxRowId),
+                                               offset,
+                                               maxRowId,
+                                               offset,
+                                               new QueryContext(),
+                                               new IntArrayPostingList(postings));
+        return new PostingListKeyRangeIterator(mockIndexContext, pkm, context);
+    }
+
+    @Test
     @SuppressWarnings("resource")
     public void testContrivedScenariosUnion() throws IOException
     {
