@@ -146,6 +146,7 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOCATE_TOKENS_FOR_KEYSPACE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_UNLIMITED_CONCURRENT_VALIDATIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.AUTO_BOOTSTRAP;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CHRONICLE_ANALYTICS_DISABLE;
@@ -1374,6 +1375,10 @@ public class DatabaseDescriptor
 
         if (conf.use_deterministic_table_id)
             logger.warn("use_deterministic_table_id is no longer supported and should be removed from cassandra.yaml.");
+
+        if (conf.cursor_compaction_enabled)
+            logger.warn("cursor_compaction_enabled has no effect in this version. Compaction by cursors is on unless the node is started with -D{}=false.",
+                        ALLOW_CURSOR_COMPACTION.getKey());
 
         // run audit logging options through sanitation and validation
         if (conf.audit_logging_options != null)

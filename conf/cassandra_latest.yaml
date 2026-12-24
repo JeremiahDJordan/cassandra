@@ -718,8 +718,10 @@ commitlog_segment_size: 32MiB
 # The default setting is legacy when the storage compatibility is set to 4 or auto otherwise.
 commitlog_disk_access_mode: auto
 
-# Experimental.  New garbage free compaction path.  Does not yet support collections, counters, BTI.
-cursor_compaction_enabled: true
+# Has no effect. It enables a cursor compaction implementation that this version does not include. Compaction by
+# cursors is on by default, also for BTI, collections and counters. To turn it off, start the node with
+# -Dcassandra.allow_cursor_compaction=false.
+cursor_compaction_enabled: false
 
 # Set the disk access mode for reading SSTables during compaction. The allowed values are:
 # - auto: inherit from disk_access_mode (default)
