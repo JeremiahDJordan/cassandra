@@ -257,6 +257,7 @@ public class AccordMessageSink implements MessageSink
             }
 
             case ACCORD_PRE_ACCEPT_REQ:
+            case ACCORD_ACCEPT_REQ:
             {
                 TimeoutStrategy slow = slowPreaccept(txnId);
                 if (slow != null)

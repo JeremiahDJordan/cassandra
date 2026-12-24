@@ -106,6 +106,7 @@ import static org.apache.cassandra.service.accord.api.AccordWaitStrategies.retry
 import static org.apache.cassandra.service.accord.api.AccordWaitStrategies.retryFetchTopology;
 import static org.apache.cassandra.service.accord.api.AccordWaitStrategies.retryJoinBootstrap;
 import static org.apache.cassandra.service.accord.api.AccordWaitStrategies.retrySyncPoint;
+import static org.apache.cassandra.service.accord.api.AccordWaitStrategies.slowPreaccept;
 import static org.apache.cassandra.service.accord.api.AccordWaitStrategies.slowRead;
 import static org.apache.cassandra.service.accord.api.AccordWaitStrategies.slowTxnPreaccept;
 import static org.apache.cassandra.service.accord.txn.TxnResult.Kind.txn_data;
@@ -504,6 +505,8 @@ public class AccordAgent implements Agent, OwnershipEventListener
             {
                 case PRE_ACCEPT_REQ:
                     return unit.convert(slowTxnPreaccept.computeWaitUntil(1), NANOSECONDS);
+                case ACCEPT_REQ:
+                    return unit.convert(slowPreaccept(txnId).computeWaitUntil(1), NANOSECONDS);
                 case READ_EPHEMERAL_REQ:
                 case READ_REQ:
                 case STABLE_THEN_READ_REQ:
