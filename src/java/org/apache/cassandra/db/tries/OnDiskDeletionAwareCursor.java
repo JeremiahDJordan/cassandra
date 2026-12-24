@@ -66,9 +66,10 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
                               ByteComparable.Version byteComparableVersion,
                               Direction direction,
                               long postCodePos,
-                              int nodeCode)
+                              int nodeCode,
+                              boolean crcVerified)
     {
-        super(contentDeserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.ALTERNATE_BRANCH, postCodePos, nodeCode);
+        super(contentDeserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.ALTERNATE_BRANCH, postCodePos, nodeCode, crcVerified);
         this.deletionDeserializer = deletionDeserializer;
     }
 
@@ -135,6 +136,7 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
                                     byteComparableVersion,
                                     currentFullNodePostCodePos,
                                     currentFullNodeCode,
+                                    crcVerified,
                                     hasDeletionBranch);
     }
 
@@ -146,6 +148,7 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
         private final ByteComparable.Version byteComparableVersion;
         private final long postCodePos;
         private final int nodeCode;
+        private final boolean crcVerified;
         private final boolean hasDeletionBranch;
 
         OnDiskTailTrie(OnDiskCursor.DataDeserializer<T> contentDeserializer,
@@ -154,6 +157,7 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
                        ByteComparable.Version byteComparableVersion,
                        long postCodePos,
                        int nodeCode,
+                       boolean crcVerified,
                        boolean hasDeletionBranch)
         {
             this.contentDeserializer = contentDeserializer;
@@ -162,6 +166,7 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
             this.byteComparableVersion = byteComparableVersion;
             this.postCodePos = postCodePos;
             this.nodeCode = nodeCode;
+            this.crcVerified = crcVerified;
             this.hasDeletionBranch = hasDeletionBranch;
         }
 
@@ -179,7 +184,8 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
                                                    byteComparableVersion,
                                                    direction,
                                                    postCodePos,
-                                                   nodeCode);
+                                                   nodeCode,
+                                                   crcVerified);
         }
 
         @Override

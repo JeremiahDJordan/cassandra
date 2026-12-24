@@ -32,6 +32,7 @@ public final class ChunkWindow implements RebuffererFactory, Rebufferer
     private static final int SIZE = 4;
 
     private final RebuffererFactory source;
+    private final boolean checksContent;
     /// The most recently used first.
     private final Chunk[] chunks = new Chunk[SIZE];
     private final ArrayDeque<Rebufferer> idleReaders = new ArrayDeque<>(SIZE);
@@ -42,7 +43,19 @@ public final class ChunkWindow implements RebuffererFactory, Rebufferer
 
     public ChunkWindow(RebuffererFactory source)
     {
+        this(source, false);
+    }
+
+    private ChunkWindow(RebuffererFactory source, boolean checksContent)
+    {
         this.source = source;
+        this.checksContent = checksContent;
+    }
+
+    /// A window that never says that its data was checked with its checksums, so that whoever reads it checks all of it.
+    public static ChunkWindow checkingContent(RebuffererFactory source)
+    {
+        return new ChunkWindow(source, true);
     }
 
     public RandomAccessReader createReader()
@@ -84,7 +97,7 @@ public final class ChunkWindow implements RebuffererFactory, Rebufferer
         @Override
         public boolean isCrcVerified()
         {
-            return data.isCrcVerified();
+            return !checksContent && data.isCrcVerified();
         }
 
         @Override
@@ -118,7 +131,7 @@ public final class ChunkWindow implements RebuffererFactory, Rebufferer
         }
 
         Rebufferer reader = idleReaders.isEmpty() ? source.instantiateUncachedRebufferer() : idleReaders.pop();
-        if (reader.supportsConcurrentHolders())
+        if (!checksContent && reader.supportsConcurrentHolders())
         {
             sharedReader = reader;
             return reader.rebuffer(position);

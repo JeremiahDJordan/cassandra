@@ -461,7 +461,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
         private Scan(boolean isVerifying)
         {
             this.isVerifying = isVerifying;
-            this.data = new ChunkWindow(isVerifying ? dfile.rebuffererFactory().verifying() : dfile.rebuffererFactory());
+            this.data = isVerifying ? ChunkWindow.checkingContent(dfile.rebuffererFactory().verifying())
+                                    : new ChunkWindow(dfile.rebuffererFactory());
         }
 
         public TrieTableReader reader()
@@ -511,7 +512,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
     }
 
     /// A scan that checks the checksums of all chunks it reads that have one, whatever `crc_check_chance` is, as
-    /// [TrieTableWriter#copyPartition] needs.
+    /// [TrieTableWriter#copyPartition] needs, and also the content of the chunks.
     public Scan openVerifyingScan()
     {
         return new Scan(true);

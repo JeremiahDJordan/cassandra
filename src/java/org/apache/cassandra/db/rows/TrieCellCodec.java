@@ -272,7 +272,7 @@ public final class TrieCellCodec
     /// Reads the rest of a cell that starts with the unsigned byte `header` and ends at the position `end`. `rowTimes` are
     /// what [#deserializeRowTimes] gave for its row, or null if it has none. The value of the cell is a slice of the data if
     /// `zeroCopyValueSlices` is set and it is in one buffer. If `currentCell` is given, the cell is that, which leaves the value
-    /// unread. It must not be given for counter tables.
+    /// unread. It must not be given for counter tables. The header is not checked if the data is `crcVerified`.
     public static CellData<?, ?> deserializeCell(int header,
                                                  DataInputPlus in,
                                                  long end,
@@ -281,14 +281,17 @@ public final class TrieCellCodec
                                                  @Nullable DeserializationHelper desHelper,
                                                  boolean isCounterTable,
                                                  boolean zeroCopyValueSlices,
-                                                 @Nullable CurrentCellData currentCell) throws IOException
+                                                 @Nullable CurrentCellData currentCell,
+                                                 boolean crcVerified) throws IOException
     {
-        checkFlags(header);
+        if (!crcVerified)
+            checkFlags(header);
         long timestamp;
         long localDeletionTime;
         int ttl;
         if ((header & HAS_ROW_TIMES) != 0)
         {
+            // A wrong position in an index, which has no checksums, can lead to a cell without its row.
             checkRowTimes(rowTimes != null);
             timestamp = rowTimes.timestamp();
             boolean isDeleted = (header & IS_DELETED) != 0;
@@ -333,15 +336,18 @@ public final class TrieCellCodec
 
     /// Reads the rest of the payload of a row that starts with the unsigned byte `header`. Returns the times its cells can
     /// have in common with it, or null if there are none. They are the liveness of the row if its type is [#TYPE_LIVENESS].
+    /// The header is not checked if the data is `crcVerified`.
     @Nullable
     public static LivenessInfo deserializeRowTimes(int header,
                                                    DataInputPlus in,
                                                    EncodingStats stats,
-                                                   @Nullable DeserializationHelper desHelper) throws IOException
+                                                   @Nullable DeserializationHelper desHelper,
+                                                   boolean crcVerified) throws IOException
     {
         if (header == TYPE_EMPTY_LIVENESS)
             return null;
-        checkFlags(header);
+        if (!crcVerified)
+            checkFlags(header);
         long timestamp = readTimestamp(header, in, stats);
         if (timestamp == LivenessInfo.NO_TIMESTAMP)
             throw new IOException("Empty liveness under the tag of a non-empty one");

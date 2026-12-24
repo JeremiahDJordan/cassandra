@@ -22,7 +22,9 @@ import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.ToLongFunction;
 
@@ -31,10 +33,19 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.util.ByteBufferRebufferer;
+import org.apache.cassandra.io.util.ChannelProxy;
+import org.apache.cassandra.io.util.ChunkReader;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebufferingInputStream;
+import org.apache.cassandra.io.util.SequentialWriter;
+import org.apache.cassandra.io.util.SequentialWriterOption;
+import org.apache.cassandra.io.util.SimpleChunkReader;
 import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.ReflectionUtils;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -97,6 +108,73 @@ public class OnDiskCursorTest
 
             assertThrows(IllegalStateException.class, merged::valueIterator);
             assertEquals(0, factory.outstanding);
+        }
+    }
+
+    /// Content is only read as verified if all chunks read until then were, those it spans and those on the way to it.
+    @Test
+    public void testContentOfVerifiedChunks() throws IOException
+    {
+        int chunkSize = PageAware.PAGE_SIZE;
+        InMemoryTrie<String> trie = InMemoryTrie.shortLived(VERSION);
+        String spanning = "x".repeat(chunkSize);
+        File file = FileUtils.createTempFile("verified", ".trie");
+        long root;
+        try (SequentialWriter out = new SequentialWriter(file, SequentialWriterOption.newBuilder().finishOnClose(true).build()))
+        {
+            trie.putSingleton(ByteComparable.of(1), "small", (x, y) -> y);
+            trie.putSingleton(ByteComparable.of(2), spanning, (x, y) -> y);
+            trie.putSingleton(ByteComparable.of(3), "small", (x, y) -> y);
+            root = OnDiskTrieWriter.write(trie, false, TrieUtil.STRING_SERDE, out);
+        }
+        catch (TrieSpaceExhaustedException e)
+        {
+            throw new AssertionError(e);
+        }
+        assertEquals(1, (root - 1) / chunkSize);
+
+        for (Set<Long> verifiedChunks : List.of(Set.of(0L, 1L), Set.of(0L), Set.of(1L), Set.<Long>of()))
+        {
+            Set<Long> readChunks = new HashSet<>();
+            try (ChannelProxy channel = new ChannelProxy(file);
+                 ChunkReader reader = new SimpleChunkReader(channel, root, BufferType.OFF_HEAP, chunkSize)
+                 {
+                     @Override
+                     public boolean readChunk(long position, ByteBuffer buffer)
+                     {
+                         super.readChunk(position, buffer);
+                         readChunks.add(position / chunkSize);
+                         return verifiedChunks.contains(position / chunkSize);
+                     }
+                 })
+            {
+                Trie<Boolean> verified = new OnDiskTrie<>(reader, (in, length) -> {
+                    in.skipBytesFully(length);
+                    return OnDiskCursor.isCrcVerified(in);
+                }, VERSION, false, root);
+                DeletionAwareTrie<Boolean, TestRangeState> deletionAware = OnDiskDeletionAwareTrie.open(reader, (in, length) -> {
+                    in.skipBytesFully(length);
+                    return OnDiskCursor.isCrcVerified(in);
+                }, TrieUtil.RANGE_SERDE, VERSION, root);
+                for (int key : List.of(1, 2, 3))
+                {
+                    readChunks.clear();
+                    boolean isVerified = verified.get(ByteComparable.of(key));
+                    assertEquals(verifiedChunks.containsAll(readChunks), isVerified);
+                    if (key == 2)
+                        assertEquals(Set.of(0L, 1L), readChunks);
+                    assertEquals(isVerified, verified.tailTrie(ByteComparable.of(key)).get(ByteComparable.EMPTY));
+
+                    DeletionAwareTrie<Boolean, TestRangeState> tail = deletionAware.tailTrie(ByteComparable.of(key));
+                    assertEquals(isVerified, tail.get(ByteComparable.EMPTY));
+                    // a tail of the tail, and the reverse direction
+                    assertEquals(isVerified, tail.tailTrie(ByteComparable.EMPTY).get(ByteComparable.EMPTY));
+                    try (DeletionAwareCursor<Boolean, ?> cursor = tail.cursor(Direction.REVERSE))
+                    {
+                        assertEquals(isVerified, cursor.content());
+                    }
+                }
+            }
         }
     }
 

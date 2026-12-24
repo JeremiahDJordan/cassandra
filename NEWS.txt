@@ -341,7 +341,8 @@ New features
       all that it can read of a damaged SSTable. SSTables written from now on have a checksum for every 4KiB instead of
       every 64KiB. Of older SSTables only those read in 64KiB chunks, which have large partitions, are checked, until they
       are rewritten by a compaction or nodetool upgradesstables -a. Data that is memory-mapped (disk_access_mode: mmap)
-      and SSTables without CRC.db are not checked.
+      and SSTables without CRC.db are not checked. Reads of trie SSTables whose checksums were checked skip other checks
+      of each cell.
     - Compaction threads run at a lower priority than the threads serving requests again, as they did before Apache
       Cassandra 4.1, so that requests take precedence when the CPUs are busy. This covers compactions, repair
       validations, materialized view builds, cache cleanups and secondary index builds. The new cassandra.yaml setting

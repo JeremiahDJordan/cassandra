@@ -486,8 +486,9 @@ public final class TrieTableSerDe
         Object deserialize(int first, DataInputPlus in, long start, int length) throws IOException
         {
             Object content = deserializeContent(first, in, start + length);
-            // The value of a cell is all that is left of its payload.
-            if (!(content instanceof CellData))
+            // The value of a cell is all that is left of its payload. The root of a partition is found through the index, which has
+            // no checksums.
+            if (!(content instanceof CellData) && (content instanceof TrieTablePartitionData || !OnDiskCursor.isCrcVerified(in)))
                 checkReadToEnd(in, start, length);
             return content;
         }
@@ -509,12 +510,12 @@ public final class TrieTableSerDe
                     OnDiskCursor.replaceDeserializer(in, new ContentSerDe(outer, partitionData.encodingStats, null));
                     return partitionData;
                 case TrieCellCodec.TYPE_CELL:
-                    return TrieCellCodec.deserializeCell(first, in, end, header.stats(), rowTimes, desHelper, isCounterTable, zeroCopyValueSlices, currentCell);
+                    return TrieCellCodec.deserializeCell(first, in, end, header.stats(), rowTimes, desHelper, isCounterTable, zeroCopyValueSlices, currentCell, OnDiskCursor.isCrcVerified(in));
                 case TrieCellCodec.TYPE_PACKED_CELLS:
                     return TrieCellCodec.deserializePackedCells(first, in, end, header.stats(), rowTimes, desHelper);
                 case TrieCellCodec.TYPE_LIVENESS:
                 case TrieCellCodec.TYPE_EMPTY_LIVENESS:
-                    LivenessInfo times = TrieCellCodec.deserializeRowTimes(first, in, header.stats(), desHelper);
+                    LivenessInfo times = TrieCellCodec.deserializeRowTimes(first, in, header.stats(), desHelper, OnDiskCursor.isCrcVerified(in));
                     if (times != null)
                         OnDiskCursor.replaceDeserializer(in, new ContentSerDe(partition, times));
                     else if (partition != this)

@@ -29,6 +29,8 @@ import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class ChunkWindowTest
 {
@@ -39,6 +41,53 @@ public class ChunkWindowTest
     public static void setUp()
     {
         DatabaseDescriptor.daemonInitialization();
+    }
+
+    /// Also if the source gives the same data to all readers.
+    @Test
+    public void testWindowCheckingContentHasNoVerifiedData()
+    {
+        ByteBufferRebufferer source = new ByteBufferRebufferer(ByteBuffer.allocate(100))
+        {
+            @Override
+            public BufferHolder rebuffer(long position)
+            {
+                BufferHolder holder = super.rebuffer(position);
+                return new BufferHolder()
+                {
+                    @Override
+                    public ByteBuffer buffer()
+                    {
+                        return holder.buffer();
+                    }
+
+                    @Override
+                    public long offset()
+                    {
+                        return holder.offset();
+                    }
+
+                    @Override
+                    public boolean isCrcVerified()
+                    {
+                        return true;
+                    }
+
+                    @Override
+                    public void release()
+                    {
+                    }
+                };
+            }
+        };
+        try (ChunkWindow window = new ChunkWindow(source); ChunkWindow checking = ChunkWindow.checkingContent(source))
+        {
+            for (int position : new int[]{ 0, 50 })
+            {
+                assertTrue(window.rebuffer(position).isCrcVerified());
+                assertFalse(checking.rebuffer(position).isCrcVerified());
+            }
+        }
     }
 
     @Test

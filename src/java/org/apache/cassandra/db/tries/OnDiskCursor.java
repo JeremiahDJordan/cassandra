@@ -89,18 +89,22 @@ public class OnDiskCursor<T> implements Cursor<T>
              direction,
              source.contentStyle,
              source.currentFullNodePostCodePos,
-             source.currentFullNodeCode);
+             source.currentFullNodeCode,
+             source.crcVerified);
     }
 
+    /// `crcVerified` is that of the cursor that was at the node.
     OnDiskCursor(DataDeserializer<T> deserializer,
                  RebuffererFactory rebuffererFactory,
                  ByteComparable.Version byteComparableVersion,
                  Direction direction,
                  ContentStyle contentStyle,
                  long postCodePos,
-                 int nodeCode)
+                 int nodeCode,
+                 boolean crcVerified)
     {
         this(deserializer, rebuffererFactory, byteComparableVersion, direction, contentStyle);
+        this.crcVerified = crcVerified;
         try
         {
             descendInto(Cursor.rootPosition(direction), postCodePos, nodeCode);
@@ -162,6 +166,11 @@ public class OnDiskCursor<T> implements Cursor<T>
         long position()
         {
             return currentBufferOffset + buffer.position();
+        }
+
+        boolean isCrcVerified()
+        {
+            return crcVerified;
         }
 
         ByteBuffer currentBufferSlice(int length)
@@ -276,6 +285,13 @@ public class OnDiskCursor<T> implements Cursor<T>
         return ((OnDiskCursor<?>.SharedStream) rdr).position();
     }
 
+    /// Whether all that the cursor `rdr` belongs to has read until now, on the way to its position and of the content, was
+    /// checked with checksums, so that a deserializer need not check that it is valid. `rdr` is as in [#position].
+    public static boolean isCrcVerified(DataInputPlus rdr)
+    {
+        return ((OnDiskCursor<?>.SharedStream) rdr).isCrcVerified();
+    }
+
     /// Makes the cursor that `rdr` belongs to, and the tails taken from it, read content with `deserializer` from now on.
     /// For a deserializer of content that says how what is below it is encoded, which a cursor reaches first unless the
     /// trie is an ordered or range one.
@@ -346,6 +362,8 @@ public class OnDiskCursor<T> implements Cursor<T>
     Rebufferer.BufferHolder currentBH;
     ByteBuffer currentBuffer;
     long currentBufferOffset;
+    /// See [#isCrcVerified(DataInputPlus)].
+    boolean crcVerified = true;
 
     /// Small MRU cache of recently visited chunks so post-order trie walks do not re-fetch or re-decompress the parent
     /// chunk on every child step. Allocated lazily on the first chunk switch.
@@ -1114,6 +1132,7 @@ public class OnDiskCursor<T> implements Cursor<T>
             throw corrupt("read past the end of the data, at position " + filePos);
         if (off + buf.limit() > fileLength)
             buf.limit((int) (fileLength - off));
+        crcVerified &= bh.isCrcVerified();
         return buf;
     }
 

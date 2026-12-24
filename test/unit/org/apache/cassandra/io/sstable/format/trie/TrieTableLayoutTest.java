@@ -80,6 +80,7 @@ import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -120,6 +121,7 @@ import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.memory.BufferPools;
@@ -1603,6 +1605,104 @@ public class TrieTableLayoutTest extends CQLTester
         assertTrue(reader.isMarkedSuspect());
         reader.unmarkSuspect();
         assertEquals(Collections.singleton(reader), cfs.getLiveSSTables());
+    }
+
+    @Test
+    public void testInvalidCellHeader() throws Throwable
+    {
+        testInvalidCellHeader("{'enabled': false}", 0x10, "Invalid trie cell flags");
+        // with its own times and those of its row
+        testInvalidCellHeader("{'enabled': false}", 0x08, "Invalid combination of trie cell flags");
+        testInvalidCellHeader("{'class': 'NoopCompressor'}", 0x10, "Invalid trie cell flags");
+    }
+
+    /// Without checksums, reads check the headers of cells.
+    private void testInvalidCellHeader(String compression, int flag, String expected) throws Throwable
+    {
+        TrieTableReader reader = writeInvalidCellHeader(compression, flag);
+        assertReadFails("CorruptBlockException");
+        alterTable("ALTER TABLE %s WITH crc_check_chance = 0");
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFileNow(reader.descriptor.fileFor(TrieTableFormat.Components.DATA));
+        assertReadFails(expected);
+    }
+
+    private void assertReadFails(String expected)
+    {
+        Throwable failure = assertThrows(Throwable.class, () -> execute("SELECT v FROM %s WHERE pk = 0"));
+        String trace = Throwables.getStackTraceAsString(failure);
+        assertTrue(trace, Iterables.any(Throwables.getCausalChain(failure), t -> t instanceof CorruptSSTableException));
+        assertTrue(trace, trace.contains(expected));
+    }
+
+    /// A wrong root position from the index, which has no checksums, can be the end of a cell in data whose checksum is right.
+    @Test
+    public void testCellInsteadOfPartitionRoot() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        execute("INSERT INTO %s (pk, v) VALUES (0, 'the value')");
+        flush();
+        TrieTableReader reader = (TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        String data = new String(Files.readAllBytes(reader.descriptor.fileFor(TrieTableFormat.Components.DATA).toPath()), StandardCharsets.ISO_8859_1);
+        // after the value, its length, the index of the column and the code of the node
+        int root = data.indexOf("the value") + "the value".length() + 3;
+        UncheckedIOException e = assertThrows(UncheckedIOException.class,
+                                              () -> TrieTableReader.openPartitionTrie(reader.dataFileHandle().rebuffererFactory(), root, reader.header, reader.metadata(), reader.descriptor)
+                                                                   .get(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, new byte[]{ 0 })));
+        assertTrue(e.toString(), e.getMessage().contains("in a row without any"));
+    }
+
+    /// max_value_size can be lowered after values were written, so checksums do not make up for the check of the size.
+    @Test
+    public void testValuesAboveMaxValueSizeInCheckedChunks() throws Throwable
+    {
+        int maxValueSize = DatabaseDescriptor.getMaxValueSize();
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text, m map<int, text>) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        disableCompaction();
+        String value = "x".repeat((2 << 20) + 1);
+        execute("INSERT INTO %s (pk, v) VALUES (0, ?)", value);
+        execute("INSERT INTO %s (pk, m) VALUES (1, ?)", map(1, "a", 2, value));
+        try (WithProperties packedSize = new WithProperties().set(CassandraRelevantProperties.TRIE_SSTABLE_MAX_PACKED_CELLS_SIZE, 4 << 20))
+        {
+            flush();
+            DatabaseDescriptor.setMaxValueSize(2 << 20);
+            for (int pk = 0; pk < 2; pk++)
+            {
+                int key = pk;
+                Throwable failure = assertThrows(Throwable.class, () -> execute("SELECT v, m FROM %s WHERE pk = ?", key));
+                String trace = Throwables.getStackTraceAsString(failure);
+                assertTrue(trace, trace.contains("exceeds max_value_size"));
+            }
+            DatabaseDescriptor.setMaxValueSize(3 << 20);
+            assertRows(execute("SELECT v, m FROM %s WHERE pk = 0"), row(value, null));
+            assertRows(execute("SELECT v, m FROM %s WHERE pk = 1"), row(null, map(1, "a", 2, value)));
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaxValueSize(maxValueSize);
+        }
+    }
+
+    /// Sets a flag in the header of the only cell of a partition, which has another timestamp than its row.
+    private TrieTableReader writeInvalidCellHeader(String compression, int flag) throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH memtable = 'trie' AND compression = " + compression);
+        disableCompaction();
+        execute("INSERT INTO %s (pk) VALUES (0) USING TIMESTAMP 1000");
+        execute("UPDATE %s USING TIMESTAMP 1010 SET v = 'the value' WHERE pk = 0");
+        flush();
+        TrieTableReader reader = (TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        File dataFile = reader.descriptor.fileFor(TrieTableFormat.Components.DATA);
+        byte[] data = Files.readAllBytes(dataFile.toPath());
+        // the header, the timestamp and the value
+        int header = new String(data, StandardCharsets.ISO_8859_1).indexOf("the value") - 2;
+        assertEquals(TrieCellCodec.TYPE_CELL | 0x04, data[header]);
+        data[header] |= flag;
+        Files.write(dataFile.toPath(), data);
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFileNow(dataFile);
+        return reader;
     }
 
     /// Changes a byte of the value that starts with `valueStart`, which reads correctly but fails a checksum.

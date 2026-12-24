@@ -86,12 +86,12 @@ final class FrameTrailer
         return root - start <= MAX_SHORT_LENGTH ? root : end - checksumSize - MAX_SIZE_WITHOUT_CHECKSUM;
     }
 
-    /// Opens the frames of `dataFile` to check them. Uncompressed ones are read without the checksums of
+    /// Opens the frames of `dataFile` to check all that is read of them. Uncompressed ones are read without the checksums of
     /// the chunks, as one that is damaged can have undamaged frames in it, which the checksums of the frames tell.
     static ChunkWindow open(FileHandle dataFile)
     {
         RebuffererFactory data = dataFile.rebuffererFactory();
-        return new ChunkWindow(of(dataFile).hasChecksum ? data.withoutChecksums() : data.verifying());
+        return ChunkWindow.checkingContent(of(dataFile).hasChecksum ? data.withoutChecksums() : data.verifying());
     }
 
     /// @param length the distance from the start of the frame to the root, which is before the trailer
