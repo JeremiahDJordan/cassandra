@@ -86,7 +86,7 @@ Default: 10 minutes
 | unsafe_aggressive_sstable_expiration	
 | Expired SSTables will be dropped without checking its data is shadowing other SSTables. 
 This is a potentially risky option that can lead to data loss or deleted data re-appearing, going beyond what `unchecked_tombstone_compaction` does for single SSTable compaction. 
-Due to the risk, the JVM must also be started with the option: `-Dcassandra unsafe_aggressive_sstable_expiration=true`.
+Due to the risk, the JVM must also be started with the option: `-Dcassandra.allow_unsafe_aggressive_sstable_expiration=true`.
 Default: false
 |===
 
