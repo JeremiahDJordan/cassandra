@@ -107,7 +107,6 @@ import org.apache.cassandra.db.compaction.CompactionStrategyOptions;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.Scrubber;
 import org.apache.cassandra.db.compaction.TableOperation;
-import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategyOptions;
 import org.apache.cassandra.db.compaction.Verifier;
 import org.apache.cassandra.db.compaction.unified.Environment;
 import org.apache.cassandra.db.compaction.unified.RealEnvironment;
@@ -533,7 +532,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         try
         {
             CompactionParams params = CompactionParams.fromMap(options);
-            TimeWindowCompactionStrategyOptions.validateAllowed(params);
+            params.validateAllowed();
             reloadCompactionStrategy(params, CompactionStrategyContainer.ReloadReason.JMX_REQUEST);
         }
         catch (Throwable t)
