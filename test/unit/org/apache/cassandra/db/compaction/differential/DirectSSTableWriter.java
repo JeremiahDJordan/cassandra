@@ -48,6 +48,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.btree.BTree;
 
 /**
@@ -65,6 +66,8 @@ final class DirectSSTableWriter
     private final List<PartitionUpdate> updates = new ArrayList<>();
     /** See {@link #keepShadowedData()}. */
     private boolean keepShadowedData;
+    /** See {@link #withoutStats()}. */
+    private boolean withoutStats;
 
     DirectSSTableWriter(ColumnFamilyStore cfs)
     {
@@ -81,6 +84,13 @@ final class DirectSSTableWriter
     DirectSSTableWriter keepShadowedData()
     {
         keepShadowedData = true;
+        return this;
+    }
+
+    /** Writes the sstable with the default encoding stats, as {@code CQLSSTableWriter} does. */
+    DirectSSTableWriter withoutStats()
+    {
+        withoutStats = true;
         return this;
     }
 
@@ -117,7 +127,7 @@ final class DirectSSTableWriter
     {
         assert !updates.isEmpty() : "no partitions to write";
         updates.sort((a, b) -> a.partitionKey().compareTo(b.partitionKey()));
-        EncodingStats stats = EncodingStats.merge(updates, PartitionUpdate::stats);
+        EncodingStats stats = withoutStats ? EncodingStats.NO_STATS : EncodingStats.merge(updates, PartitionUpdate::stats);
         SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), stats);
         Descriptor descriptor = cfs.newSSTableDescriptor(cfs.getDirectories().getDirectoryForNewSSTables());
         try (SSTableTxnWriter writer = SSTableTxnWriter.create(cfs, descriptor, updates.size(), ActiveRepairService.UNREPAIRED_SSTABLE,
@@ -134,6 +144,11 @@ final class DirectSSTableWriter
     static Row row(int ck, LivenessInfo liveness, DeletionTime rowDeletion, ColumnData... data)
     {
         return BTreeRow.create(clustering(ck), liveness, new Row.Deletion(rowDeletion, false), build(data));
+    }
+
+    static LivenessInfo liveness(long timestamp)
+    {
+        return LivenessInfo.create(timestamp, FBUtilities.nowInSeconds());
     }
 
     static Row staticRow(DeletionTime rowDeletion, ColumnData... data)

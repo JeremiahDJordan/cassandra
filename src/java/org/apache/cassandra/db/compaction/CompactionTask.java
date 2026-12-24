@@ -75,6 +75,7 @@ import org.apache.cassandra.utils.concurrent.Refs;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.COMPACTION_HISTORY_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION;
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_TRIE_COMPACTION;
 import static org.apache.cassandra.db.compaction.CompactionHistoryTabularData.COMPACTION_TYPE_PROPERTY;
 import static org.apache.cassandra.utils.FBUtilities.now;
 import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;
@@ -323,6 +324,7 @@ public class CompactionTask extends AbstractCompactionTask
         }
 
         if (allTrieInputs
+            && ALLOW_TRIE_COMPACTION.getBoolean()
             && DatabaseDescriptor.getSelectedSSTableFormat().supportsTrieAccess()
             && !controller.shouldProvideTombstoneSources()
             && hasOnlyStorageAttachedIndexes(realm)
@@ -1004,7 +1006,7 @@ public class CompactionTask extends AbstractCompactionTask
         @Override
         TableOperation initializeSource(Range<Token> tokenRange)
         {
-            this.merger = new TrieCompactionMerger(compactionType, actuallyCompact, tokenRange, controller, FBUtilities.nowInSeconds());
+            this.merger = new TrieCompactionMerger(compactionType, actuallyCompact, tokenRange, controller, nowInSecondsSupplier.getAsLong());
             return new AbstractTableOperation()
             {
                 @Override
