@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.schema.CompactionParams;
 
 public final class TimeWindowCompactionStrategyOptions
 {
@@ -76,6 +77,9 @@ public final class TimeWindowCompactionStrategyOptions
 
         optionValue = options.get(UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_KEY);
         ignoreOverlaps = optionValue == null ? DEFAULT_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION : (Boolean.getBoolean(UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_PROPERTY) && Boolean.parseBoolean(optionValue));
+        if (!ignoreOverlaps && Boolean.parseBoolean(optionValue))
+            logger.warn("Ignoring {}, restart cassandra with -D{}=true to allow it",
+                        UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_KEY, UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_PROPERTY);
 
         stcsOptions = new SizeTieredCompactionStrategyOptions(options);
     }
@@ -152,9 +156,6 @@ public final class TimeWindowCompactionStrategyOptions
         {
             if (!(optionValue.equalsIgnoreCase("true") || optionValue.equalsIgnoreCase("false")))
                 throw new ConfigurationException(String.format("%s is not 'true' or 'false' (%s)", UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_KEY, optionValue));
-
-            if(optionValue.equalsIgnoreCase("true") && !Boolean.getBoolean(UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_PROPERTY))
-                throw new ConfigurationException(String.format("%s is requested but not allowed, restart cassandra with -D%s=true to allow it", UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_KEY, UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_PROPERTY));
         }
 
         uncheckedOptions.remove(COMPACTION_WINDOW_SIZE_KEY);
@@ -166,5 +167,18 @@ public final class TimeWindowCompactionStrategyOptions
         uncheckedOptions = SizeTieredCompactionStrategyOptions.validateOptions(options, uncheckedOptions);
 
         return uncheckedOptions;
+    }
+
+    /**
+     * Refuses unsafe_aggressive_sstable_expiration without the system property that allows it. Only done where the
+     * option is set, because a node whose property isn't set ignores the option of a table that already has it.
+     */
+    public static void validateAllowed(CompactionParams params) throws ConfigurationException
+    {
+        if (!Boolean.getBoolean(UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_PROPERTY)
+            && TimeWindowCompactionStrategy.class.isAssignableFrom(params.klass())
+            && Boolean.parseBoolean(params.options().get(UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_KEY)))
+            throw new ConfigurationException(String.format("%s is requested but not allowed, restart cassandra with -D%s=true to allow it",
+                                                           UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_KEY, UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_PROPERTY));
     }
 }
