@@ -292,7 +292,8 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
      */
     private void moveStarts(DecoratedKey lowerbound)
     {
-        if (transaction.isOffline() || preemptiveOpenInterval == Long.MAX_VALUE)
+        // originals that are kept stay in the live set as they are
+        if (transaction.isOffline() || preemptiveOpenInterval == Long.MAX_VALUE || keepOriginals)
             return;
 
         for (SSTableReader sstable : transaction.originals())
@@ -307,7 +308,7 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
 
             if (lowerbound.compareTo(latest.getLast()) >= 0)
             {
-                if (!keepOriginals && !transaction.isObsolete(latest))
+                if (!transaction.isObsolete(latest))
                     transaction.obsolete(latest);
                 continue;
             }

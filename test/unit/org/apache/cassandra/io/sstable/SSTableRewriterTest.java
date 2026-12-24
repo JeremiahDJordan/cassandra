@@ -59,6 +59,7 @@ import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.util.File;
@@ -204,6 +205,54 @@ public class SSTableRewriterTest extends SSTableWriterTestBase
         assertEquals(1, assertFileCounts(sstables.iterator().next().descriptor.directory.tryListNames()));
 
         validateCFS(cfs);
+        truncate(cfs);
+    }
+
+    @Test
+    public void testKeepOriginalsWithEarlyOpening()
+    {
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
+        truncate(cfs);
+
+        SSTableReader original = writeFile(cfs, 1000);
+        cfs.addSSTable(original);
+        DecoratedKey first = original.getFirst();
+        Set<SSTableReader> sstables = Sets.newHashSet(original);
+        long nowInSec = FBUtilities.nowInSeconds();
+        boolean openedEarly = false;
+        List<SSTableReader> written;
+        try (ScannerList scanners = cfs.getCompactionStrategy().getScanners(sstables);
+             LifecycleTransaction txn = cfs.getTracker().tryModify(sstables, OperationType.UNKNOWN);
+             SSTableRewriter writer = new SSTableRewriter(txn, 1000, 1000000, true, true);
+             CompactionController controller = new CompactionController(cfs, sstables, cfs.gcBefore(nowInSec));
+             CompactionIterator ci = new CompactionIterator(COMPACTION, scanners.scanners, controller, nowInSec, nextTimeUUID()))
+        {
+            writer.switchWriter(getWriter(cfs, original.descriptor.directory, txn));
+            while (ci.hasNext())
+            {
+                writer.append(ci.next());
+                for (SSTableReader sstable : cfs.getLiveSSTables())
+                    openedEarly |= sstable.openReason == SSTableReader.OpenReason.EARLY;
+            }
+            written = writer.finish();
+        }
+        LifecycleTransaction.waitForDeletions();
+
+        assertTrue(openedEarly);
+        assertEquals(1, written.size());
+        Set<Descriptor> live = new HashSet<>();
+        long size = 0;
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+        {
+            live.add(sstable.descriptor);
+            size += sstable.bytesOnDisk();
+            assertEquals(first, sstable.getFirst());
+        }
+        assertEquals(size, cfs.metric.liveDiskSpaceUsed.getCount());
+        assertEquals(size, cfs.metric.totalDiskSpaceUsed.getCount());
+        assertEquals(Sets.newHashSet(original.descriptor, written.get(0).descriptor), live);
+        assertTrue(original.descriptor.fileFor(Components.DATA).exists());
         truncate(cfs);
     }
 
