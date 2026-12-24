@@ -32,6 +32,7 @@ import com.datastax.driver.core.policies.LoadBalancingPolicy;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.impl.RowUtil;
 import org.apache.cassandra.distributed.util.Auth;
@@ -45,6 +46,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests for dynamic data masking.
@@ -121,15 +123,50 @@ public class ColumnMaskTest extends TestBaseImpl
         }
     }
 
+    /**
+     * Tests that a masked column can't be read while its mask function is disabled.
+     */
+    @Test
+    public void testMaskFunctionDisabledLater() throws Throwable
+    {
+        try (Cluster cluster = createClusterWithAuhentication(1, conf -> conf.set("storage_compatibility_mode", "NONE")))
+        {
+            IInvokableInstance node = cluster.get(1);
+            cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.custom_mask(v int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 0;'"));
+            cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.state(s int, v int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return s + v;'"));
+            cluster.schemaChange(withKeyspace("CREATE AGGREGATE %s.total(int) SFUNC state STYPE int INITCOND 0"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int MASKED WITH %<s.custom_mask())"));
+            node.executeInternal(withKeyspace("INSERT INTO %s.t(k, v) VALUES (1, 2)"));
+            assertRowsWithAuthentication(node, row(1, 0));
+
+            node.config().set("user_defined_functions_enabled", "false");
+            node.shutdown().get();
+            node.startup();
+            withAuthenticatedSession(node, USERNAME, PASSWORD, session -> {
+                assertRows(RowUtil.toObjects(session.execute(withKeyspace("SELECT k FROM %s.t"))), row(1));
+                assertThatThrownBy(() -> session.execute(SELECT)).hasMessageContaining("User-defined functions are disabled");
+            });
+            assertThatThrownBy(() -> node.executeInternal(withKeyspace("SELECT %s.total(k) FROM %<s.t"))).hasMessageContaining("User-defined functions are disabled");
+        }
+    }
+
     private static Cluster createClusterWithAuhentication(int nodeCount) throws IOException
+    {
+        return createClusterWithAuhentication(nodeCount, conf -> {});
+    }
+
+    private static Cluster createClusterWithAuhentication(int nodeCount, Consumer<IInstanceConfig> configUpdater) throws IOException
     {
         Cluster cluster = init(Cluster.build()
                                       .withNodes(nodeCount)
-                                      .withConfig(conf -> conf.with(GOSSIP, NATIVE_PROTOCOL)
-                                                              .set("dynamic_data_masking_enabled", "true")
-                                                              .set("user_defined_functions_enabled", "true")
-                                                              .set("authenticator", "PasswordAuthenticator")
-                                                              .set("authorizer", "CassandraAuthorizer"))
+                                      .withConfig(conf -> {
+                                          conf.with(GOSSIP, NATIVE_PROTOCOL)
+                                              .set("dynamic_data_masking_enabled", "true")
+                                              .set("user_defined_functions_enabled", "true")
+                                              .set("authenticator", "PasswordAuthenticator")
+                                              .set("authorizer", "CassandraAuthorizer");
+                                          configUpdater.accept(conf);
+                                      })
                                       .start());
 
         // create a user without UNMASK permission

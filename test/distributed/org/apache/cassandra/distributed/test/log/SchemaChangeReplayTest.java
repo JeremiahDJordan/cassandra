@@ -29,6 +29,8 @@ import org.apache.cassandra.schema.Schema;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.MV_ALLOW_FILTERING_NONKEY_COLUMNS_UNSAFE;
+import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 
 /**
@@ -45,6 +47,36 @@ public class SchemaChangeReplayTest extends TestBaseImpl
             cluster.schemaChange("ALTER KEYSPACE system_auth WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}");
             for (IInvokableInstance node : cluster)
                 assertSameAfterRestarts(node, "system_auth", schema(node, "system_auth"));
+        }
+    }
+
+    @Test
+    public void testFunctionsDisabledLater() throws Exception
+    {
+        try (Cluster cluster = init(Cluster.build(1).withConfig(c -> c.set("user_defined_functions_enabled", true).set("dynamic_data_masking_enabled", true)).start()))
+        {
+            IInvokableInstance node = cluster.get(1);
+            for (String name : new String[]{ "in_snapshot", "in_log" })
+            {
+                cluster.schemaChange(String.format("CREATE FUNCTION %s.%s(v int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return v;'", KEYSPACE, name));
+                cluster.schemaChange(String.format("CREATE FUNCTION %s.state_%s(s int, v int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return s + v;'", KEYSPACE, name));
+                cluster.schemaChange(String.format("CREATE AGGREGATE %1$s.agg_%2$s(int) SFUNC state_%2$s STYPE int INITCOND %2$s((int) 1)", KEYSPACE, name));
+                cluster.schemaChange(String.format("CREATE TABLE %1$s.t_%2$s (k int PRIMARY KEY, v int MASKED WITH %1$s.%2$s())", KEYSPACE, name));
+                if (name.equals("in_snapshot"))
+                    node.nodetoolResult("cms", "snapshot").asserts().success();
+            }
+
+            String before = schema(node, KEYSPACE);
+            node.config().set("user_defined_functions_enabled", false);
+            assertSameAfterRestarts(node, KEYSPACE, before);
+            assertThatThrownBy(() -> cluster.coordinator(1).execute(withKeyspace("SELECT %1$s.in_log(k) FROM %1$s.t_in_log WHERE k = %1$s.in_log(1)"), ALL))
+            .hasMessageContaining("User-defined functions are disabled");
+            for (String name : new String[]{ "in_snapshot", "in_log" })
+            {
+                cluster.schemaChange(String.format("DROP TABLE %s.t_%s", KEYSPACE, name));
+                cluster.schemaChange(String.format("DROP AGGREGATE %s.agg_%s", KEYSPACE, name));
+                cluster.schemaChange(String.format("DROP FUNCTION %s.%s", KEYSPACE, name));
+            }
         }
     }
 
@@ -107,6 +139,7 @@ public class SchemaChangeReplayTest extends TestBaseImpl
             StringBuilder schema = new StringBuilder(keyspace.params.toString());
             keyspace.tables.forEach(table -> schema.append(table.toCqlString(false, true, false)));
             keyspace.views.forEach(view -> schema.append(view.toCqlString(false, true, false)));
+            keyspace.userFunctions.stream().map(function -> function.toCqlString(false, true, false)).sorted().forEach(schema::append);
             return schema.toString();
         });
     }

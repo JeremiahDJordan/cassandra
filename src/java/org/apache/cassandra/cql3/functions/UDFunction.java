@@ -70,6 +70,7 @@ import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static com.google.common.collect.Iterables.any;
@@ -270,8 +271,20 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
         }
         catch (InvalidRequestException e)
         {
-            return createBrokenFunction(name, argNames, argTypes, returnType, calledOnNullInput, language, body, deterministic, monotonic, monotonicOn, e);
+            UDFunction broken = createBrokenFunction(name, argNames, argTypes, returnType, calledOnNullInput, language, body, deterministic, monotonic, monotonicOn, e);
+            String signature = broken.signature();
+            NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, signature, 1, TimeUnit.MINUTES,
+                             "Function {} cannot be used on this node: {}", signature, e.getMessage());
+            return broken;
         }
+    }
+
+    /**
+     * @return the keyspace, name and argument types, which identify one overload, e.g. {@code ks.f(int, text)}
+     */
+    public String signature()
+    {
+        return elementKeyspace() + '.' + elementName();
     }
 
     public static UDFunction create(FunctionName name,
@@ -891,7 +904,9 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
                     monotonicOn.add(new ColumnIdentifier(in.readUTF(), true));
             }
 
-            return UDFunction.create(fn, arguments, argTypes, returnType, isCalledOnNullInput, language, body, deterministic, monotonic, monotonicOn);
+            // Deserializing committed metadata must not fail on this node, so a function that cannot be loaded here
+            // becomes a broken function.
+            return UDFunction.tryCreate(fn, arguments, argTypes, returnType, isCalledOnNullInput, language, body, deterministic, monotonic, monotonicOn);
         }
 
         public long serializedSize(UDFunction t, Version version)

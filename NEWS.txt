@@ -927,6 +927,8 @@ Upgrading
       The table can still be altered there, but not the column of the index. This is also the case with
       -Dcassandra.index.unknown_custom_class.ignore=true, which replaces such an index with one that ignores writes only
       before the service is initialized.
+    - With the cluster metadata service, a node with user_defined_functions_enabled: false starts and receives schema
+      changes although the schema has user-defined functions, which can be dropped but not run there.
     - ZstdDictionaryCompressor is refused in schema changes until the cluster metadata service is initialized, as
       described above, and in CASSANDRA_4, HCD_1, CASSANDRA_5 and HCD_2 as a local compression override through JMX.
       Cassandra 4.x and 5.0 and HCD 1 and 2 have no dictionary compression and can't load the schema of a table that
