@@ -808,6 +808,7 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         ColumnMetadata column = currentTableMetadata().getColumn(ByteBufferUtil.bytes("m"));
         TriePartitionUpdate update = build(builder -> builder.row(1).add("m", ImmutableMap.of(ByteBufferUtil.EMPTY_BYTE_BUFFER, "value")));
         assertEquals(ByteBufferUtil.EMPTY_BYTE_BUFFER, onlyElement(deserialize(serialize(update)), column));
+        assertEquals(ByteBufferUtil.EMPTY_BYTE_BUFFER, onlyElement(deserialize(serialize(update), VERSION, DeserializationHelper.Flag.FROM_REMOTE), column));
     }
 
     /** A row whose liveness expires after 2038, past what a signed 32-bit local deletion time holds. */
