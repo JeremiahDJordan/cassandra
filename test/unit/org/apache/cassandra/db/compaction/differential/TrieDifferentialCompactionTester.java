@@ -604,7 +604,8 @@ public abstract class TrieDifferentialCompactionTester extends DifferentialCorpu
             OutputHandler verifyOutput = new OutputHandler.LogOutput() { @Override public void debug(String msg) {} };
             try (IVerifier verifier = sstable.getVerifier(cfs, verifyOutput, false,
                                                           IVerifier.options().invokeDiskFailurePolicy(true)
-                                                                             .extendedVerification(true).build()))
+                                                                             .extendedVerification(true)
+                                                                             .validateAllRows(true).build()))
             {
                 verifier.verify();
             }

@@ -1196,6 +1196,12 @@ public enum CassandraRelevantProperties
     SSTABLE_COMPRESSION_SELECTOR_CLASS("cassandra.sstable.compression.selector.class", DefaultCompressionSelector.class.getName()),
     SSTABLE_FORMAT_DEFAULT("cassandra.sstable.format.default"),
     SSTABLE_FORMAT_STREAM_NEW_CHECKSUMS("cassandra.sstable.format.stream_new_checksums", "false"),
+    /**
+     * Whether to check the structure and the content of the partitions of trie sstables that come from outside of the
+     * cluster, by nodetool import or a bulk load. sstableloader and the nodes it streams to each check them, as this is set
+     * for each. Imports without verification do not check them, and nodetool import -e always does.
+     */
+    SSTABLE_TRIE_VERIFY_EXTERNAL_PATHS("cassandra.sstable.trie.verify_external_paths", "true"),
 
     // in OSS, when UUID based SSTable generation identifiers are enabled, they use TimeUUID
     // though, for CNDB we want to use ULID - this property allows for that

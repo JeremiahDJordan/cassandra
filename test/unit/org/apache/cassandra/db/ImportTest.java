@@ -66,6 +66,7 @@ import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -1110,6 +1111,46 @@ public class ImportTest extends CQLTester
             }
 
             execute(String.format("DROP TABLE IF EXISTS %s.%s", KEYSPACE, "sai_test"));
+        }
+    }
+
+    @Test
+    public void testVerifiedImportWithoutSAIFiles() throws Throwable
+    {
+        SSTableFormat<?, ?> selectedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        for (String format : new String[]{ BigFormat.NAME, BtiFormat.NAME })
+        {
+            File backupDir = null;
+            DatabaseDescriptor.setSelectedSSTableFormat(DatabaseDescriptor.getSSTableFormats().get(format));
+            try
+            {
+                createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+                for (int i = 0; i < 10; i++)
+                    execute("INSERT INTO %s (id, d) VALUES (?, ?)", i, i);
+                flush();
+                ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+                Set<SSTableReader> sstables = cfs.getLiveSSTables();
+                cfs.clearUnsafe();
+                backupDir = moveToBackupDir(sstables);
+                createIndex("CREATE CUSTOM INDEX ON %s(d) USING 'StorageAttachedIndex'");
+
+                SSTableImporter importer = new SSTableImporter(cfs);
+                SSTableImporter.Options required = SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).failOnMissingIndex(true).build();
+                assertEquals(Collections.singletonList(backupDir.toString()), importer.importNewSSTables(required));
+
+                SSTableImporter.Options options = SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).build();
+                assertEquals(Collections.emptyList(), importer.importNewSSTables(options));
+                assertRows(execute("SELECT id FROM %s WHERE d = 3"), row(3));
+            }
+            finally
+            {
+                DatabaseDescriptor.setSelectedSSTableFormat(selectedFormat);
+                if (backupDir != null)
+                {
+                    backupDir.deleteRecursive();
+                    backupDir.parent().deleteRecursive();
+                }
+            }
         }
     }
 

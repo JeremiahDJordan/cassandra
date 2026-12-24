@@ -56,6 +56,7 @@ import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableStructureVerifier;
 import org.apache.cassandra.streaming.IncomingStream;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamReceiver;
@@ -308,6 +309,10 @@ public class CassandraStreamReceiver implements StreamReceiver
 
         try (Refs<SSTableReader> refs = Refs.ref(readers))
         {
+            // no node of the cluster wrote the sstables of a bulk load
+            if (session.streamOperation() == StreamOperation.BULK_LOAD)
+                readers.forEach(TrieTableStructureVerifier::verifyExternal);
+
             if (requiresWritePath)
             {
                 added = sendThroughWritePath(cfs, readers);

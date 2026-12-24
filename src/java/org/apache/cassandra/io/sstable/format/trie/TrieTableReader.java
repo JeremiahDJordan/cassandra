@@ -85,6 +85,7 @@ import org.apache.cassandra.io.sstable.format.CellReader;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.ChunkReader;
 import org.apache.cassandra.io.util.ChunkWindow;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -228,6 +229,16 @@ public class TrieTableReader extends SSTableReaderWithFilter
                                             markerSerDe,
                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                             root);
+    }
+
+    /// Checks that the partition in the frame from `start` to the root at `root` can be walked without leaving the frame, that
+    /// its paths are in order, and that all its content is valid and where the trie of a partition has it. `dataFile` must
+    /// be a window that [checks content][ChunkWindow#checkingContent]. See [TrieTablePartitionChecker] for `stats`.
+    void validatePartition(ChunkWindow dataFile, long start, long root, @Nullable StatsMetadata stats) throws IOException
+    {
+        TrieTablePartitionChecker checker = new TrieTablePartitionChecker(metadata().comparator, header.columns(), footer, stats);
+        partitionTrieAt(new FrameRebufferer(dataFile, start, root), root).validate(checker, root - start);
+        checker.checkComplete();
     }
 
     /// The key of the partition whose root is at `root` in the `Data.db` read through `dataFile`.

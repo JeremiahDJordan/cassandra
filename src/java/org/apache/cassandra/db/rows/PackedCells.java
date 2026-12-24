@@ -418,6 +418,8 @@ public final class PackedCells
                 throw invalid("Packed cells end before a cell");
             int header = data.get(position++) & 0xFF;
             hasCommonTimes = (header & IS_COMMON_HEADER) != 0;
+            if (hasCommonTimes && position - 1 != cells.start)
+                throw invalid("Packed cells with common times after the first cell");
             header &= ~IS_COMMON_HEADER;
             if (TrieCellCodec.type(header) != TrieCellCodec.TYPE_CELL)
                 throw invalid("Invalid header of a packed cell: " + header);
@@ -450,7 +452,8 @@ public final class PackedCells
             timestamp = cells.stats.minTimestamp + (hasTimes ? readVInt() : 0);
             long deletionTime = (isTombstone || isExpiring) && hasTimes ? readVInt() : 0;
             ttl = isExpiring ? cells.stats.minTTL + (hasTimes ? (int) readVInt() : 0) : CellData.NO_TTL;
-            if (ttl < 0)
+            // An expiring cell without a TTL would be read as a deleted one.
+            if (isExpiring && ttl <= 0)
                 throw invalid("Invalid TTL: " + ttl);
             localDeletionTime = isTombstone || isExpiring ? decodeDeletionTime(deletionTime) : CellData.NO_DELETION_TIME;
         }

@@ -203,6 +203,7 @@ public class TrieTableScrubber implements IScrubber
                                 throw new IOException("TrieTable partition " + key + " of " + frame + " is not after " + lastKey);
                             if (sstable.filterFirst() && key.compareTo(sstable.getFirst()) < 0)
                                 continue;
+                            sstable.validatePartition(data, frame.start, frame.root, null);
                             DeletionAwareTrie<Object, TrieTombstoneMarker> trie = sstable.partitionTrieAt(data, frame.root);
                             partition = sstable.wrapPartitionTrie(key, trie.get(ByteComparable.EMPTY), trie, metadata);
                             readFully(partition, metadata);

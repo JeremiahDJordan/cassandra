@@ -1972,7 +1972,7 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         createRichTable();
         byte[] bytes = serialize(viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).add("v", 11))));
 
-        assertDeserializationRejected(withTrie(bytes, new byte[0]), "Partition update's trie without a partition marker at its root");
+        assertDeserializationRejected(withTrie(bytes, new byte[0]), "Partition's trie without a partition marker at its root");
     }
 
     /** Rejects a trie with a cell of a complex column that is not under its column's marker. */
@@ -2026,7 +2026,7 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
             bytes[kind] = 1;
         }
 
-        assertCorruptionRejected(bytes, "of complex column m in a row deleted by");
+        assertCorruptionRejected(bytes, "of column m in a row deleted by");
     }
 
     /** Rejects a trie whose range deletion is closed at the end of a row inside it, rather than at a bound. */

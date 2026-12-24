@@ -73,10 +73,15 @@ public final class DseStreamTestUtil
      */
     public static void streamToThisNode(ColumnFamilyStore cfs, SSTableReader source, boolean entire) throws Throwable
     {
+        streamToThisNode(cfs, source, entire, StreamOperation.REPAIR);
+    }
+
+    public static void streamToThisNode(ColumnFamilyStore cfs, SSTableReader source, boolean entire, StreamOperation operation) throws Throwable
+    {
         ByteBuf serialized = Unpooled.buffer();
         try
         {
-            StreamSession session = StreamReaderTest.setupStreamingSessionForTest();
+            StreamSession session = StreamReaderTest.setupStreamingSessionForTest(operation);
             session.prepareReceiving(new StreamSummary(cfs.metadata.id, 1, source.bytesOnDisk()));
             StorageCompatibilityMode receiverMode = DatabaseDescriptor.getStorageCompatibilityMode();
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
@@ -158,7 +163,14 @@ public final class DseStreamTestUtil
         }
         assertThat(incoming.isEntireSSTable()).isEqualTo(entire);
         receiver.received(incoming);
-        receiver.finished();
+        try
+        {
+            receiver.finished();
+        }
+        finally
+        {
+            receiver.cleanup();
+        }
     }
 
     /**

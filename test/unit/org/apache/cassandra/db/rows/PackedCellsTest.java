@@ -92,6 +92,35 @@ public class PackedCellsTest
         }
     }
 
+    @Test
+    public void testCommonHeaderAfterTheFirstCellIsRefused() throws IOException
+    {
+        PackedCellsBuilder cells = new PackedCellsBuilder();
+        add(cells, "a", "1", 6000);
+        add(cells, "b", "2", 7000);
+        byte[] payload = payload(cells);
+        assertEquals(2, countCells(payload));
+        // after the header and the number of cells, each has a header, a timestamp of two bytes, a path and a value
+        int secondHeader = 2 + 5;
+        assertEquals(TrieCellCodec.TYPE_CELL | TrieCellCodec.HAS_TIMES, payload[secondHeader]);
+        payload[secondHeader] |= PackedCells.IS_COMMON_HEADER;
+        assertRefused("common times of the second cell", payload);
+    }
+
+    @Test
+    public void testExpiringCellWithoutTTLIsRefused() throws IOException
+    {
+        PackedCellsBuilder cells = new PackedCellsBuilder();
+        cells.add(ByteBufferUtil.bytes("a"), new BufferCellData(ByteBufferUtil.bytes("1"), 6000, 1_700_000_300L, 5, false));
+        byte[] payload = payload(cells);
+        assertEquals(1, countCells(payload));
+        // before the path and the value
+        int ttl = payload.length - 3;
+        assertEquals(5, payload[ttl]);
+        payload[ttl] = 0;
+        assertRefused("a TTL of 0", payload);
+    }
+
     private static void add(PackedCellsBuilder cells, String path, String value, long timestamp)
     {
         cells.add(ByteBufferUtil.bytes(path), new BufferCellData(ByteBufferUtil.bytes(value), timestamp, CellData.NO_DELETION_TIME, LIVE, false));

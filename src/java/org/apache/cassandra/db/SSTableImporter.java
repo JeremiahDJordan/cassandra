@@ -60,6 +60,8 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Refs;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_TRIE_VERIFY_EXTERNAL_PATHS;
+
 public class SSTableImporter
 {
     private static final Logger logger = LoggerFactory.getLogger(ColumnFamilyStore.class);
@@ -463,7 +465,8 @@ public class SSTableImporter
     }
 
     /**
-     * Verify an sstable for import, throws exception if there is a failure verifying.
+     * Verify an sstable for import, throws exception if there is a failure verifying. The storage-attached indexes that the
+     * sstable does not have are built when it is added.
      *
      * @param verifyTokens to verify that the tokens are owned by the current node
      * @param verifySSTables to verify the sstables given. If this is false a "quick" verification will be run, just deserializing metadata
@@ -475,10 +478,16 @@ public class SSTableImporter
         try
         {
             reader = SSTableReader.open(cfs, descriptor, components, cfs.metadata);
+            // The sstables were written outside of the cluster, and reads trust the structure of the tries of a trie sstable.
+            boolean validateAllRows = verifySSTables
+                                      && descriptor.version.format.supportsTrieAccess()
+                                      && (extendedVerify || SSTABLE_TRIE_VERIFY_EXTERNAL_PATHS.getBoolean());
             IVerifier.Options verifierOptions = IVerifier.options()
-                                                         .extendedVerification(extendedVerify)
+                                                         .extendedVerification(extendedVerify || validateAllRows)
+                                                         .validateAllRows(validateAllRows)
                                                          .checkOwnsTokens(verifyTokens)
                                                          .quick(!verifySSTables)
+                                                         .requireIndexes(false)
                                                          .invokeDiskFailurePolicy(false)
                                                          .mutateRepairStatus(false).build();
 

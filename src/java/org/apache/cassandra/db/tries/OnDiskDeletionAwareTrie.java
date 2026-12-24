@@ -104,11 +104,17 @@ implements DeletionAwareTrie<T, D>
     /// once.
     public void validate(ContentChecker<T, D> checker) throws IOException
     {
+        validate(checker, sizeInBytes());
+    }
+
+    /// As above, for a trie that takes up `size` bytes of what it is read from.
+    public void validate(ContentChecker<T, D> checker, long size) throws IOException
+    {
         if (root == 0)
             return;
         // A return-path position can present a payload without a node of its own, hence twice the length. A compact leaf of one
         // byte can also have two transitions that take no space.
-        long maxWork = (deserializer.isCompact() ? 4 : 2) * sizeInBytes();
+        long maxWork = (deserializer.isCompact() ? 4 : 2) * size;
         long work = 0;
         byte[] key = new byte[32];
         // The length of the key the walk has kept since the last content: it goes down as the walk moves to a new byte
@@ -133,7 +139,7 @@ implements DeletionAwareTrie<T, D>
                 if (branchRoot >= 0)
                 {
                     checker.deletionBranch(key, depth);
-                    try (OnDiskRangeCursor<D> branch = new OnDiskRangeCursor<>(deletionDeserializer, rebuffererFactory, byteComparableVersion,
+                    try (OnDiskRangeCursor<D> branch = new OnDiskRangeCursor<>(deletionDeserializer.forBranchOf(content), rebuffererFactory, byteComparableVersion,
                                                                                Direction.FORWARD, branchRoot))
                     {
                         long branchPosition = branch.encodedPosition();
@@ -210,10 +216,10 @@ implements DeletionAwareTrie<T, D>
             throw new IOException("Corrupt serialized trie: key out of order at depth " + depth);
     }
 
-    private void checkWork(long work, long maxWork) throws IOException
+    private static void checkWork(long work, long maxWork) throws IOException
     {
         if (work > maxWork)
-            throw new IOException("Corrupt serialized trie: walk of a trie of " + sizeInBytes() + " bytes takes more than " + maxWork + " steps");
+            throw new IOException("Corrupt serialized trie: walk of a trie takes more than " + maxWork + " steps");
     }
 
     /// `key` with the byte at depth `depth` set to `b`, grown if it is too short.

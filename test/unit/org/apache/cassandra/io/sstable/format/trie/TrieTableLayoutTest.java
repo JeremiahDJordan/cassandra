@@ -80,6 +80,7 @@ import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
@@ -1651,6 +1652,30 @@ public class TrieTableLayoutTest extends CQLTester
                                               () -> TrieTableReader.openPartitionTrie(reader.dataFileHandle().rebuffererFactory(), root, reader.header, reader.metadata(), reader.descriptor)
                                                                    .get(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, new byte[]{ 0 })));
         assertTrue(e.toString(), e.getMessage().contains("in a row without any"));
+    }
+
+    /// A column whose index takes more bytes than that of the complex column before it is not in that.
+    @Test
+    public void testSummaryOfSimpleColumnAfterElements()
+    {
+        LiveSummary.Collector collector = new LiveSummary.Collector();
+        CellData<?, ?> cell = new BufferCellData(ByteBufferUtil.bytes("value"), 1000, Cell.NO_DELETION_TIME, Cell.NO_TTL, false);
+        byte[] simple = { 1, (byte) 0x80, (byte) 0x85 };
+        LiveSummary[] summaries = new LiveSummary[2];
+        for (int i = 0; i < 2; i++)
+        {
+            collector.start();
+            collector.addWritten(new byte[]{ 1 }, 1, LivenessInfo.create(1000, 1000));
+            collector.addWritten(new byte[]{ 1, 5 }, 2, TrieBackedRow.COMPLEX_COLUMN_MARKER);
+            collector.addWritten(new byte[]{ 1, 5, 7, 8 }, 4, cell);
+            if (i == 0)
+                collector.addWritten(simple, 3, cell);
+            else
+                collector.addWritten(new byte[]{ 1, 6 }, 2, cell);
+            summaries[i] = collector.finish(collector.encodingStats());
+        }
+        assertEquals(2, summaries[0].columnCount);
+        assertEquals(summaries[1], summaries[0]);
     }
 
     /// max_value_size can be lowered after values were written, so checksums do not make up for the check of the size.

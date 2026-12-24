@@ -441,7 +441,10 @@ public class TrieTableWriter extends SSTableWriter
                 }
                 else
                 {
-                    flushedPartitionData = flushedPartitionData.withLiveSummary(liveSummary.finish(liveSummary.encodingStats()));
+                    // The number of rows of a memtable can be off after a write to it failed.
+                    LiveSummary summary = liveSummary.finish(liveSummary.encodingStats());
+                    flushedPartitionData = flushedPartitionData.withContent(liveSummary.rowCountIncludingStatic(), false, partition.trie.hasDeletionBranchAtRoot(), 0)
+                                                               .withLiveSummary(summary);
                     root = trieWriter.writeFrom(partition.trie);
                 }
                 endFrame(key, frameStart, root, flushedPartitionData);

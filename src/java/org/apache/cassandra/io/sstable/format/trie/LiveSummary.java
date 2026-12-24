@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.util.Arrays;
 import java.util.Objects;
 import javax.annotation.Nullable;
 
@@ -140,7 +141,8 @@ public final class LiveSummary
         private boolean inStaticRow;
         private boolean rowHasLiveContent;
         private long rowDataSize;
-        /// The length of the path of the last complex column marker of the row, below which its cells are.
+        /// The path of the last complex column marker of the row, below which its cells are. The length is -1 if there is none.
+        private byte[] complexPath = new byte[32];
         private int complexPathLength;
         /// Whether the column started with [#startColumn] has any.
         private boolean hasElement;
@@ -187,15 +189,37 @@ public final class LiveSummary
             }
             else if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
             {
+                if (complexPath.length < length)
+                    complexPath = new byte[Math.max(length, complexPath.length * 2)];
+                System.arraycopy(path, 0, complexPath, 0, length);
                 complexPathLength = length;
                 ++columnCount;
             }
             else if (content instanceof CellData)
             {
                 addCell((CellData<?, ?>) content);
-                if (complexPathLength < 0 || length <= complexPathLength)
+                if (!isInComplexColumn(path, length))
                     ++columnCount;
             }
+        }
+
+        private boolean isInComplexColumn(byte[] path, int length)
+        {
+            return complexPathLength >= 0 && length > complexPathLength
+                   && Arrays.equals(path, 0, complexPathLength, complexPath, 0, complexPathLength);
+        }
+
+        /// Adds content of an sstable, with the size of the paths of the elements of complex columns.
+        void addWritten(byte[] path, int length, Object content)
+        {
+            if (content instanceof PackedCells)
+            {
+                addPackedCells((PackedCells) content);
+                return;
+            }
+            add(path, length, content);
+            if (content instanceof CellData && isInComplexColumn(path, length))
+                rowDataSize += length - complexPathLength;
         }
 
         /// Adds the size of paths of elements in a row, which can be one before the current row.
@@ -210,6 +234,7 @@ public final class LiveSummary
         /// Adds the content of the node of a complex column of the current row, with the size of the serialized paths of its cells.
         void addPackedCells(PackedCells cells)
         {
+            complexPathLength = -1;
             startColumn(cells.deletion());
             LivenessInfo times = cells.onlyRowTimes();
             if (times != null && cells.count() > 0)
@@ -314,6 +339,12 @@ public final class LiveSummary
             if (!summarizable || rowCount == 0 || encodedAgainst.minTimestamp > encodingStats.get().minTimestamp)
                 return null;
             return new LiveSummary(rowCount, hasStaticRow, cellCount, columnCount, dataSize, staticDataSize, maxTimestamp, minLocalExpirationTime);
+        }
+
+        /// The number of rows added since [#start], after [#finish].
+        int rowCountIncludingStatic()
+        {
+            return hasStaticRow ? rowCount + 1 : rowCount;
         }
 
         /// The stats of the content added since [#start].

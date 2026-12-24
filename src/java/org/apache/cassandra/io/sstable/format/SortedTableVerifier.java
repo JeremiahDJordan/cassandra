@@ -204,9 +204,9 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
                 boolean validateChecksum = !options.quick;
                 outputHandler.debug("Validating storage attached indexes for %s", sstable);
                 logger.debug("SortedTableVerifier: Validating SAI for {}", sstable.getFilename());
-                // Pass true for throwOnIncomplete to ensure incomplete indexes throw exceptions
-                boolean complete = indexManager.validateSSTableAttachedIndexes(Collections.singleton(sstable), true, validateChecksum);
-                if (!complete)
+                // Pass requireIndexes for throwOnIncomplete so that incomplete indexes throw exceptions if they are required
+                boolean complete = indexManager.validateSSTableAttachedIndexes(Collections.singleton(sstable), options.requireIndexes, validateChecksum);
+                if (!complete && options.requireIndexes)
                 {
                     // This shouldn't happen since we're throwing on incomplete, but just in case
                     throw new IOException("SAI validation failed for " + sstable.getFilename());

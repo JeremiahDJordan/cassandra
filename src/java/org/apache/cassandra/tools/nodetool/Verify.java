@@ -36,12 +36,12 @@ public class Verify extends NodeToolCmd
 
     @Option(title = "extended_verify",
             name = {"-e", "--extended-verify"},
-            description = "Verify each partition data, beyond simply checking sstable checksums")
+            description = "Verify each partition data, beyond simply checking sstable checksums. For trie sstables, this checks their index and the checksum of each partition")
     private boolean extendedVerify = false;
 
     @Option(title = "validate_all_rows",
     name = {"-v", "--validate-all-rows"},
-    description = "Verify each row and cell data in the partition, beyond checking partition key. Must be enabled with extended verification")
+    description = "Verify each row and cell data in the partition, beyond checking partition key. For trie sstables, this also checks the structure of the partitions. Must be enabled with extended verification")
     private boolean validateAllRows = false;
 
     @Option(title = "check_version",
