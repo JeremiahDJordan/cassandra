@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ScheduledExecutorService;
@@ -35,6 +36,8 @@ import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -244,6 +247,13 @@ public abstract class Controller
      */
     static final String ADAPTIVE_OPTION = "adaptive";
     static final boolean DEFAULT_ADAPTIVE = UCS_ADAPTIVE_ENABLED.getBooleanWithLegacyFallback();
+    /** The options that only the adaptive controller has */
+    private static final Set<String> ADAPTIVE_ONLY_OPTIONS = ImmutableSet.of(AdaptiveController.MIN_SCALING_PARAMETER,
+                                                                             AdaptiveController.MAX_SCALING_PARAMETER,
+                                                                             AdaptiveController.INTERVAL_SEC,
+                                                                             AdaptiveController.THRESHOLD,
+                                                                             AdaptiveController.MIN_COST,
+                                                                             AdaptiveController.MAX_ADAPTIVE_COMPACTIONS);
 
     /**
      * The maximum number of sstables to compact in one operation.
@@ -1098,6 +1108,10 @@ public abstract class Controller
                 logger.trace("Using non-vector UCS configuration for {}.{}", realm.getKeyspaceName(), realm.getTableName());
         }
         boolean adaptive = options.containsKey(ADAPTIVE_OPTION) ? Boolean.parseBoolean(options.get(ADAPTIVE_OPTION)) : DEFAULT_ADAPTIVE;
+        Set<String> ignoredOptions = ignoredAdaptiveOptions(options);
+        if (!ignoredOptions.isEmpty())
+            logger.warn("Ignoring {} of {}.{}, set '{}' to 'true' in the compaction options or restart cassandra with -D{}=true to use them",
+                        ignoredOptions, realm.getKeyspaceName(), realm.getTableName(), ADAPTIVE_OPTION, UCS_ADAPTIVE_ENABLED.getKey());
         long dataSetSize = getSizeWithAlt(options, DATASET_SIZE_OPTION, DATASET_SIZE_OPTION_GB, 30, DEFAULT_DATASET_SIZE);
         long flushSizeOverride = getSizeWithAlt(options, FLUSH_SIZE_OVERRIDE_OPTION, FLUSH_SIZE_OVERRIDE_OPTION_MB, 20, 0);
         double maxSpaceOverhead = options.containsKey(MAX_SPACE_OVERHEAD_OPTION)
@@ -1272,6 +1286,7 @@ public abstract class Controller
         String longParseErr = "%s is not a parsable long (base10) for %s";
         String floatParseErr = "%s is not a parsable float for %s";
         options = new HashMap<>(options);
+        Set<String> ignoredOptions = ignoredAdaptiveOptions(options);
         String s;
         long minSSTableSize = -1;
         long targetSSTableSize = -1;
@@ -1501,7 +1516,32 @@ public abstract class Controller
             }
         }
 
-        return adaptive ? AdaptiveController.validateOptions(options) : StaticController.validateOptions(options);
+        Map<String, String> unknownOptions = adaptive ? AdaptiveController.validateOptions(options) : StaticController.validateOptions(options);
+        return ignoredOptions.containsAll(unknownOptions.keySet()) ? Collections.emptyMap() : unknownOptions;
+    }
+
+    /**
+     * Refuses the options of the adaptive controller for a table that doesn't use it. Only done where the options are
+     * set, because a node whose default controller is the static one ignores them in a table that already has them.
+     */
+    public static void validateAllowed(Map<String, String> options) throws ConfigurationException
+    {
+        Set<String> ignoredOptions = ignoredAdaptiveOptions(options);
+        if (!ignoredOptions.isEmpty())
+            throw new ConfigurationException(String.format("Properties specified %s are not understood by %s",
+                                                           ignoredOptions,
+                                                           UnifiedCompactionStrategy.class.getSimpleName()));
+    }
+
+    /**
+     * The options of the adaptive controller that have no effect because the table doesn't choose a controller and the
+     * default of this node is the static one.
+     */
+    private static Set<String> ignoredAdaptiveOptions(Map<String, String> options)
+    {
+        if (DEFAULT_ADAPTIVE || options.containsKey(ADAPTIVE_OPTION))
+            return Collections.emptySet();
+        return ImmutableSet.copyOf(Sets.intersection(options.keySet(), ADAPTIVE_ONLY_OPTIONS));
     }
 
     /**
