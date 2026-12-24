@@ -43,7 +43,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.serialization.UDTAwareMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 
@@ -266,7 +266,7 @@ public final class UserFunctions implements Iterable<UserFunction>
 
     public static UserFunctions getCurrentUserFunctions(FunctionName name, String keyspace)
     {
-        KeyspaceMetadata ksm = ClusterMetadata.current().schema.getKeyspaces().getNullable(name.hasKeyspace() ? name.keyspace : keyspace);
+        KeyspaceMetadata ksm = LocalLog.executingOrCurrentMetadata().schema.getKeyspaces().getNullable(name.hasKeyspace() ? name.keyspace : keyspace);
         UserFunctions userFunctions = UserFunctions.none();
         if (ksm != null)
             userFunctions = ksm.userFunctions;

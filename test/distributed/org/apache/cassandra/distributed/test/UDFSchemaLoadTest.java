@@ -183,6 +183,30 @@ public class UDFSchemaLoadTest extends TestBaseImpl
         }
     }
 
+    @Test
+    public void testRestartWithFunctionsUsedBySchema() throws Exception
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(c -> c.set("user_defined_functions_enabled", true)
+                                                             .set("dynamic_data_masking_enabled", true))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.f(v int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return v;'"));
+            cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.sfunc(s int, v int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return s + v;'"));
+            cluster.schemaChange(withKeyspace("CREATE AGGREGATE %s.agg(int) SFUNC sfunc STYPE int INITCOND f((int) 1)"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %1$s.t (k int, c int MASKED WITH %1$s.f(), v text, PRIMARY KEY (k, c)) " +
+                                              "WITH CLUSTERING ORDER BY (c DESC)"));
+            cluster.schemaChange(withKeyspace("ALTER TABLE %1$s.t ALTER v MASKED WITH mask_inner(%1$s.f(1), null)"));
+
+            // the persisted metadata log is replayed before the node has any of the functions
+            IInvokableInstance node = cluster.get(1);
+            node.shutdown().get();
+            node.startup();
+            node.executeInternal(withKeyspace("INSERT INTO %s.t (k, c, v) VALUES (1, 2, 'abc')"));
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT %1$s.agg(c) FROM %1$s.t WHERE k = 1"), ALL), row(3));
+        }
+    }
+
     // BYTECODE_REJECTED_BODY can only be created on a node with the Security Manager sandbox
     private static void assumeSecurityManagerSandbox()
     {

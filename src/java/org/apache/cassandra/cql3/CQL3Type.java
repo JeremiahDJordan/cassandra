@@ -69,6 +69,7 @@ import org.apache.cassandra.schema.Types;
 import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.util.stream.Collectors.toList;
@@ -691,7 +692,9 @@ public interface CQL3Type
 
         public CQL3Type prepare(String keyspace)
         {
-            KeyspaceMetadata ksm = Schema.instance.getKeyspaceMetadata(keyspace);
+            KeyspaceMetadata ksm = LocalLog.isExecutingCommitted()
+                                   ? LocalLog.executingOrCurrentMetadata().schema.getKeyspaces().getNullable(keyspace)
+                                   : Schema.instance.getKeyspaceMetadata(keyspace);
             if (ksm == null)
                 throw new ConfigurationException(String.format("Keyspace %s doesn't exist", keyspace));
             return prepare(keyspace, ksm.types);
