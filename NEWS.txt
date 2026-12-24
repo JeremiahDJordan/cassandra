@@ -889,6 +889,11 @@ Upgrading
       set them again, run ALTER TABLE ... WITH compaction = {...} with all the options of the table, as it replaces the
       whole map. A node that has stored scaling parameters for the table (<keyspace>.<table>-controller-config.JSON in
       the metadata directory) keeps using those with the adaptive controller.
+    - A node starts if the scaling parameter bounds of a table that uses the adaptive controller aren't valid together
+      with -Dunified_compaction.adaptive_min_scaling_parameter or adaptive_max_scaling_parameter, and uses -10 or 36 for
+      the bound that the table doesn't set, with a warning. It also starts if such a table has a tab or
+      line break next to 'every' in scaling_parameters. Before, it didn't start. The adaptive controller still ignores
+      the time buckets of scaling_parameters, and logs a warning.
     - Storage-attached indexes (SAI) on DESC clustering columns of type inet, varint or decimal index their values in
       ascending order, as Apache Cassandra 5.0 does (CASSANDRA-20100). Before, range queries on inet and varint ones
       missed rows and flushing them failed. Flushing a decimal one wrote wrong terms, or failed when the encoded term of
