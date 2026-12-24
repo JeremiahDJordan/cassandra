@@ -256,7 +256,7 @@ public class CompactionController extends AbstractCompactionController
             long sstableMinTimestamp = sstable.getMinTimestamp();
             // if we don't have bloom filter(bf_fp_chance=1.0 or filter file is missing),
             // we check index file instead.
-            if (sstableMinTimestamp < minTimestampSeen && sstable.mayContainAssumingKeyIsInRange(key))
+            if ((!hasTimestamp || sstableMinTimestamp < minTimestampSeen) && sstable.mayContainAssumingKeyIsInRange(key))
             {
                 minTimestampSeen = sstableMinTimestamp;
                 hasTimestamp = true;
@@ -269,7 +269,7 @@ public class CompactionController extends AbstractCompactionController
             for (Memtable memtable : memtables)
             {
                 long memtableMinTimestamp = memtable.getMinTimestamp();
-                if (memtableMinTimestamp >= minTimestampSeen || memtableMinTimestamp == Memtable.NO_MIN_TIMESTAMP)
+                if (memtableMinTimestamp == Memtable.NO_MIN_TIMESTAMP || (hasTimestamp && memtableMinTimestamp >= minTimestampSeen))
                     continue;
 
                 if (readGroup == null)
