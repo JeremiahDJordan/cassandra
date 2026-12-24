@@ -259,6 +259,13 @@ Upgrading
       default, could drop values of such views that the base table still has. Compaction can't restore them, so drop
       and create a view again if one of these releases compacted it and it lacks values. Views with a regular column
       of the base table in their primary key are not affected.
+    - ALTER TABLE keeps scaling_parameters and static_scaling_factors of a table that uses the adaptive controller of
+      UnifiedCompactionStrategy ('adaptive': 'true', or -Dunified_compaction.adaptive=true). Tables that were altered on
+      earlier releases may have lost them, whatever the ALTER TABLE changed. To check, compare the compaction options in
+      DESCRIBE TABLE or system_schema.tables with those the table was created with. To set them again, run
+      ALTER TABLE ... WITH compaction = {...} with all the options of the table, as it replaces the whole map. A node
+      that has stored scaling parameters for the table (<keyspace>.<table>-controller-config.JSON in the metadata
+      directory) keeps using those with the adaptive controller.
     - The schema stores the element type of a vector as Apache Cassandra does, with frozen<> on frozen complex types:
       for example vector<frozen<tuple<int, int>>, 2> instead of vector<tuple<int, int>, 2>. Both forms parse to the
       same type, and stored rows keep their text until the column, type or function is changed. Nodes of earlier
