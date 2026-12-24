@@ -649,8 +649,11 @@ public class LuceneUpdateDeleteTest extends SAITester
                     "WITH OPTIONS = { 'index_analyzer': 'standard' }");
         waitForTableIndexesQueryable();
 
-        execute("INSERT INTO %s (pk, val) VALUES (0, 'an indexed phrase') USING TTL 1");
+        execute("INSERT INTO %s (pk, val) VALUES (0, 'an indexed phrase') USING TTL 2");
         execute("INSERT INTO %s (pk, val) VALUES (1, 'something random')");
+
+        // Let the ttl expire
+        Thread.sleep(2000);
 
         // TTL is not applied in this path, so we get the result
         searchMemtable(indexName, "indexed", 0);
