@@ -1,4 +1,5 @@
 5.0.10
+ * Refuse ANN ordering on vector columns with only a legacy secondary index (CASSANDRA-XXXXX)
  * Fix SAI vector indexes on clustering columns with descending order (CASSANDRA-XXXXX)
  * Score vector clustering columns of ANN queries on the coordinator (CASSANDRA-XXXXX)
  * Republish local index status map when gossip is re-enabled (CASSANDRA-21950)
