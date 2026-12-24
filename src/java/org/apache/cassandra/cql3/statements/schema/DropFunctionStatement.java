@@ -43,6 +43,7 @@ import org.apache.cassandra.schema.UserFunctions;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 
@@ -133,7 +134,8 @@ public final class DropFunctionStatement extends AlterSchemaStatement
                     .map(a -> a.name().toString())
                     .collect(joining(", "));
 
-        if (!dependentAggregates.isEmpty())
+        // earlier versions didn't find the aggregates of a function that was replaced
+        if (!AlterSchema.isExecuting() && !dependentAggregates.isEmpty())
             throw ire("Function '%s' is still referenced by aggregates %s", name, dependentAggregates);
 
         String dependentTables = keyspace.tablesUsingFunction(function)

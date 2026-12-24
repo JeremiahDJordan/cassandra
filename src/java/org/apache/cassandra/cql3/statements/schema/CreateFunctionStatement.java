@@ -34,6 +34,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.functions.FunctionName;
+import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.cql3.functions.UserFunction;
 import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
@@ -44,10 +45,12 @@ import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaKeyspace;
+import org.apache.cassandra.schema.UserFunctions;
 import org.apache.cassandra.schema.UserFunctions.FunctionsDiff;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.transport.Event.SchemaChange.Target;
@@ -131,7 +134,6 @@ public final class CreateFunctionStatement extends AlterSchemaStatement
         return deterministic || monotonic || !monotonicOn.isEmpty();
     }
 
-    // TODO: replace affected aggregates !!
     public Keyspaces apply(ClusterMetadata metadata)
     {
         if (ifNotExists && orReplace)
@@ -183,6 +185,7 @@ public final class CreateFunctionStatement extends AlterSchemaStatement
                               monotonic,
                               monotonicOn);
 
+        UserFunctions functions = keyspace.userFunctions.withAddedOrUpdated(function);
         UserFunction existingFunction = keyspace.userFunctions.find(function.name(), argumentTypes).orElse(null);
         if (null != existingFunction)
         {
@@ -210,10 +213,18 @@ public final class CreateFunctionStatement extends AlterSchemaStatement
                           existingFunction.returnType().asCQL3Type());
             }
 
-            // TODO: update dependent aggregates
+            for (UserFunction other : keyspace.userFunctions)
+            {
+                if (!other.isAggregate() || !((UDAggregate) other).hasReferenceTo(existingFunction))
+                    continue;
+                // the state and return types of the aggregate are those of its functions
+                if (!AlterSchema.isExecuting() && !returnType.equals(existingFunction.returnType()))
+                    throw ire("Cannot change the return type of function '%s', as it is used by aggregate '%s'", functionName, other.name());
+                functions = functions.withAddedOrUpdated(((UDAggregate) other).withReplacedFunction(existingFunction, function));
+            }
         }
 
-        return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.userFunctions.withAddedOrUpdated(function)));
+        return schema.withAddedOrUpdated(keyspace.withSwapped(functions));
     }
 
     SchemaChange schemaChangeEvent(KeyspacesDiff diff)

@@ -202,7 +202,7 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
 
             ImmutableList<FieldIdentifier> fieldNames = Collections3.withAppended(userType.fieldNames(), fieldName);
             ImmutableList<AbstractType<?>> fieldTypes = Collections3.withAppended(userType.fieldTypes(), fieldType);
-            return new UserType(keyspaceName, userType.name, fieldNames, fieldTypes, true);
+            return userType.withFields(fieldNames, fieldTypes);
         }
 
         @Override
@@ -299,7 +299,7 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
                     throw ire("Duplicate field name %s in type %s", name, keyspaceName, userType.getCqlTypeName());
             });
 
-            return new UserType(keyspaceName, userType.name, fieldNames, userType.fieldTypes(), true);
+            return userType.withFields(fieldNames, userType.fieldTypes());
         }
     }
 

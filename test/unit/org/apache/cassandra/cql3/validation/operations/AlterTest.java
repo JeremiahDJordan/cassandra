@@ -49,7 +49,9 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.StubIndex;
+import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.MemtableParams;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.service.ClientState;
@@ -573,6 +575,20 @@ public class AlterTest extends CQLTester
             // Mix valid and invalid
             alterKeyspace("ALTER KEYSPACE %s WITH replication={ 'class' : 'NetworkTopologyStrategy', '" + DATA_CENTER + "' : 2 , 'INVALID_DC': 1}");
         }
+    }
+
+    @Test
+    public void testAlterKeyspaceKeepsDescriptions() throws Throwable
+    {
+        String ks = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class' : 'SimpleStrategy', 'replication_factor' : 1}");
+        execute("COMMENT ON KEYSPACE " + ks + " IS 'comment'");
+        execute("SECURITY LABEL ON KEYSPACE " + ks + " IS 'label'");
+        alterKeyspace("ALTER KEYSPACE %s WITH durable_writes = false");
+
+        KeyspaceParams params = Schema.instance.getKeyspaceMetadata(ks).params;
+        assertFalse(params.durableWrites);
+        assertEquals("comment", params.comment);
+        assertEquals("label", params.securityLabel);
     }
 
     @Test

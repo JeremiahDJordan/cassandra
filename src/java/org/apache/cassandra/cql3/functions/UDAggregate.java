@@ -183,6 +183,17 @@ public class UDAggregate extends UserFunction implements AggregateFunction
         return Lists.newArrayList(transform(argTypes, t -> t.withUpdatedUserTypes(types)));
     }
 
+    public UDAggregate withReplacedFunction(Function function, UDFunction replacement)
+    {
+        return new UDAggregate(name,
+                               argTypes,
+                               returnType,
+                               stateFunction == function ? replacement : stateFunction,
+                               finalFunction == function ? replacement : finalFunction,
+                               initcond,
+                               deterministic);
+    }
+
     @Override
     public void addFunctionsTo(List<Function> functions)
     {
