@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.db;
 
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.datastax.driver.core.PreparedStatement;
@@ -28,6 +30,7 @@ import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -276,6 +279,35 @@ public class RowCacheCQLTest extends CQLTester
         CacheService.instance.setRowCacheCapacityInMB(0);
         executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 2)");
         CacheService.instance.setRowCacheCapacityInMB(1);
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 2));
+    }
+
+    @Test
+    @BMRule(name = "Run onRule before a read replaces its sentinel with the partition",
+            targetClass = "org.apache.cassandra.cache.OHCProvider$OHCacheAdapter",
+            targetMethod = "replace",
+            targetLocation = "AT INVOKE OHCache.addOrReplace",
+            action = "org.apache.cassandra.db.RowCacheCQLTest.runOnRule()")
+    public void testRaisingCapacityWhileReadStoresPartition() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+
+        FutureTask<?> raiseCapacity = new FutureTask<>(() -> CacheService.instance.setRowCacheCapacityInMB(1), null);
+        Thread thread = new Thread(raiseCapacity);
+        String insert = formatQuery("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 2)");
+        onRule = () -> {
+            CacheService.instance.setRowCacheCapacityInMB(0);
+            QueryProcessor.executeInternal(insert);
+            thread.start();
+            Util.spinAssertEquals(true, () -> raiseCapacity.isDone() || thread.getState() == Thread.State.WAITING, 60);
+        };
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1));
+        assertNull(onRule);
+        raiseCapacity.get(1, TimeUnit.MINUTES);
+
         assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 2));
     }
 }
