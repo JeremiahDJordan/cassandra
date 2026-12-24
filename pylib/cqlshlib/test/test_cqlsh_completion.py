@@ -23,11 +23,10 @@ import os
 import re
 from .basecase import BaseTestCase
 from .cassconnect import create_db, remove_db, cqlsh_testrun
-from .run_cqlsh import TimeoutError
 from cqlshlib.cql3handling import CqlRuleSet
 
 BEL = '\x07'  # the terminal-bell character
-CTRL_C = '\x03'
+CTRL_U = '\x15'
 TAB = '\t'
 DEL = '\x7f'
 
@@ -153,13 +152,9 @@ class CqlshCompletionCase(BaseTestCase):
                                        split_completed_lines=split_completed_lines,
                                        ignore_system_keyspaces=ignore_system_keyspaces)
         finally:
-            try:
-                self.cqlsh.send(CTRL_C)  # cancel any current line
-                self.cqlsh.read_to_next_prompt(timeout=1.0)
-            except TimeoutError:
-                # retry once
-                self.cqlsh.send(CTRL_C)
-                self.cqlsh.read_to_next_prompt(timeout=10.0)
+            # delete the current line and enter an empty one: readline can miss the signal of a Ctrl-C
+            self.cqlsh.send(CTRL_U + '\n')
+            self.cqlsh.read_to_next_prompt()
 
     def strategies(self):
         return CqlRuleSet.replication_strategies

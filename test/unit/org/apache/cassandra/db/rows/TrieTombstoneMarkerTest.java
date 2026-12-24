@@ -223,8 +223,10 @@ public class TrieTombstoneMarkerTest
     @Test
     public void testBoundaryMergeWithBoundary()
     {
-        qt().forAll(deletionTimeOrLiveGen(), deletionTimeOrLiveGen(),
-                   deletionTimeOrLiveGen(), deletionTimeOrLiveGen())
+        // the default of 10 attempts per example runs out now and then, as many examples aren't boundaries
+        qt().withGenerateAttempts(100)
+            .forAll(deletionTimeOrLiveGen(), deletionTimeOrLiveGen(),
+                    deletionTimeOrLiveGen(), deletionTimeOrLiveGen())
             .assuming((dt1, dt2, dt3, dt4) -> 
                 !dt1.equals(dt2) && !dt3.equals(dt4)) // Ensure we have boundaries
             .checkAssert((dt1, dt2, dt3, dt4) -> {
