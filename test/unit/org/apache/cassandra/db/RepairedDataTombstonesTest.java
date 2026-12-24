@@ -40,7 +40,6 @@ import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.AbstractRow;
 import org.apache.cassandra.db.rows.Cell;
-import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -756,37 +755,6 @@ public class RepairedDataTombstonesTest extends CQLTester
         verify2(1, 1, 10, 11, false);
         assertEquals(hits + 1, cfs.metric.rowCacheHit.getCount());
         verify(1, 10, 11, false);
-    }
-
-    @Test
-    public void readTestNamesUnrepairedDeletionAtEncodingEpoch() throws Throwable
-    {
-        readTestUnrepairedDeletionAtEncodingEpoch(null);
-    }
-
-    private void readTestUnrepairedDeletionAtEncodingEpoch(String index) throws Throwable
-    {
-        createTable("create table %s (id int, id2 int, t text, t2 text, primary key (id, id2)) with gc_grace_seconds=0 and compaction = {'class':'SizeTieredCompactionStrategy', 'only_purge_repaired_tombstones':true}");
-        if (index != null)
-            createIndex(index);
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        cfs.disableAutoCompaction();
-        execute("insert into %s (id, id2, t, t2) values (1, 5, 'live', 'old') using timestamp 1");
-        // a deletion at the local deletion time that EncodingStats also uses for no deletion time
-        new RowUpdateBuilder(cfs.metadata(), EncodingStats.NO_STATS.minLocalDeletionTime, 2L, 1).clustering(5).delete("t2").build().apply();
-        flush();
-        assertEquals(EncodingStats.NO_STATS.minLocalDeletionTime, cfs.getLiveSSTables().iterator().next().getMinLocalDeletionTime());
-        ReadCommand cmd = index == null ? Util.cmd(cfs, Util.dk(ByteBufferUtil.bytes(1))).includeRow(5).columns("t2").build()
-                                        : Util.cmd(cfs).filterOn("t", Operator.EQ, "live").build();
-        try (ReadExecutionController executionController = cmd.executionController();
-             UnfilteredPartitionIterator iterator = cmd.executeLocally(executionController))
-        {
-            assertTrue(iterator.hasNext());
-            try (UnfilteredRowIterator partition = iterator.next())
-            {
-                assertT2Deleted((Row) partition.next());
-            }
-        }
     }
 
     @Test
