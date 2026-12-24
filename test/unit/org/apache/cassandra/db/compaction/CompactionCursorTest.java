@@ -21,15 +21,30 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.RateLimiter;
 import org.junit.Test;
 import org.mockito.Mockito;
 
+import org.apache.cassandra.Util;
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.io.FSReadError;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.compaction.IteratorFromCursor;
+import org.apache.cassandra.io.sstable.compaction.SortedStringTableCursor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -71,4 +86,41 @@ public class CompactionCursorTest extends CQLTester
         Mockito.verify(opened.get(0)).close();
     }
 
+    /**
+     * Row liveness with a negative TTL is corrupt data whatever the corrupted_tombstone_strategy, for cursors as for
+     * iterators.
+     */
+    @Test
+    public void testRowWithNegativeTTL()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, PRIMARY KEY (pk, ck)) WITH memtable = 'skiplist'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        LivenessInfo liveness = LivenessInfo.withExpirationTime(1, -5, FBUtilities.nowInSeconds());
+        Row row = BTreeRow.noCellLiveRow(Clustering.make(ByteBufferUtil.bytes(1)), liveness);
+        new Mutation(PartitionUpdate.singleRowUpdate(cfs.metadata(), cfs.decorateKey(ByteBufferUtil.bytes(1)), row)).applyUnsafe();
+        flush();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+
+        Config.CorruptedTombstoneStrategy strategy = DatabaseDescriptor.getCorruptedTombstoneStrategy();
+        DatabaseDescriptor.setCorruptedTombstoneStrategy(Config.CorruptedTombstoneStrategy.disabled);
+        try
+        {
+            assertThatThrownBy(() -> readAll(sstable.getScanner())).isInstanceOf(CorruptSSTableException.class);
+            assertThatThrownBy(() -> readAll(new IteratorFromCursor(cfs.metadata(), new SortedStringTableCursor(sstable))))
+            .isInstanceOf(CorruptSSTableException.class);
+        }
+        finally
+        {
+            DatabaseDescriptor.setCorruptedTombstoneStrategy(strategy);
+        }
+    }
+
+    private static void readAll(UnfilteredPartitionIterator partitions)
+    {
+        try (partitions)
+        {
+            Util.consume(partitions);
+        }
+    }
 }
