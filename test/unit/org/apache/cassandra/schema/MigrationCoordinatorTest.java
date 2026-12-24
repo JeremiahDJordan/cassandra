@@ -252,6 +252,25 @@ public class MigrationCoordinatorTest
     }
 
 
+    /**
+     * A failed pull isn't sent again for a version that was discarded by a reset
+     */
+    @Test
+    public void failedPullIsNotRetriedAfterReset()
+    {
+        Wrapper wrapper = new Wrapper(1);
+        wrapper.localSchemaVersion = SchemaConstants.emptyVersion;
+
+        getUnchecked(wrapper.coordinator.reportEndpointVersion(EP1, V1));
+        getUnchecked(wrapper.coordinator.reportEndpointVersion(EP2, V1));
+        Pair<InetAddressAndPort, RequestCallback<Collection<Mutation>>> request = wrapper.requests.remove();
+        Assert.assertTrue(wrapper.requests.isEmpty());
+
+        wrapper.coordinator.reset();
+        request.right.onFailure(null, null);
+        Assert.assertTrue(wrapper.requests.isEmpty());
+    }
+
     private static void assertNoContact(Wrapper wrapper, InetAddressAndPort endpoint, UUID version, boolean startupShouldBeUnblocked)
     {
         Assert.assertTrue(wrapper.requests.isEmpty());
