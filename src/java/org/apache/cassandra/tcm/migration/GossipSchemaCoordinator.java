@@ -1007,6 +1007,9 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     synchronized void reset()
     {
         endpointVersions.clear();
+        // so that a pull in flight isn't sent again when it fails
+        for (VersionInfo info : versionInfo.values())
+            info.endpoints.clear();
         versionInfo.clear();
         for (InetAddressAndPort endpoint : Gossiper.instance.getLiveMembers())
         {

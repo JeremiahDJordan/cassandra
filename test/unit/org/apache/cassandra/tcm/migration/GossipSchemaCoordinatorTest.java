@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -715,6 +716,32 @@ public class GossipSchemaCoordinatorTest
         KeyspaceMetadata withTable = keyspace.withSwapped(keyspace.tables.with(SchemaLoader.standardCFMD(KEYSPACE, "pushed_after_reset").build()));
         coordinator.applyPushed(datastax60, SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.of(keyspace), Keyspaces.of(withTable)), FBUtilities.timestampMicros()));
         assertNotNull(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "pushed_after_reset"));
+    }
+
+    /** A failed pull isn't sent again for a version that a reset discarded. */
+    @Test
+    public void testFailedPullNotSentAgainAfterReset() throws Exception
+    {
+        List<RequestCallback<?>> pulls = new CopyOnWriteArrayList<>();
+        MessageDelivery messaging = (MessageDelivery) Proxy.newProxyInstance(MessageDelivery.class.getClassLoader(), new Class<?>[]{ MessageDelivery.class }, (proxy, method, args) -> {
+            if (method.getName().equals("sendWithCallback"))
+                pulls.add((RequestCallback<?>) args[2]);
+            return null;
+        });
+        GossipSchemaCoordinator pulling = new GossipSchemaCoordinator(messaging, () -> publisher, 1);
+        UUID version = UUID.randomUUID();
+        pulling.reportEndpointVersion(datastax60, version).get(10, TimeUnit.SECONDS);
+        pulling.reportEndpointVersion(datastax50, version).get(10, TimeUnit.SECONDS);
+        assertThat(pulls).hasSize(1);
+
+        // the reset follows the versions the peers gossip, and sends no pull for this node's own
+        for (InetAddressAndPort peer : new InetAddressAndPort[]{ datastax50, datastax60 })
+            Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.injectApplicationState(peer, ApplicationState.SCHEMA, vvf.schema(Schema.instance.getVersion())));
+        pulling.reset();
+
+        pulls.get(0).onFailure(datastax60, RequestFailure.TIMEOUT);
+        Stage.MIGRATION.submit(() -> {}).get(10, TimeUnit.SECONDS);
+        assertThat(pulls).hasSize(1);
     }
 
     @Test
