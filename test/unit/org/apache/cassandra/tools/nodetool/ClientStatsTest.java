@@ -19,6 +19,8 @@
 package org.apache.cassandra.tools.nodetool;
 
 import java.net.InetAddress;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.junit.After;
 import org.junit.AfterClass;
@@ -197,12 +199,25 @@ public class ClientStatsTest
         ssLogger.addAppender(listAppender);
         listAppender.start();
 
-        ToolRunner.ToolResult tool = ToolRunner.invokeNodetool("clientstats", "--clear-history");
-        tool.assertOnCleanExit();
-        String stdout = tool.getStdout();
-        assertThat(stdout).contains("Clearing connection history");
-        assertThat(listAppender.list)
-        .extracting(ILoggingEvent::getMessage, ILoggingEvent::getLevel)
-        .contains(Tuple.tuple("Cleared connection history", Level.INFO));
+        try
+        {
+            ToolRunner.ToolResult tool = ToolRunner.invokeNodetool("clientstats", "--clear-history");
+            tool.assertOnCleanExit();
+            String stdout = tool.getStdout();
+            assertThat(stdout).contains("Clearing connection history");
+            // other threads may log meanwhile: read the events under the appender's lock
+            List<ILoggingEvent> events;
+            synchronized (listAppender)
+            {
+                events = new ArrayList<>(listAppender.list);
+            }
+            assertThat(events)
+            .extracting(ILoggingEvent::getMessage, ILoggingEvent::getLevel)
+            .contains(Tuple.tuple("Cleared connection history", Level.INFO));
+        }
+        finally
+        {
+            ssLogger.detachAppender(listAppender);
+        }
     }
 }
