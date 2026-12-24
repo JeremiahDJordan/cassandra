@@ -1423,6 +1423,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * method.
      * Once we have the filtered set of indexes, one is selected as the best one according to the following rules:
      * <ol>
+     *     <li>For a top-k query, the index that answers its ordering is better than any other index.</li>
      *     <li>An index included by the query's index hints is better than an index not included by the hints.</li>
      *     <li>An index more selective according to {@link Index#getEstimatedResultRows()} is better. This is done
      *     accordingly to the {@link Index.QueryPlan#getEstimatedResultRows()} method. Please note that some index
@@ -1477,7 +1478,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             return null;
         }
 
-        // Prepare a plan comparator based first on the user-provided hints, which will prefer the plan closest to
+        // Prepare a plan comparator based first on whether the plan is a top-k plan, because no other plan can answer the
+        // ordering of a top-k query, then on the user-provided hints, which will prefer the plan closest to
         // satisfying the index hints, then on the index-provided selectivity, which prefers the most selective index.
         // Selectivity is determined by the Index#getEstimatedResultRows() method. Please note that some index
         // implementations may return fixed values for that method to prioritize themselves.
@@ -1485,7 +1487,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // at the validation at the end of this method. That validation will be done over the plan that is closest to
         // satisfying the index hints, so the error message will only complain about the missing parts.
         Comparator<Index.QueryPlan> planComparator =
-            rowFilter.indexHints.comparator().thenComparing(Comparator.<Index.QueryPlan>naturalOrder().reversed());
+            Comparator.comparing(Index.QueryPlan::isTopK)
+                      .thenComparing(rowFilter.indexHints.comparator())
+                      .thenComparing(Comparator.<Index.QueryPlan>naturalOrder().reversed());
 
         // find the best plan
         Index.QueryPlan selected = queryPlans.size() == 1

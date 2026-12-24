@@ -145,6 +145,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Use the plan of the vector index for ANN queries that restrict columns with legacy secondary indexes (CASSANDRA-XXXXX)
  * Refuse ANN ordering on vector columns with only a legacy secondary index (CASSANDRA-XXXXX)
  * Fix SAI vector indexes on clustering columns with descending order (CASSANDRA-XXXXX)
  * Score vector clustering columns of ANN queries on the coordinator (CASSANDRA-XXXXX)

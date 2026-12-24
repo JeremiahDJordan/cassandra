@@ -30,6 +30,7 @@ import org.junit.Test;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -506,6 +507,32 @@ public class VectorTypeTest extends VectorTester
                        row(2, vector(-1.0F, -2.0F)));
             assertRows(execute("SELECT * FROM %s WHERE pk = 1 ORDER BY ck ANN OF [-2.0, -1.0] LIMIT 1"), row(1, vector(1.0F, 2.0F)));
             assertRows(execute("SELECT * FROM %s WHERE pk = 1 AND ck = [2.0, 1.0]"), row(1, vector(2.0F, 1.0F)));
+        });
+    }
+
+    @Test
+    public void legacyIndexesOnRestrictedColumnsTest() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, val vector<float, 2>, c int, d int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s(val) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(c) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(c) USING 'legacy_local_table'");
+        String legacyIndex = createIndex("CREATE INDEX ON %s(d) USING 'legacy_local_table'");
+        createIndex("CREATE INDEX ON %s(ck) USING 'legacy_local_table'");
+
+        execute("INSERT INTO %s (pk, ck, val, c, d) VALUES (1, 1, [1.0, 2.0], 1, 1)");
+        execute("INSERT INTO %s (pk, ck, val, c, d) VALUES (1, 2, [2.0, 1.0], 1, 2)");
+        execute("INSERT INTO %s (pk, ck, val, c, d) VALUES (2, 3, [2.0, 1.1], 2, 2)");
+
+        // the nearest row, (2, 3), doesn't match
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk, ck FROM %s WHERE c = 1 ORDER BY val ANN OF [2.0, 1.1] LIMIT 1"), row(1, 2));
+            assertRows(execute("SELECT pk, ck FROM %s WHERE d = 1 ORDER BY val ANN OF [2.0, 1.1] LIMIT 1 ALLOW FILTERING"), row(1, 1));
+            assertRows(execute("SELECT pk, ck FROM %s WHERE c = 1 AND d = 1 ORDER BY val ANN OF [2.0, 1.1] LIMIT 1 ALLOW FILTERING"), row(1, 1));
+            assertRows(execute("SELECT pk, ck FROM %s WHERE token(pk) >= token(1) AND ck = 1 ORDER BY val ANN OF [2.0, 1.1] LIMIT 1 ALLOW FILTERING"), row(1, 1));
+            // the plan of the vector index can't use the included legacy index
+            assertInvalidThrowMessage(IndexHints.NON_INCLUDABLE_INDEXES_ERROR, InvalidRequestException.class,
+                                      "SELECT pk, ck FROM %s WHERE d = 1 ORDER BY val ANN OF [2.0, 1.1] LIMIT 1 ALLOW FILTERING WITH included_indexes = {" + legacyIndex + '}');
         });
     }
 
