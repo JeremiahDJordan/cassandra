@@ -18,6 +18,8 @@ package org.apache.cassandra.db.memtable;
 
 import java.util.List;
 
+import com.google.common.collect.ImmutableList;
+
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -41,7 +43,7 @@ public class MemtableLiveDataSizeTest extends CQLTester
     @Parameterized.Parameters(name = "{0}")
     public static List<Object> parameters()
     {
-        return writableMemtables("skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3");
+        return ImmutableList.of("skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3");
     }
 
     @Test

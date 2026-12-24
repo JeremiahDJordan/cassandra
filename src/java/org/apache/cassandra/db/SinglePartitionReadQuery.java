@@ -241,10 +241,8 @@ public interface SinglePartitionReadQuery extends ReadQuery
         @Override
         public void validateSelectOptions(SelectOptions selectOptions, ClientState state, ConsistencyLevel consistency)
         {
-            for (T query : queries)
-            {
-                query.validateSelectOptions(selectOptions, state, consistency);
-            }
+            // the queries only differ in their partition key, see executionController()
+            queries.get(0).validateSelectOptions(selectOptions, state, consistency);
         }
 
         public ReadExecutionController executionController()

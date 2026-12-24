@@ -16,8 +16,6 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
-import java.net.InetSocketAddress;
-import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -27,8 +25,6 @@ import com.datastax.driver.core.ConsistencyLevel;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
-import com.datastax.driver.core.policies.RoundRobinPolicy;
-import com.datastax.driver.core.policies.WhiteListPolicy;
 
 import org.junit.Test;
 
@@ -122,16 +118,6 @@ public class UpgradeFeaturesDataStax50UpgradeTest extends DataStaxUpgradeTestBas
         for (int k = 0; k < KEYS; k++)
             for (int c = 1; c <= 3; c++)
                 cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, c, v) VALUES (?, ?, ?)"), ALL, k, c, c);
-    }
-
-    /** A driver that sends every request to the given node, which coordinates it. */
-    private static Cluster driver(IUpgradeableInstance node)
-    {
-        InetSocketAddress address = ClusterUtils.getNativeInetSocketAddress(node);
-        return Cluster.builder()
-                      .addContactPointsWithPorts(address)
-                      .withLoadBalancingPolicy(new WhiteListPolicy(new RoundRobinPolicy(), Collections.singletonList(address)))
-                      .build();
     }
 
     private static List<Integer> clusterings(Session session, String query, int k)

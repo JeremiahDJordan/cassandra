@@ -197,10 +197,6 @@ public class IndexContext
     private final boolean hasEuclideanSimilarityFunc;
     private final AbstractAnalyzer.AnalyzerFactory analyzerFactory;
     private final AbstractAnalyzer.AnalyzerFactory queryAnalyzerFactory;
-    private final PrimaryKey.Factory primaryKeyFactory;
-
-    private final Version version;
-
     // the term size guardrail of this index and the limits it falls back to, see #maxTermSize()
     private final MaxThreshold termSizeGuardrail;
     private final Function<GuardrailsConfig, DataStorageSpec.LongBytesBound> termSizeFailThreshold;
@@ -231,8 +227,6 @@ public class IndexContext
         this.viewManager = new IndexViewManager(this);
         this.validator = TypeUtil.cellValueType(column, indexType);
         this.cfs = cfs;
-        this.version = Version.current(keyspace);
-        this.primaryKeyFactory = version.onDiskFormat().newPrimaryKeyFactory(clusteringComparator);
 
         String columnName = column.name.toString();
 
@@ -303,9 +297,14 @@ public class IndexContext
         logger.debug(logMessage("Initialized index context with index writer config: {}"), indexWriterConfig);
     }
 
+    /**
+     * @return the version of the table of this index (see {@link StorageAttachedIndexGroup#currentVersion}), or that
+     * of the keyspace for a context that isn't for an index of a table with SAI indexes
+     */
     public Version version()
     {
-        return version;
+        StorageAttachedIndexGroup group = config == null ? null : StorageAttachedIndexGroup.getIndexGroup(cfs);
+        return group == null ? Version.current(keyspace) : group.version();
     }
 
     public AbstractType<?> keyValidator()
@@ -315,7 +314,7 @@ public class IndexContext
 
     public PrimaryKey.Factory keyFactory()
     {
-        return primaryKeyFactory;
+        return version().onDiskFormat().newPrimaryKeyFactory(clusteringComparator);
     }
 
     public ClusteringComparator comparator()
@@ -357,9 +356,18 @@ public class IndexContext
         return cfs.getPartitioner();
     }
 
+    /**
+     * @return the memtable index of the provided memtable, created with the version of the memtable. Only a memtable
+     * from before the index was added can have a version that can't write it; its index is created with the latest
+     * version, and the initial build of the index flushes that memtable from its rows.
+     */
     public MemtableIndex initializeMemtableIndex(Memtable memtable)
     {
-        return liveMemtables.computeIfAbsent(memtable, mt -> MemtableIndex.createIndex(this, mt));
+        return liveMemtables.computeIfAbsent(memtable, mt -> {
+            StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+            Version version = group == null ? Version.current(keyspace) : group.memtableVersion(mt);
+            return MemtableIndex.createIndex(this, mt, version.canWrite(this) ? version : Version.LATEST);
+        });
     }
 
     /**
@@ -421,8 +429,11 @@ public class IndexContext
         return isVector() ? maxTermSize : Math.min(maxTermSize, MAX_ON_DISK_TERM_SIZE);
     }
 
-    /** The size of a term as the sstable index writers hold it: map entries are byte-comparable encoded, larger. */
-    private long onDiskTermSize(ByteBuffer term)
+    /**
+     * The size of a term as the sstable index writers of the given version hold it: map entries are byte-comparable
+     * encoded, larger.
+     */
+    private long onDiskTermSize(ByteBuffer term, Version version)
     {
         int size = term.remaining();
         if (!TypeUtil.isComposite(getValidator()) || size <= MAX_ON_DISK_TERM_SIZE / 2)
@@ -432,9 +443,9 @@ public class IndexContext
     }
 
     /** Whether the term is within {@link #maxTermSize()} and, unless a vector, what the sstable index writers hold. */
-    private boolean fitsMaxTermSize(ByteBuffer term, long maxTermSize)
+    private boolean fitsMaxTermSize(ByteBuffer term, long maxTermSize, Version version)
     {
-        return term.remaining() <= maxTermSize && (isVector() || onDiskTermSize(term) <= MAX_ON_DISK_TERM_SIZE);
+        return term.remaining() <= maxTermSize && (isVector() || onDiskTermSize(term, version) <= MAX_ON_DISK_TERM_SIZE);
     }
 
     /**
@@ -442,14 +453,14 @@ public class IndexContext
      * literal whose canonical form doesn't fit {@link #maxTermSize()} or the sstable index writers while the value as
      * written does (queries search both forms, see {@link Expression#withUncanonicalizedBounds}).
      */
-    public ByteBuffer asIndexTerm(ByteBuffer value)
+    public ByteBuffer asIndexTerm(ByteBuffer value, Version version)
     {
         ByteBuffer term = TypeUtil.asIndexBytes(value, getValidator());
         if (term == value || term == null || !isLiteral())
             return term;
 
         long maxTermSize = maxTermSize();
-        return !fitsMaxTermSize(term, maxTermSize) && fitsMaxTermSize(value, maxTermSize) ? value : term;
+        return !fitsMaxTermSize(term, maxTermSize, version) && fitsMaxTermSize(value, maxTermSize, version) ? value : term;
     }
 
     /**
@@ -491,13 +502,13 @@ public class IndexContext
 
     /**
      * Returns the given vector value, or {@code null} if it is over {@link #maxTermSize()}, so that the memtable index
-     * leaves it out exactly as the sstable index writers do (see {@link #validateMaxTermSize(DecoratedKey, ByteBuffer)}).
+     * leaves it out exactly as the sstable index writers do (see {@link #validateMaxTermSize}).
      * Other values are returned as they are: the memtable index checks their (analyzed) terms itself.
      */
     @Nullable
     private ByteBuffer withoutOversizedVector(DecoratedKey key, @Nullable ByteBuffer value)
     {
-        if (value == null || !isVector() || validateMaxTermSize(key, value))
+        if (value == null || !isVector() || validateMaxTermSize(key, value, version()))
             return value;
         return null;
     }
@@ -551,7 +562,7 @@ public class IndexContext
         }
         else
         {
-            boolean overMaxTermSize = hasMaxTermSize && !fitsMaxTermSize(cellBuffer, maxTermSize);
+            boolean overMaxTermSize = hasMaxTermSize && !fitsMaxTermSize(cellBuffer, maxTermSize, version());
             if (!overMaxTermSize && !termSizeGuardrail.triggersOn(cellBuffer.remaining(), state))
                 return;
         }
@@ -573,11 +584,11 @@ public class IndexContext
                 // lowers it, if the guardrail is disabled, or if it's more than the sstable index writers can hold:
                 // reject it too, rather than not index it. The term may be larger than the value (lower-casing or
                 // normalizing can add bytes), so this doesn't depend on the size of the value.
-                if (hasMaxTermSize && !fitsMaxTermSize(term, maxTermSize) && !termSizeGuardrail.failsOn(size, state))
+                if (hasMaxTermSize && !fitsMaxTermSize(term, maxTermSize, version()) && !termSizeGuardrail.failsOn(size, state))
                     throw new InvalidRequestException(
                         String.format(TERM_OVERSIZE_ERROR_MESSAGE,
                                       column.name,
-                                      FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term))),
+                                      FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term, version()))),
                                       FBUtilities.prettyPrintMemory(maxTermSize)));
 
                 termSizeGuardrail.guard(size, getColumnName(), false, state);
@@ -674,11 +685,11 @@ public class IndexContext
             {
                 ByteBuffer term = analyzer.next();
                 int size = term.remaining();
-                if (!validateMaxTermSize(key, term))
+                if (!validateMaxTermSize(key, term, version()))
                 {
                     String error = String.format(TERM_OVERSIZE_ERROR_MESSAGE,
                                                  column.name,
-                                                 FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term))),
+                                                 FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term, version()))),
                                                  FBUtilities.prettyPrintMemory(maxTermSize()));
                     throw new InvalidRequestException(error);
                 }
@@ -701,19 +712,20 @@ public class IndexContext
 
 
     /**
-     * Validates the size of a term being indexed against {@link #maxTermSize()}, logging oversized terms.
+     * Validates the size of a term being indexed in the given version against {@link #maxTermSize()}, logging oversized
+     * terms.
      * @return true if given term is valid and can be indexed; otherwise false.
      */
-    public boolean validateMaxTermSize(DecoratedKey key, ByteBuffer term)
+    public boolean validateMaxTermSize(DecoratedKey key, ByteBuffer term, Version version)
     {
         long maxTermSize = maxTermSize();
-        if (!fitsMaxTermSize(term, maxTermSize))
+        if (!fitsMaxTermSize(term, maxTermSize, version))
         {
             noSpamLogger.warn(logMessage(TERM_OVERSIZE_LOG_MESSAGE),
                               getColumnName(),
                               keyValidator().getString(key.getKey()),
                               FBUtilities.prettyPrintMemory(Math.max(term.remaining(),
-                                                                     isVector() ? 0 : onDiskTermSize(term))),
+                                                                     isVector() ? 0 : onDiskTermSize(term, version))),
                               FBUtilities.prettyPrintMemory(maxTermSize));
             return false;
         }
@@ -727,16 +739,16 @@ public class IndexContext
      */
     public void update(DecoratedKey key, Row oldRow, Row newRow, Memtable memtable, OpOrder.Group opGroup, @Nullable CassandraOnHeapGraph.PendingInserts graphInserts)
     {
-        if (version.equals(Version.AA))
+        MemtableIndex target = liveMemtables.get(memtable);
+        if (target == null)
+            return;
+
+        if (target.version().equals(Version.AA))
         {
             // AA cannot handle updates because it indexes partition keys instead of fully qualified primary keys.
             index(key, newRow, memtable, opGroup, graphInserts);
             return;
         }
-
-        MemtableIndex target = liveMemtables.get(memtable);
-        if (target == null)
-            return;
 
         if (indexesVectorCells())
         {
@@ -801,18 +813,18 @@ public class IndexContext
      */
     public void removeRowData(DecoratedKey key, Row oldRow, Memtable memtable, OpOrder.Group opGroup)
     {
+        MemtableIndex target = liveMemtables.get(memtable);
+        if (target == null)
+            return;
+
         // AA indexes partition keys, so it can't remove the value of a single row (as for updates)
-        if (version.equals(Version.AA))
+        if (target.version().equals(Version.AA))
             return;
 
         // The removed data says nothing about the row's key: the row may keep other cells (a deletion older than some
         // of them, or a collection deletion), and the value of a primary key column never changes for a key, so an
         // entry left behind for a removed row is only a candidate that reading the row rejects.
         if (column.isPrimaryKeyColumn())
-            return;
-
-        MemtableIndex target = liveMemtables.get(memtable);
-        if (target == null)
             return;
 
         if (indexesVectorCells())
@@ -882,7 +894,7 @@ public class IndexContext
         KeyRangeIterator allKeys = scanMemtable(keyRange, memtables);
         if (!subtractMatches
             || TypeUtil.supportsRounding(expression.validator)
-            || !version.onDiskFormat().indexFeatureSet().isRowAware()
+            || hasPartitionAwareIndex(memtables)
             || expression.hasUnindexedEmptyValue()
             || !canSubtractMatches(expression))
         {
@@ -894,6 +906,31 @@ public class IndexContext
             KeyRangeIterator matchedKeys = searchMemtable(context, memtables, negExpression, keyRange);
             return KeyRangeAntiJoinIterator.create(allKeys, matchedKeys);
         }
+    }
+
+    /**
+     * @return whether a memtable or SSTable index of this index maps terms to partitions rather than rows
+     */
+    public boolean hasPartitionAwareIndex()
+    {
+        if (hasPartitionAwareIndex(liveMemtables.values()))
+            return true;
+        for (SSTableIndex sstableIndex : getView().getIndexes())
+        {
+            if (!sstableIndex.indexFeatureSet().isRowAware())
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean hasPartitionAwareIndex(Collection<MemtableIndex> memtables)
+    {
+        for (MemtableIndex memtable : memtables)
+        {
+            if (!memtable.version().onDiskFormat().indexFeatureSet().isRowAware())
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -956,7 +993,7 @@ public class IndexContext
             for (MemtableIndex memtableIndex : memtables)
             {
                 Memtable memtable = memtableIndex.getMemtable();
-                KeyRangeIterator memtableIterator = new MemtableKeyRangeIterator(memtable, primaryKeyFactory, keyRange, getDefinition().isStatic());
+                KeyRangeIterator memtableIterator = new MemtableKeyRangeIterator(memtable, memtableIndex.keyFactory(), keyRange, getDefinition().isStatic());
                 builder.add(memtableIterator);
             }
 
@@ -1096,7 +1133,7 @@ public class IndexContext
      */
     public int openPerIndexFiles()
     {
-        return viewManager.getView().size() * version.onDiskFormat().openFilesPerIndex(this);
+        return viewManager.getView().size() * version().onDiskFormat().openFilesPerIndex(this);
     }
 
     public void prepareSSTablesForRebuild(Collection<SSTableReader> sstablesToRebuild)
@@ -1784,7 +1821,8 @@ public class IndexContext
 
     public IndexFeatureSet indexFeatureSet()
     {
-        IndexFeatureSet.Accumulator accumulator = new IndexFeatureSet.Accumulator(version);
+        IndexFeatureSet.Accumulator accumulator = new IndexFeatureSet.Accumulator(version());
+        liveMemtables.values().forEach(memtableIndex -> accumulator.accumulate(memtableIndex.version().onDiskFormat().indexFeatureSet()));
         getView().getIndexes().stream().map(SSTableIndex::indexFeatureSet).forEach(set -> accumulator.accumulate(set));
         return accumulator.complete();
     }

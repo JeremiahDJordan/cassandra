@@ -496,7 +496,7 @@
       <dependency>
         <groupId>org.msgpack</groupId>
         <artifactId>jackson-dataformat-msgpack</artifactId>
-        <version>0.9.12</version>
+        <version>0.9.13</version>
       </dependency>
       <dependency>
         <!-- Keep an eye on this when bumping it as it depends on snakeyaml we use in production as well

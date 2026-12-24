@@ -439,9 +439,7 @@ public abstract class SegmentBuilder
         public VectorOnHeapSegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, long keyCount, NamedMemoryLimiter limiter)
         {
             super(components, rowIdOffset, limiter);
-            // Apache Cassandra's format decides the options of its graphs, ours take those of the index's version
-            Version version = components.version().isApache() ? components.version() : components.context().version();
-            graphIndex = new CassandraOnHeapGraph<>(components.context(), false, null, version);
+            graphIndex = new CassandraOnHeapGraph<>(components.context(), false, null, components.version());
             totalBytesAllocated = graphIndex.ramBytesUsed();
             totalBytesAllocatedConcurrent.add(totalBytesAllocated);
         }
@@ -566,7 +564,7 @@ public abstract class SegmentBuilder
             // term size, so that a value is indexed the same way in memtables and sstables.
             IndexContext context = components.context();
             List<ByteBuffer> terms = new ArrayList<>(ByteLimitedMaterializer.materializeTokens(analyzer, rawTerm, context, key));
-            terms.removeIf(term -> !context.validateMaxTermSize(key.partitionKey(), term));
+            terms.removeIf(term -> !context.validateMaxTermSize(key.partitionKey(), term, components.version()));
             totalSize += add(terms, key, sstableRowId);
             totalTermCount += terms.size();
             if (indexMetrics != null)

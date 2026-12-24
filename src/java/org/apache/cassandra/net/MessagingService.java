@@ -1079,20 +1079,18 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
-     * Returns the joined endpoints that have a connection whose messaging version is older than the given version (see
-     * {@link #hasConnectionWithVersionNotMatching}). To be used for example when we want to be sure a message can be
-     * serialized to all endpoints.
+     * Returns the joined endpoints that are using a messaging version older than the given version.
      *
      * @param keyspace a keyspace
      * @param version a messaging version
      * @return a set of endpoints with messaging version below the given version
      */
-    public Set<InetAddressAndPort> endpointsWithConnectionsOnVersionBelow(String keyspace, int version)
+    public Set<InetAddressAndPort> endpointsWithVersionBelow(String keyspace, int version)
     {
         Set<InetAddressAndPort> nodes = new HashSet<>();
         for (InetAddressAndPort node : ClusterMetadata.current().directory.allJoinedEndpoints())
         {
-            if (hasConnectionWithVersionBelow(node, version))
+            if (versions.knows(node) && versions.getRaw(node) < version)
                 nodes.add(node);
         }
         return nodes;
@@ -1102,7 +1100,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      * Whether any of our messaging connections to the given node uses a version the given predicate doesn't accept.
      * A connection that isn't connected counts with the version we know the node announced, if we know it, capped to
      * ours: it negotiates its version again when it connects, and until then keeps the one of its last connection, or
-     * the one known when it was created.
+     * the one known when it was created. A connection that is closed doesn't count.
      *
      * @param node a node
      * @param accepted the accepted messaging versions
@@ -1119,7 +1117,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         for (ConnectionType type : ConnectionType.MESSAGING_TYPES)
         {
             OutboundConnection connection = connections.connectionFor(type);
-            if (connection != null && !accepted.test(connectionVersion(announced, connection)))
+            if (connection != null && !connection.isClosed() && !accepted.test(connectionVersion(announced, connection)))
                 return true;
         }
 
@@ -1144,7 +1142,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         for (ConnectionType type : ConnectionType.MESSAGING_TYPES)
         {
             OutboundConnection connection = connections.connectionFor(type);
-            if (connection != null)
+            if (connection != null && !connection.isClosed())
                 consumer.accept(connectionVersion(announced, connection));
         }
     }
@@ -1156,10 +1154,5 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     private static int connectionVersion(Integer announced, OutboundConnection connection)
     {
         return connection.isConnected() || announced == null ? connection.messagingVersion() : Math.min(announced, current_version);
-    }
-
-    private boolean hasConnectionWithVersionBelow(InetAddressAndPort node, int version)
-    {
-        return hasConnectionWithVersionNotMatching(node, v -> v >= version);
     }
 }

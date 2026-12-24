@@ -28,13 +28,11 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SSTableIndex;
-import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
@@ -78,7 +76,7 @@ public class FeaturesVersionSupportTest extends VectorTester
 
     /**
      * Test that ANN queries are supported with on-disk format versions from {@link Version#CA}.
-     * Nodes using older versions should fail their index build, although the index will still exist.
+     * Older versions refuse the index while the sstables have components of another index in those versions.
      */
     @Test
     public void testANNSupport()
@@ -94,7 +92,7 @@ public class FeaturesVersionSupportTest extends VectorTester
         // create a non-vector index with the old version, so there are some per-sstable components around
         createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
 
-        // vector index creation will be rejected in older versions
+        // vector index creation will be rejected in older versions, because of the components of the other index
         String createIndexQuery = "CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'";
         if (version.onOrAfter(Version.JVECTOR_EARLIEST))
         {
@@ -110,7 +108,7 @@ public class FeaturesVersionSupportTest extends VectorTester
         else
         {
             Assertions.assertThatThrownBy(() -> createIndex(createIndexQuery))
-                      .hasMessageContaining(StorageAttachedIndex.vectorUnsupportedByCurrentVersionError(version));
+                      .satisfies(this::assertRefusedByExistingVersion);
         }
 
         // Vector index creation will be accepted on newer versions, unless there are other indexes using a version
@@ -125,7 +123,7 @@ public class FeaturesVersionSupportTest extends VectorTester
 
     /**
      * Test that geo distance queries are supported with on-disk format versions from {@link Version#CA}.
-     * Nodes using older versions should fail their index build, although the index will still exist.
+     * Older versions refuse the index while the sstables have components of another index in those versions.
      */
     @Test
     public void testGeoDistance()
@@ -144,7 +142,7 @@ public class FeaturesVersionSupportTest extends VectorTester
         // create a non-vector index with the old version, so there are some per-sstable components around
         createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
 
-        // vector index creation will be rejected in older versions
+        // vector index creation will be rejected in older versions, because of the components of the other index
         String createIndexQuery = "CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}";
         if (version.onOrAfter(Version.JVECTOR_EARLIEST))
         {
@@ -160,7 +158,7 @@ public class FeaturesVersionSupportTest extends VectorTester
         else
         {
             Assertions.assertThatThrownBy(() -> createIndex(createIndexQuery))
-                      .hasMessageContaining(StorageAttachedIndex.vectorUnsupportedByCurrentVersionError(version));
+                      .satisfies(this::assertRefusedByExistingVersion);
         }
 
         // Geospatial index creation will be accepted on newer versions, unless there are other indexes using a version
@@ -183,12 +181,20 @@ public class FeaturesVersionSupportTest extends VectorTester
         else
         {
             Assertions.assertThatThrownBy(() -> createIndex(createIndexQuery))
-                      .hasMessageContaining(StorageAttachedIndex.vectorUnsupportedByExistingVersionError(version));
+                      .satisfies(this::assertRefusedByExistingVersion);
 
             upgradeSSTables();
             createIndex(createIndexQuery);
             verifySAIVersionInUse(KEYSPACE, currentTable(), Version.LATEST);
         }
+    }
+
+    private void assertRefusedByExistingVersion(Throwable error)
+    {
+        assertThat(error).hasMessageContaining("SAI components in the on-disk format version " + version + ",")
+                         .hasMessageContaining("Select version ca or later for the keyspace")
+                         .hasMessageContaining("nodetool upgradesstables -a")
+                         .hasMessageContaining("create this index again or, if it exists, rebuild it");
     }
 
     /**
@@ -279,11 +285,7 @@ public class FeaturesVersionSupportTest extends VectorTester
         {
             Assertions.assertThatThrownBy(() -> execute(query))
                       .isInstanceOf(InvalidRequestException.class)
-                      .hasMessageContaining(String.format(QueryController.INDEX_VERSION_DOES_NOT_SUPPORT_ORDERING_ROWS,
-                                                          index,
-                                                          KEYSPACE + '.' + currentTable(),
-                                                          Version.ROW_AWARE_EARLIEST,
-                                                          CassandraRelevantProperties.SAI_CURRENT_VERSION.getKey()));
+                      .hasMessageContaining(String.format(QueryController.ORDERING_NEEDS_ROW_AWARE_INDEXES, index, Version.ROW_AWARE_EARLIEST));
         }
     }
 

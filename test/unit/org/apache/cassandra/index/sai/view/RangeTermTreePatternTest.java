@@ -144,7 +144,7 @@ public class RangeTermTreePatternTest
     }
 
     @Test
-    public void shouldPruneLiteralRanges()
+    public void testPrunesLiteralRanges()
     {
         IndexContext context = indexContext(UTF8Type.instance);
         SSTableIndex a = index(context, "aaa", "abz");
@@ -160,7 +160,7 @@ public class RangeTermTreePatternTest
     }
 
     @Test
-    public void shouldPruneLiteralRangesOfReversedColumns()
+    public void testPrunesLiteralRangesOfReversedColumns()
     {
         // the min/max terms of a DESC clustering column are in the reversed order of the column type, but the
         // bounds of a literal range are in the order of the raw values
@@ -178,7 +178,7 @@ public class RangeTermTreePatternTest
     }
 
     @Test
-    public void shouldPruneLiteralRangesOfReversedFrozenColumns()
+    public void testPrunesLiteralRangesOfReversedFrozenColumns()
     {
         // the terms of the frozen types are compared as unsigned bytes, also for a DESC clustering column
         TupleType tupleType = new TupleType(List.of(Int32Type.instance, UTF8Type.instance));

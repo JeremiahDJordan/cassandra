@@ -29,7 +29,7 @@ set -o pipefail
 [ "x${DIST_DIR}" != "x" ] || DIST_DIR="${CASSANDRA_DIR}/build"
 
 # target types
-TARGET_TYPES="build_dtest_jars stress-test fqltool-test sstableloader-test microbench microbench-test test-burn long-test cqlsh-test simulator-dtest test test-cdc test-compression test-scm-none test-system-keyspace-directory test-latest jvm-dtest jvm-dtest-upgrade jvm-dtest-novnode jvm-dtest-upgrade-novnode"
+TARGET_TYPES="build_dtest_jars stress-test fqltool-test sstableloader-test microbench microbench-test test-burn long-test cqlsh-test simulator-dtest test test-cdc test-compression test-scm-none test-system-keyspace-directory test-bigtable test-latest jvm-dtest jvm-dtest-upgrade jvm-dtest-novnode jvm-dtest-upgrade-novnode"
 TARGET_TYPES="${TARGET_TYPES} jvm-dtest-dse"
 
 error() {
@@ -183,6 +183,13 @@ _list_dse_dialect_tests() {
     | sed "s;^test/distributed/;;g" | sort
 }
 
+# the unit tests that check whether the selected sstable format is BIG, or has the key cache or index summaries that only BIG
+# has, in the form _list_tests "unit" prints them. The other target types select BTI and skip what needs BIG
+_list_big_format_tests() {
+  local -r support='Support\.isSupportedBy\(DatabaseDescriptor\.getSelectedSSTableFormat\(\)\)'
+  grep -rlE --include='*Test.java' "BigFormat\.isSelected\(\)|assumeFalse\(.*BtiFormat\.isSelected\(\)|${support}" test/unit | sed "s;^test/unit/;;g" | sort
+}
+
 _split_tests() {
   local -r _split_chunk="$1"
   split_cmd=split
@@ -220,8 +227,24 @@ _build_all_dtest_jars() {
     if _is_valid_jar "${DIST_DIR}/dtest-${dtest_jar_version}.jar" ; then
         echo "Skipping dtest jar build for branch under test as ${DIST_DIR}/dtest-${dtest_jar_version}.jar already exists"
     else
-        ant jar dtest-jar ${ANT_TEST_OPTS} -Dbuild.dir=${TMP_DIR}/cassandra-dtest-jars/build
-        cp "${TMP_DIR}/cassandra-dtest-jars/build/dtest-${dtest_jar_version}.jar" ${DIST_DIR}/
+        # from the classes of the project's build, which _main checks for
+        ant dtest-jar ${ANT_TEST_OPTS} -Dbuild.dir="${DIST_DIR}"
+    fi
+
+    # past branches whose dtest jar a CI has put in place, with a line "<branch> <commit> <jar name>" for each
+    local -r prebuilt_jars="${DIST_DIR}/dtest-jars.prebuilt"
+    local branch commit jar branches=""
+    for branch in cassandra-4.0 cassandra-4.1 cassandra-5.0 cassandra-6.0 trunk ; do
+        read -r commit jar < <(sed -n "s/^${branch} //p" "${prebuilt_jars}" 2>/dev/null) || true
+        if [ -n "${jar}" ] && _is_valid_jar "${DIST_DIR}/${jar}" ; then
+            echo "Using ${DIST_DIR}/${jar}, built from ${branch} at ${commit}"
+        else
+            branches="${branches} ${branch}"
+        fi
+    done
+    if [ -z "${branches}" ] ; then
+        ls -l ${DIST_DIR}/dtest*.jar
+        return
     fi
 
     if [ -d ${TMP_DIR}/cassandra-dtest-jars/.git ] && [ "https://github.com/apache/cassandra.git" == "$(git -C ${TMP_DIR}/cassandra-dtest-jars remote get-url origin)" ] ; then
@@ -241,8 +264,8 @@ _build_all_dtest_jars() {
     [ "${java_version}" -eq 11 ] && export CASSANDRA_USE_JDK11=true
 
     pushd ${TMP_DIR}/cassandra-dtest-jars >/dev/null
-    for branch in cassandra-4.0 cassandra-4.1 cassandra-5.0 cassandra-6.0 trunk ; do
-        git clean -qxdff && git reset --hard HEAD  || echo "WARNING: could not reset/clean ${TMP_DIR}/cassandra-dtest-jars… continuing…"
+    for branch in ${branches} ; do
+        git clean -qxdff && git reset --hard HEAD  || echo "WARNING: could not reset/clean ${TMP_DIR}/cassandra-dtest-jars… continuing…"
         git checkout --quiet $branch
         dtest_jar_version=$(grep 'property\s*name=\"base.version\"' build.xml |sed -ne 's/.*value=\"\([^"]*\)\".*/\1/p')
         if _is_valid_jar "${DIST_DIR}/dtest-${dtest_jar_version}.jar" ; then
@@ -469,7 +492,8 @@ _main() {
 
   # cheap trick to ensure dependency libraries are in place. allows us to stash only project specific build artifacts.
   #  also recreate some of the non-build files we need
-  ant -quiet -silent resolver-dist-lib _createVersionPropFile
+  . .build/sh/_libs-resolved.sh
+  libs_resolved || ant -quiet -silent resolver-dist-lib _createVersionPropFile
 
   case ${target} in
     "stress-test")
@@ -504,6 +528,11 @@ _main() {
       ;;
     "test-system-keyspace-directory")
       _run_testlist "unit" "testclasslist-system-keyspace-directory" "${test_name_regexp}" "${split_chunk}" "$(_timeout_for 'test.timeout')" "${repeat_count}"
+      ;;
+    "test-bigtable")
+      # without test names, only the classes that check for BIG
+      [ -n "${test_name_regexp}" ] || test_name_regexp="$(_list_big_format_tests | _split_tests "${split_chunk}")"
+      _run_testlist "unit" "testclasslist-bigtable" "${test_name_regexp}" "" "$(_timeout_for 'test.timeout')" "${repeat_count}"
       ;;
     "test-latest")
       _run_testlist "unit" "testclasslist-latest" "${test_name_regexp}" "${split_chunk}" "$(_timeout_for 'test.timeout')" "${repeat_count}"
@@ -553,7 +582,7 @@ _main() {
       # needs the HCD 1.2 dtest jar, built here with test/bin/build-hcd12-dtest-jar.sh when it is not in place
       # (with JAVA11_HOME, or the JDK in use, which must then be 11; HCD12_REMOTE names the git remote of hcd-1.2.3);
       # -t takes a simple class name (a file name pattern under dsecompat/, without .java), the target fails when
-      # nothing matches; the target rebuilds the dtest jar, and with it the tests, whatever -Dno-build-test says
+      # nothing matches; the target rebuilds the dtest jar from the project's build
       [[ ${test_target} == *"-repeat" ]] && error 1 "Target ${target} does not support repeats."
       [[ -z "${chunk}" || "1/1" == "${chunk}" ]] || error 1 "Target ${target} does not support splits."
       # returns at once when the jar of the pinned commit is in place; builds it otherwise

@@ -873,6 +873,8 @@ public class SecondaryIndexManagerTest extends CQLTester
         // the index should be queryable once the initialization has finished
         TestingIndex.unblockCreate();
         waitForIndexQueryable(defaultIndexName);
+        waitForIndexQueryable(readOnlyIndexName);
+        waitForIndexQueryable(writeOnlyIndexName);
         assertTrue(isQueryable(defaultIndexName));
         assertTrue(isQueryable(readOnlyIndexName));
         assertTrue(isQueryable(writeOnlyIndexName));

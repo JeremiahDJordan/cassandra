@@ -105,10 +105,10 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
     @Override
     public KeyRangeIterator search(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext context, boolean defer) throws IOException
     {
-        return toPrimaryKeyIterator(searchPostings(expression, context), context);
+        return toPrimaryKeyIterator(searchPostings(expression, keyRange, context), context);
     }
 
-    private PostingList searchPostings(Expression expression, QueryContext context)
+    private PostingList searchPostings(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext context)
     {
         QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(context, perColumnEventListener);
         switch (expression.getOp())
@@ -125,17 +125,17 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
                 boolean bounded = termType.isOrderedString();
                 ByteComparable lower = bounded && expression.lower != null ? termType.asComparableBytes(expression.lower.value.encoded) : null;
                 ByteComparable upper = bounded && expression.upper != null ? termType.asComparableBytes(expression.upper.value.encoded) : null;
-                return reader.filteredRangeMatch(decoding(expression::isSatisfiedBy), lower, upper, listener, context);
+                return reader.filteredRangeMatch(decoding(expression::isSatisfiedBy), lower, upper, listener, context, new SegmentRows(keyRange));
             }
             case PREFIX:
             {
                 byte[] prefix = ByteBufferUtil.getArray(expression.lower.value.encoded);
-                return patternMatch(prefix, value -> startsWith(value, prefix), listener, context);
+                return patternMatch(prefix, value -> startsWith(value, prefix), keyRange, listener, context);
             }
             case AUTOMATON:
             {
                 byte[] prefix = expression.getAutomatonCommonPrefix();
-                return patternMatch(prefix, value -> startsWith(value, prefix) && LikePatterns.accepts(expression.getAutomaton(), value), listener, context);
+                return patternMatch(prefix, value -> startsWith(value, prefix) && LikePatterns.accepts(expression.getAutomaton(), value), keyRange, listener, context);
             }
             default:
                 throw new IllegalArgumentException(indexContext.logMessage("Unsupported expression: " + expression));
@@ -177,7 +177,8 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
     /**
      * The postings of the terms whose value starts with the provided prefix and is accepted by the provided filter.
      */
-    private PostingList patternMatch(byte[] prefix, Predicate<ByteBuffer> filter, QueryEventListener.TrieIndexEventListener listener, QueryContext context)
+    private PostingList patternMatch(byte[] prefix, Predicate<ByteBuffer> filter, AbstractBounds<PartitionPosition> keyRange,
+                                     QueryEventListener.TrieIndexEventListener listener, QueryContext context)
     {
         ByteComparable lower = null, upper = null;
         if (termType.isOrderedString() && prefix.length > 0)
@@ -187,7 +188,7 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
             byte[] upperBytes = AutomatonQueries.prefixUpperBound(prefix);
             upper = upperBytes == null ? null : termType.asComparableBytes(ByteBuffer.wrap(upperBytes));
         }
-        return reader.filteredRangeMatch(decoding(filter), lower, upper, listener, context);
+        return reader.filteredRangeMatch(decoding(filter), lower, upper, listener, context, new SegmentRows(keyRange));
     }
 
     private Predicate<byte[]> decoding(Predicate<ByteBuffer> valueFilter)

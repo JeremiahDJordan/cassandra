@@ -29,6 +29,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
@@ -57,7 +58,6 @@ import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
-import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.MessagingService;
@@ -117,19 +117,11 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     public void showPeers()
     {
         Hiding.reset();
-        checkPeersAgain();
     }
 
     private static void hidePeers()
     {
         Hiding.hidePeers.set(true);
-        checkPeersAgain();
-    }
-
-    /** Drops the cached checks of the peers, which can come from before a change of {@link Hiding}. */
-    private static void checkPeersAgain()
-    {
-        coordinator().runOnInstance(() -> PeerCheckCache.peersChanged());
     }
 
     /**
@@ -601,11 +593,11 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
             new ByteBuddy().rebase(RowFilter.class)
                            .method(named("validateForPeers"))
                            .intercept(MethodDelegation.to(ValidateForPeers.class))
-                           .method(named("computePeerVersions"))
-                           .intercept(MethodDelegation.to(ComputePeerVersions.class))
                            .make()
                            .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
             new ByteBuddy().rebase(DataStaxFeatureSupport.class)
+                           .method(named("readPeers"))
+                           .intercept(MethodDelegation.to(ReadPeers.class))
                            .method(named("supportsBytePaging"))
                            .intercept(MethodDelegation.to(SupportsBytePaging.class))
                            .make()
@@ -629,10 +621,12 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
         }
     }
 
-    public static class ComputePeerVersions
+    public static class ReadPeers
     {
         @SuppressWarnings("unused")
-        public static Set<Integer> computePeerVersions(String keyspace, String datacenter, @SuperCall Callable<Set<Integer>> zuper) throws Exception
+        public static Set<InetAddressAndPort> readPeers(String keyspace, org.apache.cassandra.db.ConsistencyLevel consistency,
+                                                        Predicate<InetAddressAndPort> condition,
+                                                        @SuperCall Callable<Set<InetAddressAndPort>> zuper) throws Exception
         {
             return Hiding.hidePeers.get() ? Collections.emptySet() : zuper.call();
         }

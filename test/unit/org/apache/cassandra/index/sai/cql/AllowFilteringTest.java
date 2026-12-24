@@ -868,7 +868,7 @@ public class AllowFilteringTest extends SAITester
 
     /**
      * LIKE restrictions, filtered or served by an index, are rejected when a replica may evaluate them with other
-     * semantics, as its messaging version says, whatever its release version. The fake peer can't be read from, so the
+     * semantics, as its messaging version says. The fake peer can't be read from, so the
      * queries are executed internally, but the coordinator builds the same row filter.
      */
     @Test
@@ -895,23 +895,16 @@ public class AllowFilteringTest extends SAITester
                                           MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_12,
                                           MessagingService.VERSION_DS_20, MessagingService.VERSION_DSE_68 })
             {
-                for (String release : new String[]{ "5.0.7.0", "5.0.10.0", "5.0.10" })
-                {
-                    peer.messagingVersion(version).releaseVersion(release);
-                    assertLikeRejected(peer);
-                    peer.alive(false);
-                    assertLikeRejected(peer);
-                    peer.alive(true);
-                }
+                peer.messagingVersion(version);
+                assertLikeRejected(peer);
+                peer.alive(false);
+                assertLikeRejected(peer);
+                peer.alive(true);
             }
 
             // DS 22 is enough
             peer.messagingVersion(MessagingService.VERSION_DS_22);
-            for (String release : new String[]{ "5.0.7.0", "5.0.10", "5.0.10.0", "5.1.0" })
-            {
-                peer.releaseVersion(release);
-                assertLikeAccepted();
-            }
+            assertLikeAccepted();
 
             // After a restart of this node with the peer still down, its messaging version, only kept in memory, is
             // unknown: the peer isn't counted until it's alive, when it's counted until it announces its version.
@@ -921,33 +914,6 @@ public class AllowFilteringTest extends SAITester
             assertLikeRejected(peer);
             peer.messagingVersion(MessagingService.VERSION_DS_22);
             assertLikeAccepted();
-        }
-    }
-
-    /**
-     * A peer that Nodes doesn't know (such as a peer of a custom token metadata provider) has never been seen alive in
-     * gossip: the failure detector isn't asked about it, whatever its gossip state says, and it's decided by its
-     * messaging version alone, if known.
-     */
-    @Test
-    public void testLikeWithPeerUnknownToNodes() throws Throwable
-    {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, i text)");
-        createIndex("CREATE INDEX ON %s(i) USING 'sai'");
-        execute("INSERT INTO %s (k, v, i) VALUES (1, 'abc', 'abc')");
-
-        try (FakePeer peer = new FakePeer("127.0.0.2", false))
-        {
-            assertLikeAccepted();
-            peer.alive(true);
-            assertLikeAccepted();
-            peer.messagingVersion(MessagingService.VERSION_DS_22);
-            assertLikeAccepted();
-            // a version known to be unsupported still counts, alive or not
-            peer.messagingVersion(MessagingService.VERSION_DS_20);
-            assertLikeRejected(peer);
-            peer.alive(false);
-            assertLikeRejected(peer);
         }
     }
 

@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.db.memtable;
 
+import java.util.Arrays;
 import java.util.Collection;
 
 import org.junit.Test;
@@ -48,7 +49,7 @@ public class ComplexDeletionFlushTest extends CQLTester
     public static Collection<Object> parameters()
     {
         // "default" means no memtable option on the table, i.e. TrieMemtable
-        return writableMemtables("default", "trie", "trie_stage1", "trie_stage2", "trie_stage3", "skiplist");
+        return Arrays.asList("default", "trie", "trie_stage1", "trie_stage2", "trie_stage3", "skiplist");
     }
 
     private String withMemtable(String createTable)

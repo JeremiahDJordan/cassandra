@@ -123,6 +123,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private ByteBuffer minTerm;
     private ByteBuffer maxTerm;
     private final Version version;
+    private final PrimaryKey.Factory keyFactory;
 
     private static final FastThreadLocal<Integer> lastQueueSize = new FastThreadLocal<Integer>()
     {
@@ -135,18 +136,23 @@ public class TrieMemoryIndex extends MemoryIndex
     @VisibleForTesting
     public TrieMemoryIndex(IndexContext indexContext)
     {
-        this(indexContext, null, AbstractBounds.unbounded(indexContext.getPartitioner()));
+        this(indexContext, null, AbstractBounds.unbounded(indexContext.getPartitioner()), indexContext.version(), indexContext.keyFactory());
     }
 
-    public TrieMemoryIndex(IndexContext indexContext, Memtable memtable, AbstractBounds<PartitionPosition> keyBounds)
+    /**
+     * @param keyFactory the primary key factory of {@code version}, which the caller shares
+     */
+    TrieMemoryIndex(IndexContext indexContext, Memtable memtable, AbstractBounds<PartitionPosition> keyBounds,
+                    Version version, PrimaryKey.Factory keyFactory)
     {
         super(indexContext);
-        this.version = indexContext.version();
+        this.version = version;
+        this.keyFactory = keyFactory;
         this.keyBounds = keyBounds;
         this.primaryKeysHeapAllocations = new LongAdder();
         this.primaryKeysAccumulator = new PrimaryKeysAccumulator(primaryKeysHeapAllocations);
         this.primaryKeysRemover = new PrimaryKeysRemover(primaryKeysHeapAllocations);
-        this.data = InMemoryTrie.longLivedOrdered(TypeUtil.byteComparableVersionForTermsData(indexContext.version()), TrieMemtable.BUFFER_TYPE, indexContext.columnFamilyStore().readOrdering());
+        this.data = InMemoryTrie.longLivedOrdered(TypeUtil.byteComparableVersionForTermsData(version), TrieMemtable.BUFFER_TYPE, indexContext.columnFamilyStore().readOrdering());
         this.memtable = memtable;
     }
 
@@ -180,7 +186,7 @@ public class TrieMemoryIndex extends MemoryIndex
                                  LongConsumer offHeapAllocationsTracker,
                                  @Nullable Row row)
     {
-        final PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
+        final PrimaryKey primaryKey = keyFactory.create(key, clustering);
         int tokenCount = applyTransformer(primaryKey, value, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator, row);
         recordAddedDocLength(primaryKey, tokenCount, onHeapAllocationsTracker);
     }
@@ -193,7 +199,7 @@ public class TrieMemoryIndex extends MemoryIndex
                                     LongConsumer offHeapAllocationsTracker,
                                     @Nullable Row newRow)
     {
-        final PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
+        final PrimaryKey primaryKey = keyFactory.create(key, clustering);
 
         // A row has one value here: add the terms of the new value, resetting the frequency of each the first time it
         // is seen, then remove the row from the old value's terms that the new value doesn't hold. Add before removing
@@ -231,7 +237,7 @@ public class TrieMemoryIndex extends MemoryIndex
                                     LongConsumer offHeapAllocationsTracker,
                                     @Nullable Row newRow)
     {
-        final PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
+        final PrimaryKey primaryKey = keyFactory.create(key, clustering);
 
         // Add before removing so the row is never missing. Each term counts the occurrences of the row, so removing an
         // old element releases only its own occurrence. The counts are exact because the memtable index sees each
@@ -270,7 +276,7 @@ public class TrieMemoryIndex extends MemoryIndex
         ByteBuffer rowValue = value;
         // The terms the sstable writers produce (see SegmentBuilder#analyzeAndAdd), so a value is indexed the same way
         // in memtables and sstables.
-        value = indexContext.asIndexTerm(value);
+        value = indexContext.asIndexTerm(value, indexContext.version());
         List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey);
         boolean warn = row != null && transformer == primaryKeysAccumulator;
         if (warn && terms == ByteLimitedMaterializer.NOT_INDEXED && indexContext.isLiveValue(row, rowValue))
@@ -283,7 +289,7 @@ public class TrieMemoryIndex extends MemoryIndex
         boolean termNotIndexed = false;
         for (ByteBuffer term : terms)
         {
-            if (!indexContext.validateMaxTermSize(primaryKey.partitionKey(), term))
+            if (!indexContext.validateMaxTermSize(primaryKey.partitionKey(), term, indexContext.version()))
             {
                 termNotIndexed = true;
                 continue;
@@ -449,7 +455,7 @@ public class TrieMemoryIndex extends MemoryIndex
         if (primaryKeys == null)
             return KeyRangeIterator.empty();
 
-        SortedSetKeyRangeIterator keys = SortedSetKeyRangeIterator.create(primaryKeys, mayHaveStaticKeys(), indexContext.keyFactory());
+        SortedSetKeyRangeIterator keys = SortedSetKeyRangeIterator.create(primaryKeys, mayHaveStaticKeys(), keyFactory);
         return keys == null ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(keys, keyRange);
     }
 
@@ -939,7 +945,7 @@ public class TrieMemoryIndex extends MemoryIndex
             throw new IllegalStateException("Automaton matching is only supported on non-composite literal indexes");
 
         var capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
-        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, indexContext.keyFactory(), capacity, mayHaveStaticKeys());
+        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, keyFactory, capacity, mayHaveStaticKeys());
         lastQueueSize.set(mergingIteratorBuilder.size());
 
         acceptedEntries(subtrie.entrySet().iterator(), automaton).forEachRemaining(entry -> mergingIteratorBuilder.add(entry.getValue()));
@@ -952,7 +958,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private KeyRangeIterator iterateSubtrie(Trie<PrimaryKeys> subtrie, Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
         var capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
-        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, indexContext.keyFactory(), capacity, mayHaveStaticKeys());
+        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, keyFactory, capacity, mayHaveStaticKeys());
         lastQueueSize.set(mergingIteratorBuilder.size());
 
         if (!version.onOrAfter(Version.DB) && TypeUtil.isComposite(expression.validator))

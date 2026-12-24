@@ -19,11 +19,13 @@ package org.apache.cassandra.distributed.upgrade;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetSocketAddress;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -31,6 +33,9 @@ import java.util.function.Predicate;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
+import com.datastax.driver.core.Cluster;
+import com.datastax.driver.core.policies.RoundRobinPolicy;
+import com.datastax.driver.core.policies.WhiteListPolicy;
 import com.vdurmont.semver4j.Semver;
 
 import org.apache.commons.lang3.ArrayUtils;
@@ -150,6 +155,16 @@ public abstract class DataStaxUpgradeTestBase extends UpgradeTestBase
     {
         ((InstanceConfig) config).remove("memtable");
         ((InstanceConfig) config).remove("storage_compatibility_mode");
+    }
+
+    /** A driver that sends every request to the given node, which coordinates it. */
+    protected static Cluster driver(IUpgradeableInstance node)
+    {
+        InetSocketAddress address = ClusterUtils.getNativeInetSocketAddress(node);
+        return Cluster.builder()
+                      .addContactPointsWithPorts(address)
+                      .withLoadBalancingPolicy(new WhiteListPolicy(new RoundRobinPolicy(), Collections.singletonList(address)))
+                      .build();
     }
 
     /** The mode of this release that a node of the earlier build moves to. */

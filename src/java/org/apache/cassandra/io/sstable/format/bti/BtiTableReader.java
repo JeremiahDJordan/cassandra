@@ -412,7 +412,8 @@ public class BtiTableReader extends SSTableReaderWithFilter
 
             boolean retain = retainDataInput && fromDataFile;
 
-            FileDataInput in = fh.createReader(seekPosition);
+            // the caller reads the partition on from a retained reader
+            FileDataInput in = retain ? getFileDataInput(seekPosition) : fh.createReader(seekPosition);
             boolean handedOver = false;
             try
             {

@@ -79,6 +79,8 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
     public final NodeVersion clusterMinVersion;
     public final NodeVersion clusterMaxVersion;
     public final Version commonSerializationVersion;
+    /** Whether every node that hasn't left is registered at a cluster metadata version (see {@link NodeVersion#isUpgraded}). */
+    public final boolean allNodesUpgraded;
 
     public Directory()
     {
@@ -124,7 +126,8 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
                       ClusterVersions clusterVersions)
     {
         this(nextId, lastModified, peers, removedNodes, locations, states, versions, hostIds, addresses, endpointsByDC, racksByDC,
-             clusterVersions.clusterMinVersion, clusterVersions.clusterMaxVersion, clusterVersions.commonSerializationVersion);
+             clusterVersions.clusterMinVersion, clusterVersions.clusterMaxVersion, clusterVersions.commonSerializationVersion,
+             clusterVersions.allNodesUpgraded);
     }
 
     private Directory(int nextId,
@@ -140,7 +143,8 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
                       BTreeMap<String, Multimap<String, InetAddressAndPort>> racksByDC,
                       NodeVersion clusterMinVersion,
                       NodeVersion clusterMaxVersion,
-                      Version commonSerializationVersion)
+                      Version commonSerializationVersion,
+                      boolean allNodesUpgraded)
     {
         this.nextId = nextId;
         this.lastModified = lastModified;
@@ -156,6 +160,7 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
         this.clusterMinVersion = clusterMinVersion;
         this.clusterMaxVersion = clusterMaxVersion;
         this.commonSerializationVersion = commonSerializationVersion;
+        this.allNodesUpgraded = allNodesUpgraded;
     }
 
     @Override
@@ -175,6 +180,7 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
                ", clusterMinVersion=" + clusterMinVersion +
                ", clusterMaxVersion=" + clusterMaxVersion +
                ", commonSerializationVersion=" + commonSerializationVersion +
+               ", allNodesUpgraded=" + allNodesUpgraded +
                '}';
     }
 
@@ -195,7 +201,7 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
     @Override
     public Directory withLastModified(Epoch epoch)
     {
-        return new Directory(nextId, epoch, peers, removedNodes, locations, states, versions, hostIds, addresses, endpointsByDC, racksByDC, clusterMinVersion, clusterMaxVersion, commonSerializationVersion);
+        return new Directory(nextId, epoch, peers, removedNodes, locations, states, versions, hostIds, addresses, endpointsByDC, racksByDC, clusterMinVersion, clusterMaxVersion, commonSerializationVersion, allNodesUpgraded);
     }
 
     public Directory withNonUpgradedNode(NodeAddresses addresses,
@@ -329,7 +335,8 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
                              updatedEndpointsByRack,
                              clusterMinVersion,
                              clusterMaxVersion,
-                             commonSerializationVersion);
+                             commonSerializationVersion,
+                             allNodesUpgraded);
     }
 
     public Directory withRackAndDC(NodeId id)
@@ -346,7 +353,8 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
                              racksByDC.withForce(location.datacenter, rackEP),
                              clusterMinVersion,
                              clusterMaxVersion,
-                             commonSerializationVersion);
+                             commonSerializationVersion,
+                             allNodesUpgraded);
     }
 
     public Directory withoutRackAndDC(NodeId id)
@@ -369,7 +377,8 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
                              newRacksByDC,
                              clusterMinVersion,
                              clusterMaxVersion,
-                             commonSerializationVersion);
+                             commonSerializationVersion,
+                             allNodesUpgraded);
     }
 
     public Directory withUpdatedRackAndDc(NodeId id, Location location)
@@ -389,7 +398,7 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
             return this;
 
         return new Directory(nextId, lastModified, peers, removedNodes, locations.withForce(id, location), states, versions, hostIds,
-                             addresses, endpointsByDC, racksByDC, clusterMinVersion, clusterMaxVersion, commonSerializationVersion);
+                             addresses, endpointsByDC, racksByDC, clusterMinVersion, clusterMaxVersion, commonSerializationVersion, allNodesUpgraded);
     }
 
     public Directory without(Epoch removedIn, NodeId id)
@@ -875,7 +884,7 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
     // the versions of the cluster with these states and versions, or this directory's until they are computed
     private ClusterVersions clusterVersions(BTreeMap<NodeId, NodeState> states, BTreeMap<NodeId, NodeVersion> versions, boolean compute)
     {
-        return compute ? clusterVersions(states, versions) : new ClusterVersions(clusterMinVersion, clusterMaxVersion, commonSerializationVersion);
+        return compute ? clusterVersions(states, versions) : new ClusterVersions(clusterMinVersion, clusterMaxVersion, commonSerializationVersion, allNodesUpgraded);
     }
 
     private static ClusterVersions clusterVersions(BTreeMap<NodeId, NodeState> states, BTreeMap<NodeId, NodeVersion> versions)
@@ -884,6 +893,7 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
         NodeVersion maxVersion = null;
         int level = Integer.MAX_VALUE;
         int baseline = Integer.MAX_VALUE;
+        boolean allNodesUpgraded = true;
         for (Map.Entry<NodeId, NodeState> entry : states.entrySet())
         {
             if (entry.getValue() != NodeState.LEFT)
@@ -893,6 +903,7 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
                     minVersion = ver;
                 if (maxVersion == null || ver.compareTo(maxVersion) > 0)
                     maxVersion = ver;
+                allNodesUpgraded &= ver.isUpgraded();
                 if (ver.serializationVersion > Version.OLD.asInt())
                 {
                     level = Math.min(level, Version.dataStaxLevel(ver.serializationVersion));
@@ -903,10 +914,10 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
         if (minVersion == null)
         {
             NodeVersion local = NodeVersion.current();
-            return new ClusterVersions(local, local, local.serializationVersion());
+            return new ClusterVersions(local, local, local.serializationVersion(), allNodesUpgraded);
         }
 
-        return new ClusterVersions(minVersion, maxVersion, commonSerializationVersion(level, baseline));
+        return new ClusterVersions(minVersion, maxVersion, commonSerializationVersion(level, baseline), allNodesUpgraded);
     }
 
     /**
@@ -1094,12 +1105,14 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
         private final NodeVersion clusterMinVersion;
         private final NodeVersion clusterMaxVersion;
         private final Version commonSerializationVersion;
-        public ClusterVersions(NodeVersion clusterMinVersion, NodeVersion clusterMaxVersion, Version commonSerializationVersion)
+        private final boolean allNodesUpgraded;
+        public ClusterVersions(NodeVersion clusterMinVersion, NodeVersion clusterMaxVersion, Version commonSerializationVersion, boolean allNodesUpgraded)
         {
 
             this.clusterMinVersion = clusterMinVersion;
             this.clusterMaxVersion = clusterMaxVersion;
             this.commonSerializationVersion = commonSerializationVersion;
+            this.allNodesUpgraded = allNodesUpgraded;
         }
     }
 }

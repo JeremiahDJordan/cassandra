@@ -17,6 +17,8 @@ package org.apache.cassandra.db;
 
 import java.util.List;
 
+import com.google.common.collect.ImmutableList;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -49,7 +51,7 @@ public class InMemoryReadResponseOffheapObjectsTest extends CQLTester
     @Parameterized.Parameters(name = "{0}")
     public static List<Object> parameters()
     {
-        return writableMemtables("skiplist", "trie_stage1", "trie_stage2", "trie_stage3", "trie");
+        return ImmutableList.of("skiplist", "trie_stage1", "trie_stage2", "trie_stage3", "trie");
     }
 
     // Hides CQLTester.setUpClass, so that the allocation type is set before the server and its memtable pool start.

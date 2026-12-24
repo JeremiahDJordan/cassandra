@@ -32,9 +32,11 @@ import java.util.SortedMap;
 import java.util.StringJoiner;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -133,7 +135,12 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     // Not the group's monitor: removeIndex runs under the SecondaryIndexManager's, which onSSTableChanged takes under the
     // group's.
     private final Object contextsLock = new Object();
-    private final Version version;
+
+    // The SAI version of the table, which new memtables and writers use (see currentVersion)
+    private volatile Version version;
+    private final Object versionLock = new Object();
+    // The version of each live memtable, decided when its first memtable index is created
+    private final ConcurrentMap<Memtable, Version> memtableVersions = new ConcurrentHashMap<>();
 
 
 
@@ -145,8 +152,8 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                             ? Optional.of(new TableStateMetrics(baseCfs.metadata(), this))
                             : Optional.empty();
         this.groupMetrics = new IndexGroupMetrics(baseCfs.metadata(), this);
-        this.contextManager = new SSTableContextManager(baseCfs.getTracker());
-        this.version = Version.forNewComponents(baseCfs.keyspace.getName());
+        this.contextManager = new SSTableContextManager(baseCfs.getTracker(), () -> currentVersion().forNewComponents());
+        this.version = versionForNewSSTables(baseCfs);
 
         Tracker tracker = baseCfs.getTracker();
         tracker.subscribe(this);
@@ -442,10 +449,12 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     @Override
     public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata, long keyCount)
     {
-        IndexDescriptor indexDescriptor = IndexDescriptor.empty(descriptor, tableMetadata.comparator);
+        // The version is decided for the indexes written, which a concurrent CREATE or DROP INDEX can't change.
+        Set<StorageAttachedIndex> indexes = getIndexes();
+        IndexDescriptor indexDescriptor = IndexDescriptor.empty(descriptor, tableMetadata.comparator, currentVersion(indexes).forNewComponents());
         try
         {
-            return new StorageAttachedIndexWriter(indexDescriptor, tableMetadata, indices, txn, keyCount, baseCfs.metric);
+            return new StorageAttachedIndexWriter(indexDescriptor, tableMetadata, indexes, txn, keyCount, baseCfs.metric);
         }
         catch (Throwable t)
         {
@@ -467,7 +476,8 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     @Override
     public Set<Component> componentsForNewSSTable()
     {
-        return IndexDescriptor.componentsForNewlyFlushedSSTable(indices, version, baseCfs.metadata().hasClustering());
+        // The writer decides its version when it opens, and the TOC lists the components it writes.
+        return IndexDescriptor.componentsForNewlyFlushedSSTable(indices, version.forNewComponents(), baseCfs.metadata().hasClustering());
     }
 
     @Override
@@ -524,11 +534,15 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         }
         else if (notification instanceof MemtableRenewedNotification)
         {
-            indices.forEach(index -> index.getIndexContext().renewMemtable(((MemtableRenewedNotification) notification).renewed));
+            Memtable renewed = ((MemtableRenewedNotification) notification).renewed;
+            indices.forEach(index -> index.getIndexContext().renewMemtable(renewed));
+            memtableVersions.keySet().removeIf(memtable -> memtable != renewed);
         }
         else if (notification instanceof MemtableDiscardedNotification)
         {
-            indices.forEach(index -> index.getIndexContext().discardMemtable(((MemtableDiscardedNotification) notification).memtable));
+            Memtable discarded = ((MemtableDiscardedNotification) notification).memtable;
+            indices.forEach(index -> index.getIndexContext().discardMemtable(discarded));
+            memtableVersions.remove(discarded);
         }
     }
 
@@ -853,7 +867,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     void removeApacheComponents(SSTableReader sstable, boolean reserved, @Nullable Tracker tracker)
     {
         // builds that write Apache Cassandra's format replace none of its components
-        if (Version.forNewComponents(baseCfs.keyspace.getName()).isApache())
+        if (Version.writesApacheFormat())
             return;
         Set<Component> apacheComponents = apacheComponents(sstable);
         if (apacheComponents.isEmpty())
@@ -1295,7 +1309,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     @Nullable
     IndexDescriptor cachedDescriptorFor(SSTableReader sstable)
     {
-        return contextManager.cachedIndexDescriptor(sstable);
+        return contextManager.trackedIndexDescriptor(sstable);
     }
 
     /** Forgets the per-index components of that name of the descriptors cached for the SSTables of the table. */
@@ -1335,47 +1349,105 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     }
 
     /**
-     * @return the minimum version that new per-index components of this group would be written in on its sstables
-     * (see {@link IndexDescriptor#versionForNewComponents()}), or {@link Version#forNewComponents(String)} if there are
-     * no sstable indexes.
+     * @return the version of the SAI components of new SSTables of the provided table (see
+     * {@link Version#forTable(TableMetadata, Collection, Supplier)}), for its indexes and those of its SAI index group
      */
-    @VisibleForTesting
-    public Version getMinVersion()
+    public static Version versionForNewSSTables(ColumnFamilyStore cfs)
     {
-        Version minVersion = null;
-        // The canonical set: the sources of a running compaction, which have their components, rather than its
-        // results opened early, which may not have them yet.
-        for (SSTableReader sstable : baseCfs.getSSTables(SSTableSet.CANONICAL))
-        {
-            IndexDescriptor indexDescriptor = descriptorFor(sstable);
-            assert indexDescriptor != null;
-
-            Version version = indexDescriptor.versionForNewComponents();
-            if (minVersion == null || version.compareTo(minVersion) < 0)
-                minVersion = version;
-        }
-        return minVersion == null ? Version.forNewComponents(baseCfs.metadata.keyspace) : minVersion;
+        StorageAttachedIndexGroup group = getIndexGroup(cfs);
+        Set<StorageAttachedIndex> indexes = group == null ? Collections.emptySet() : group.getIndexes();
+        return Version.current(cfs.keyspace.getName()).forTable(cfs.metadata(), indexes, () -> sstableVersions(cfs, group));
     }
 
     /**
-     * @return a version that new per-index components of this group would be written in on one of its sstables (see
-     * {@link IndexDescriptor#versionForNewComponents()}) and that doesn't write vector indexes as jvector graphs, or
-     * null if there is none
+     * @return the SAI version last decided for the table (see {@link #currentVersion})
+     */
+    Version version()
+    {
+        return version;
+    }
+
+    /**
+     * @return the SAI version of the table for its current indexes (see {@link #currentVersion(Collection)})
+     */
+    public Version currentVersion()
+    {
+        return currentVersion(getIndexes());
+    }
+
+    /**
+     * Decides the SAI version of the table for the provided indexes from the version selected for its keyspace (see
+     * {@link Version#forTable}), and records it as the table's version. Memtables created afterwards take the recorded
+     * version, while existing memtables keep theirs.
+     *
+     * @param indexes the indexes written, which a concurrent CREATE or DROP INDEX can't change
+     * @return the SAI version of the table for a new memtable or a new write
+     */
+    public Version currentVersion(Collection<StorageAttachedIndex> indexes)
+    {
+        TableMetadata table = baseCfs.metadata();
+        synchronized (versionLock)
+        {
+            Version selected = Version.current(table.keyspace);
+            Version decided = selected.forTable(table, indexes, () -> sstableVersions(baseCfs, this));
+            if (!decided.equals(version))
+            {
+                if (decided.equals(selected))
+                    logger.info("Table {} now uses SAI on-disk format version {}", table, decided);
+                else
+                    logger.info("Table {} now uses SAI on-disk format version {} instead of the configured {}, " +
+                                "which can't write its {}; {} is the newest version {}",
+                                table, decided, selected, selected.firstUnwritableIndex(table, indexes), decided,
+                                decided.equals(Version.LATEST) ? "this release writes" : "of its existing SAI components");
+                version = decided;
+            }
+            return decided;
+        }
+    }
+
+    /**
+     * @return the SAI version of the memtable indexes of the provided memtable, the same for all of them but those of
+     * an index added after it was recorded that it can't write (see {@link IndexContext#initializeMemtableIndex})
+     */
+    public Version memtableVersion(Memtable memtable)
+    {
+        return memtableVersions.computeIfAbsent(memtable, m -> currentVersion());
+    }
+
+    /**
+     * @return the SAI versions of the complete per-SSTable components of the finished SSTables of the provided table, read
+     * without adding SSTables to the descriptors tracked by the group
+     */
+    private static List<Version> sstableVersions(ColumnFamilyStore cfs, @Nullable StorageAttachedIndexGroup group)
+    {
+        List<Version> versions = new ArrayList<>();
+        for (SSTableReader sstable : cfs.getSSTables(SSTableSet.CANONICAL))
+        {
+            IndexDescriptor tracked = group == null ? null : group.contextManager.trackedIndexDescriptor(sstable);
+            IndexDescriptor descriptor = tracked != null && tracked.perSSTableComponents().isComplete()
+                                         ? tracked
+                                         : IndexDescriptor.load(sstable, Collections.emptySet());
+            IndexComponents.ForRead components = descriptor.perSSTableComponents();
+            // Apache Cassandra's format can have any index, and a build that doesn't write it replaces its components
+            if (components.isComplete() && !components.version().isApache())
+                versions.add(components.version());
+        }
+        return versions;
+    }
+
+    /**
+     * @return the minimum version of the complete per-sstable index components of the sstables of this group,
+     * or {@code null} if there are none.
      */
     @Nullable
-    public Version versionWithoutJVector()
+    public Version getMinVersion()
     {
-        // The canonical set: the sources of a running compaction, which have their components, rather than its
-        // results opened early, which may not have them yet.
-        for (SSTableReader sstable : baseCfs.getSSTables(SSTableSet.CANONICAL))
+        Version minVersion = null;
+        for (Version sstableVersion : sstableVersions(baseCfs, this))
         {
-            IndexDescriptor indexDescriptor = descriptorFor(sstable);
-            assert indexDescriptor != null;
-
-            Version version = indexDescriptor.versionForNewComponents();
-            if (!version.onDiskFormat().supportsJVector())
-                return version;
+            if (minVersion == null || sstableVersion.compareTo(minVersion) < 0)
+                minVersion = sstableVersion;
         }
-        return null;
+        return minVersion;
     }
 }

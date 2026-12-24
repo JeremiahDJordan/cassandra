@@ -39,6 +39,7 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
@@ -90,9 +91,8 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         if (!selectedIndexes(rowFilter.root, allIndexes, selectedIndexes, rowFilter.indexHints))
             return null;
 
-        // collect the features of the selected indexes
-        Version version = Version.current(cfs.keyspace.getName());
-        IndexFeatureSet.Accumulator accumulator = new IndexFeatureSet.Accumulator(version);
+        // collect the features of the selected indexes, which include the version of the table
+        IndexFeatureSet.Accumulator accumulator = new IndexFeatureSet.Accumulator();
         for (StorageAttachedIndex index : selectedIndexes)
             accumulator.accumulate(index.getIndexContext().indexFeatureSet());
 
@@ -217,6 +217,9 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     @Override
     public StorageAttachedIndexSearcher searcherFor(ReadCommand command)
     {
+        if (!isOrderingSupported())
+            throw new FeatureNeedsIndexRebuildException(orderingNotSupportedMessage());
+
         return new StorageAttachedIndexSearcher(cfs,
                                                 queryMetrics,
                                                 command,
@@ -269,9 +272,8 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     }
 
     /**
-     * Validates the command against the indexes, and rejects ordering by an index on a table with clustering columns
-     * if any of the indexes used by the query isn't row-aware, as the replicas would do (see
-     * {@link QueryController#isOrderingSupported}). This only sees the indexes of this node, so replicas check it too.
+     * Validates the command against the indexes, and rejects an ordering that the replicas would reject (see
+     * {@link #isOrderingSupported}). This only sees the indexes of this node, so replicas check it too.
      * <p>
      * If an index isn't queryable (for example a vector index that couldn't be built with the current version), the
      * replicas report that instead, so we don't check it here.
@@ -282,12 +284,32 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         Index.QueryPlan.super.validate(command);
         validatePatterns(command.rowFilter().root(), command.rowFilter().indexHints);
 
-        if (orderer != null
-            && !QueryController.isOrderingSupported(indexFeatureSet, cfs.metadata())
-            && allIndexesQueryable())
+        if (!isOrderingSupported() && allIndexesQueryable())
+            throw new InvalidRequestException(orderingNotSupportedMessage());
+    }
+
+    /**
+     * Whether the rows can be ordered by the values of a column. Memtable and SSTable indexes that aren't row-aware
+     * (on-disk format version {@link Version#AA}) only have partition keys, so in a table with clustering columns they
+     * can't say which row of a partition has each value. One among those of the query is enough. {@link QueryController}
+     * checks the scored orderings, which need more of the table's version.
+     */
+    private boolean isOrderingSupported()
+    {
+        if (orderer == null || orderer.isANN() || orderer.isBM25() || !cfs.metadata().hasClustering())
+            return true;
+
+        for (Index index : indexes)
         {
-            throw new InvalidRequestException(QueryController.orderingNotSupportedMessage(orderer, cfs.metadata()));
+            if (((StorageAttachedIndex) index).getIndexContext().hasPartitionAwareIndex())
+                return false;
         }
+        return true;
+    }
+
+    private String orderingNotSupportedMessage()
+    {
+        return String.format(QueryController.ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), Version.ROW_AWARE_EARLIEST);
     }
 
     private boolean allIndexesQueryable()

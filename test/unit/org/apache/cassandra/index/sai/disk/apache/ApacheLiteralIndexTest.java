@@ -40,6 +40,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.TermsReader;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injection;
@@ -147,6 +148,42 @@ public class ApacheLiteralIndexTest extends ApacheIndexTester
                                               "SELECT pk, ck FROM %s WHERE s = 'w2' LIMIT 7",
                                               "SELECT pk FROM %s WHERE s = 'w2' PER PARTITION LIMIT 1"),
                                       "wide_s");
+    }
+
+    /**
+     * Range and LIKE queries that match more terms than the posting lists a segment keeps open, on the whole table, a
+     * partition and token ranges, return the same rows as with every posting list open.
+     */
+    @Test
+    public void testFewOpenPostingLists() throws Throwable
+    {
+        createTable(WIDE);
+        disableCompaction();
+        createIndex("CREATE INDEX wide_s ON %s(s) USING 'sai'");
+        waitForTableIndexesQueryable();
+        loadApacheSSTables("wide");
+        assertReadFromApacheComponents("wide_s");
+
+        List<String> queries = List.of("SELECT pk, ck FROM %s WHERE s >= 'w0'",
+                                       "SELECT pk, ck FROM %s WHERE s >= 'w0' AND pk = 42",
+                                       "SELECT pk, ck FROM %s WHERE s >= 'w0' AND token(pk) > token(42)",
+                                       "SELECT pk, ck FROM %s WHERE s >= 'w0' AND token(pk) <= token(42)",
+                                       "SELECT pk, ck FROM %s WHERE s LIKE 'w%%'",
+                                       "SELECT pk, ck FROM %s WHERE s LIKE 'w%%' AND pk = 42",
+                                       "SELECT pk, ck FROM %s WHERE s LIKE '%%w%%' AND token(pk) > token(42)");
+        Map<String, Object> expected = runQueries(queries);
+        expected.forEach((query, result) -> assertThat((List<?>) result).as(query).isNotEmpty());
+
+        int maxLazyPostingLists = TermsReader.getMaxLazyPostingLists();
+        TermsReader.setMaxLazyPostingLists(1);
+        try
+        {
+            assertThat(runQueries(queries)).isEqualTo(expected);
+        }
+        finally
+        {
+            TermsReader.setMaxLazyPostingLists(maxLazyPostingLists);
+        }
     }
 
     /**

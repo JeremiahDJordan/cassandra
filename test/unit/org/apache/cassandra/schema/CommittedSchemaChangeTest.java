@@ -18,6 +18,7 @@ package org.apache.cassandra.schema;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -198,6 +199,8 @@ public class CommittedSchemaChangeTest extends CQLTester
         assertAppliedOnlyWhenCommitted("CREATE INDEX ON %s(VALUES(fl)) USING 'sai'", "whose values are vectors");
         assertUnavailable(indexNames());
         assertThat(indexNames()).hasSize(2);
+        // they don't keep the table from writing its SAI files in a version without vector support
+        assertThat(Version.AA.firstUnwritableIndex(currentTableMetadata(), Collections.emptyList())).isNull();
 
         execute("INSERT INTO %s (pk, l, fl) VALUES (0, [[1.0, 2.0]], [[1.0, 2.0]])");
         execute("INSERT INTO %s (pk, l, fl) VALUES (1, [[3.0, 4.0]], [[3.0, 4.0]])");
@@ -280,10 +283,13 @@ public class CommittedSchemaChangeTest extends CQLTester
     @Test
     public void testVectorIndexOnVersionWithoutVectors() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v vector<float, 2>)");
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, n int, v vector<float, 2>)");
         SAIUtil.setCurrentVersion(Version.AA);
         try
         {
+            createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+            execute("INSERT INTO %s (pk, n, v) VALUES (0, 0, [1.0, 2.0])");
+            flush();
             assertAppliedOnlyWhenCommitted("CREATE CUSTOM INDEX v_idx ON %s(v) USING 'StorageAttachedIndex'",
                                            "does not support vector indexes");
             assertThat(currentTableMetadata().indexes.has("v_idx")).isTrue();

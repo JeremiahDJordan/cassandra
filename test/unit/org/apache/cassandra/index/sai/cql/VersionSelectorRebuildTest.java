@@ -16,16 +16,15 @@
 
 package org.apache.cassandra.index.sai.cql;
 
-import org.junit.Test;
+import java.util.Collection;
 
-/**
- * Randomized range queries on a {@code text} column with an SAI index, see {@link LiteralRangeRandomizedQueryTester}.
- */
-public class LiteralRangeRandomizedQueryTest extends LiteralRangeRandomizedQueryTester
+import org.junit.runners.Parameterized;
+
+public class VersionSelectorRebuildTest extends VersionSelectorTester
 {
-    @Test
-    public void testRandomizedRanges()
+    @Parameterized.Parameters(name = "globalCurrentVersion={0} operation={1}")
+    public static Collection<Object[]> data()
     {
-        randomizedRanges();
+        return allVersions(Operation.REBUILD);
     }
 }

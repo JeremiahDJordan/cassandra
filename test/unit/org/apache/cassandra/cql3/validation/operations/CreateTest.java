@@ -643,6 +643,8 @@ public class CreateTest extends CQLTester
             // DataStax 4.0's TrieMemtable takes no parameters, so the map leaves out the shards of the trie config
             testMemtableConfigVersion4("trie", map("class", "TrieMemtable"), MemtableParams.get("trie").factory(), TrieMemtable.class);
             testMemtableConfigVersion4("skiplist_remapped", map("class", "SkipListMemtable"), SkipListMemtable.FACTORY, SkipListMemtable.class);
+            testMemtableConfigVersion4("test_fullname", map("class", "TestMemtable"), TestMemtable.FACTORY, SkipListMemtable.class);
+            testMemtableConfigVersion4("test_shortname", map("class", "TestMemtable", "skiplist", "true"), SkipListMemtable.FACTORY, SkipListMemtable.class);
             testMemtableConfigVersion4("default", null, MemtableParams.DEFAULT.factory(), defaultClass);
 
             // Handle CC 4.0 memtable configuration given as a map
@@ -651,6 +653,8 @@ public class CreateTest extends CQLTester
             testMapMemtableConfigVersion4("SkipListMemtable", map("class", "SkipListMemtable"), MemtableParams.get("skiplist").factory(), SkipListMemtable.class);
             testMapMemtableConfigVersion4("TrieMemtable", map("class", "TrieMemtable"), MemtableParams.get("trie").factory(), TrieMemtable.class);
             testMapMemtableConfigVersion4("TrieMemtableStage1", map("class", "TrieMemtableStage1"), MemtableParams.get("trie_stage1").factory(), TrieMemtableStage1.class);
+            testMapMemtableConfigVersion4("TrieMemtableStage2", map("class", "TrieMemtableStage2"), MemtableParams.get("trie_stage2").factory(), TrieMemtableStage2.class);
+            testMapMemtableConfigVersion4("TrieMemtableStage3", map("class", "TrieMemtableStage3"), MemtableParams.get("trie_stage3").factory(), TrieMemtableStage3.class);
             testMapMemtableConfigVersion4("PersistentMemoryMemtable", map("class", "PersistentMemoryMemtable"), MemtableParams.get("persistent_memory").factory(), PersistentMemoryMemtable.class);
         }
         else

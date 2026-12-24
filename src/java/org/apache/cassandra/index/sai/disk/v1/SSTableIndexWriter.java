@@ -39,11 +39,13 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.PerIndexWriter;
 import org.apache.cassandra.index.sai.disk.apache.ApacheSegmentMetadata;
 import org.apache.cassandra.index.sai.disk.apache.ApacheTermType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v5.V5OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorIndexSearcher;
@@ -161,7 +163,7 @@ public class SSTableIndexWriter implements PerIndexWriter
     private ByteBuffer indexTerm(ByteBuffer value)
     {
         // as Apache Cassandra does: map entries, frozen values and varints as written
-        return apacheTermType != null ? apacheTermType.asIndexBytes(value) : indexContext.asIndexTerm(value);
+        return apacheTermType != null ? apacheTermType.asIndexBytes(value) : indexContext.asIndexTerm(value, perIndexComponents.version());
     }
 
     @Override
@@ -181,6 +183,10 @@ public class SSTableIndexWriter implements PerIndexWriter
     {
         if (maybeAbort())
             return;
+
+        // newSegmentBuilder only runs for a row with a vector, so an sstable without any is checked here.
+        if (indexContext.isVector() && apacheTermType == null)
+            checkVectorSupport();
 
         long start = stopwatch.elapsed(TimeUnit.MILLISECONDS);
         long elapsed;
@@ -294,7 +300,7 @@ public class SSTableIndexWriter implements PerIndexWriter
     {
         // The size of literal values is checked term by term once they're analyzed (see SegmentBuilder#analyzeAndAdd),
         // as the memtable index does: a value may be larger than the max term size, but not its terms.
-        if (!TypeUtil.isLiteral(type) && !indexContext.validateMaxTermSize(key.partitionKey(), term))
+        if (!TypeUtil.isLiteral(type) && !indexContext.validateMaxTermSize(key.partitionKey(), term, perIndexComponents.version()))
             return false;
 
         if (currentBuilder == null)
@@ -413,6 +419,16 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
     }
 
+    /**
+     * The version of the components written must support vectors. The per-index components are written at the
+     * version of the sstable's per-sstable components. Checked before a graph is built.
+     */
+    private void checkVectorSupport()
+    {
+        if (!perIndexComponents.version().onOrAfter(Version.JVECTOR_EARLIEST))
+            throw new UnsupportedOperationException(StorageAttachedIndex.vectorUnsupportedByComponentsVersionError(perIndexComponents.version()));
+    }
+
     private SegmentBuilder newSegmentBuilder(long rowIdOffset) throws IOException
     {
         SegmentBuilder builder;
@@ -424,6 +440,7 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
         else if (indexContext.isVector())
         {
+            checkVectorSupport();
             // if we have a PQ instance available, we can use it to build a CompactionGraph;
             // otherwise, build on heap (which will create PQ for next time, if we have enough vectors)
             var pqi = CassandraOnHeapGraph.getPqIfPresent(indexContext, indexContext.getIndexWriterConfig()::canRefinePq);

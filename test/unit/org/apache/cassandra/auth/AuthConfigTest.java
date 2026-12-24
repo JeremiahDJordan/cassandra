@@ -164,6 +164,17 @@ public class AuthConfigTest
         assertTrue(DatabaseDescriptor.getRoleManager().alterableOptions().containsAll(authenticator.getAlterableRoleOptions()));
     }
 
+    @Test
+    public void testSystemKeyspacesFilteringNeedsAuthorization()
+    {
+        assertThatThrownBy(() -> AuthConfig.validateSystemKeyspacesFiltering(true, new AllowAllAuthorizer()))
+        .isInstanceOf(ConfigurationException.class)
+        .hasMessage("In order to use system keyspace filtering, an authorizer that requires authorization must be " +
+                    "configured.");
+        AuthConfig.validateSystemKeyspacesFiltering(true, new StubAuthorizer());
+        AuthConfig.validateSystemKeyspacesFiltering(false, new AllowAllAuthorizer());
+    }
+
     private static final String PROBE = ClassLoadingTestNonAssignable.class.getName();
 
     private static Config baseConfig()

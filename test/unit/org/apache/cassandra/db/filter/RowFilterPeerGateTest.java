@@ -100,35 +100,6 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
-     * The nodes a query can contact are checked again as soon as a node is first seen below DS 10, even if that
-     * doesn't change the minimum known messaging version.
-     */
-    @Test
-    public void testNodeNewlySeenBelowDS10() throws Throwable
-    {
-        // a node below DS 10 that isn't in the ring sets the minimum known version
-        InetAddressAndPort outsider = InetAddressAndPort.getByName("127.0.0.9");
-        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
-        MessagingService.instance().versions.set(outsider, MessagingService.VERSION_50);
-        try
-        {
-            // a ring member whose version isn't known, and that isn't alive, isn't counted
-            addToRing(peer);
-            Gossiper.instance.getEndpointStateForEndpoint(peer).markDead();
-            assertAccepted();
-
-            MessagingService.instance().versions.set(peer, MessagingService.VERSION_50);
-            assertRejected();
-        }
-        finally
-        {
-            removeFromRing(peer);
-            MessagingService.instance().versions.reset(peer);
-            MessagingService.instance().versions.reset(outsider);
-        }
-    }
-
-    /**
      * A node on Apache Cassandra 6.0's messaging version can be sent the operators that Apache Cassandra 6.0 knows, such
      * as BETWEEN, but no OR; a node on a DataStax 5.0-based version can be sent an OR, but no BETWEEN. A node on one of
      * DSE 6's own messaging versions is no DataStax node.
@@ -798,26 +769,17 @@ public class RowFilterPeerGateTest extends CQLTester
 
         EndpointMessagingVersions versions = MessagingService.instance().versions;
 
-        // A ring member that isn't a known peer (see Nodes), of unknown version, isn't counted: only known peers are
-        // asked about to the failure detector, which would log an error for this one, unknown to gossip too. The
-        // cluster metadata makes a joined node a known peer, so the test removes it.
+        // A ring member of unknown version that gossip doesn't know isn't counted, nor asked about to the failure
+        // detector, which would log an error for it. Joining makes a node known to gossip, so the test removes it.
         addToRing(unknown);
-        Nodes.peers().remove(unknown, true, true);
+        removePeer(unknown);
         assertAccepted();
         assertThat(failureDetectorLog.list).noneMatch(e -> e.getLevel() == Level.ERROR);
 
-        // a known peer, alive, of unknown version, is counted as below DS 10
+        // a node that is alive, of unknown version, is counted as below DS 10
         UUID hostId = addToRing(peer);
-        Nodes.peers().update(peer, info -> info.setHostId(hostId), true);
         Gossiper.instance.initializeNodeUnsafe(peer, hostId, 1);
         EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(peer);
-        assertRejected();
-
-        // The same, removed from the known peers (soft removal, as when a node leaves the cluster): it isn't counted, as
-        // Nodes is what says which peers there are, even though gossip still has it alive here.
-        Nodes.peers().remove(peer, true, false);
-        assertAccepted();
-        Nodes.peers().update(peer, info -> info.setHostId(hostId), true);
         assertRejected();
 
         // the same, down: it can't be sent a read anyway
@@ -970,6 +932,31 @@ public class RowFilterPeerGateTest extends CQLTester
         }
         finally
         {
+            removeFromRing(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
+     * In a DSE mode, a DSE node of the ring counts as below DS 10.
+     */
+    @Test
+    public void testDseNode() throws Throwable
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        StorageCompatibilityMode previous = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            addToRing(peer, DatabaseDescriptor.getLocator().local(), "4.0.0.6869");
+            MessagingService.instance().versions.set(peer, DseCompat.DSE_DIALECT);
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            assertRejected();
+            MessagingService.instance().versions.set(peer, MessagingService.current_version);
+            assertAccepted();
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(previous);
             removeFromRing(peer);
             MessagingService.instance().versions.reset(peer);
         }

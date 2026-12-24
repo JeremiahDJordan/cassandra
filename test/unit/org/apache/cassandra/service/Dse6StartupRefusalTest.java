@@ -18,7 +18,9 @@ package org.apache.cassandra.service;
 import java.io.IOException;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
@@ -128,8 +130,11 @@ public class Dse6StartupRefusalTest
             try (Stream<Path> paths = Files.walk(directory.toPath()))
             {
                 for (Path path : (Iterable<Path>) paths::iterator)
-                    content.put(path.toString(), (Files.isDirectory(path) ? -1 : Files.size(path)) + " " +
-                                                 Files.getLastModifiedTime(path));
+                {
+                    BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                    content.put(path.toString(), (attributes.isDirectory() ? -1 : attributes.size()) + " " +
+                                                 attributes.lastModifiedTime());
+                }
             }
         }
         return content;
@@ -406,9 +411,9 @@ public class Dse6StartupRefusalTest
         });
     }
 
-    /** Only directories show DSE's data, also behind a link. */
+    /** Only directories show DSE's data, also behind a link, whose target can be on a disk that isn't mounted. */
     @Test
-    public void filesAndDanglingLinksAreNotTheTablesOfDse() throws Exception
+    public void filesAreNotTheTablesOfDse() throws Exception
     {
         inTheDirectoriesOf(Arrays.asList(LOCAL, PEERS_V2, "system_schema", "dse_insights_local"), data -> {
             // absolute, as the links resolve relative targets against their own directory
@@ -423,7 +428,7 @@ public class Dse6StartupRefusalTest
                 assertStartsIn(StorageCompatibilityMode.values());
                 Files.delete(table);
                 Files.createSymbolicLink(table, missing);
-                assertStartsIn(StorageCompatibilityMode.values());
+                assertRefusedWithNothingWritten("The data directories are those of a DSE ");
                 Files.delete(table);
             }
 
@@ -455,6 +460,11 @@ public class Dse6StartupRefusalTest
             assertStartsIn(StorageCompatibilityMode.values());
             assertRefusedWithPermissions(ballots.getParent(), "r--r--r--", refusal + ballots, StorageCompatibilityMode.values());
         });
+        for (String table : new String[]{ HIDDEN_COLUMNS, INSIGHTS_CONFIG })
+            inTheDirectoriesOf(Arrays.asList(LOCAL, table), data -> {
+                Path directory = data[1].toPath().resolve(table);
+                assertRefusedWithPermissions(directory.getParent(), "r--r--r--", refusal + directory, StorageCompatibilityMode.values());
+            });
     }
 
     @Test

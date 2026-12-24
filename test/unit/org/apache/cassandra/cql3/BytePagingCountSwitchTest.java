@@ -42,12 +42,14 @@ import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tcm.transformations.ForceSnapshot;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.SimpleClient;
 import org.apache.cassandra.transport.messages.QueryMessage;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.CassandraVersion;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -75,7 +77,8 @@ public class BytePagingCountSwitchTest extends CQLTester
         ClusterMetadata metadata = ClusterMetadata.current();
         if (metadata.directory.peerId(PEER) == null)
         {
-            Directory directory = metadata.directory.with(new NodeAddresses(PEER), new Location("dc1", "rack1"), NodeVersion.CURRENT);
+            NodeVersion old = new NodeVersion(new CassandraVersion("5.0.10"), Version.OLD);
+            Directory directory = metadata.directory.with(new NodeAddresses(PEER), new Location("dc1", "rack1"), old);
             ClusterMetadataService.instance().commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
         }
         createTable("CREATE TABLE %s (pk int, ck int, s text static, v int, PRIMARY KEY (pk, ck))");

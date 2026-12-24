@@ -23,6 +23,7 @@ import org.apache.cassandra.distributed.Constants;
 import static org.apache.cassandra.config.CassandraRelevantProperties.INDEX_UNKNOWN_IGNORE;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.fail;
@@ -49,44 +50,11 @@ public class IndexUnknownIgnoreTest extends UpgradeTestBase
                     cluster.get(1).executeInternal("INSERT INTO " + KEYSPACE + ".tbl (pk, ck, v) VALUES (1, 2, 3)");
                     cluster.get(1).executeInternal("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 1 AND ck = 2");
                     cluster.get(1).executeInternal("SELECT * FROM " + KEYSPACE + ".tbl WHERE ck = 2 ALLOW FILTERING");
+                    assertThatThrownBy(() -> cluster.get(1).executeInternal("SELECT * FROM " + KEYSPACE + ".tbl WHERE ck = 2"))
+                    .hasMessageContaining(NOOP_INDEX_ERROR)
+                    .satisfies(error -> assertEquals("InvalidRequestException", error.getClass().getSimpleName()));
                 })
                 .run();
-        }
-        finally
-        {
-            INDEX_UNKNOWN_IGNORE.clearValue(); // checkstyle: suppress nearby 'clearValueSystemPropertyUsage'
-        }
-    }
-
-    @Test
-    public void testIndexUnknownNoopNeedsAllowFiltering() throws Throwable
-    {
-        testIndexUnknownNoopNeedsAllowFiltering(new TestCase().upgradesToCurrentFrom(OLDEST));
-    }
-
-    static void testIndexUnknownNoopNeedsAllowFiltering(TestCase testCase) throws Throwable
-    {
-        try
-        {
-            setupClusterWithSasi(testCase)
-                .runBeforeClusterUpgrade((cluster) -> INDEX_UNKNOWN_IGNORE.setBoolean(true))
-                .runAfterClusterUpgrade((cluster) -> {
-                    cluster.get(1).executeInternal("DESCRIBE INDEX " + KEYSPACE + ".index_name");
-                    assertFalse(cluster.get(1).logs().grep(SECONDARY_INDEX_MANAGER_ERROR).getResult().isEmpty());
-                    assertFalse(cluster.get(1).logs().grep(NOOP_INDEX_ERROR).getResult().isEmpty());
-                    cluster.get(1).executeInternal("INSERT INTO " + KEYSPACE + ".tbl (pk, ck, v) VALUES (1, 2, 3)");
-                    cluster.get(1).executeInternal("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 1 AND ck = 2");
-                    cluster.get(1).executeInternal("SELECT * FROM " + KEYSPACE + ".tbl WHERE ck = 2 ALLOW FILTERING");
-                    cluster.get(1).executeInternal("SELECT * FROM " + KEYSPACE + ".tbl WHERE ck = 2");
-                })
-                .run();
-                fail("expected failure, noop index isn't queryable");
-        }
-        catch(AssertionError error)
-        {
-            if (!("InvalidRequestException".equals(error.getCause().getClass().getSimpleName())
-                    && error.getCause().getMessage().contains(NOOP_INDEX_ERROR)))
-                throw error;
         }
         finally
         {

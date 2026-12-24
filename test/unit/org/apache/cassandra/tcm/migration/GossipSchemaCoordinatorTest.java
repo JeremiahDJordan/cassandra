@@ -574,8 +574,7 @@ public class GossipSchemaCoordinatorTest
         for (StorageCompatibilityMode layout : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
         {
             assertCheckRefused(layout, sharded, "skiplist_sharded");
-            assertCheckRefused(layout, stage2, "trie_stage2");
-            for (TableMetadata accepted : new TableMetadata[]{ table.build(), withIndex(table.build(), Map.of("class_name", sai, "target", "v")), stage1 })
+            for (TableMetadata accepted : new TableMetadata[]{ table.build(), withIndex(table.build(), Map.of("class_name", sai, "target", "v")), stage1, stage2 })
                 GossipSchemaGate.checkValues(layout, created(accepted));
         }
         for (TableMetadata accepted : new TableMetadata[]{ sharded, stage2 })

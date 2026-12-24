@@ -83,7 +83,7 @@ public class SelectOptions extends PropertyDefinitions
         IndexHints indexHints = parseIndexHints(table, indexRegistry);
         indexHints.validate(indexQueryPlan);
         if (indexHints != IndexHints.NONE)
-            DataStaxFeatureSupport.checkConnectionsSupport(table.keyspace, consistency, MessagingService::supportsIndexHints, "Index hints are not supported in clusters below DS 12.");
+            DataStaxFeatureSupport.checkReadSupport(table.keyspace, consistency, MessagingService::supportsIndexHints, "Index hints are not supported in clusters below DS 12.");
         OptimizerOptions optimizerOptions = parseOptimizerOptions();
         optimizerOptions.validate(table.keyspace, consistency);
         if (!indexHints.included.isEmpty()

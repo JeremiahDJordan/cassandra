@@ -31,20 +31,26 @@ import org.assertj.core.api.ThrowableAssert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QualifiedName;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.SimpleRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.PropertyDefinitions;
 import org.apache.cassandra.cql3.statements.SelectOptions;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.gms.FakePeer;
 import org.apache.cassandra.index.CustomIndexTest;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.TargetParser;
@@ -54,6 +60,10 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.Pair;
 
 import static java.lang.String.format;
@@ -78,6 +88,38 @@ public class IndexHintsTest extends CQLTester
     {
         CQLTester.setUpClass();
         CQLTester.enableCoordinatorExecution();
+    }
+
+    /**
+     * A query with index hints is prepared while a node of another datacenter is on DS 11. Its execution is refused at
+     * ONE, which can contact that node, and served at LOCAL_ONE, which can't.
+     */
+    @Test
+    public void testPreparedWithPeerBelowDS12() throws Throwable
+    {
+        // both nodes replicate every range, so that this one can serve a read at ONE
+        schemaChange("ALTER KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE CUSTOM INDEX idx ON %s(v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (k, v) VALUES (0, 1)");
+
+        try (FakePeer peer = new FakePeer("127.0.0.80", new Location("datacenter2", "rack1")).messagingVersion(MessagingService.VERSION_DS_11))
+        {
+            ResultMessage.Prepared prepared = prepare("SELECT k FROM %s WHERE v = 1 WITH included_indexes = {idx}");
+            CQLStatement select = QueryProcessor.instance.getPrepared(prepared.statementId).statement;
+            Assertions.assertThatThrownBy(() -> executePrepared(select, ConsistencyLevel.ONE))
+                      .isInstanceOf(InvalidRequestException.class)
+                      .hasMessage("Index hints are not supported in clusters below DS 12.");
+            assertRows(executePrepared(select, ConsistencyLevel.LOCAL_ONE), row(0));
+        }
+    }
+
+    private static UntypedResultSet executePrepared(CQLStatement statement, ConsistencyLevel consistency)
+    {
+        ResultMessage result = statement.execute(QueryState.forInternalCalls(),
+                                                 QueryOptions.forInternalCalls(consistency, Collections.emptyList()),
+                                                 Dispatcher.RequestTime.forImmediateExecution());
+        return UntypedResultSet.create(((ResultMessage.Rows) result).result);
     }
 
     /**

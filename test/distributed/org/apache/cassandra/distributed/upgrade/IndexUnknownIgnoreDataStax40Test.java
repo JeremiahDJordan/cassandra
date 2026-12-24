@@ -19,17 +19,11 @@ package org.apache.cassandra.distributed.upgrade;
 import org.junit.Test;
 
 /**
- * The cases of {@link IndexUnknownIgnoreTest} that fail on purpose, from DataStax 4.0: there, the failure of the upgrade
+ * The case of {@link IndexUnknownIgnoreTest} that fails on purpose, from DataStax 4.0: there, the failure of the upgrade
  * from Apache Cassandra 4.0 ends the test case before the one from DataStax 4.0.
  */
 public class IndexUnknownIgnoreDataStax40Test extends UpgradeTestBase
 {
-    @Test
-    public void testIndexUnknownNoopNeedsAllowFilteringFromDataStax40() throws Throwable
-    {
-        IndexUnknownIgnoreTest.testIndexUnknownNoopNeedsAllowFiltering(new TestCase().upgradesToCurrentFromDataStax40());
-    }
-
     @Test
     public void testIndexUnknownFailsFromDataStax40() throws Throwable
     {

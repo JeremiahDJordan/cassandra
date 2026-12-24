@@ -133,7 +133,10 @@ public class SegmentFlushTest
     {
         // not exceeds max rowId per segment
         testFlushBetweenRowIds(0, SegmentBuilder.LAST_VALID_SEGMENT_ROW_ID, 1);
-        testFlushBetweenRowIds(Long.MAX_VALUE - SegmentBuilder.LAST_VALID_SEGMENT_ROW_ID, Long.MAX_VALUE - 1, 1);
+        // the versions with document lengths write one for each row id of the segment: once with the real maximum is enough
+        int maxSegmentRowId = 1000;
+        SegmentBuilder.updateLastValidSegmentRowId(maxSegmentRowId);
+        testFlushBetweenRowIds(Long.MAX_VALUE - maxSegmentRowId - 1, Long.MAX_VALUE - 1, 1);
     }
 
     private void testFlushBetweenRowIds(long sstableRowId1, long sstableRowId2, int segments) throws Exception

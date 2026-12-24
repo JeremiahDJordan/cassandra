@@ -97,6 +97,7 @@ import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
+import org.awaitility.core.ThrowingRunnable;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Assert;
@@ -1650,7 +1651,8 @@ public abstract class CQLTester
     }
 
     /**
-     * Index creation is asynchronous. This method waits until all the indexes in the specified table are queryable.
+     * Index creation is asynchronous. This method waits until all the indexes in the specified table are queryable and
+     * none of them has a build running.
      *
      * @param keyspace the table keyspace name
      * @param table the table name
@@ -1658,7 +1660,10 @@ public abstract class CQLTester
      */
     public void waitForTableIndexesQueryable(String keyspace, String table, int seconds)
     {
-        waitForAssert(() -> Assertions.assertThat(getNotQueryableIndexes(keyspace, table)).isEmpty(), seconds, TimeUnit.SECONDS);
+        waitForIndexes(() -> {
+            Assertions.assertThat(getBuildingIndexes(keyspace, table)).isEmpty();
+            Assertions.assertThat(getNotQueryableIndexes(keyspace, table)).isEmpty();
+        }, seconds, TimeUnit.SECONDS);
     }
 
     public void waitForIndexQueryable(String index)
@@ -1667,7 +1672,7 @@ public abstract class CQLTester
     }
 
     /**
-     * Index creation is asynchronous. This method waits until the specified index is queryable.
+     * Index creation is asynchronous. This method waits until the specified index is queryable and has no build running.
      *
      * @param keyspace the index keyspace name
      * @param index the index name
@@ -1683,7 +1688,7 @@ public abstract class CQLTester
     }
 
     /**
-     * Index creation is asynchronous. This method waits until the specified index is queryable.
+     * Index creation is asynchronous. This method waits until the specified index is queryable and has no build running.
      *
      * @param keyspace the index keyspace name
      * @param index the index name
@@ -1692,7 +1697,24 @@ public abstract class CQLTester
      */
     public void waitForIndexQueryable(String keyspace, String index, long timeout, TimeUnit unit)
     {
-        waitForAssert(() -> assertTrue(isIndexQueryable(keyspace, index)), timeout, unit);
+        waitForIndexes(() -> {
+            assertFalse(isIndexBuilding(keyspace, index));
+            assertTrue(isIndexQueryable(keyspace, index));
+        }, timeout, unit);
+    }
+
+    /**
+     * Waits for a state of the indexes. Most builds are over within a few milliseconds, so it's checked right away and
+     * often, unlike in {@link #waitForAssert(Runnable, long, TimeUnit)}.
+     */
+    private static void waitForIndexes(ThrowingRunnable assertion, long timeout, TimeUnit unit)
+    {
+        Awaitility.await()
+                  .dontCatchUncaughtExceptions()
+                  .pollDelay(0, TimeUnit.MILLISECONDS)
+                  .pollInterval(10, TimeUnit.MILLISECONDS)
+                  .atMost(timeout, unit)
+                  .untilAsserted(assertion);
     }
 
     protected void waitForIndexBuilds(String index)
@@ -1734,6 +1756,16 @@ public abstract class CQLTester
                   .stream()
                   .filter(index -> !sim.isIndexQueryable(index))
                   .map(index -> index.getIndexMetadata().name)
+                  .collect(Collectors.toSet());
+    }
+
+    private Set<String> getBuildingIndexes(String keyspace, String table)
+    {
+        SecondaryIndexManager sim = Keyspace.open(keyspace).getColumnFamilyStore(table).indexManager;
+        return sim.listIndexes()
+                  .stream()
+                  .map(index -> index.getIndexMetadata().name)
+                  .filter(sim::isIndexBuilding)
                   .collect(Collectors.toSet());
     }
 
@@ -1886,29 +1918,6 @@ public abstract class CQLTester
             expectedSchemaValue = expectedSchemaMap;
         }
         assertSchemaOption("memtable", expectedSchemaValue);
-    }
-
-    /**
-     * Whether the schema tables can hold the memtable configuration in the storage compatibility mode the test runs
-     * in: the map form of HCD_1 has no trie_stage2, trie_stage3 or sharded memtables, see
-     * MemtableParams.asSchemaValueMap.
-     */
-    public static boolean isMemtableWritable(String memtable)
-    {
-        return DatabaseDescriptor.getStorageCompatibilityMode() != StorageCompatibilityMode.HCD_1
-               || !(memtable.matches("trie_stage[23]") || memtable.contains("sharded"));
-    }
-
-    /**
-     * The given memtable configurations, or parameter arrays that start with one, that the schema tables can hold, see
-     * {@link #isMemtableWritable}.
-     */
-    @SafeVarargs
-    public static <T> List<T> writableMemtables(T... memtables)
-    {
-        return Stream.of(memtables)
-                     .filter(m -> isMemtableWritable(String.valueOf(m instanceof Object[] ? ((Object[]) m)[0] : m)))
-                     .collect(Collectors.toList());
     }
 
     protected static void assertWarningsContain(Message.Response response, String message)

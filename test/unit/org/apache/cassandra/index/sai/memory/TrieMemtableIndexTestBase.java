@@ -155,7 +155,7 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
     public void allocation() throws Throwable
     {
         assertEquals(8, AbstractShardedMemtable.getDefaultShardCount());
-        memtableIndex = new TrieMemtableIndex(indexContext, memtable);
+        memtableIndex = new TrieMemtableIndex(indexContext, memtable, indexContext.version());
         assertEquals(AbstractShardedMemtable.getDefaultShardCount(), memtableIndex.shardCount());
 
         assertEquals(0, memtable.getAllocator().onHeap().owns());
@@ -177,7 +177,7 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
     @Test
     public void randomQueryTest() throws Exception
     {
-        memtableIndex = new TrieMemtableIndex(indexContext, memtable);
+        memtableIndex = new TrieMemtableIndex(indexContext, memtable, indexContext.version());
         assertEquals(AbstractShardedMemtable.getDefaultShardCount(), memtableIndex.shardCount());
 
         for (int row = 0; row < getRandom().nextIntBetween(1000, 5000); row++)
@@ -225,7 +225,7 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
     @Test
     public void emptyRangeQueryTest() throws Exception
     {
-        memtableIndex = new TrieMemtableIndex(indexContext, memtable);
+        memtableIndex = new TrieMemtableIndex(indexContext, memtable, indexContext.version());
 
         for (int row = 0; row < 100; row++)
             addRow(row, row % 10);
@@ -261,7 +261,7 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
     @Test
     public void emptyRangeOrderByTest() throws Exception
     {
-        memtableIndex = new TrieMemtableIndex(indexContext, memtable);
+        memtableIndex = new TrieMemtableIndex(indexContext, memtable, indexContext.version());
 
         for (int row = 0; row < 100; row++)
             addRow(row, row % 10);
@@ -281,7 +281,7 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
     @Test
     public void unevenShardsEstimateTest()
     {
-        memtableIndex = new TrieMemtableIndex(indexContext, memtable);
+        memtableIndex = new TrieMemtableIndex(indexContext, memtable, indexContext.version());
         ShardBoundaries boundaries = cfs.localRangeSplits(memtableIndex.shardCount());
 
         // the first shard holds 400 rows, enough to stop the estimate there, and the other shards 50 rows each
@@ -336,7 +336,7 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
     @Test
     public void indexIteratorTest()
     {
-        memtableIndex = new TrieMemtableIndex(indexContext, memtable);
+        memtableIndex = new TrieMemtableIndex(indexContext, memtable, indexContext.version());
 
         Map<Integer, Set<DecoratedKey>> terms = buildTermMap();
 

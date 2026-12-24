@@ -57,6 +57,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.memory.MemoryIndex;
@@ -111,11 +112,11 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     private final NavigableSet<PrimaryKey> primaryKeys = new ConcurrentSkipListSet<>(PrimaryKey.STATIC_BEFORE_ROWS);
     private final VectorType.VectorSerializer serializer;
 
-    public VectorMemtableIndex(IndexContext indexContext, Memtable mt)
+    public VectorMemtableIndex(IndexContext indexContext, Memtable mt, Version version)
     {
-        super(indexContext, mt);
+        super(indexContext, mt, version);
         this.columnQueryMetrics = (ColumnQueryMetrics.VectorIndexMetrics) indexContext.getColumnQueryMetrics();
-        this.graph = new CassandraOnHeapGraph<>(indexContext, true, mt);
+        this.graph = new CassandraOnHeapGraph<>(indexContext, true, mt, version);
         this.serializer = (VectorType.VectorSerializer) indexContext.getValidator().getSerializer();
     }
 
@@ -137,7 +138,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         if (value == null || value.remaining() == 0)
             return;
 
-        PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
+        PrimaryKey primaryKey = keyFactory.create(key, clustering);
         long allocatedBytes = index(primaryKey, value);
         memtable.markExtraOnHeapUsed(allocatedBytes, opGroup);
         onIndexUpdated();
@@ -168,7 +169,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     public void updateRowVector(DecoratedKey key, Clustering clustering, @Nullable ByteBuffer value, Memtable memtable,
                                 OpOrder.Group opGroup, @Nullable CassandraOnHeapGraph.PendingInserts graphInserts)
     {
-        PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
+        PrimaryKey primaryKey = keyFactory.create(key, clustering);
         VectorFloat<?> oldVector = graph.vectorForKey(primaryKey);
         VectorFloat<?> newVector = null;
         if (value != null)
@@ -230,7 +231,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
 
         if (different)
         {
-            PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
+            PrimaryKey primaryKey = keyFactory.create(key, clustering);
             // update bounds because only rows with vectors are included in the key bounds,
             // so if the vector was null before, we won't have included it
             updateKeyBounds(primaryKey);
@@ -338,8 +339,8 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
             // if right token is MAX (Long.MIN_VALUE), there is no upper bound
             boolean isMaxToken = keyRange.right.getToken().isMinimum(); // max token
 
-            PrimaryKey left = indexContext.keyFactory().createTokenOnly(keyRange.left.getToken()); // lower bound
-            PrimaryKey right = isMaxToken ? null : indexContext.keyFactory().createTokenOnly(keyRange.right.getToken()); // upper bound
+            PrimaryKey left = keyFactory.createTokenOnly(keyRange.left.getToken()); // lower bound
+            PrimaryKey right = isMaxToken ? null : keyFactory.createTokenOnly(keyRange.right.getToken()); // upper bound
 
             NavigableSet<PrimaryKey> resultKeys = isMaxToken ? primaryKeys.tailSet(left, leftInclusive)
                                                              : primaryKeys.subSet(left, leftInclusive, right, rightInclusive);

@@ -1479,7 +1479,8 @@ grantPermissionsStatement returns [GrantPermissionsStatement stmt]
           resource
       K_TO
           grantee=userOrRoleName
-      { $stmt = new GrantPermissionsStatement(filterPermissions($permissionOrAll.perms, $resource.res), $resource.res, grantee); }
+      { $stmt = new GrantPermissionsStatement(filterPermissions($permissionOrAll.perms, $resource.res),
+                                              $permissionOrAll.all, $resource.res, grantee); }
     ;
 
 /**
@@ -1492,7 +1493,8 @@ revokePermissionsStatement returns [RevokePermissionsStatement stmt]
           resource
       K_FROM
           revokee=userOrRoleName
-      { $stmt = new RevokePermissionsStatement(filterPermissions($permissionOrAll.perms, $resource.res), $resource.res, revokee); }
+      { $stmt = new RevokePermissionsStatement(filterPermissions($permissionOrAll.perms, $resource.res),
+                                               $permissionOrAll.all, $resource.res, revokee); }
     ;
 
 /**
@@ -1536,8 +1538,8 @@ permission returns [Permission perm]
     { $perm = Permission.valueOf(LocalizeString.toUpperCaseLocalized($p.text)); }
     ;
 
-permissionOrAll returns [Set<Permission> perms]
-    : K_ALL ( K_PERMISSIONS )?       { $perms = Permission.ALL; }
+permissionOrAll returns [Set<Permission> perms, boolean all]
+    : K_ALL ( K_PERMISSIONS )?       { $perms = Permission.ALL; $all = true; }
     | p=permission ( K_PERMISSION )? { $perms = EnumSet.of($p.perm); } ( ',' p=permission ( K_PERMISSION )? { $perms.add($p.perm); } )*
     ;
 

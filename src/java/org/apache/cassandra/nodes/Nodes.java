@@ -46,7 +46,6 @@ import org.apache.cassandra.concurrent.ExecutorFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -380,9 +379,7 @@ public class Nodes
         private IPeerInfo update(InetAddressAndPort peer, UnaryOperator<PeerInfo> update, boolean blocking, boolean force,
                                  AtomicReference<Future<?>> saved)
         {
-            AtomicReference<PeerInfo> previous = new AtomicReference<>();
-            PeerInfo updatedInfo = internalMap.compute(peer, (key, existingPeerInfo) -> {
-                previous.set(existingPeerInfo);
+            return internalMap.compute(peer, (key, existingPeerInfo) -> {
                 PeerInfo updated = existingPeerInfo == null
                                    ? update.apply(new PeerInfo().setPeerAddressAndPort(peer))
                                    : update.apply(existingPeerInfo.duplicate()); // since we operate on mutable objects, we don't want to let the update function to operate on the live object
@@ -396,14 +393,6 @@ public class Nodes
                 saved.set(save(existingPeerInfo, updated, blocking, force));
                 return updated;
             });
-
-            // the peers and their datacenter are read by the checks of the nodes that the reads can contact
-            PeerInfo previousInfo = previous.get();
-            if (previousInfo == null
-                || previousInfo.isRemoved()
-                || !Objects.equals(previousInfo.getDataCenter(), updatedInfo.getDataCenter()))
-                PeerCheckCache.peersChanged();
-            return updatedInfo;
         }
 
         /**
@@ -457,8 +446,6 @@ public class Nodes
                 removed.set(existingPeerInfo);
                 return hard ? null : existingPeerInfo;
             });
-            if (removed.get() != null)
-                PeerCheckCache.peersChanged();
             return removed.get();
         }
 
@@ -536,7 +523,6 @@ public class Nodes
             // the commit log of a DSE 5.1 node can hold the deletion of a peer loaded before the replay
             if (DseCompat.isDse51())
                 internalMap.keySet().retainAll(loaded);
-            PeerCheckCache.peersChanged();
             if (logger.isTraceEnabled())
                 logger.trace("Loaded peers: {}", internalMap.values().stream().collect(Collectors.toList()));
             return this;

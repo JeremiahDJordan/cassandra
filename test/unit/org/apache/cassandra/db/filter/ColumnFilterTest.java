@@ -49,7 +49,10 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 
@@ -111,7 +114,10 @@ public class ColumnFilterTest
     private static void setPeerMessagingVersion(int version)
     {
         if (ClusterMetadata.current().directory.peerId(PEER) == null)
+        {
             ClusterMetadataTestHelper.register(PEER, "dc1", "rack1");
+            ClusterMetadataTestHelper.setNodeVersion(PEER, new NodeVersion(new CassandraVersion("4.0.11"), Version.OLD));
+        }
         MessagingService.instance().versions.set(PEER, version);
     }
 

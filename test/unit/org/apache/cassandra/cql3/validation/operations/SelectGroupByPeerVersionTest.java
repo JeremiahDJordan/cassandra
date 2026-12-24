@@ -22,6 +22,7 @@ import com.datastax.driver.core.exceptions.InvalidQueryException;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -53,17 +54,21 @@ public class SelectGroupByPeerVersionTest extends CQLTester
     private static final String GROUP_BY_COLUMNS = "SELECT pk, time, count(v) FROM %s WHERE pk = 1 GROUP BY pk, time";
     private static final String REFUSAL = "GROUP BY functions aren't supported";
 
-    // New peer addresses for each test: an outbound connection to a previous test's peer keeps its messaging version
-    private static int nextPeer = 2;
-
     private InetAddressAndPort localPeer;
     private InetAddressAndPort remotePeer;
+
+    // before any fake peer is in the ring, so that gossip doesn't learn of them and connect to them
+    @BeforeClass
+    public static void startNetwork()
+    {
+        requireNetwork();
+    }
 
     @Before
     public void addPeers() throws Exception
     {
-        localPeer = InetAddressAndPort.getByName("127.0.0." + nextPeer++);
-        remotePeer = InetAddressAndPort.getByName("127.0.0." + nextPeer++);
+        localPeer = InetAddressAndPort.getByName("127.0.0.2");
+        remotePeer = InetAddressAndPort.getByName("127.0.0.3");
 
         ClusterMetadataTestHelper.addEndpoint(localPeer, DatabaseDescriptor.getPartitioner().getRandomToken(),
                                               DatabaseDescriptor.getLocalDataCenter(), "rack1");

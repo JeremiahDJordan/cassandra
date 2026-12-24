@@ -48,6 +48,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.vector.AbstractMemtableIndex;
 import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
@@ -88,22 +89,27 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     private final Context sensorContext;
     private final RequestTracker requestTracker;
 
-    public TrieMemtableIndex(IndexContext indexContext, Memtable memtable)
+    public TrieMemtableIndex(IndexContext indexContext, Memtable memtable, Version version)
     {
-        this(indexContext, memtable, AbstractShardedMemtable.getDefaultShardCount());
+        this(indexContext, memtable, AbstractShardedMemtable.getDefaultShardCount(), version);
     }
 
     @VisibleForTesting
     public TrieMemtableIndex(IndexContext indexContext, Memtable memtable, int shardCount)
     {
-        super(indexContext, memtable);
+        this(indexContext, memtable, shardCount, indexContext.version());
+    }
+
+    private TrieMemtableIndex(IndexContext indexContext, Memtable memtable, int shardCount, Version version)
+    {
+        super(indexContext, memtable, version);
         this.boundaries = indexContext.columnFamilyStore().localRangeSplits(shardCount);
         this.rangeIndexes = new TrieMemoryIndex[boundaries.shardCount()];
         this.indexContext = indexContext;
         this.validator = indexContext.getValidator();
         for (int shard = 0; shard < boundaries.shardCount(); shard++)
         {
-            this.rangeIndexes[shard] = new TrieMemoryIndex(indexContext, memtable, boundaries.getBounds(shard));
+            this.rangeIndexes[shard] = new TrieMemoryIndex(indexContext, memtable, boundaries.getBounds(shard), version, keyFactory);
         }
         this.sensorContext = Context.from(indexContext);
         this.requestTracker = RequestTracker.instance;
@@ -366,8 +372,8 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
             assert rangeIndexes[shard] != null;
             var index = rangeIndexes[shard];
             var shardRange = boundaries.getBounds(shard);
-            var minKey = index.indexContext.keyFactory().createTokenOnly(shardRange.left.getToken());
-            var maxKey = index.indexContext.keyFactory().createTokenOnly(shardRange.right.getToken());
+            var minKey = keyFactory.createTokenOnly(shardRange.left.getToken());
+            var maxKey = keyFactory.createTokenOnly(shardRange.right.getToken());
             builder.add(new KeyRangeLazyIterator(() -> index.search(expression, keyRange), minKey, maxKey, keyCount));
         }
 

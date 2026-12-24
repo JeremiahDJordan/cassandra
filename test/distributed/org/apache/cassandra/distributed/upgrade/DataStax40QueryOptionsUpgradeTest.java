@@ -15,7 +15,16 @@
  */
 package org.apache.cassandra.distributed.upgrade;
 
+import java.util.List;
 import java.util.concurrent.TimeUnit;
+
+import com.datastax.driver.core.Cluster;
+import com.datastax.driver.core.ConsistencyLevel;
+import com.datastax.driver.core.PreparedStatement;
+import com.datastax.driver.core.Row;
+import com.datastax.driver.core.Session;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+import com.datastax.driver.core.exceptions.ReadTimeoutException;
 
 import org.junit.Test;
 
@@ -23,13 +32,13 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.service.StorageService;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ENABLE_NODELOCAL_QUERIES;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.LOCAL_ONE;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ONE;
+import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
@@ -49,39 +58,63 @@ public class DataStax40QueryOptionsUpgradeTest extends DataStaxUpgradeTestBase
     private static final String UNSUPPORTED = "SAI optimizer options are not supported in clusters below DS 20.";
     private static final String GROUP_BY_FUNCTION_UNSUPPORTED = "GROUP BY functions aren't supported while the query can contact nodes on a messaging version before 5.0";
 
+    /**
+     * dc1 runs this release and dc2 DataStax 4.0. A query of a keyspace replicated in both datacenters that isn't
+     * LOCAL_* can contact dc2, one of a keyspace only replicated in dc1 can't.
+     */
     @Test
     public void testOptimizerOptionsWithDataStax40Datacenter() throws Throwable
     {
-        try (UpgradeableCluster cluster = builder(2, dataStax40Version(), config -> {})
+        try (UpgradeableCluster cluster = builder(2, dataStax40Version(), config -> config.with(NATIVE_PROTOCOL))
                                           .withNodeIdTopology(networkTopology(2, node -> dcAndRack("dc" + node, "rack1")))
                                           .start())
         {
             cluster.schemaChange("CREATE KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1, 'dc2': 1}");
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int)"));
-            cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX ON %s.t(v) USING 'StorageAttachedIndex'"));
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, v) VALUES (0, 1)"), ALL);
-            cluster.get(1).flush(KEYSPACE);
+            cluster.schemaChange("CREATE KEYSPACE only_dc1 WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1}");
+            for (String keyspace : List.of(KEYSPACE, "only_dc1"))
+            {
+                cluster.schemaChange("CREATE TABLE " + keyspace + ".t (k int PRIMARY KEY, v int)");
+                cluster.schemaChange("CREATE CUSTOM INDEX ON " + keyspace + ".t(v) USING 'StorageAttachedIndex'");
+                cluster.coordinator(1).execute("INSERT INTO " + keyspace + ".t (k, v) VALUES (0, 1)", ALL);
+                cluster.get(1).flush(keyspace);
+            }
             restart(cluster, 1, CURRENT_VERSION, "HCD_1");
 
             // a read of both nodes connects node 1 to node 2 again
             cluster.coordinator(1).execute(withKeyspace("SELECT k FROM %s.t WHERE k = 0"), ALL);
 
-            // the query of dc1 only is accepted, the one that can reach dc2 isn't
-            String select = withKeyspace("SELECT k FROM %s.t WHERE v = 1 WITH optimizer_options = {'intersection_clause_limit': '3'}");
-            await().atMost(60, TimeUnit.SECONDS)
-                   .untilAsserted(() -> assertRows(cluster.coordinator(1).execute(select, LOCAL_ONE), row(0)));
-            assertThatThrownBy(() -> cluster.coordinator(1).execute(select, ONE)).hasMessageContaining(UNSUPPORTED);
+            try (Cluster driver = driver(cluster.get(1)); Session session = driver.connect())
+            {
+                // one statement, checked at each execution with the consistency level of that execution
+                String query = "SELECT k FROM %s.t WHERE v = 1 WITH optimizer_options = {'intersection_clause_limit': '3'}";
+                PreparedStatement select = session.prepare(withKeyspace(query));
+                await().atMost(60, TimeUnit.SECONDS)
+                       .untilAsserted(() -> assertThat(execute(session, select, ConsistencyLevel.LOCAL_ONE)).hasSize(1));
+                assertUnsupported(session, select);
+                assertThat(execute(session, session.prepare(String.format(query, "only_dc1")), ConsistencyLevel.ONE)).hasSize(1);
 
-            ((IInvokableInstance) cluster.get(1)).runOnInstance(() -> StorageService.instance.setNewFeaturePeerVersionCheck("none"));
-            // no longer refused: the read returns the row, or times out where it reaches the DataStax 4.0 node, as the
-            // message it can't serialize is dropped
-            Object[][][] rows = new Object[1][][];
-            Throwable failure = catchThrowable(() -> rows[0] = cluster.coordinator(1).execute(select, ONE));
-            if (failure == null)
-                assertRows(rows[0], row(0));
-            else
-                assertThat(failure).hasStackTraceContaining(ReadTimeoutException.class.getName());
+                ((IInvokableInstance) cluster.get(1)).runOnInstance(() -> StorageService.instance.setNewFeaturePeerVersionCheck("none"));
+                // no longer refused: the read returns the row, or times out where it reaches the DataStax 4.0 node, as
+                // the message it can't serialize is dropped
+                Throwable failure = catchThrowable(() -> assertThat(execute(session, select, ConsistencyLevel.ONE)).hasSize(1));
+                if (failure != null)
+                    assertThat(failure).isInstanceOf(ReadTimeoutException.class);
+
+                ((IInvokableInstance) cluster.get(1)).runOnInstance(() -> StorageService.instance.setNewFeaturePeerVersionCheck("messaging"));
+                assertUnsupported(session, select);
+            }
         }
+    }
+
+    private static List<Row> execute(Session session, PreparedStatement select, ConsistencyLevel consistency)
+    {
+        return session.execute(select.bind().setConsistencyLevel(consistency)).all();
+    }
+
+    private static void assertUnsupported(Session session, PreparedStatement select)
+    {
+        assertThatThrownBy(() -> execute(session, select, ConsistencyLevel.ONE)).isInstanceOf(InvalidQueryException.class)
+                                                                               .hasMessage(UNSUPPORTED);
     }
 
     /**

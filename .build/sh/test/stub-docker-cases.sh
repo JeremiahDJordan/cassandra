@@ -56,11 +56,13 @@ case "$1" in
   info)      echo " CPUs: 8" ;;
   images)    echo "stub-image-id" ;;
   run)
-    # `docker run --rm alpine … nproc --all` and `… free -b` ask the host, not the image
+    # `docker run --rm alpine … nproc --all` and `… free` ask the host, not the image
     for _a in "$@"; do
       case "${_a}" in
         nproc) echo 8 ; exit 0 ;;
-        free)  echo "Mem: 34359738368 0 0" ; exit 0 ;;
+        # a 128g host with 104g in use, in the columns of alpine's free: in bytes the first two run together
+        free)  case "$*" in *" -b"*) _unit=1 ;; *) _unit=1024 ;; esac
+               printf 'Mem:%15s%12s%12s\n' $((137438953472 / _unit)) $((111669149696 / _unit)) $((25769803776 / _unit)) ; exit 0 ;;
       esac
     done
     echo "stub-container-id"

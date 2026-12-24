@@ -1264,7 +1264,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
         IndexComponents.ForRead perSSTable = indexDescriptor.perSSTableComponents();
         // The builder that gets to rewrite them says so; the others wait for it, and may look again meanwhile.
-        return perSSTable.isComplete() && (!perSSTable.version().isApache() || writesApacheFormat(perSSTable)) && !perSSTable.isValid(true);
+        return perSSTable.isComplete() && (!perSSTable.version().isApache() || Version.writesApacheFormat()) && !perSSTable.isValid(true);
     }
 
     /**
@@ -1280,7 +1280,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         {
             Optional<Version.ParsedFileName> parsed = StorageAttachedIndex.tryParseFileName(component.name, context);
             if (parsed.isPresent() && context.getIndexName().equals(parsed.get().indexName)
-                && (!parsed.get().buildId.version().isApache() || Version.forNewComponents(sstable.getKeyspaceName()).isApache()))
+                && (!parsed.get().buildId.version().isApache() || Version.writesApacheFormat()))
                 listed.add(component);
         }
         return listed;
@@ -1330,7 +1330,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         // other file names), and they are streamable, so they stay in the TOC and on disk until the build is complete,
         // and StorageAttachedIndexGroup#removeApacheComponents removes them. In the mode, the build writes the same
         // names, and deletes them first, as ours.
-        if (components.version().isApache() && !writesApacheFormat(components))
+        if (components.version().isApache() && !Version.writesApacheFormat())
             return;
 
         // The current components are "replaced" (by "other" components) if the build create different components than
@@ -1360,13 +1360,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
     /** Whether {@link #prepareForRebuild} deletes the files of the provided components. */
     private static boolean deletesOnRebuild(IndexComponents.ForRead components)
     {
-        return (!components.version().isApache() || writesApacheFormat(components)) && !components.version().useImmutableComponentFiles(components.descriptor().ksname);
-    }
-
-    /** Whether builds on the SSTable of the provided components write Apache Cassandra's format (see {@link Version#forNewComponents}). */
-    private static boolean writesApacheFormat(IndexComponents.ForRead components)
-    {
-        return Version.forNewComponents(components.descriptor().ksname).isApache();
+        return (!components.version().isApache() || Version.writesApacheFormat()) && !components.version().useImmutableComponentFiles(components.descriptor().ksname);
     }
 
     /**
@@ -1561,11 +1555,11 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
     /**
      * Whether the components are Apache Cassandra's, which a build replaces with ours, unless it writes Apache
-     * Cassandra's format too (see {@link Version#forNewComponents(String)}).
+     * Cassandra's format too (see {@link Version#writesApacheFormat}).
      */
     private static boolean hasApacheComponents(IndexComponents.ForRead components)
     {
-        return components.isComplete() && components.version().isApache() && !writesApacheFormat(components);
+        return components.isComplete() && components.version().isApache() && !Version.writesApacheFormat();
     }
 
     /**

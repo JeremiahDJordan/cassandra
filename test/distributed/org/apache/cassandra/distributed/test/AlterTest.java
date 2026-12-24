@@ -131,6 +131,8 @@ public class AlterTest extends TestBaseImpl
             IInvokableInstance node1 = cluster.get(1);
             IInvokableInstance node2 = ClusterUtils.addInstance(cluster, node1.config(), c -> c.set("memtable", ImmutableMap.of()));
             node2.startup(cluster);
+            // a schema change pushed before node 2 has the table fails there
+            ClusterUtils.awaitGossipSchemaMatch(cluster);
 
             try
             {

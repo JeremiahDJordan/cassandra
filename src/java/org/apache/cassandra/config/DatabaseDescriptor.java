@@ -1336,6 +1336,9 @@ public class DatabaseDescriptor
 
         logInitializationOutcome(logger);
 
+        if (conf.new_feature_peer_version_check == null)
+            throw new ConfigurationException("new_feature_peer_version_check must be messaging or none", false);
+
         if (conf.max_space_usable_for_compactions_in_percentage < 0 || conf.max_space_usable_for_compactions_in_percentage > 1)
             throw new ConfigurationException("max_space_usable_for_compactions_in_percentage must be between 0 and 1", false);
 
@@ -2383,6 +2386,28 @@ public class DatabaseDescriptor
     public static boolean getAuthFromRoot()
     {
         return conf.traverse_auth_from_root;
+    }
+
+    public static boolean getGrantAllHeldPermissions()
+    {
+        return conf.grant_all_held_permissions;
+    }
+
+    @VisibleForTesting
+    public static void setGrantAllHeldPermissions(boolean heldOnly)
+    {
+        conf.grant_all_held_permissions = heldOnly;
+    }
+
+    public static boolean isSystemKeyspacesFilteringEnabled()
+    {
+        return conf.system_keyspaces_filtering;
+    }
+
+    @VisibleForTesting
+    public static void setSystemKeyspacesFilteringEnabled(boolean enabled)
+    {
+        conf.system_keyspaces_filtering = enabled;
     }
 
     public static IRoleManager getRoleManager()

@@ -23,13 +23,10 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 
-import javax.annotation.Nullable;
-
 import org.cliffc.high_scale_lib.NonBlockingHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -40,7 +37,6 @@ import org.apache.cassandra.utils.NoSpamLogger;
 public class EndpointMessagingVersions
 {
     public volatile int minClusterVersion = MessagingService.current_version;
-
     private static final Logger logger = LoggerFactory.getLogger(EndpointMessagingVersions.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 60L, TimeUnit.SECONDS);
 
@@ -65,8 +61,6 @@ public class EndpointMessagingVersions
 
         Integer v = versions.put(endpoint, version);
         minClusterVersion = Collections.min(versions.values());
-        if (v == null || v != version)
-            PeerCheckCache.peersChanged();
         return v == null ? version : v;
     }
 
@@ -79,10 +73,7 @@ public class EndpointMessagingVersions
     {
         logger.trace("Setting version {} for {} unless a higher one is known", version, endpoint);
         if (versions.merge(endpoint, version, Math::max) == version)
-        {
             minClusterVersion = Collections.min(versions.values());
-            PeerCheckCache.peersChanged();
-        }
     }
 
     /**
@@ -96,18 +87,15 @@ public class EndpointMessagingVersions
         if (versions.putIfAbsent(endpoint, version) != null)
             return false;
         minClusterVersion = Collections.min(versions.values());
-        PeerCheckCache.peersChanged();
         return true;
     }
 
     public void reset(InetAddressAndPort endpoint)
     {
         logger.trace("Resetting version for {}", endpoint);
-        Integer v = versions.remove(endpoint);
+        versions.remove(endpoint);
         if (!versions.values().isEmpty())
             minClusterVersion = Collections.min(versions.values());
-        if (v != null)
-            PeerCheckCache.peersChanged();
     }
 
     /**
@@ -145,11 +133,7 @@ public class EndpointMessagingVersions
         return v;
     }
 
-    /**
-     * Returns the messaging-version exactly as announced by the given endpoint, {@code null} if it isn't known: a single
-     * lookup, unlike {@link #knows} then {@link #getRaw}, which can race with {@link #reset}.
-     */
-    @Nullable
+    /** The raw version for {@code endpoint}, or null when none is known. */
     public Integer getRawIfKnown(InetAddressAndPort endpoint)
     {
         return versions.get(endpoint);

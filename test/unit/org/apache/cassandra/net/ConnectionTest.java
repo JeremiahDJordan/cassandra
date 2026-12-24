@@ -22,12 +22,8 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Random;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -39,46 +35,28 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Function;
-import java.util.function.Supplier;
-import java.util.function.ToLongFunction;
 
-import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.awaitility.Awaitility;
-import org.junit.After;
-import org.junit.AfterClass;
 import org.junit.Assert;
-import org.junit.BeforeClass;
 import org.junit.Test;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.config.EncryptionOptions;
-import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions.Builder;
 import org.apache.cassandra.db.Mutation;
-import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
-import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.UnknownColumnException;
-import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.hints.Hint;
 import org.apache.cassandra.hints.HintMessage;
 import org.apache.cassandra.hints.SerializableHintMessage;
-import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.transport.TlsTestUtils;
 import org.apache.cassandra.utils.FBUtilities;
 
 import io.netty.buffer.ByteBuf;
@@ -89,253 +67,20 @@ import io.netty.channel.ChannelPromise;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
-import static org.apache.cassandra.config.EncryptionOptions.ClientEncryptionOptions.ClientAuth.NOT_REQUIRED;
 import static org.apache.cassandra.net.ConnectionType.LARGE_MESSAGES;
-import static org.apache.cassandra.net.ConnectionType.SMALL_MESSAGES;
 import static org.apache.cassandra.net.ConnectionUtils.check;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
-import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
-import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
-import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
 import static org.apache.cassandra.net.MessagingService.current_version;
 import static org.apache.cassandra.net.MessagingService.minimum_version;
 import static org.apache.cassandra.net.NoPayload.noPayload;
-import static org.apache.cassandra.net.OutboundConnectionSettings.Framing.LZ4;
 import static org.apache.cassandra.net.OutboundConnections.LARGE_MESSAGE_THRESHOLD;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 
-public class ConnectionTest
+public class ConnectionTest extends ConnectionTester
 {
-    private static final Logger logger = LoggerFactory.getLogger(ConnectionTest.class);
-    private static final SocketFactory factory = new SocketFactory();
-
-    private final Map<Verb, Supplier<? extends IVersionedAsymmetricSerializer<?, ?>>> serializers = new HashMap<>();
-    private final Map<Verb, Supplier<? extends IVerbHandler<?>>> handlers = new HashMap<>();
-    private final Map<Verb, ToLongFunction<TimeUnit>> timeouts = new HashMap<>();
-
-    private void unsafeSetSerializer(Verb verb, Supplier<? extends IVersionedAsymmetricSerializer<?, ?>> supplier) throws Throwable
-    {
-        serializers.putIfAbsent(verb, verb.unsafeSetSerializer(supplier));
-    }
-
-    private void unsafeSetHandler(Verb verb, Supplier<? extends IVerbHandler<?>> supplier) throws Throwable
-    {
-        handlers.putIfAbsent(verb, verb.unsafeSetHandler(supplier));
-    }
-
-    @After
-    public void resetVerbs() throws Throwable
-    {
-        for (Map.Entry<Verb, Supplier<? extends IVersionedAsymmetricSerializer<?, ?>>> e : serializers.entrySet())
-            e.getKey().unsafeSetSerializer(e.getValue());
-        serializers.clear();
-        for (Map.Entry<Verb, Supplier<? extends IVerbHandler<?>>> e : handlers.entrySet())
-            e.getKey().unsafeSetHandler(e.getValue());
-        handlers.clear();
-        for (Map.Entry<Verb, ToLongFunction<TimeUnit>> e : timeouts.entrySet())
-            e.getKey().unsafeSetExpiration(e.getValue());
-        timeouts.clear();
-    }
-
-    private static volatile long originalReadRpcTimeout = 0;
-
-    @BeforeClass
-    public static void startup()
-    {
-        DatabaseDescriptor.daemonInitialization();
-        ClusterMetadataTestHelper.setInstanceForTest();
-        ClusterMetadataTestHelper.register(FBUtilities.getBroadcastAddressAndPort());
-        CommitLog.instance.start();
-        // reconnect attempts wait getMinRpcTimeout() / 2, and some tests wait for them once per setting
-        originalReadRpcTimeout = DatabaseDescriptor.getReadRpcTimeout(TimeUnit.MILLISECONDS);
-        DatabaseDescriptor.setReadRpcTimeout(2000L);
-    }
-
-    @AfterClass
-    public static void cleanup() throws InterruptedException
-    {
-        factory.shutdownNow();
-        DatabaseDescriptor.setReadRpcTimeout(originalReadRpcTimeout);
-    }
-
-    interface SendTest
-    {
-        void accept(InboundMessageHandlers inbound, OutboundConnection outbound, InetAddressAndPort endpoint) throws Throwable;
-    }
-
-    interface ManualSendTest
-    {
-        void accept(Settings settings, InboundSockets inbound, OutboundConnection outbound, InetAddressAndPort endpoint) throws Throwable;
-    }
-
-    static class Settings
-    {
-        static final Settings SMALL = new Settings(SMALL_MESSAGES);
-        static final Settings LARGE = new Settings(LARGE_MESSAGES);
-        final ConnectionType type;
-        final Function<OutboundConnectionSettings, OutboundConnectionSettings> outbound;
-        final Function<InboundConnectionSettings, InboundConnectionSettings> inbound;
-        Settings(ConnectionType type)
-        {
-            this(type, Function.identity(), Function.identity());
-        }
-        Settings(ConnectionType type, Function<OutboundConnectionSettings, OutboundConnectionSettings> outbound,
-                 Function<InboundConnectionSettings, InboundConnectionSettings> inbound)
-        {
-            this.type = type;
-            this.outbound = outbound;
-            this.inbound = inbound;
-        }
-        Settings outbound(Function<OutboundConnectionSettings, OutboundConnectionSettings> outbound)
-        {
-            return new Settings(type, this.outbound.andThen(outbound), inbound);
-        }
-        Settings inbound(Function<InboundConnectionSettings, InboundConnectionSettings> inbound)
-        {
-            return new Settings(type, outbound, this.inbound.andThen(inbound));
-        }
-        Settings override(Settings settings)
-        {
-            return new Settings(settings.type != null ? settings.type : type,
-                                outbound.andThen(settings.outbound),
-                                inbound.andThen(settings.inbound));
-        }
-    }
-
-    static final EncryptionOptions.Builder<EncryptionOptions.ServerEncryptionOptions> encryptionOptionsBuilder =
-            new Builder()
-            .withLegacySslStoragePort(true)
-            .withInternodeEncryption(EncryptionOptions.ServerEncryptionOptions.InternodeEncryption.all)
-            .withOptional(true)
-            .withKeyStore(TlsTestUtils.SERVER_KEYSTORE_PATH)
-            .withKeyStorePassword(TlsTestUtils.SERVER_KEYSTORE_PASSWORD)
-            .withTrustStore(TlsTestUtils.SERVER_TRUSTSTORE_PATH)
-            .withTrustStorePassword(TlsTestUtils.SERVER_TRUSTSTORE_PASSWORD)
-            .withRequireClientAuth(NOT_REQUIRED)
-            .withCipherSuites("TLS_RSA_WITH_AES_128_CBC_SHA");
-    static final EncryptionOptions.ServerEncryptionOptions encryptionOptions = encryptionOptionsBuilder.build();
-
-    // 30 is not supported in 5.0
-    // 40 is used for CNDB compatibility
-    static final AcceptVersions legacy = new AcceptVersions(VERSION_40, VERSION_40);
-    static final AcceptVersions ds10 = new AcceptVersions(minimum_version, VERSION_DS_10);
-    static final AcceptVersions ds11 = new AcceptVersions(minimum_version, VERSION_DS_11);
-    static final AcceptVersions ds12 = new AcceptVersions(minimum_version, VERSION_DS_12);
-    static final AcceptVersions current = new AcceptVersions(current_version, current_version);
-
-    static final List<Function<Settings, Settings>> MESSAGGING_VERSIONS = ImmutableList.of(
-        settings -> settings.outbound(outbound -> outbound.withAcceptVersions(legacy))
-                            .inbound(inbound -> inbound.withAcceptMessaging(legacy)),
-        // Mismatched versions (in both directions) to ensure both peers will still agree on the same version.
-        settings -> settings.outbound(outbound -> outbound.withAcceptVersions(ds11))
-                            .inbound(inbound -> inbound.withAcceptMessaging(ds10)),
-        settings -> settings.outbound(outbound -> outbound.withAcceptVersions(ds10))
-                            .inbound(inbound -> inbound.withAcceptMessaging(ds11)),
-        settings -> settings.outbound(outbound -> outbound.withAcceptVersions(ds12))
-                            .inbound(inbound -> inbound.withAcceptMessaging(ds11)),
-        settings -> settings.outbound(outbound -> outbound.withAcceptVersions(ds11))
-                            .inbound(inbound -> inbound.withAcceptMessaging(ds12)),
-        settings -> settings.outbound(outbound -> outbound.withAcceptVersions(ds12))
-                            .inbound(inbound -> inbound.withAcceptMessaging(ds10)),
-        settings -> settings.outbound(outbound -> outbound.withAcceptVersions(ds10))
-                            .inbound(inbound -> inbound.withAcceptMessaging(ds12)),
-        // This setting ensures that we cover the current case for the power set where no versions are overridden.
-        settings -> settings.outbound(outbound -> outbound.withAcceptVersions(current))
-                            .inbound(inbound -> inbound.withAcceptMessaging(current))
-    );
-
-
-    static final List<Function<Settings, Settings>> MODIFIERS = ImmutableList.of(
-        settings -> settings.outbound(outbound -> outbound.withEncryption(encryptionOptions))
-                            .inbound(inbound -> inbound.withEncryption(encryptionOptions)),
-        settings -> settings.outbound(outbound -> outbound.withFraming(LZ4))
-    );
-
-    // Messaging versions are a kind of modifier, but they can only be applied once per setting, so they are broken
-    // out into a separate list.
-    static final List<Settings> SETTINGS = applyPowerSet(
-        ImmutableList.of(ConnectionTest.Settings.SMALL, ConnectionTest.Settings.LARGE),
-        MESSAGGING_VERSIONS,
-        MODIFIERS
-    );
-
-    private static List<Settings> applyPowerSet(List<ConnectionTest.Settings> settings,
-                                                List<Function<ConnectionTest.Settings, ConnectionTest.Settings>> messagingVersions,
-                                                List<Function<ConnectionTest.Settings, ConnectionTest.Settings>> modifiers)
-    {
-        List<Settings> result = new ArrayList<>();
-        for (Function<ConnectionTest.Settings, ConnectionTest.Settings> messagingVersion : messagingVersions)
-        {
-            for (Set<Function<Settings, ConnectionTest.Settings>> set : Sets.powerSet(new HashSet<>(modifiers)))
-            {
-                for (ConnectionTest.Settings s : settings)
-                {
-                    for (Function<Settings, ConnectionTest.Settings> f : set)
-                        s = f.apply(s);
-                    s = messagingVersion.apply(s);
-                    result.add(s);
-                }
-            }
-        }
-        return result;
-    }
-
-    private void test(Settings extraSettings, SendTest test) throws Throwable
-    {
-        for (Settings s : SETTINGS)
-            doTest(s.override(extraSettings), test);
-    }
-    private void test(SendTest test) throws Throwable
-    {
-        for (Settings s : SETTINGS)
-            doTest(s, test);
-    }
-
-    private void testManual(ManualSendTest test) throws Throwable
-    {
-        for (Settings s : SETTINGS)
-            doTestManual(s, test);
-    }
-
-    private void doTest(Settings settings, SendTest test) throws Throwable
-    {
-        doTestManual(settings, (ignore, inbound, outbound, endpoint) -> {
-            inbound.open().sync();
-            test.accept(MessagingService.instance().getInbound(endpoint), outbound, endpoint);
-        });
-    }
-
-    private void doTestManual(Settings settings, ManualSendTest test) throws Throwable
-    {
-        InetAddressAndPort endpoint = FBUtilities.getBroadcastAddressAndPort();
-        InboundConnectionSettings inboundSettings = settings.inbound.apply(new InboundConnectionSettings())
-                                                                    .withBindAddress(endpoint)
-                                                                    .withSocketFactory(factory);
-        InboundSockets inbound = new InboundSockets(Collections.singletonList(inboundSettings));
-        OutboundConnectionSettings outboundTemplate = settings.outbound.apply(new OutboundConnectionSettings(endpoint))
-                                                                       .withDefaultReserveLimits()
-                                                                       .withSocketFactory(factory)
-                                                                       .withDefaults(ConnectionCategory.MESSAGING);
-        ResourceLimits.EndpointAndGlobal reserveCapacityInBytes = new ResourceLimits.EndpointAndGlobal(new ResourceLimits.Concurrent(outboundTemplate.applicationSendQueueReserveEndpointCapacityInBytes), outboundTemplate.applicationSendQueueReserveGlobalCapacityInBytes);
-        OutboundConnection outbound = new OutboundConnection(settings.type, outboundTemplate, reserveCapacityInBytes);
-        try
-        {
-            logger.info("Running {} {} -> {}", outbound.messagingVersion(), outbound.settings(), inboundSettings);
-            test.accept(settings, inbound, outbound, endpoint);
-        }
-        finally
-        {
-            outbound.close(false);
-            inbound.close().get(30L, SECONDS);
-            outbound.close(false).get(30L, SECONDS);
-            resetVerbs();
-            MessagingService.instance().messageHandlers.clear();
-        }
-    }
-
     @Test
     public void testSendSmall() throws Throwable
     {
@@ -818,76 +563,6 @@ public class ConnectionTest
     }
 
     @Test
-    public void testMessagePurging() throws Throwable
-    {
-        testManual((settings, inbound, outbound, endpoint) -> {
-            Runnable testWhileDisconnected = () -> {
-                try
-                {
-                    for (int i = 0; i < 5; i++)
-                    {
-                        Message<?> message = Message.builder(Verb._TEST_1, noPayload)
-                                                    .withExpiresAt(nanoTime() + MILLISECONDS.toNanos(50L))
-                                                    .build();
-                        OutboundMessageQueue queue = outbound.queue;
-                        while (true)
-                        {
-                            try (OutboundMessageQueue.WithLock withLock = queue.lockOrCallback(nanoTime(), null))
-                            {
-                                if (withLock != null)
-                                {
-                                    outbound.enqueue(message);
-                                    Assert.assertFalse(outbound.isConnected());
-                                    Assert.assertEquals(1, outbound.pendingCount());
-                                    break;
-                                }
-                            }
-                        }
-
-                        CompletableFuture.runAsync(() -> {
-                            while (outbound.pendingCount() > 0 && !Thread.interrupted()) {}
-                        }).get(10, SECONDS);
-                        // Message should have been purged
-                        Assert.assertEquals(0, outbound.pendingCount());
-                    }
-                }
-                catch (Throwable t)
-                {
-                    throw new RuntimeException(t);
-                }
-            };
-
-            testWhileDisconnected.run();
-
-            try
-            {
-                inbound.open().sync();
-                CountDownLatch deliveryDone = new CountDownLatch(1);
-
-                unsafeSetHandler(Verb._TEST_1, () -> msg -> {
-                    outbound.unsafeRunOnDelivery(deliveryDone::countDown);
-                });
-                outbound.enqueue(Message.out(Verb._TEST_1, noPayload));
-                Assert.assertEquals(1, outbound.pendingCount());
-
-                Assert.assertTrue(deliveryDone.await(10, SECONDS));
-                Assert.assertEquals(0, deliveryDone.getCount());
-                Assert.assertEquals(0, outbound.pendingCount());
-            }
-            finally
-            {
-                inbound.close().get(10, SECONDS);
-                // Wait until disconnected
-                CompletableFuture.runAsync(() -> {
-                    while (outbound.isConnected() && !Thread.interrupted()) {}
-                }).get(10, SECONDS);
-            }
-
-            testWhileDisconnected.run();
-        });
-    }
-
-    @Test
     public void testMessageDeliveryOnReconnect() throws Throwable
     {
         testManual((settings, inbound, outbound, endpoint) -> {
@@ -1261,55 +936,11 @@ public class ConnectionTest
         }
     }
 
-    /**
-     * A peer check that reads whether a connection is connected sees it connect, disconnect when the peer closes it,
-     * and close.
-     */
-    @Test
-    public void testPeerChecksSeeConnectionChanges() throws Throwable
-    {
-        doTestManual(Settings.SMALL, (settings, inbound, outbound, endpoint) -> {
-            // the handshake records this version, so it doesn't count as a change of the peers
-            MessagingService.instance().versions.set(endpoint, current_version);
-            PeerCheckCache<Boolean> connected = new PeerCheckCache<>((keyspace, datacenter) -> outbound.isConnected(), () -> false);
-            inbound.open().sync();
-            Assert.assertFalse(connected.get());
-
-            connect(outbound, noPayload);
-            Assert.assertTrue(connected.get());
-
-            inbound.close().get(10, SECONDS);
-            Awaitility.await().atMost(10, SECONDS).untilAsserted(() -> Assert.assertFalse(connected.get()));
-
-            MessagingService.instance().removeInbound(endpoint);
-            InboundSockets reopened = new InboundSockets(settings.inbound.apply(new InboundConnectionSettings()));
-            try
-            {
-                reopened.open().sync();
-                connect(outbound, noPayload);
-                Assert.assertTrue(connected.get());
-
-                outbound.close(false).get(30L, SECONDS);
-                Assert.assertFalse(connected.get());
-            }
-            finally
-            {
-                reopened.close().get(30L, SECONDS);
-            }
-        });
-    }
-
     private void connect(OutboundConnection outbound) throws Throwable
-    {
-        connect(outbound, 0xffffffff);
-    }
-
-    /** Sends the payload on the connection, which connects it, and waits until it's delivered. */
-    private void connect(OutboundConnection outbound, Object payload) throws Throwable
     {
         CountDownLatch latch = new CountDownLatch(1);
         unsafeSetHandler(Verb._TEST_1, () -> message -> latch.countDown());
-        outbound.enqueue(Message.out(Verb._TEST_1, payload));
+        outbound.enqueue(Message.out(Verb._TEST_1, 0xffffffff));
         latch.await(10, SECONDS);
         Assert.assertEquals(0, latch.getCount());
         Assert.assertTrue(outbound.isConnected());

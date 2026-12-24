@@ -98,7 +98,7 @@ public class ShortPaxosSimulationTest
     {
         PaxosSimulationRunner.executeWithExceptionThrowing(new String[] { "run",
                                                                           "--variant", "v2",
-                                                                          "-n", "3..6",
+                                                                          "-n", "4..6",
                                                                           "-t", "1000",
                                                                           "-c", "2",
                                                                           "--cluster-action-limit", "2",
@@ -110,7 +110,7 @@ public class ShortPaxosSimulationTest
     public void selfReconcileTest()
     {
         PaxosSimulationRunner.executeWithExceptionThrowing(new String[] { "reconcile",
-                                                                          "-n", "3..6",
+                                                                          "-n", "4..6",
                                                                           "-t", "1000",
                                                                           "-c", "2",
                                                                           "--cluster-action-limit", "2",

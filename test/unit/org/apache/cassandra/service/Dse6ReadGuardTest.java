@@ -83,7 +83,6 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
 
 /**
  * The never-send guard of the DSE 6 compatibility mode: a read that only
@@ -431,11 +430,9 @@ public class Dse6ReadGuardTest extends CQLTester
     }
 
     /**
-     * With no connection pool below {@code VERSION_DS_20}, as here, CNDB-19234's own check
-     * ({@code OptimizerOptions.validate}, which {@code SelectStatement} runs before {@code StorageProxy}) lets the
-     * clause through and the guard refuses it. With a connection pool to a DSE 6 peer, recorded at version 11, that
-     * check refuses it first, with "SAI optimizer options are not supported in clusters below DS 20." and no count, as
-     * {@link #optimizerOptionsCheckRefusesFirstWithAPoolToADsePeer} shows.
+     * CNDB-19234's own check ({@code OptimizerOptions.validate}, which {@code SelectStatement} runs before
+     * {@code StorageProxy}) leaves the clause to the guard, also with a DSE 6 peer, as
+     * {@link #guardRefusesOptimizerOptionsWithAPoolToADsePeer} shows.
      */
     @Test
     public void refusesOptimizerOptionsAtTheCoordinator() throws Throwable
@@ -457,43 +454,12 @@ public class Dse6ReadGuardTest extends CQLTester
     }
 
     /**
-     * With a DSE 6 peer in the ring, recorded at version 11, the guard refuses GROUP BY with a selector function and
-     * counts it: the check of the nodes on a version before 5.0 leaves the DSE modes to it.
-     */
-    @Test
-    public void refusesGroupByWithASelectorFunctionWithADsePeer() throws Throwable
-    {
-        createTable("CREATE TABLE %s (pk int, time timestamp, v int, PRIMARY KEY (pk, time))");
-        execute("INSERT INTO %s (pk, time, v) VALUES (1, '2016-09-27 16:10:00 UTC', 1)");
-        String byFunction = "SELECT pk, floor(time, 5m), count(v) FROM %s GROUP BY pk, floor(time, 5m)";
-
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
-        InetAddressAndPort dsePeer = InetAddressAndPort.getByName("127.0.0.78");
-        MessagingService messaging = MessagingService.instance();
-        int minClusterVersionBefore = messaging.versions.minClusterVersion;
-        try
-        {
-            messaging.versions.set(dsePeer, MessagingService.VERSION_3014);
-            addToRing(dsePeer);
-            assertInvalidMessageNet(REFUSED + "GROUP BY with a selector function" + REFUSAL_SUFFIX, byFunction);
-            assertEquals(1, DseCompatRefusals.count("read with GROUP BY with a selector function"));
-        }
-        finally
-        {
-            messaging.versions.reset(dsePeer);
-            messaging.versions.minClusterVersion = minClusterVersionBefore;
-            ClusterMetadataTestHelper.removeEndpoint(dsePeer, true);
-        }
-    }
-
-    /**
      * The common case in a mixed cluster: this node has a connection pool to a DSE 6 peer of the ring, recorded at
      * version 11 (here the pool's connections are never established, as nothing listens at the peer's address, port
-     * 1, so their version is the recorded one). CNDB-19234's own check refuses the read first, in its generic words:
-     * the guard is not reached, and nothing is counted.
+     * 1, so their version is the recorded one). CNDB-19234's own check leaves the read to the guard, which counts it.
      */
     @Test
-    public void optimizerOptionsCheckRefusesFirstWithAPoolToADsePeer() throws Throwable
+    public void guardRefusesOptimizerOptionsWithAPoolToADsePeer() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
         createIndex("CREATE INDEX ON %s(v) USING 'sai'");
@@ -514,10 +480,9 @@ public class Dse6ReadGuardTest extends CQLTester
             OutboundConnections pool = messaging.channelManagers.get(dsePeer);
             assertNotNull(pool);
             assertFalse(pool.small.isConnected() || pool.large.isConnected() || pool.urgent.isConnected());
-            assertTrue(messaging.endpointsWithConnectionsOnVersionBelow(KEYSPACE, MessagingService.VERSION_DS_20).contains(dsePeer));
 
-            assertInvalidMessageNet("SAI optimizer options are not supported in clusters below DS 20.", optimized);
-            assertEquals(0, DseCompatRefusals.total());
+            assertInvalidMessageNet(REFUSED + "an SAI optimizer option" + REFUSAL_SUFFIX, optimized);
+            assertEquals(1, DseCompatRefusals.count("read with an SAI optimizer option"));
         }
         finally
         {
@@ -617,9 +582,39 @@ public class Dse6ReadGuardTest extends CQLTester
         assertRowsNet(executeNet(byFunction), row(1, new Date(1474992600000L), 2L));
 
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
-        assertInvalidMessageNet(REFUSED + "GROUP BY with a selector function: it is not available", byFunction);
+        assertInvalidMessageNet(REFUSED + "GROUP BY with a selector function" + REFUSAL_SUFFIX, byFunction);
         assertRowsNet(executeNet("SELECT pk, count(v) FROM %s GROUP BY pk"), row(1, 2L));
         assertEquals(1, DseCompatRefusals.count("read with GROUP BY with a selector function"));
+    }
+
+    /**
+     * With a DSE 6 peer in the ring, recorded at version 11, the guard refuses GROUP BY with a selector function and
+     * counts it: the check of the nodes on a version before 5.0 leaves the DSE modes to it.
+     */
+    @Test
+    public void refusesGroupByWithASelectorFunctionWithADsePeer() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, time timestamp, v int, PRIMARY KEY (pk, time))");
+        execute("INSERT INTO %s (pk, time, v) VALUES (1, '2016-09-27 16:10:00 UTC', 1)");
+        String byFunction = "SELECT pk, floor(time, 5m), count(v) FROM %s GROUP BY pk, floor(time, 5m)";
+
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+        InetAddressAndPort dsePeer = InetAddressAndPort.getByName("127.0.0.78");
+        MessagingService messaging = MessagingService.instance();
+        int minClusterVersionBefore = messaging.versions.minClusterVersion;
+        try
+        {
+            messaging.versions.set(dsePeer, MessagingService.VERSION_3014);
+            addToRing(dsePeer);
+            assertInvalidMessageNet(REFUSED + "GROUP BY with a selector function" + REFUSAL_SUFFIX, byFunction);
+            assertEquals(1, DseCompatRefusals.count("read with GROUP BY with a selector function"));
+        }
+        finally
+        {
+            messaging.versions.reset(dsePeer);
+            messaging.versions.minClusterVersion = minClusterVersionBefore;
+            ClusterMetadataTestHelper.removeEndpoint(dsePeer, true);
+        }
     }
 
     /** Adds a DSE node to the cluster metadata: a member of the ring of an earlier release. */

@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.db.memtable;
 
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 
 import com.datastax.driver.core.Row;
@@ -38,9 +40,9 @@ public class StaticColumnsSelectionTest extends CQLTester
     public String memtable;
 
     @Parameterized.Parameters(name = "{0}")
-    public static List<String> parameters()
+    public static Collection<Object> parameters()
     {
-        return writableMemtables("default", "trie", "trie_stage1", "trie_stage2", "trie_stage3", "skiplist");
+        return Arrays.asList("default", "trie", "trie_stage1", "trie_stage2", "trie_stage3", "skiplist");
     }
 
     /// A page can start past the only clustering that the query selects in a partition. The static row that is read then

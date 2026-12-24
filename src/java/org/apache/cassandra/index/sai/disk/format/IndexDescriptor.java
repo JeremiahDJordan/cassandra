@@ -32,11 +32,13 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Suppliers;
 
 import org.apache.lucene.store.BufferedChecksumIndexInput;
 import org.apache.lucene.store.ChecksumIndexInput;
@@ -99,6 +101,8 @@ public class IndexDescriptor
     public final Descriptor descriptor;
     public final boolean hasClustering;
     private final ComponentsBuildId emptyGroupMarker;
+    // The version of new per-sstable components, when the sstable has no complete ones
+    private final Supplier<Version> versionForNewBuild;
     private final ClusteringComparator comparator;
 
     // The per-sstable components for this descriptor. This is never `null` in practice, but 1) it's a bit easier to
@@ -106,10 +110,11 @@ public class IndexDescriptor
     private IndexComponentsImpl perSSTable;
     private final Map<IndexContext, IndexComponentsImpl> perIndexes = new ConcurrentHashMap<>();
 
-    private IndexDescriptor(Descriptor descriptor, ClusteringComparator comparator)
+    private IndexDescriptor(Descriptor descriptor, ClusteringComparator comparator, Version emptyGroupVersion, Supplier<Version> versionForNewBuild)
     {
         this.descriptor = descriptor;
-        this.emptyGroupMarker = ComponentsBuildId.of(Version.forNewComponents(descriptor.ksname), -1);
+        this.emptyGroupMarker = ComponentsBuildId.of(emptyGroupVersion, -1);
+        this.versionForNewBuild = versionForNewBuild;
         this.comparator = comparator;
         this.hasClustering = comparator.size() > 0;
     }
@@ -140,7 +145,12 @@ public class IndexDescriptor
 
     public static IndexDescriptor empty(Descriptor descriptor, ClusteringComparator comparator)
     {
-        IndexDescriptor created = new IndexDescriptor(descriptor, comparator);
+        return empty(descriptor, comparator, Version.current(descriptor.ksname).forNewComponents());
+    }
+
+    public static IndexDescriptor empty(Descriptor descriptor, ClusteringComparator comparator, Version version)
+    {
+        IndexDescriptor created = new IndexDescriptor(descriptor, comparator, version, () -> version);
         // Some code assumes that you can always at least call `perSSTableComponents()` and not get `null`, so we
         // set it to an empty group here.
         created.perSSTable = created.createEmptyGroup(null);
@@ -149,11 +159,16 @@ public class IndexDescriptor
 
     public static IndexDescriptor load(SSTableReader sstable, Set<IndexContext> indices)
     {
+        return load(sstable, indices, () -> Version.current(sstable.getKeyspaceName()).forNewComponents());
+    }
+
+    /**
+     * @param versionForFirstBuild the version of a first build of the per-sstable components, if the sstable has none
+     */
+    public static IndexDescriptor load(SSTableReader sstable, Set<IndexContext> indices, Supplier<Version> versionForFirstBuild)
+    {
         SSTableIndexComponentsState discovered = IndexComponentDiscovery.instance().discoverComponents(sstable);
-        IndexDescriptor descriptor = new IndexDescriptor(sstable.descriptor,
-                                                         sstable.metadata().comparator);
-        descriptor.initialize(indices, discovered);
-        return descriptor;
+        return load(sstable.descriptor, sstable.metadata().comparator, indices, discovered, versionForFirstBuild);
     }
 
     /**
@@ -163,7 +178,22 @@ public class IndexDescriptor
     public static IndexDescriptor load(Descriptor sstableDescriptor, TableMetadata metadata, Set<IndexContext> indices)
     {
         SSTableIndexComponentsState discovered = IndexComponentDiscovery.instance().discoverComponents(sstableDescriptor, metadata);
-        IndexDescriptor descriptor = new IndexDescriptor(sstableDescriptor, metadata.comparator);
+        return load(sstableDescriptor, metadata.comparator, indices, discovered, () -> Version.current(metadata.keyspace).forNewComponents());
+    }
+
+    private static IndexDescriptor load(Descriptor sstableDescriptor, ClusteringComparator comparator, Set<IndexContext> indices,
+                                        SSTableIndexComponentsState discovered, Supplier<Version> versionForFirstBuild)
+    {
+        // An sstable with per-sstable components keeps their version, even when they are incomplete or invalidated for a
+        // rebuild, unless Apache Cassandra wrote them, as a build then replaces them. Otherwise, the version of the empty
+        // groups only marks them.
+        ComponentsBuildId perSSTableBuild = discovered.perSSTableBuild();
+        IndexDescriptor descriptor = perSSTableBuild != null && !perSSTableBuild.version().isApache()
+                                     ? new IndexDescriptor(sstableDescriptor, comparator, perSSTableBuild.version(), perSSTableBuild::version)
+                                     : new IndexDescriptor(sstableDescriptor,
+                                                           comparator,
+                                                           Version.current(sstableDescriptor.ksname).forNewComponents(),
+                                                           Suppliers.memoize(versionForFirstBuild::get));
         descriptor.initialize(indices, discovered);
         return descriptor;
     }
@@ -268,6 +298,9 @@ public class IndexDescriptor
      * <p>
      * Please note that the final sstable may not contain all of these components, as some may be empty or not written
      * due to the specific of the flush, but this should be a superset of the components written.
+     * <p>
+     * A version selector can also change the version written before the writer starts, so the writer replaces these
+     * with the components it wrote.
      */
     public static Set<Component> componentsForNewlyFlushedSSTable(Collection<StorageAttachedIndex> indices, Version version, boolean hasClustering)
     {
@@ -281,22 +314,10 @@ public class IndexDescriptor
         return components;
     }
 
-    /**
-     * The set of per-index components _expected_ to be written in the given version for a newly flushed sstable for the
-     * provided index.
-     * <p>
-     * This is a subset of {@link #componentsForNewlyFlushedSSTable(Collection, Version, boolean)} and has the same caveats.
-     */
-    public static Set<Component> perIndexComponentsForNewlyFlushedSSTable(IndexContext context, Version version)
-    {
-        return addPerIndexComponentsForNewlyFlushedSSTable(new HashSet<>(), ComponentsBuildId.forNewSSTable(version), context);
-    }
-
-    private static Set<Component> addPerIndexComponentsForNewlyFlushedSSTable(Set<Component> addTo, ComponentsBuildId buildId, IndexContext context)
+    private static void addPerIndexComponentsForNewlyFlushedSSTable(Set<Component> addTo, ComponentsBuildId buildId, IndexContext context)
     {
         for (IndexComponentType component : buildId.version().onDiskFormat().perIndexComponentTypes(context))
             addTo.add(customComponentFor(buildId, component, context));
-        return addTo;
     }
 
     private static Component customComponentFor(ComponentsBuildId buildId, IndexComponentType componentType, @Nullable IndexContext context)
@@ -364,15 +385,16 @@ public class IndexDescriptor
 
     /**
      * Returns the version that should be used for new components for the sstable of this descriptor.
-     * It is the version of the existing per-sstable components if any, or {@link Version#forNewComponents(String)}
-     * if there are none, or if they were written in Apache Cassandra's format outside an Apache
-     * compatibility mode.
+     * It is the version of the complete per-sstable components if any, otherwise that of the per-sstable components
+     * found when this descriptor was loaded, or the version decided for the table, once per descriptor. The components
+     * in Apache Cassandra's format don't count: the version decided for the table is Apache Cassandra's too in an Apache
+     * compatibility mode, and a build replaces them otherwise.
      */
     public Version versionForNewComponents()
     {
-        Version version = perSSTableComponents().version();
-        // Outside the mode, new components for an sstable with Apache Cassandra's replace them, in the current version.
-        return version.isApache() ? Version.forNewComponents(descriptor.ksname) : version;
+        IndexComponents.ForRead perSSTableComponents = perSSTableComponents();
+        return perSSTableComponents.isComplete() && !perSSTableComponents.version().isApache() ? perSSTableComponents.version()
+                                                                                               : versionForNewBuild.get();
     }
 
     public IndexComponents.ForRead perSSTableComponents()

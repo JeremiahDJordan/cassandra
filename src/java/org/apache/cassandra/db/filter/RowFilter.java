@@ -42,6 +42,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
+import com.google.common.primitives.Ints;
 
 import org.apache.lucene.util.SloppyMath;
 import org.slf4j.Logger;
@@ -100,8 +101,6 @@ import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidPatternException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
-import org.apache.cassandra.gms.IFailureDetector;
-import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
@@ -113,8 +112,6 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.nodes.IPeerInfo;
-import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -188,15 +185,14 @@ public class RowFilter
         }
     };
 
-    /** The results of {@link #computePeerVersions} per keyspace and scope. */
-    // at NODE_LOCAL only this node, checked by peerVersions
-    private static final PeerCheckCache<Set<Integer>> peerChecks = new PeerCheckCache<>(RowFilter::computePeerVersions, Collections::emptySet);
-
     /** How long a node below DS 10 that refused a filter counts for its keyspace (see {@link #markPeersBelowDS10}). */
     private static final long PEER_MARK_VALIDITY_NANOS = TimeUnit.SECONDS.toNanos(1);
 
     /** When the last refusal mark of each keyspace expires (see {@link #markPeersBelowDS10}). */
     private static final ConcurrentMap<String, Long> peerMarks = new ConcurrentHashMap<>();
+
+    /** The messaging versions on which nodes read fewer row filters (see {@link #readsFewerFilters}). */
+    private static final int[] VERSIONS_READING_FEWER_FILTERS = versionsReadingFewerFilters();
 
     public static final String DATASTAX_ONLY_FEATURE_ERROR =
     "%s is not supported while the query can contact nodes on a messaging version below DS 10, such as Apache " +
@@ -279,7 +275,7 @@ public class RowFilter
      * read a part of it the same way (see {@link #unsupportedFeature(int, boolean)} and {@link #peerVersions}). LIKE has
      * its own gate. At NODE_LOCAL only this node's own version counts; otherwise this doesn't know whether the query is
      * sent to other nodes, so queries that only run locally are rejected too. A filter that matches no row is accepted,
-     * as its query reads nothing. Nothing is checked with {@code new_feature_peer_version_check: none}.
+     * as its query reads nothing.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI
      * @throws InvalidRequestException if this filter has such a part and such a node may be contacted
@@ -291,13 +287,30 @@ public class RowFilter
             || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
             return;
 
-        // checking the peers is usually cheaper than going through the filter
+        // going through the filter is cheaper than checking the peers
+        if (!hasUnsupportedFeature(filteredBySAI))
+            return;
+
         for (int version : peerVersions(keyspace, consistency))
         {
             String feature = unsupportedFeature(version, false, filteredBySAI);
             if (feature != null)
                 throw new InvalidRequestException(String.format(unsupportedFeatureError(version), feature));
         }
+    }
+
+    /**
+     * Whether there are nodes on some messaging version that can't read a part of this filter, other than LIKE, the same
+     * way (see {@link #unsupportedFeature(int, boolean)}).
+     */
+    private boolean hasUnsupportedFeature(boolean filteredBySAI)
+    {
+        for (int version : VERSIONS_READING_FEWER_FILTERS)
+        {
+            if (unsupportedFeature(version, false, filteredBySAI) != null)
+                return true;
+        }
+        return false;
     }
 
     private static boolean carriesNegationFlag(int version)
@@ -322,31 +335,66 @@ public class RowFilter
         return version < MessagingService.VERSION_DS_10 || !Operator.BETWEEN.isSerializableFor(version);
     }
 
+    private static int[] versionsReadingFewerFilters()
+    {
+        List<Integer> versions = new ArrayList<>();
+        for (MessagingService.Version version : MessagingService.Version.values())
+        {
+            if (readsFewerFilters(version.value))
+                versions.add(version.value);
+        }
+        return Ints.toArray(versions);
+    }
+
     /**
      * The messaging versions on which nodes read fewer row filters (see {@link #readsFewerFilters}) that this node, or
-     * a node of the given keyspace that a read at the given consistency level can contact (none at NODE_LOCAL, those
-     * of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node otherwise), is or may be on,
-     * in ascending order. A live node with an unknown version, and a node below DS 10 that refused a filter in the
-     * last second (see {@link #markPeersBelowDS10}) but at NODE_LOCAL, count as nodes on
-     * {@link MessagingService#minimum_version}, a down one with an unknown version that is registered at a metadata
-     * version of Apache Cassandra as one on {@link MessagingService#VERSION_60}. The endpoints are checked again after a
-     * change of the nodes (see {@link PeerCheckCache}).
+     * a node that a read of the given keyspace at the given consistency level can contact (see
+     * {@link DataStaxFeatureSupport#readPeers}), is or may be on, in ascending order. A live node with an unknown
+     * version, and a node below DS 10 that refused a filter in the last second (see {@link #markPeersBelowDS10}) but at
+     * NODE_LOCAL, count as nodes on {@link MessagingService#minimum_version}, a down one with an unknown version that is
+     * registered at a metadata version of Apache Cassandra as one on {@link MessagingService#VERSION_60}.
      */
     private static Set<Integer> peerVersions(String keyspace, ConsistencyLevel consistency)
     {
-        Set<Integer> versions = peerChecks.get(keyspace, consistency);
-        boolean local = readsFewerFilters(MessagingService.current_version)
-                        && !versions.contains(MessagingService.current_version);
-        boolean marked = consistency != ConsistencyLevel.NODE_LOCAL && isMarkedBelowDS10(keyspace);
-        if (!local && !marked)
-            return versions;
+        Set<Integer> versions = new TreeSet<>();
+        if (readsFewerFilters(MessagingService.current_version))
+            versions.add(MessagingService.current_version);
+        if (consistency != ConsistencyLevel.NODE_LOCAL && isMarkedBelowDS10(keyspace))
+            versions.add(MessagingService.minimum_version);
 
-        Set<Integer> all = new TreeSet<>(versions);
-        if (local)
-            all.add(MessagingService.current_version);
-        if (marked)
-            all.add(MessagingService.minimum_version);
-        return all;
+        for (InetAddressAndPort peer : DataStaxFeatureSupport.readPeers(keyspace, consistency, peer -> !versions.containsAll(versionsOf(peer))))
+            versions.addAll(versionsOf(peer));
+        return versions;
+    }
+
+    /** The versions that the given node adds to {@link #peerVersions}. */
+    private static Set<Integer> versionsOf(InetAddressAndPort endpoint)
+    {
+        Set<Integer> versions = new HashSet<>();
+        MessagingService messaging = MessagingService.instance();
+        messaging.forEachConnectionVersion(endpoint, version -> {
+            if (readsFewerFilters(version))
+                versions.add(version);
+        });
+
+        Integer version = messaging.versions.getRawIfKnown(endpoint);
+        if (version != null)
+        {
+            if (readsFewerFilters(version))
+                versions.add(version);
+        }
+        else if (DataStaxFeatureSupport.isAlive(endpoint))
+        {
+            // A live node of unknown version may be an Apache node: count it as one on the lowest version, which is
+            // the safe side for this check.
+            versions.add(MessagingService.minimum_version);
+        }
+        else if (registeredApacheVersion(endpoint))
+        {
+            // a down one may be back by the time the read is sent
+            versions.add(MessagingService.VERSION_60);
+        }
+        return versions;
     }
 
     /**
@@ -383,53 +431,6 @@ public class RowFilter
 
         peerMarks.remove(keyspace, expiresAtNanos);
         return false;
-    }
-
-    /**
-     * Whether the given node is a known, non-removed peer (see {@link Nodes}) that the failure detector considers
-     * alive.
-     * The failure detector is only asked about known peers, as it reports an error for unknown endpoints.
-     */
-    private static boolean isAlive(InetAddressAndPort endpoint)
-    {
-        IPeerInfo peer = Nodes.peers().get(endpoint);
-        return peer != null && !peer.isRemoved() && IFailureDetector.instance.isAlive(endpoint);
-    }
-
-    private static Set<Integer> computePeerVersions(String keyspace, @Nullable String datacenter)
-    {
-        Set<Integer> versions = new TreeSet<>();
-        MessagingService messaging = MessagingService.instance();
-        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
-        for (InetAddressAndPort endpoint : DataStaxFeatureSupport.readEndpoints(keyspace, datacenter))
-        {
-            if (endpoint.equals(self))
-                continue;
-
-            messaging.forEachConnectionVersion(endpoint, version -> {
-                if (readsFewerFilters(version))
-                    versions.add(version);
-            });
-
-            Integer version = messaging.versions.getRawIfKnown(endpoint);
-            if (version != null)
-            {
-                if (readsFewerFilters(version))
-                    versions.add(version);
-            }
-            else if (isAlive(endpoint))
-            {
-                // A live node of unknown version may be an Apache node: count it as one on the lowest version, which is
-                // the safe side for this check.
-                versions.add(MessagingService.minimum_version);
-            }
-            else if (registeredApacheVersion(endpoint))
-            {
-                // a down one may be back by the time the read is sent
-                versions.add(MessagingService.VERSION_60);
-            }
-        }
-        return Collections.unmodifiableSet(versions);
     }
 
     /**
@@ -1309,6 +1310,28 @@ public class RowFilter
     public RowFilter withoutDisjunctions()
     {
         return new RowFilter(root.withoutDisjunctions(), needsReconciliation, relaxable, indexHints, optimizerOptions);
+    }
+
+    /**
+     * Returns this filter with the provided expression added in conjunction with its root.
+     */
+    public RowFilter withUserExpression(UserExpression expression)
+    {
+        if (isUnsatisfiable())
+            return this;
+
+        FilterElement conjunction;
+        if (root.isDisjunction())
+        {
+            conjunction = new FilterElement(false, Collections.singletonList(expression), Collections.singletonList(root));
+        }
+        else
+        {
+            List<Expression> expressions = new ArrayList<>(root.expressions);
+            expressions.add(expression);
+            conjunction = new FilterElement(false, expressions, root.children);
+        }
+        return new RowFilter(conjunction, needsReconciliation, relaxable, indexHints, optimizerOptions);
     }
 
     public RowFilter restrict(Predicate<Expression> filter)
@@ -2370,9 +2393,13 @@ public class RowFilter
             {
                 if (expression.isOrderingExpression())
                     continue;
+                // a user expression may have no CQL form
+                String cql = expression.toCQLString(redaction);
+                if (cql.isEmpty())
+                    continue;
                 if (sb.length() > 0)
                     sb.append(isDisjunction ? " OR " : " AND ");
-                sb.append(expression.toCQLString(redaction));
+                sb.append(cql);
             }
             for (FilterElement child : children)
             {
@@ -3227,7 +3254,7 @@ public class RowFilter
                     && DatabaseDescriptor.getNewFeaturePeerVersionCheck() != Config.NewFeaturePeerVersionCheck.none)
                 {
                     // the coordinator rejects LIKE while the query can contact such a node (see
-                    // DataStaxFeatureSupport#nodesNotSupportingRead), but it may not know the node's version yet, or
+                    // DataStaxFeatureSupport#nodesNotSupporting), but it may not know the node's version yet, or
                     // the read may reach another datacenter
                     throw serializationRefused(version, "the LIKE operator needs DS 22");
                 }

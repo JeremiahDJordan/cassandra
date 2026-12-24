@@ -36,6 +36,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
@@ -134,7 +135,6 @@ import static org.apache.cassandra.utils.AbstractTypeGenerators.allowsEmpty;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.extractUDTs;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.forEachPrimitiveTypePair;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.forEachTypesPair;
-import static org.apache.cassandra.utils.AbstractTypeGenerators.getTypeSupport;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.overridePrimitiveTypeSupport;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.stringComparator;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.typeTree;
@@ -982,23 +982,6 @@ public class AbstractTypeTest
         assertions.assertAll();
     }
 
-    @Test
-    public void testImplementedCompatibility()
-    {
-        SoftAssertions assertions = new SoftAssertionsWithLimit(100);
-
-        forEachTypesPair(true, (l, r) -> {
-            if (l instanceof MultiCellCapableType && l.isMultiCell && ((MultiCellCapableType<?>) l).nameComparator().referencesDuration())
-                return;
-            if (r instanceof MultiCellCapableType && r.isMultiCell && ((MultiCellCapableType<?>) r).nameComparator().referencesDuration())
-                return;
-            assertions.assertThat(l.equals(r)).describedAs("equals symmetricity for %s and %s", l, r).isEqualTo(r.equals(l));
-            verifyTypesCompatibility(l, r, getTypeSupport(r).valueGen, assertions);
-        });
-
-        assertions.assertAll();
-    }
-
     private static Path compatibilityFile(CassandraVersion version)
     {
         return BASE_OUTPUT_PATH.resolve(String.format("%s.%s.json.gz", version.major, version.minor));
@@ -1016,7 +999,7 @@ public class AbstractTypeTest
         currentTypesCompatibility.store(compatibilityFile(CASSANDRA_VERSION));
     }
 
-    private static void verifyTypesCompatibility(AbstractType left, AbstractType right, Gen rightGen, SoftAssertions assertions)
+    static void verifyTypesCompatibility(AbstractType left, AbstractType right, Gen rightGen, SoftAssertions assertions)
     {
         if (left.equals(right))
             return;
@@ -1104,7 +1087,8 @@ public class AbstractTypeTest
         if (lt.isCompatibleWith(rt) && rt.isCompatibleWith(lt))
             return;
 
-        assertions.assertThat(l.getSerializer()).describedAs(typeRelDesc("should have different serializer to", l, r)).isNotEqualTo(r.getSerializer());
+        if (Objects.equals(l.getSerializer(), r.getSerializer()))
+            assertions.fail(typeRelDesc("should have different serializer to", l, r).value());
     }
     private static int sign(int value)
     {

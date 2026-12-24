@@ -248,45 +248,6 @@ public class EndpointStateTest
     }
 
     @Test
-    public void testStatesPastApache40NotSentAtVersion40() throws IOException
-    {
-        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
-        states.put(ApplicationState.HOST_ID, valueFactory.hostId(UUID.randomUUID()));
-        states.put(ApplicationState.X8, VersionedValue.unsafeMakeVersionedValue("x8", 1));
-        states.put(ApplicationState.X9, VersionedValue.unsafeMakeVersionedValue("x9", 2));
-        states.put(ApplicationState.X10, VersionedValue.unsafeMakeVersionedValue("x10", 3));
-        EndpointState state = new EndpointState(new HeartBeatState(0), states);
-
-        // Apache Cassandra 4.0 knows 29 states and 4.1 30
-        assertEquals(Set.of(ApplicationState.HOST_ID, ApplicationState.X8), receivedStates(state, MessagingService.VERSION_40));
-
-        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_22 })
-            assertEquals(states.keySet(), receivedStates(state, version));
-    }
-
-    @Test
-    public void testPortOnlyAddressStatesDropped() throws IOException
-    {
-        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
-        states.put(ApplicationState.HOST_ID, valueFactory.hostId(UUID.randomUUID()));
-        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue("9042", 1));
-        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue("7000", 2));
-        EndpointState portsOnly = new EndpointState(new HeartBeatState(0), states);
-
-        states = new EnumMap<>(ApplicationState.class);
-        states.put(ApplicationState.HOST_ID, valueFactory.hostId(UUID.randomUUID()));
-        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, valueFactory.nativeaddressAndPort(InetAddressAndPort.getByName("[2001:db8::1]:9042")));
-        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, valueFactory.internalAddressAndPort(InetAddressAndPort.getByName("127.0.0.2:7000")));
-        EndpointState addresses = new EndpointState(new HeartBeatState(0), states);
-
-        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_20 })
-        {
-            assertEquals(Set.of(ApplicationState.HOST_ID), receivedStates(portsOnly, version));
-            assertEquals(states.keySet(), receivedStates(addresses, version));
-        }
-    }
-
-    @Test
     public void testDiskUsageAndSSTableVersionsAtDataStax40() throws IOException
     {
         // DataStax 4.0 has DISK_USAGE at ordinal 18 and SSTABLE_VERSIONS at 19
@@ -330,6 +291,45 @@ public class EndpointStateTest
         for (int i = in.readInt(); i > 0; i--)
             written.put(in.readInt(), VersionedValue.serializer.deserialize(in, version).value);
         return written;
+    }
+
+    @Test
+    public void testStatesPastApache40NotSentAtVersion40() throws IOException
+    {
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.HOST_ID, valueFactory.hostId(UUID.randomUUID()));
+        states.put(ApplicationState.X8, VersionedValue.unsafeMakeVersionedValue("x8", 1));
+        states.put(ApplicationState.X9, VersionedValue.unsafeMakeVersionedValue("x9", 2));
+        states.put(ApplicationState.X10, VersionedValue.unsafeMakeVersionedValue("x10", 3));
+        EndpointState state = new EndpointState(new HeartBeatState(0), states);
+
+        // Apache Cassandra 4.0 knows 29 states and 4.1 30
+        assertEquals(Set.of(ApplicationState.HOST_ID, ApplicationState.X8), receivedStates(state, MessagingService.VERSION_40));
+
+        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_22 })
+            assertEquals(states.keySet(), receivedStates(state, version));
+    }
+
+    @Test
+    public void testPortOnlyAddressStatesDropped() throws IOException
+    {
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.HOST_ID, valueFactory.hostId(UUID.randomUUID()));
+        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue("9042", 1));
+        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue("7000", 2));
+        EndpointState portsOnly = new EndpointState(new HeartBeatState(0), states);
+
+        states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.HOST_ID, valueFactory.hostId(UUID.randomUUID()));
+        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, valueFactory.nativeaddressAndPort(InetAddressAndPort.getByName("[2001:db8::1]:9042")));
+        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, valueFactory.internalAddressAndPort(InetAddressAndPort.getByName("127.0.0.2:7000")));
+        EndpointState addresses = new EndpointState(new HeartBeatState(0), states);
+
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_20 })
+        {
+            assertEquals(Set.of(ApplicationState.HOST_ID), receivedStates(portsOnly, version));
+            assertEquals(states.keySet(), receivedStates(addresses, version));
+        }
     }
 
     private static Set<ApplicationState> receivedStates(EndpointState state, int version) throws IOException

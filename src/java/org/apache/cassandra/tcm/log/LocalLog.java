@@ -52,7 +52,6 @@ import org.apache.cassandra.concurrent.Interruptible;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.exceptions.StartupException;
-import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -334,7 +333,6 @@ public abstract class LocalLog implements Closeable
         {
             processingLock.unlock();
         }
-        PeerCheckCache.peersChanged();
     }
 
     /**
@@ -379,7 +377,6 @@ public abstract class LocalLog implements Closeable
             }
             if (!committed.compareAndSet(prev, next))
                 throw new IllegalStateException("Cluster metadata changed while publishing from gossip");
-            PeerCheckCache.peersChanged();
             for (ChangeListener listener : changeListeners)
             {
                 if (listener.followsGossipMode())
@@ -1074,7 +1071,6 @@ public abstract class LocalLog implements Closeable
         addListener(new MetadataSnapshotListener());
         addListener(new ClientNotificationListener());
         addListener(new UpgradeMigrationListener());
-        addListener(PeerCheckCache.metadataListener);
         if (DatabaseDescriptor.getAccordTransactionsEnabled())
             addListener(AccordService.MetadataChangeListener.instance);
     }

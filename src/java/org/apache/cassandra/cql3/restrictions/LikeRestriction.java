@@ -23,8 +23,6 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
-import org.apache.cassandra.config.Config;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.LikePatterns;
@@ -36,10 +34,8 @@ import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.LocalStrategy;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
-import org.apache.cassandra.schema.KeyspaceMetadata;
-import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
 
@@ -95,23 +91,13 @@ public final class LikeRestriction
 
     /**
      * Rejects a LIKE restriction on the given column while the read can contact a node below DS 22 (see
-     * {@link DataStaxFeatureSupport#nodesNotSupportingRead}), unless {@link Config#new_feature_peer_version_check}
-     * is {@code none}: such a node may evaluate the pattern with other semantics, and return wrong rows.
+     * {@link DataStaxFeatureSupport#nodesNotSupporting}): such a node may evaluate the pattern with other semantics, and
+     * return wrong rows.
      */
     static void checkReplicasSupportLike(ColumnMetadata columnDef, ConsistencyLevel consistency)
     {
-        // only this node holds the rows of virtual and local tables
-        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(columnDef.ksName);
-        if (keyspace != null
-            && (keyspace.kind == KeyspaceMetadata.Kind.VIRTUAL
-                || keyspace.params.replication.klass == LocalStrategy.class))
-            return;
-
-        if (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
-            return;
-
         Set<InetAddressAndPort> unsupported =
-            DataStaxFeatureSupport.nodesNotSupportingRead(columnDef.ksName, consistency);
+            DataStaxFeatureSupport.nodesNotSupporting(columnDef.ksName, consistency, MessagingService::isDataStax22OrLater);
         if (!unsupported.isEmpty())
             throw invalidRequest(LIKE_UNSUPPORTED_BY_NODES_MESSAGE, columnDef.name, unsupported);
     }

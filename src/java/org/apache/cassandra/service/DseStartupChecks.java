@@ -276,7 +276,7 @@ public final class DseStartupChecks
             for (File directory : list(dataDirectory.resolve(SchemaConstants.SYSTEM_KEYSPACE_NAME)))
             {
                 String table = StringUtils.substringBefore(directory.name(), "-");
-                started |= table.equals(SystemKeyspace.LOCAL) && isDirectory(directory);
+                started |= table.equals(SystemKeyspace.LOCAL) && isTable(directory);
                 if (SYSTEM_TABLES_DSE_LACKS.contains(table))
                     otherFiles |= holdsFile(directory);
             }
@@ -284,7 +284,7 @@ public final class DseStartupChecks
             {
                 for (File directory : list(dataDirectory.resolve(table.getKey())))
                 {
-                    if (directory.name().startsWith(table.getValue() + '-') && isDirectory(directory))
+                    if (directory.name().startsWith(table.getValue() + '-') && isTable(directory))
                         dse6Table = directory;
                 }
             }
@@ -294,7 +294,7 @@ public final class DseStartupChecks
                 String name = table.getValue() + '-' + TableId.unsafeDeterministic(table.getKey(), table.getValue()).toHexString();
                 for (File directory : list(dataDirectory.resolve(table.getKey())))
                 {
-                    if (directory.name().equals(name) && isDirectory(directory))
+                    if (directory.name().equals(name) && isTable(directory))
                         dseTable = directory;
                 }
             }
@@ -335,19 +335,22 @@ public final class DseStartupChecks
         return false;
     }
 
-    private static boolean isDirectory(File file) throws StartupException
+    /** Whether {@code file} is a directory, or a link to a missing one, as of a disk that is not mounted. */
+    private static boolean isTable(File file) throws StartupException
     {
         BasicFileAttributes attributes = attributes(file);
-        return attributes != null && attributes.isDirectory();
+        return attributes == null || attributes.isDirectory();
     }
 
-    /** The attributes of {@code file}, null if it is absent, as the target of a link can be. */
+    /**
+     * The attributes of {@code file}, null for a link to a missing file; unlike File.isFile and File.isDirectory, refuses
+     * the start if they cannot be read.
+     */
     @Nullable
     private static BasicFileAttributes attributes(File file) throws StartupException
     {
         try
         {
-            // not File.isFile or File.isDirectory, which are false too for a file in a directory that cannot be searched
             return Files.readAttributes(file.toPath(), BasicFileAttributes.class);
         }
         catch (NoSuchFileException e)

@@ -519,9 +519,10 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * Rejects the creation of a vector index if the current on-disk format version, or that of the other indexes of the
-     * table's sstables, doesn't support vectors. Only checked where the index is created: a node on an older version
-     * applies a committed vector index, and the later schema changes of its table, and fails to build the index.
+     * Rejects the creation of a vector index if the on-disk format version of the other indexes of the table's sstables
+     * doesn't support vectors. A table with a vector index writes in a version that does (see {@link Version#forTable}).
+     * Only checked where the index is created: a node whose sstables have older indexes applies a committed vector index,
+     * and the later schema changes of its table, and fails to build the index.
      */
     public static void validateVectorVersion(TableMetadata table, IndexMetadata index)
     {
@@ -530,15 +531,11 @@ public class StorageAttachedIndex implements Index
         if (target == null || !TypeUtil.cellValueType(target.left, target.right).isVector())
             return;
 
-        if (!Version.current(table.keyspace).onOrAfter(Version.JVECTOR_EARLIEST))
-            throw new InvalidRequestException(vectorUnsupportedByCurrentVersionError(Version.current(table.keyspace)));
-
-        // Also, any pre-existing indexes must be in a version compatible with vectors.
         ColumnFamilyStore baseCfs = Schema.instance.getColumnFamilyStoreInstance(table.id);
         StorageAttachedIndexGroup indexGroup = baseCfs == null ? null : StorageAttachedIndexGroup.getIndexGroup(baseCfs);
-        Version withoutJVector = indexGroup == null ? null : indexGroup.versionWithoutJVector();
-        if (withoutJVector != null)
-            throw new InvalidRequestException(vectorUnsupportedByExistingVersionError(withoutJVector));
+        Version minVersion = indexGroup == null ? null : indexGroup.getMinVersion();
+        if (minVersion != null && !minVersion.onOrAfter(Version.JVECTOR_EARLIEST))
+            throw new InvalidRequestException(vectorUnsupportedByExistingVersionError(minVersion));
     }
 
     /**
@@ -852,7 +849,7 @@ public class StorageAttachedIndex implements Index
                 cannotBuildReason = "could not delete the Apache Cassandra components of an index of the same name";
             // Those of an index of the same name are gone: the components in Apache Cassandra's format that flushes and
             // builds write from now on in an Apache compatibility mode are this index's
-            if (cannotBuildReason == null && Version.forNewComponents(baseCfs.keyspace.getName()).isApache())
+            if (cannotBuildReason == null && Version.writesApacheFormat())
                 indexContext.setUsesApacheComponents(true);
 
             // A descriptor cached for another index of the table may still describe the deleted components, which
@@ -1204,25 +1201,18 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
-     * @return the error message if this is a vector index and either the current on-disk format version or the
-     * version of other indexes on the existing SSTables doesn't support vectors, or {@code null} otherwise
+     * @return the error message if this is a vector index and the version of other indexes on the existing SSTables
+     * doesn't support vectors, or {@code null} otherwise
      */
     private String vectorVersionIncompatibility(StorageAttachedIndexGroup indexGroup)
     {
         if (!indexContext.isVector())
             return null;
 
-        // The current version must support vectors
-        Version currentVersion = indexContext.version();
-        if (currentVersion.compareTo(Version.JVECTOR_EARLIEST) < 0)
-            return vectorUnsupportedByCurrentVersionError(currentVersion);
-
-        // Also, any pre-existing indexes must be in a version compatible with vectors
-        Version withoutJVector = indexGroup.versionWithoutJVector();
-        if (withoutJVector != null)
-            return vectorUnsupportedByExistingVersionError(withoutJVector);
-
-        return null;
+        Version minVersion = indexGroup.getMinVersion();
+        return minVersion != null && minVersion.compareTo(Version.JVECTOR_EARLIEST) < 0
+               ? vectorUnsupportedByExistingVersionError(minVersion)
+               : null;
     }
 
     private void checkCanBuild()
@@ -1342,6 +1332,9 @@ public class StorageAttachedIndex implements Index
 
     private Future<?> startInitialBuild(ColumnFamilyStore baseCfs, boolean validate, boolean skipIndexBuild)
     {
+        // The table takes a version that can write the new index, which the memtables created from the flush below use.
+        StorageAttachedIndexGroup.getIndexGroup(baseCfs).currentVersion();
+
         if (skipIndexBuild)
         {
             logger.info("Skipping initialization task for {}.{} after flushing memtable", baseCfs.metadata(), indexContext.getIndexName());
@@ -1371,7 +1364,7 @@ public class StorageAttachedIndex implements Index
         StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
         assert indexGroup != null;
 
-        // verify the compatibility of the on-disk format version with the vector index
+        // Any pre-existing indexes must be in a version compatible with the vector index
         String vectorVersionError = vectorVersionIncompatibility(indexGroup);
         if (vectorVersionError != null)
             throw new FeatureNeedsIndexRebuildException(vectorVersionError);
@@ -1420,29 +1413,38 @@ public class StorageAttachedIndex implements Index
         return FutureCombiner.allOf(futures);
     }
 
-    @VisibleForTesting
-    public static String vectorUnsupportedByCurrentVersionError(Version currentVersion)
-    {
-        return String.format("The current configured on-disk format version %s does not support vector indexes. " +
-                             "The minimum version that supports vectors is %s. " +
-                             "The on-disk format version can be set via the -D%s system property.",
-                             currentVersion,
-                             Version.JVECTOR_EARLIEST,
-                             CassandraRelevantProperties.SAI_CURRENT_VERSION.name());
-    }
-
-    @VisibleForTesting
     public static String vectorUnsupportedByExistingVersionError(Version existingVersion)
     {
-        return String.format("The current sstables have other indexes using the on-disk format version %s, " +
-                             "which is not compatible with vector indexes. " +
-                             "The minimum version that supports vectors is %s. " +
-                             "The on-disk format version can be set via the -D%s system property, " +
-                             "and the indexes on the sstables can be upgraded via nodetool upgradesstables." +
-                             "Then it will be needed to rebuild the index after the upgrade.",
+        return String.format("The sstables of the table have SAI components in the on-disk format version %s, " +
+                             "which does not support vector indexes. " +
+                             "The minimum version that supports vectors is %s. %s " +
+                             "Then run nodetool upgradesstables -a to upgrade the existing indexes, " +
+                             "and create this index again or, if it exists, rebuild it. The version can be " +
+                             "restored afterwards.",
                              existingVersion,
                              Version.JVECTOR_EARLIEST,
-                             CassandraRelevantProperties.SAI_CURRENT_VERSION.name());
+                             selectVectorVersion());
+    }
+
+    public static String vectorUnsupportedByComponentsVersionError(Version componentsVersion)
+    {
+        return String.format("The SAI components written for the sstable use the on-disk format version %s, " +
+                             "which does not support vector indexes. " +
+                             "The minimum version that supports vectors is %s. %s " +
+                             "Sstables whose SAI components are older than %s need nodetool upgradesstables -a, " +
+                             "then a rebuild of the index.",
+                             componentsVersion,
+                             Version.JVECTOR_EARLIEST,
+                             selectVectorVersion(),
+                             Version.JVECTOR_EARLIEST);
+    }
+
+    private static String selectVectorVersion()
+    {
+        return String.format("Select version %s or later for the keyspace in the configured SAI version selector, " +
+                             "or with the -D%s system property under the default selector.",
+                             Version.JVECTOR_EARLIEST,
+                             CassandraRelevantProperties.SAI_CURRENT_VERSION.getKey());
     }
 
     /**
@@ -1542,7 +1544,6 @@ public class StorageAttachedIndex implements Index
         return this::startPreJoinTask;
     }
 
-    @VisibleForTesting
     public boolean canFlushFromMemtableIndex()
     {
         return canFlushFromMemtableIndex;

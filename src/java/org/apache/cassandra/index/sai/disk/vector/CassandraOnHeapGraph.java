@@ -185,8 +185,6 @@ public class CassandraOnHeapGraph<T> implements Accountable
     private final ExplicitThreadLocal<GraphSearcherAccessManager> searchers;
 
     private final boolean forSearching;
-    // the version whose graph options and jvector file format the graph is built and written with
-    private final Version version;
 
     /**
      * @param forSearching if true, vectorsByKey will be initialized and populated with vectors as they are added
@@ -197,7 +195,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
     }
 
     /**
-     * @param version the version whose graph options the graph is built with and whose product quantization it writes
+     * @param version the version whose JVector file format the graph is built for: the components' version for an
+     *                SSTable segment, the index's version for a memtable
      */
     public CassandraOnHeapGraph(IndexContext context, boolean forSearching, Memtable memtable, Version version)
     {
@@ -227,15 +226,14 @@ public class CassandraOnHeapGraph<T> implements Accountable
         vectorsByKey = forSearching ? new NonBlockingHashMap<>() : null;
         invalidVectorBehavior = forSearching ? InvalidVectorBehavior.FAIL : InvalidVectorBehavior.IGNORE;
 
-        this.version = version;
         int jvectorVersion = version.onDiskFormat().jvectorFileFormatVersion();
         // Assume true until we observe otherwise.
         allVectorsAreUnitLength = true;
 
         // This is only a warning since it's not a fatal error to write without hierarchy
         if (indexConfig.isHierarchyEnabled() && jvectorVersion < 4)
-            logger.warn("Hierarchical graphs configured but node configured with V3OnDiskFormat.JVECTOR_VERSION {}. " +
-                        "Skipping setting for {}", jvectorVersion, indexConfig.getIndexName());
+            logger.warn("Hierarchical graphs configured but SAI version {} writes JVector format {}. " +
+                        "Skipping setting for {}", version, jvectorVersion, indexConfig.getIndexName());
 
         JVectorVersionUtil.applyGraphBuilderSettings();
         builder = new GraphIndexBuilder(vectorValues,
@@ -851,7 +849,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
 
             // compute and write PQ
             long pqOffset = pqOutput.getFilePointer();
-            var compressor = writePQ(pqOutput.asSequentialWriter(), remappedPostings, perIndexComponents.context(), version, writeFusedPQ);
+            var compressor = writePQ(pqOutput.asSequentialWriter(), remappedPostings, perIndexComponents.context(), perIndexComponents.version(), writeFusedPQ);
             long pqLength = pqOutput.getFilePointer() - pqOffset;
 
             // write postings

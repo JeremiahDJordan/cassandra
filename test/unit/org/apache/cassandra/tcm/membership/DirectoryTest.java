@@ -224,6 +224,21 @@ public class DirectoryTest
         assertEquals(Version.V10, dir.commonSerializationVersion);
     }
 
+    /** The upgraded node hides the other one of the same release from the lowest version. */
+    @Test
+    public void allNodesUpgradedTest()
+    {
+        Location DC1_R1 = new Location("datacenter1", "rack1");
+        NodeAddresses old = addresses(2);
+        Directory dir = new Directory().with(addresses(1), DC1_R1, NodeVersion.CURRENT)
+                                       .with(old, DC1_R1, new NodeVersion(NodeVersion.CURRENT.cassandraVersion, Version.OLD));
+        assertTrue(dir.clusterMinVersion.isUpgraded());
+        assertFalse(dir.allNodesUpgraded);
+
+        assertTrue(dir.withNodeVersion(dir.peerId(old.broadcastAddress), NodeVersion.CURRENT).allNodesUpgraded);
+        assertTrue(dir.withNodeState(dir.peerId(old.broadcastAddress), NodeState.LEFT).allNodesUpgraded);
+    }
+
     private static NodeAddresses addresses(int i)
     {
         return new NodeAddresses(endpoint(i));

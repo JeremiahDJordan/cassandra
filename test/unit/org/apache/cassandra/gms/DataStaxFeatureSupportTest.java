@@ -59,8 +59,8 @@ public class DataStaxFeatureSupportTest extends CQLTester
     }
 
     /**
-     * The bytes count as DataStax 5.0 does while a node that hasn't left announced a DataStax version before DS 30, or,
-     * with no version known, isn't registered at a cluster metadata version.
+     * The bytes count as DataStax 5.0 does while a node that hasn't left isn't registered at a cluster metadata version
+     * and announced a DataStax version before DS 30, or none that is known.
      */
     @Test
     public void testCountsBytesAsDataStax50()
@@ -69,26 +69,22 @@ public class DataStaxFeatureSupportTest extends CQLTester
 
         updateDirectory(directory -> directory.with(new NodeAddresses(PEER), new Location("dc1", "rack1"), NodeVersion.CURRENT));
         assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isFalse();
-        MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_22);
-        assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isTrue();
-        MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_30);
-        assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isFalse();
-        MessagingService.instance().versions.set(PEER, MessagingService.VERSION_60);
-        assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isFalse();
 
-        MessagingService.instance().versions.reset(PEER);
         NodeVersion old = new NodeVersion(new CassandraVersion("5.0.0"), Version.OLD);
         updateDirectory(directory -> directory.withNodeVersion(directory.peerId(PEER), old));
         assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isTrue();
-
+        MessagingService.instance().versions.set(PEER, MessagingService.VERSION_50);
+        assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isFalse();
         MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_22);
+        assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isTrue();
+
         updateDirectory(directory -> directory.withNodeState(directory.peerId(PEER), NodeState.LEFT));
         assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isFalse();
     }
 
     /**
      * A node that hasn't left is before 5.0 while it announced a messaging version before 5.0, whatever its release
-     * version, and then column filters fetch every static column.
+     * version, and then column filters fetch every static column. One registered at a cluster metadata version isn't.
      */
     @Test
     public void testHasNodesBefore50()
@@ -99,6 +95,9 @@ public class DataStaxFeatureSupportTest extends CQLTester
         assertThat(DataStaxFeatureSupport.hasNodesBefore50()).isFalse();
 
         updateDirectory(directory -> directory.with(new NodeAddresses(OLD_PEER), new Location("dc1", "rack1"), NodeVersion.CURRENT));
+        assertThat(DataStaxFeatureSupport.hasNodesBefore50()).isFalse();
+        NodeVersion old = new NodeVersion(NodeVersion.CURRENT.cassandraVersion, Version.OLD);
+        updateDirectory(directory -> directory.withNodeVersion(directory.peerId(OLD_PEER), old));
         assertThat(DataStaxFeatureSupport.hasNodesBefore50()).isFalse();
         for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_12 })
         {

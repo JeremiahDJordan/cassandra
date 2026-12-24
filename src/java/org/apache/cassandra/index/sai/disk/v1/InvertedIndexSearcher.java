@@ -26,7 +26,6 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.function.IntSupplier;
 
 import com.google.common.base.MoreObjects;
 
@@ -53,6 +52,7 @@ import org.apache.cassandra.index.sai.disk.TermsIterator;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.postings.IntersectingPostingList;
+import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.MulticastQueryEventListeners;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
@@ -64,10 +64,8 @@ import org.apache.cassandra.index.sai.utils.BM25Utils.EagerDocTF;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
-import org.apache.cassandra.index.sai.utils.RangeUtil;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
-import org.apache.cassandra.index.sai.utils.SoftLimitUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
@@ -146,40 +144,6 @@ public class InvertedIndexSearcher extends IndexSearcher
         return toPrimaryKeyIterator(postingList, context);
     }
 
-    /**
-     * Estimates the expected number of matching rows this segment will need to produce to satisfy the query limit.
-     * <p>
-     * Under the assumption of mostly uniform data distribution across segments, the number of matching rows
-     * contributed by this segment follows a binomial distribution. It computes the quantile corresponding
-     * to 99.99% confidence to prevent unnecessary queue refills from statistical variance while keeping resource
-     * allocation minimal.
-     * <p>
-     * The fraction of the data held by this segment is the number of segment rows that fall in the queried key range,
-     * divided by the number of rows in the key range in all sstables and memtables read by the query
-     * (see {@link QueryContext#estimatedRowsInQueryRange()}). Both are estimated from ring arithmetic only,
-     * assuming rows are uniformly distributed over the token span, so no I/O is needed.
-     *
-     * @param keyRange the key range restricting the query
-     * @param context the query context containing the global query limit
-     * @return the expected number of rows to be consumed from this segment
-     */
-    private int expectedRows(AbstractBounds<PartitionPosition> keyRange, QueryContext context)
-    {
-        int rowLimit = context.rowLimit();
-        if (rowLimit == Integer.MAX_VALUE)
-            return rowLimit;
-
-        long totalRowsInRange = context.estimatedRowsInQueryRange();
-        assert totalRowsInRange >= 0 : "The query controller must set the estimate of the rows in the query range";
-        // without the estimate, which can only happen with assertions disabled, the limit is not spread
-        if (totalRowsInRange < 0)
-            return rowLimit;
-
-        long segmentRowsInRange = RangeUtil.estimateRowsInRange(sstable, metadata, keyRange);
-        double fraction = Math.min(1.0, (double) segmentRowsInRange / Math.max(1, totalRowsInRange));
-        return SoftLimitUtil.expectedSubsetItems(rowLimit, fraction, 0.9999);
-    }
-
     private PostingList searchPosting(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context)
     {
         if (logger.isTraceEnabled())
@@ -194,7 +158,6 @@ public class InvertedIndexSearcher extends IndexSearcher
             return reader.exactMatch(term, listener, context);
         }
 
-        IntSupplier expectedRows = () -> expectedRows(keyRange, context);
         if (exp.isLiteralTermRange())
         {
             QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(context, perColumnEventListener);
@@ -203,14 +166,14 @@ public class InvertedIndexSearcher extends IndexSearcher
             // before the term equal to an exclusive upper bound.
             var start = exp.getLiteralRangeScanStart(version);
             var end = exp.getEncodedUpperBoundByteComparable(version);
-            return reader.rangeMatch(start, end, exp.upper == null || exp.upper.inclusive, listener, context, expectedRows);
+            return reader.rangeMatch(start, end, exp.upper == null || exp.upper.inclusive, listener, context, new SegmentRows(keyRange));
         }
         else if (exp.getOp() == Expression.Op.RANGE)
         {
             QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(context, perColumnEventListener);
             var lower = exp.getEncodedLowerBoundByteComparable(version);
             var upper = exp.getEncodedUpperBoundByteComparable(version);
-            return reader.rangeMatch(filterRangeResults ? exp : null, lower, upper, listener, context, expectedRows);
+            return reader.rangeMatch(filterRangeResults ? exp : null, lower, upper, listener, context, new SegmentRows(keyRange));
         }
         else if (exp.getOp() == Expression.Op.PREFIX)
         {
@@ -222,7 +185,7 @@ public class InvertedIndexSearcher extends IndexSearcher
             // filterRangeResults is about), so the scan bounds delimit exactly the terms starting with the prefix.
             var lower = version.onDiskFormat().encodeForTrie(exp.lower.value.encoded, indexContext.getValidator());
             var upper = exp.getPrefixUpperBoundByteComparable(version);
-            return reader.rangeMatch(lower, upper, false, listener, context, expectedRows);
+            return reader.rangeMatch(lower, upper, false, listener, context, new SegmentRows(keyRange));
         }
         else if (exp.getOp() == Expression.Op.AUTOMATON)
         {
@@ -230,7 +193,7 @@ public class InvertedIndexSearcher extends IndexSearcher
             // dictionary with the expression's compiled automaton and union the posting lists of the accepted
             // terms. Only supported on non-composite literal indexes (guarded by IndexContext#supports at the
             // CQL layer).
-            return searchAutomatonPostings(exp.getAutomaton(), exp.getAutomatonCommonPrefix(), context, expectedRows);
+            return searchAutomatonPostings(exp.getAutomaton(), exp.getAutomatonCommonPrefix(), context, new SegmentRows(keyRange));
         }
         throw new IllegalArgumentException(indexContext.logMessage("Unsupported expression: " + exp));
     }
@@ -239,7 +202,7 @@ public class InvertedIndexSearcher extends IndexSearcher
      * Returns the union of the posting lists of all terms in this segment matching the automaton (consistent with
      * what {@code searchPosting} returns for {@code Expression.Op.RANGE}).
      */
-    private PostingList searchAutomatonPostings(CompiledAutomaton automaton, byte[] commonPrefix, QueryContext context, IntSupplier expectedRows)
+    private PostingList searchAutomatonPostings(CompiledAutomaton automaton, byte[] commonPrefix, QueryContext context, LazyMergePostingList.Rows rows)
     {
         // Automaton intersection runs directly over the stored term bytes, which only line up with the raw value
         // bytes for non-composite literal types (see OnDiskFormat#encodeForTrie).
@@ -247,7 +210,7 @@ public class InvertedIndexSearcher extends IndexSearcher
             throw new IllegalStateException(indexContext.logMessage("Automaton matching is only supported on non-composite literal indexes"));
 
         QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(context, perColumnEventListener);
-        return reader.intersect(automaton, commonPrefix, listener, context, expectedRows);
+        return reader.intersect(automaton, commonPrefix, listener, context, rows);
     }
 
     private Cell<?> readColumn(SSTableReader sstable, PrimaryKey primaryKey)

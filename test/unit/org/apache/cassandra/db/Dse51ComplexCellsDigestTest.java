@@ -43,8 +43,7 @@ import static org.junit.Assert.assertNotEquals;
  */
 public class Dse51ComplexCellsDigestTest extends CQLTester
 {
-    // the memtables DataStax 4.0 has, which the schema of the mode can hold
-    private static final String[] MEMTABLES = { "skiplist", "trie", "trie_stage1" };
+    private static final String[] MEMTABLES = { "skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3" };
     private static final StorageCompatibilityMode[] OTHER_MODES = { StorageCompatibilityMode.NONE,
                                                                      StorageCompatibilityMode.UPGRADING };
 

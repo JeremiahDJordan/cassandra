@@ -93,6 +93,7 @@ public class Config
     public ParameterizedClass crypto_provider;
     public ParameterizedClass network_authorizer;
     public ParameterizedClass cidr_authorizer;
+    public boolean system_keyspaces_filtering = false;
 
     @Replaces(oldName = "permissions_validity_in_ms", converter = Converters.MILLIS_DURATION_INT, deprecated = true)
     public volatile DurationSpec.IntMillisecondsBound permissions_validity = new DurationSpec.IntMillisecondsBound("2s");
@@ -322,6 +323,8 @@ public class Config
     public ParameterizedClass internode_authenticator;
 
     public boolean traverse_auth_from_root = false;
+
+    public boolean grant_all_held_permissions = true;
 
     /*
      * RPC address and interface refer to the address/interface used for the native protocol used to communicate with
@@ -1454,11 +1457,11 @@ public class Config
     }
 
     /**
-     * How the requests using a feature that older nodes don't support, or evaluate differently, check the messaging
-     * versions of the other nodes (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}): LIKE restrictions
-     * and the DataStax-only SELECT features, which every node that the query can contact must evaluate the same way,
-     * ANN options, index hints and SAI optimizer options, which they must read, and CREATE INDEX on blob values, which
-     * every node must support.
+     * How the requests using a feature that older nodes don't support check the messaging versions of the other nodes
+     * (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}): the DataStax-only filters, ANN options, index
+     * hints, SAI optimizer options and GROUP BY functions, which every node that the query can contact must read, and
+     * LIKE restrictions, which it must evaluate the same way, and CREATE INDEX on blob values, which every node must
+     * support.
      */
     public enum NewFeaturePeerVersionCheck
     {

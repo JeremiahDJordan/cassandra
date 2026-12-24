@@ -44,6 +44,7 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataValue;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
@@ -271,6 +272,9 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
                 // update tables and views
                 delta.tables.altered.forEach(diff -> alterTable(keyspace, diff.after));
                 delta.views.altered.forEach(diff -> alterView(keyspace, diff.after));
+                // the reloaded stores read and write with the updated tables
+                delta.tables.altered.forEach(diff -> maybeInvalidateRowCache(diff.before, diff.after));
+                delta.views.altered.forEach(diff -> maybeInvalidateRowCache(diff.before.metadata, diff.after.metadata));
 
                 // deal with all added, and altered views
                 keyspace.viewManager.reload(keyspaces.get(keyspace.getName()).get());
@@ -424,6 +428,16 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
     {
         SchemaDiagnostics.tableCreating(Schema.instance, view.metadata);
         keyspace.initCf(view.metadata, true, DatabaseDescriptor.isClientOrToolInitialized());
+    }
+
+    /**
+     * Writes don't invalidate cached partitions while the table caches no rows, and a partition isn't cached again with
+     * more rows while it is in the cache.
+     */
+    private static void maybeInvalidateRowCache(TableMetadata before, TableMetadata after)
+    {
+        if (before.params.caching.rowsPerPartitionToCache() != after.params.caching.rowsPerPartitionToCache())
+            CacheService.instance.invalidateRowCacheForCf(after);
     }
 
     private void alterTable(Keyspace keyspace, TableMetadata updated)

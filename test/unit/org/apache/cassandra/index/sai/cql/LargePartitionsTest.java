@@ -81,10 +81,10 @@ public class LargePartitionsTest extends SAITester.Versioned
             {
                 Assertions.assertThatThrownBy(() -> execute("SELECT * FROM %s WHERE k = 2 ORDER BY n LIMIT " + LARGE_PARTITION_SIZE))
                           .isInstanceOf(InvalidRequestException.class)
-                          .hasMessageContaining("Those versions index partitions rather than rows");
+                          .hasMessageContaining("needs SAI indexes that map terms to rows");
                 Assertions.assertThatThrownBy(() -> execute("SELECT * FROM %s ORDER BY t LIMIT " + LARGE_PARTITION_SIZE))
                           .isInstanceOf(InvalidRequestException.class)
-                          .hasMessageContaining("Those versions index partitions rather than rows");
+                          .hasMessageContaining("needs SAI indexes that map terms to rows");
             }
 
             // test ANN

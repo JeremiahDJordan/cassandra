@@ -135,18 +135,25 @@ python --version
 virtualenv --version
 
 # cheap trick to ensure dependency libraries are in place. allows us to stash only project specific build artifacts.
-ant -quiet -silent resolver-dist-lib
+. "${CASSANDRA_DIR}/.build/sh/_libs-resolved.sh"
+libs_resolved || ant -quiet -silent resolver-dist-lib
 
 # Set up venv with dtest dependencies
 set -e # enable immediate exit if venv setup fails
 
-# fresh virtualenv and test logs results everytime
-[[ "/" == "${DIST_DIR}" ]] || rm -rf "${DIST_DIR}/venv" "${DIST_DIR}/test/{html,output,logs}"
+# fresh test logs results everytime
+[[ "/" == "${DIST_DIR}" ]] || rm -rf "${DIST_DIR}/test/{html,output,logs}"
 
-# re-use when possible the pre-installed virtualenv found in the cassandra2004_test docker image
-virtualenv-clone ${BUILD_HOME}/env${python_version} ${DIST_DIR}/venv || virtualenv --python=python${python_version} ${DIST_DIR}/venv
-source ${DIST_DIR}/venv/bin/activate
-pip3 install --exists-action w -r ${CASSANDRA_DTEST_DIR}/requirements.txt
+# fresh virtualenv everytime, unless DTEST_VENV_READY says that it was made for this run, with the requirements installed
+if [ "${DTEST_VENV_READY}" == "yes" ] ; then
+  source ${DIST_DIR}/venv/bin/activate
+else
+  [[ "/" == "${DIST_DIR}" ]] || rm -rf "${DIST_DIR}/venv"
+  # re-use when possible the pre-installed virtualenv found in the cassandra2004_test docker image
+  virtualenv-clone ${BUILD_HOME}/env${python_version} ${DIST_DIR}/venv || virtualenv --python=python${python_version} ${DIST_DIR}/venv
+  source ${DIST_DIR}/venv/bin/activate
+  pip3 install --exists-action w -r ${CASSANDRA_DTEST_DIR}/requirements.txt
+fi
 pip3 freeze
 
 ################################

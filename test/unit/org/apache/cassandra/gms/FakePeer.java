@@ -21,15 +21,13 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.nodes.Nodes;
-import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.tcm.membership.Location;
 
 /**
  * A fake peer in the ring of a single-node test, to test the checks of {@link DataStaxFeatureSupport}: its messaging
- * version is the one {@link MessagingService} knows, its release version the one {@link Nodes} knows, and the failure
- * detector reads its liveness from its gossip state. The peer can't be sent any message. It starts with an unknown
- * messaging version, with the release version of its join if {@link Nodes} knows it and an unknown one if not, and with
- * a gossip state that isn't alive. Closing it removes it.
+ * version is the one {@link MessagingService} knows, and the failure detector reads its liveness from its gossip state.
+ * The peer can't be sent any message. It starts with an unknown messaging version, and with a gossip state that isn't
+ * alive. Closing it removes it.
  */
 public class FakePeer implements AutoCloseable
 {
@@ -37,22 +35,15 @@ public class FakePeer implements AutoCloseable
 
     public FakePeer(String address) throws UnknownHostException
     {
-        this(address, true);
+        this(address, DatabaseDescriptor.getLocator().local());
     }
 
-    /**
-     * @param knownToNodes whether {@link Nodes} knows the peer
-     */
-    public FakePeer(String address, boolean knownToNodes) throws UnknownHostException
+    public FakePeer(String address, Location location) throws UnknownHostException
     {
         this.address = InetAddressAndPort.getByName(address);
-        ClusterMetadataTestHelper.addEndpoint(this.address,
-                                              DatabaseDescriptor.getPartitioner().getRandomToken(),
-                                              DatabaseDescriptor.getLocator().local());
+        ClusterMetadataTestHelper.addEndpoint(this.address, DatabaseDescriptor.getPartitioner().getRandomToken(), location);
         // the cluster metadata listener makes the joined peer known to Nodes
         ClusterMetadataTestHelper.awaitLegacyStateListener();
-        if (!knownToNodes)
-            Nodes.peers().remove(this.address, true, true);
         // joining gives the peer a gossip state that is alive
         alive(false);
     }
@@ -70,12 +61,6 @@ public class FakePeer implements AutoCloseable
     public FakePeer forgetMessagingVersion()
     {
         MessagingService.instance().versions.reset(address);
-        return this;
-    }
-
-    public FakePeer releaseVersion(String version)
-    {
-        Nodes.peers().update(address, info -> info.setReleaseVersion(new CassandraVersion(version)), true);
         return this;
     }
 
@@ -107,7 +92,6 @@ public class FakePeer implements AutoCloseable
         ClusterMetadataTestHelper.unregister(address);
         MessagingService.instance().versions.reset(address);
         Gossiper.instance.endpointStateMap.remove(address);
-        Nodes.peers().remove(address, true, true);
     }
 
     @Override

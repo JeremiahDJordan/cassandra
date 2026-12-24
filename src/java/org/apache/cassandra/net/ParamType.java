@@ -157,19 +157,6 @@ public enum ParamType
         aliasToTypeMap = aliasMap;
     }
 
-    /** True for the params that exist only in the pre-4.0 dialect: the message flags and the failure responses of 3.0. */
-    boolean isPre40Only()
-    {
-        return this == FAILURE_RESPONSE || this == FAILURE_REASON || this == FAILURE_CALLBACK || this == TRACK_REPAIRED_DATA;
-    }
-
-    /** The param a pre-4.0 peer named by this alias, or null when the alias is unknown (the value is skipped). */
-    @Nullable
-    static ParamType lookUpByAlias(String alias)
-    {
-        return aliasToTypeMap.get(alias);
-    }
-
     /**
      * The id of this param in messages to nodes on the given messaging version, or -1 if it can't be sent to them:
      * nodes on versions without the 6.0 serialization changes (see {@link MessagingService#isVersion60OrLater}) don't
@@ -251,5 +238,18 @@ public enum ParamType
             return null;
         }
         return id < idToTypeMap.length ? idToTypeMap[id] : null;
+    }
+
+    /** True for the params that exist only in the pre-4.0 dialect: the message flags and the failure responses of 3.0. */
+    boolean isPre40Only()
+    {
+        return this == FAILURE_RESPONSE || this == FAILURE_REASON || this == FAILURE_CALLBACK || this == TRACK_REPAIRED_DATA;
+    }
+
+    /** The param a pre-4.0 peer named by this alias, or null when the alias is unknown (the value is skipped). */
+    @Nullable
+    static ParamType lookUpByAlias(String alias)
+    {
+        return aliasToTypeMap.get(alias);
     }
 }

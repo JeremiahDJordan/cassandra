@@ -165,8 +165,7 @@ public class BlobIndexTest extends SAITester
 
     /**
      * Indexes on blob values are only created once all the nodes support them: the nodes on Apache Cassandra or
-     * DataStax 6.0, as their metadata versions say, and the others whose messaging versions say so, whatever their
-     * release versions.
+     * DataStax 6.0, as their metadata versions say, and the others whose messaging versions say so.
      */
     @Test
     public void testCreationRequiresSupportingNodes() throws Throwable

@@ -54,7 +54,6 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
-import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
@@ -67,6 +66,7 @@ import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.cql3.StatementSource;
+import org.apache.cassandra.cql3.SystemKeyspacesFiltering;
 import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.functions.Function;
@@ -138,7 +138,7 @@ import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.metrics.TableMetrics;
-import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -671,6 +671,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
      *       storage-level and result-level limits agree. Passing a query over a different table, or one whose
      *       shape disagrees with this statement's aggregation/selection, is undefined.</li>
      *   <li>Top-K queries are not supported through this entry point.</li>
+     *   <li>When {@code system_keyspaces_filtering} restricts the reads of {@link #table} by the request's user,
+     *       {@code query} must be built with the request's {@link ClientState} (see
+     *       {@link #getQuery(QueryOptions, ClientState, ColumnFilter, long, int, int, int, AggregationSpecification, PotentialTxnConflicts)}),
+     *       which adds the restriction; a query without the restriction is refused.</li>
      * </ul>
      * This method holds no state across calls and reads only immutable statement fields, so — like
      * {@link #execute(QueryState, QueryOptions, Dispatcher.RequestTime)} — it is safe to call concurrently on a
@@ -687,6 +691,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         Objects.requireNonNull(query, "query");
         // Top-K needs the specific validation/CL-downgrade handling in getQuery, which this entry point bypasses.
         checkFalse(query.isTopK(), "Top-K queries are not supported by executeWithReadQuery");
+        checkFalse(SystemKeyspacesFiltering.filters(table, state.getClientState())
+                   && !SystemKeyspacesFiltering.isRestricted(query.rowFilter()),
+                   "executeWithReadQuery needs a query built with the request's ClientState: " +
+                   "system_keyspaces_filtering restricts the reads of %s by its user", table);
 
         return execute(state, options, query, requestTime);
     }
@@ -726,7 +734,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                               PotentialTxnConflicts potentialTxnConflicts)
     {
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
-        RowFilter rowFilter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
+        RowFilter rowFilter = SystemKeyspacesFiltering.filter(restrictions.getRowFilter(indexRegistry, options, state, selectOptions), table, state);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 
         // A top-K read is downgraded to a consistency level without reconciliation below. If its filter is strict, it
@@ -827,21 +835,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
     /**
      * Refuses a query with a GROUP BY function while it can contact a node on a messaging version before 5.0, as
-     * DataStax 4.0 nodes can't deserialize one. In the DSE modes, {@link org.apache.cassandra.service.DseReadGuard}
-     * refuses it instead.
+     * DataStax 4.0 nodes can't deserialize one, see {@link DataStaxFeatureSupport#nodesNotSupporting}.
      */
     private void checkGroupByFunctionPeers(ReadQuery query, ConsistencyLevel consistency)
     {
         AggregationSpecification groupBy = query.limits().groupBySpecification();
-        if (groupBy == null
-            || groupBy.kind() != AggregationSpecification.Kind.AGGREGATE_BY_PK_PREFIX_WITH_SELECTOR
-            || table.isVirtual()
-            || SchemaConstants.isLocalSystemKeyspace(table.keyspace)
-            || DseCompat.enabled()
-            || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
+        if (groupBy == null || groupBy.kind() != AggregationSpecification.Kind.AGGREGATE_BY_PK_PREFIX_WITH_SELECTOR)
             return;
 
-        Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesBefore50ForRead(table.keyspace, consistency);
+        Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(table.keyspace, consistency, MessagingService::isVersion50OrLater);
         if (!unsupported.isEmpty())
             throw invalidRequest(GROUP_BY_FUNCTION_PEER_VERSION_ERROR, unsupported);
     }
@@ -1701,7 +1703,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     {
         RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
         guardIntersectFiltering(filter, state);
-        return filter;
+        return SystemKeyspacesFiltering.filter(filter, table, state);
     }
 
     /**

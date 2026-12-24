@@ -356,6 +356,16 @@ public class SchemaKeyspaceTest
     }
 
     @Test
+    public void testMemtableClassConversionsInverses() throws Exception
+    {
+        TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1);
+        runWithAllCompatibilityModes(mode -> {
+            for (String memtable : new String[]{ "trie_stage1", "trie_stage2", "trie_stage3", "persistent_memory" })
+                checkInverses(table.unbuild().memtable(MemtableParams.get(memtable)).build());
+        }, false);
+    }
+
+    @Test
     public void testFunctionMutation() throws Exception
     {
         FunctionName stateFunction = new FunctionName(KEYSPACE1, "state");
@@ -413,26 +423,13 @@ public class SchemaKeyspaceTest
             if (mode == StorageCompatibilityMode.HCD_1)
                 assertEquals(mode.toString(), ImmutableMap.of("class", "TrieMemtable"), writtenValue(trie, SchemaKeyspaceTables.TABLES, "memtable"));
 
-            // CC4 has no form for a sharded memtable, trie_stage2 or trie_stage3
-            for (String missing : new String[]{ "skiplist_sharded", "trie_stage2", "trie_stage3" })
-            {
-                Mutation unwritable = SchemaKeyspace.makeCreateTableMutation(keyspace, withMemtable(table, missing), FBUtilities.timestampMicros()).build();
-                if (mode == StorageCompatibilityMode.HCD_1)
-                    assertFalse(mode + " " + missing, writesColumn(unwritable, SchemaKeyspaceTables.TABLES, "memtable"));
-                else
-                    assertEquals(mode + " " + missing, missing, writtenValue(unwritable, SchemaKeyspaceTables.TABLES, "memtable"));
-            }
+            // CC4 has no form for a sharded memtable
+            Mutation sharded = SchemaKeyspace.makeCreateTableMutation(keyspace, withMemtable(table, "skiplist_sharded"), FBUtilities.timestampMicros()).build();
+            if (mode == StorageCompatibilityMode.HCD_1)
+                assertFalse(mode.toString(), writesColumn(sharded, SchemaKeyspaceTables.TABLES, "memtable"));
+            else
+                assertEquals(mode.toString(), "skiplist_sharded", writtenValue(sharded, SchemaKeyspaceTables.TABLES, "memtable"));
         }, true);
-    }
-
-    @Test
-    public void testMemtableClassConversionsInverses() throws Exception
-    {
-        TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1);
-        runWithAllCompatibilityModes(mode -> {
-            for (String memtable : new String[]{ "trie_stage1", "persistent_memory" })
-                checkInverses(table.unbuild().memtable(MemtableParams.get(memtable)).build());
-        }, false);
     }
 
     @Test

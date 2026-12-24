@@ -27,13 +27,11 @@ import java.util.Map;
 
 import com.google.common.collect.ImmutableMap;
 
-import org.junit.BeforeClass;
 import org.junit.Test;
 
 import accord.utils.Gen;
 
 import org.apache.cassandra.config.Config;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.InheritingClass;
 import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -59,13 +57,6 @@ import static org.junit.Assert.fail;
 public class MemtableParamsTest
 {
     static final ParameterizedClass DEFAULT = TrieMemtableFactory.CONFIGURATION;
-
-    @BeforeClass
-    public static void setUpClass()
-    {
-        // the memtable configurations of the test cassandra.yaml, in which the map form looks their classes up
-        DatabaseDescriptor.daemonInitialization();
-    }
 
     @Test
     public void testDefault()
@@ -572,11 +563,28 @@ public class MemtableParamsTest
     }
 
     /**
-     * Test that asSchemaValueMap() rejects unknown configurations in HCD_1 mode.
+     * Test that asSchemaValueMap() rejects incompatible configurations in HCD_1 mode.
+     * Tests both CC5-only types (sharded) and unknown configurations.
      */
     @Test
-    public void testAsSchemaValueMapRejectsUnknownConfigurations()
+    public void testAsSchemaValueMapRejectsIncompatibleConfigurations()
     {
+        // Test 1: Sharded memtables (CC5-only, don't exist in CC4)
+        MemtableParams shardedParams = MemtableParams.forTesting(MemtableParams.DEFAULT.factory(), "sharded-skiplist");
+        try
+        {
+            shardedParams.asSchemaValueMap(StorageCompatibilityMode.HCD_1);
+            fail("Should have thrown ConfigurationException for sharded memtable in HCD_1 mode");
+        }
+        catch (ConfigurationException e)
+        {
+            assertTrue("Error message should mention CC4 incompatibility",
+                      e.getMessage().contains("not compatible with CC4"));
+            assertTrue("Error message should mention sharded types",
+                      e.getMessage().contains("Sharded memtable types"));
+        }
+
+        // Test 2: Unknown configurations (might not exist in CC4)
         MemtableParams unknownParams = MemtableParams.forTesting(MemtableParams.DEFAULT.factory(), "unknown-memtable-type");
         try
         {
@@ -593,13 +601,13 @@ public class MemtableParamsTest
     }
 
     /**
-     * A memtable CC4 does not have is refused in every mode that writes the HCD_1 schema layout.
+     * A sharded memtable is refused in every mode that writes the HCD_1 schema layout.
      */
     @Test
     public void testShardedRefusedInTheHcd1Layout()
     {
         MemtableParams shardedParams = MemtableParams.forTesting(MemtableParams.DEFAULT.factory(),
-                                                                 "skiplist_sharded");
+                                                                 "sharded-skiplist");
         for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1,
                                                                              StorageCompatibilityMode.DSE_6_8,
                                                                              StorageCompatibilityMode.DSE_6_9 })
@@ -611,8 +619,8 @@ public class MemtableParamsTest
             }
             catch (ConfigurationException e)
             {
-                assertEquals("Memtable configuration 'skiplist_sharded' is not compatible with CC4, which has no memtable " +
-                             "class ShardedSkipListMemtable. " +
+                assertEquals("Memtable configuration 'sharded-skiplist' is not compatible with CC4. " +
+                             "Sharded memtable types were introduced in CC5. " +
                              "Please use 'skiplist' or 'trie' while the schema tables have the HCD_1 layout.",
                              e.getMessage());
             }
