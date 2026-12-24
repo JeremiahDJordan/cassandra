@@ -41,8 +41,8 @@ public class ClusterMetadataUpgradeAbortMigrationTest extends UpgradeTestBase
         })
         .runAfterClusterUpgrade((cluster) -> {
             restartThroughUpgradingToNone(cluster);
-            cluster.filters().verbs(Verb.TCM_INIT_MIG_RSP.id,
-                                    Verb.TCM_ABORT_MIG.id).drop();
+            cluster.filters().outbound().verbs(Verb.TCM_INIT_MIG_RSP.id,
+                                               Verb.TCM_ABORT_MIG.id).drop();
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().failure();
             cluster.filters().reset();
             // it was already cleared on node1:
