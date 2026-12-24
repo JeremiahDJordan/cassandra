@@ -108,7 +108,7 @@ public class MigrationCoordinator
     /**
      * Holds the timestamps in ms for last pull request attempts.
      */
-    private final WeakHashMap<InetAddressAndPort, Long> lastPullAttemptTimestamps = new WeakHashMap<>();
+    private final Map<InetAddressAndPort, Long> lastPullAttemptTimestamps = Collections.synchronizedMap(new WeakHashMap<>());
 
     private static ImmutableSet<UUID> getIgnoredVersions()
     {
