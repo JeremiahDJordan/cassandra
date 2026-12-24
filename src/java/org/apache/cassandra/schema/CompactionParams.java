@@ -92,8 +92,8 @@ public final class CompactionParams
         {
             DEFAULT = create(classFromName(defaultCompaction.class_name),
                              defaultCompaction.parameters);
-            DEFAULT.validateAllowed();
         }
+        DEFAULT.validateAllowed();
     }
 
     // Apache Cassandra 4.0's default (cassandra-4.0.21 CompactionParams)
