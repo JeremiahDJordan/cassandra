@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Make nodes that replay the cluster metadata log end with the same schema (CASSANDRA-18954)
  * Open early BTI compaction results only up to the data that is on disk (CASSANDRA-XXXXX)
  * Keep following the cluster metadata log when a node can't create an index (CASSANDRA-XXXXX)
  * Validate Summary.db when it is loaded and check its entries against Index.db in verify (CASSANDRA-XXXXX)
