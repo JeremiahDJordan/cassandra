@@ -21,6 +21,7 @@ package org.apache.cassandra.distributed.test;
 import java.net.InetAddress;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.After;
 import org.junit.Before;
@@ -42,6 +43,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_AD
 import static org.apache.cassandra.config.CassandraRelevantProperties.RING_DELAY;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
@@ -161,6 +164,33 @@ public class MigrationCoordinatorTest extends TestBaseImpl
             noEcho.off();
             await().atMost(1, TimeUnit.MINUTES)
                    .untilAsserted(() -> assertThat(cluster.get(2).callOnInstance(() -> Schema.instance.getVersion())).isEqualTo(version));
+        }
+    }
+
+    /**
+     * A bootstrapping node pulls the schema again when the response to its first request is lost
+     */
+    @Test
+    public void lostPullResponse() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(1)
+                                      .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(2))
+                                      .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(2, "dc0", "rack0"))
+                                      .withConfig(config -> config.with(NETWORK, GOSSIP))
+                                      .start())
+        {
+            cluster.schemaChange("CREATE KEYSPACE ks with replication={'class':'SimpleStrategy', 'replication_factor':1}");
+            AtomicInteger responses = new AtomicInteger();
+            cluster.filters().verbs(Verb.SCHEMA_PULL_RSP.id).from(1).to(2)
+                   .messagesMatching((from, to, message) -> responses.getAndIncrement() == 0)
+                   .drop();
+
+            IInstanceConfig config = cluster.newInstanceConfig();
+            config.set("auto_bootstrap", true);
+            cluster.bootstrap(config).startup();
+
+            Object[][] keyspaces = cluster.get(2).executeInternal("SELECT keyspace_name FROM system_schema.keyspaces WHERE keyspace_name = 'ks'");
+            assertRows(keyspaces, row("ks"));
         }
     }
 }
