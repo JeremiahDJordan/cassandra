@@ -51,9 +51,10 @@ public class VersionTest
     @Test
     public void testLaterApacheVersion()
     {
-        // Apache's next version, and the DataStax version on top of it
-        int v11 = 11;
-        int ds1v11 = 1011;
+        // a later Apache version, and the DataStax version on top of it
+        int v11 = Version.V11.asInt();
+        int ds1v11 = Version.DS_1_V11.asInt();
+        assertEquals(1000 + v11, ds1v11);
         assertFalse(Version.isAtLeast(Version.DS_1.asInt(), v11));
         assertFalse(Version.isAtLeast(v11, Version.DS_1.asInt()));
         assertTrue(Version.isAtLeast(v11, Version.V10.asInt()));

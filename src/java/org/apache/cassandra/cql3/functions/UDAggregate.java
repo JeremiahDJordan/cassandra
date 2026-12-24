@@ -219,6 +219,15 @@ public class UDAggregate extends UserFunction implements AggregateFunction
         return stateType == null ? null : stateType.toAbstractType();
     }
 
+    /**
+     * The state type by which {@link #create} finds the functions. The state function returns another type if it was
+     * replaced by one with a compatible return type, which earlier versions allow.
+     */
+    public AbstractType<?> stateTypeToWrite()
+    {
+        return stateFunction.argTypes().get(0);
+    }
+
     public Aggregate newAggregate() throws InvalidRequestException
     {
         return new Aggregate()
@@ -439,13 +448,18 @@ public class UDAggregate extends UserFunction implements AggregateFunction
                 out.writeUTF(arg);
             out.writeUTF(t.returnType().asCQL3Type().toMetadataString(version));
             out.writeUTF(t.stateFunction.name().name);
-            out.writeUTF(t.stateType.toAbstractType().asCQL3Type().toMetadataString(version));
+            out.writeUTF(t.stateTypeToWrite().asCQL3Type().toMetadataString(version));
             out.writeBoolean(t.finalFunction() != null);
             if (t.finalFunction() != null)
                 out.writeUTF(t.finalFunction().name().name);
             out.writeBoolean(t.initialCondition() != null);
             if (t.initialCondition() != null)
-                ByteBufferUtil.writeWithShortLength(t.initialCondition(), out);
+            {
+                if (version.isAtLeast(Version.V11))
+                    ByteBufferUtil.writeWithVIntLength(t.initialCondition(), out);
+                else
+                    ByteBufferUtil.writeWithShortLength(t.initialCondition(), out);
+            }
             if (version.isAtLeast(Version.DS_1))
                 out.writeBoolean(t.isDeterministic());
         }
@@ -469,7 +483,7 @@ public class UDAggregate extends UserFunction implements AggregateFunction
             boolean hasInitialCondition = in.readBoolean();
             ByteBuffer initCond = null;
             if (hasInitialCondition)
-                initCond = ByteBufferUtil.readWithShortLength(in);
+                initCond = version.isAtLeast(Version.V11) ? ByteBufferUtil.readWithVIntLength(in) : ByteBufferUtil.readWithShortLength(in);
             boolean deterministic = version.isAtLeast(Version.DS_1) && in.readBoolean();
             return UDAggregate.create(functions, fn, argList, returnType, stateFunction, finalFunction, stateType, initCond, deterministic);
         }
@@ -484,13 +498,14 @@ public class UDAggregate extends UserFunction implements AggregateFunction
 
             size += sizeof(t.returnType().asCQL3Type().toMetadataString(version));
             size += sizeof(t.stateFunction.name().name);
-            size += sizeof(t.stateType.toAbstractType().asCQL3Type().toMetadataString(version));
+            size += sizeof(t.stateTypeToWrite().asCQL3Type().toMetadataString(version));
             size += sizeof(t.finalFunction() != null);
             if (t.finalFunction() != null)
                 size += sizeof(t.finalFunction().name().name);
             size += sizeof(t.initialCondition() != null);
             if (t.initialCondition() != null)
-                size += ByteBufferUtil.serializedSizeWithShortLength(t.initialCondition());
+                size += version.isAtLeast(Version.V11) ? ByteBufferUtil.serializedSizeWithVIntLength(t.initialCondition())
+                                                       : ByteBufferUtil.serializedSizeWithShortLength(t.initialCondition());
             if (version.isAtLeast(Version.DS_1))
                 size += sizeof(t.isDeterministic());
             return size;

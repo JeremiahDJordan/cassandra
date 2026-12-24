@@ -530,8 +530,8 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
      * <p>This should be used when a column is dropped to create the relevant {@link DroppedColumn} record.
      *
      * @return the transformed metadata. It will be equivalent to {@code this} except that 1) its {@link #isDropped}
-     * method will return {@code true} and 2) any UDT within the column type will have been expanded to tuples (see
-     * {@link AbstractType#expandUserTypes()}).
+     * method will return {@code true}, 2) any UDT within the column type will have been expanded to tuples (see
+     * {@link AbstractType#expandUserTypes()}) and 3) it has no mask, as the function of the mask can be dropped too.
      */
     ColumnMetadata asDropped()
     {
@@ -543,7 +543,7 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
                                   uniqueId,
                                   position,
                                   kind,
-                                  mask,
+                                  null,
                                   ColumnConstraints.NO_OP,
                                   EMPTY_COMMENT,
                                   EMPTY_SECURITY_LABEL,
@@ -552,12 +552,12 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
     }
 
     /**
-     * Returns this column marked as dropped, otherwise unchanged. For dropped column records read back from the
-     * metadata serializer, which doesn't record {@link #isDropped}.
+     * Returns this column marked as dropped and without a mask, which earlier versions kept, otherwise unchanged. For
+     * dropped column records read back from the metadata serializer, which doesn't record {@link #isDropped}.
      */
     ColumnMetadata markDropped()
     {
-        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, mask, columnConstraints, comment, securityLabel, true, sythenticSourceColumn);
+        return new ColumnMetadata(ksName, cfName, name, type, uniqueId, position, kind, null, columnConstraints, comment, securityLabel, true, sythenticSourceColumn);
     }
 
     public boolean isPartitionKey()

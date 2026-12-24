@@ -53,6 +53,8 @@ import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
@@ -399,6 +401,24 @@ public class SchemaKeyspaceTest
             assertEquals("functions in mode " + mode, hasDeterminism, writesColumn(mutation, SchemaKeyspaceTables.FUNCTIONS, "deterministic"));
             assertEquals("aggregates in mode " + mode, hasDeterminism, writesColumn(mutation, SchemaKeyspaceTables.AGGREGATES, "deterministic"));
         }, true);
+    }
+
+    @Test
+    public void testAggregateWithOtherStateFunctionReturnType()
+    {
+        UDFunction stateFunction = UDFunction.create(new FunctionName(KEYSPACE1, "state"),
+                                                     Arrays.asList(ColumnIdentifier.getInterned("s", false), ColumnIdentifier.getInterned("v", false)),
+                                                     Arrays.asList(AsciiType.instance, Int32Type.instance), BytesType.instance,
+                                                     true, "java", "return null;", false, false, Collections.emptyList());
+        UDAggregate aggregate = UDAggregate.create(Collections.singleton(stateFunction), new FunctionName(KEYSPACE1, "aggregate"),
+                                                   Collections.singletonList(Int32Type.instance), AsciiType.instance,
+                                                   stateFunction.name(), null, AsciiType.instance, AsciiType.instance.decompose("a"), false);
+        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE1)
+                                                   .withSwapped(UserFunctions.builder().add(stateFunction, aggregate).build());
+
+        Mutation mutation = SchemaKeyspace.makeCreateKeyspaceMutation(keyspace, FBUtilities.timestampMicros()).build();
+        assertEquals("ascii", writtenValue(mutation, SchemaKeyspaceTables.AGGREGATES, "state_type"));
+        assertEquals("'a'", writtenValue(mutation, SchemaKeyspaceTables.AGGREGATES, "initcond"));
     }
 
     @Test

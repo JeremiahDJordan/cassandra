@@ -908,6 +908,8 @@ Upgrading
     - During an upgrade from Apache Cassandra 5.0, CREATE TABLE without a compaction option uses
       SizeTieredCompactionStrategy if default_compaction is unset. Once the cluster metadata service is
       initialized the default returns to UnifiedCompactionStrategy. Existing tables keep their strategy.
+    - In system_schema and DESCRIBE, the name of a user type is quoted if it could be read as something else, as
+      "int". Before, a node read a column of the type "int" as int after a restart.
     - ZstdDictionaryCompressor is refused in schema changes until the cluster metadata service is initialized, as
       described above, and in CASSANDRA_4, HCD_1, CASSANDRA_5 and HCD_2 as a local compression override through JMX.
       Cassandra 4.x and 5.0 and HCD 1 and 2 have no dictionary compression and can't load the schema of a table that

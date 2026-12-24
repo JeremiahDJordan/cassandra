@@ -23,6 +23,10 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.functions.FunctionName;
+import org.apache.cassandra.cql3.functions.FunctionResolver;
+import org.apache.cassandra.cql3.functions.ScalarFunction;
+import org.apache.cassandra.cql3.functions.masking.ColumnMask;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
@@ -79,6 +83,23 @@ public class DroppedColumnSerializerTest
                 DroppedColumn dropped = DroppedColumn.serializer.deserialize(in, Types.none(), UserFunctions.none(), VERSION);
                 assertFalse(dropped.column.type.isMultiCell());
                 assertEquals(type, dropped.column.type);
+            }
+        }
+    }
+
+    @Test
+    public void testMaskWrittenByEarlierVersions() throws IOException
+    {
+        FunctionName name = FunctionName.nativeFunction("mask_null");
+        ScalarFunction function = (ScalarFunction) FunctionResolver.get("ks", name, List.of(Int32Type.instance), null, null, null, UserFunctions.none());
+        ColumnMetadata column = ColumnMetadata.regularColumn("ks", "tbl", "v", Int32Type.instance, ColumnMetadata.NO_UNIQUE_ID).withNewMask(new ColumnMask(function));
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeLong(1000);
+            ColumnMetadata.serializer.serialize(column, out, VERSION);
+            try (DataInputBuffer in = new DataInputBuffer(out.toByteArray()))
+            {
+                assertFalse(DroppedColumn.serializer.deserialize(in, Types.none(), UserFunctions.none(), VERSION).column.isMasked());
             }
         }
     }

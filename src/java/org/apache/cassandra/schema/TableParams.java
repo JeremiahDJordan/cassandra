@@ -41,6 +41,7 @@ import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFr
 import org.apache.cassandra.service.reads.PercentileSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
+import org.apache.cassandra.tcm.serialization.LongTextSerializer;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.BloomCalculations;
@@ -681,7 +682,7 @@ public final class TableParams
     {
         public void serialize(TableParams t, DataOutputPlus out, Version version) throws IOException
         {
-            out.writeUTF(t.comment);
+            LongTextSerializer.instance.serialize(t.comment, out, version);
             out.writeDouble(t.bloomFilterFpChance);
             out.writeDouble(t.crcCheckChance);
             out.writeInt(t.gcGraceSeconds);
@@ -713,12 +714,14 @@ public final class TableParams
             }
             if (version.isAtLeast(Version.V8))
                 out.writeUTF(t.securityLabel);
+            if (version.isAtLeast(Version.V11))
+                serializeMap(t.autoRepair.asMap(), out);
         }
 
         public TableParams deserialize(DataInputPlus in, Version version) throws IOException
         {
             TableParams.Builder builder = new TableParams.Builder();
-            builder.comment(in.readUTF())
+            builder.comment(LongTextSerializer.instance.deserialize(in, version))
                    .bloomFilterFpChance(in.readDouble())
                    .crcCheckChance(in.readDouble())
                    .gcGraceSeconds(in.readInt())
@@ -746,12 +749,14 @@ public final class TableParams
             }
             if (version.isAtLeast(Version.V8))
                 builder.securityLabel(in.readUTF());
+            if (version.isAtLeast(Version.V11))
+                builder.automatedRepair(AutoRepairParams.fromMap(deserializeMap(in)));
             return builder.build();
         }
 
         public long serializedSize(TableParams t, Version version)
         {
-            long size = sizeof(t.comment) +
+            long size = LongTextSerializer.instance.serializedSize(t.comment, version) +
                    sizeof(t.bloomFilterFpChance) +
                    sizeof(t.crcCheckChance) +
                    sizeof(t.gcGraceSeconds) +
@@ -780,6 +785,10 @@ public final class TableParams
             if (version.isAtLeast(Version.V8))
             {
                 size += sizeof(t.securityLabel);
+            }
+            if (version.isAtLeast(Version.V11))
+            {
+                size += serializedSizeMap(t.autoRepair.asMap());
             }
             return size;
         }

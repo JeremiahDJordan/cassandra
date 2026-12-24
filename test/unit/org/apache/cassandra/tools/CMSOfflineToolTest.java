@@ -1622,7 +1622,7 @@ public class CMSOfflineToolTest extends OfflineToolUtils
     {
         ClusterMetadata metadata = getThreeNodeClusterMetadata();
         Directory directory = metadata.directory.withNodeVersion(new NodeId(2), new NodeVersion(new CassandraVersion("6.0.0"), Version.V10))
-                                                .withNodeVersion(new NodeId(3), MembershipUtils.nodeVersion("6.1.0", Version.V10.asInt() + 1));
+                                                .withNodeVersion(new NodeId(3), MembershipUtils.nodeVersion("6.1.0", Version.V11.asInt() + 1));
         String metadataFile = dumpMetadata(updateMetadata(metadata, directory));
 
         ToolRunner.ToolResult result = ToolRunner.invokeClass(CMSOfflineTool.class,
@@ -1632,7 +1632,7 @@ public class CMSOfflineToolTest extends OfflineToolUtils
 
         assertThat(result.getExitCode()).withFailMessage(result.getStderr()).isEqualTo(0);
         assertThat(result.getStdout()).contains("  serialization_version V10\n")
-                                      .contains("  serialization_version 11\n");
+                                      .contains("  serialization_version 12\n");
         assertCorrectEnvPostTest();
     }
 

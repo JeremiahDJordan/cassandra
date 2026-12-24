@@ -80,6 +80,7 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.BytesType;
+import org.apache.cassandra.db.marshal.EmptyType;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.ReversedType;
@@ -1130,7 +1131,9 @@ public final class SchemaKeyspace
         mutation.update(Types)
                 .row(type.getNameAsString())
                 .add("field_names", type.fieldNames().stream().map(FieldIdentifier::toString).collect(toList()))
-                .add("field_types", type.fieldTypes().stream().map(AbstractType::asCQL3Type).map(CQL3Type::toSchemaString).collect(toList()));
+                .add("field_types", type.fieldTypes().stream()
+                                         .map(field -> field == EmptyType.instance ? CQL3Type.NESTED_EMPTY_TYPE : field.asCQL3Type().toSchemaString())
+                                         .collect(toList()));
     }
 
     private static void addDropTypeToSchemaMutation(UserType type, Mutation.SimpleBuilder builder)
@@ -1587,11 +1590,11 @@ public final class SchemaKeyspace
             rowBuilder.deletePrevious();
         rowBuilder.add("return_type", aggregate.returnType().asCQL3Type().toSchemaString())
                   .add("state_func", aggregate.stateFunction().name().name)
-                  .add("state_type", aggregate.stateType().asCQL3Type().toSchemaString())
+                  .add("state_type", aggregate.stateTypeToWrite().asCQL3Type().toSchemaString())
                   .add("final_func", aggregate.finalFunction() != null ? aggregate.finalFunction().name().name : null)
                   .add("initcond", aggregate.initialCondition() != null
                                    // must use the frozen state type here, as 'null' for unfrozen collections may mean 'empty'
-                                   ? aggregate.stateType().freeze().asCQL3Type().toCQLLiteral(aggregate.initialCondition())
+                                   ? aggregate.stateTypeToWrite().freeze().asCQL3Type().toCQLLiteral(aggregate.initialCondition())
                                    : null);
         if (withDeterminism)
             rowBuilder.add("deterministic", aggregate.isDeterministic());

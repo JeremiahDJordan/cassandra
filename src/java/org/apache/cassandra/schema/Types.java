@@ -50,6 +50,7 @@ import com.google.common.collect.Multimap;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.EmptyType;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -587,7 +588,7 @@ public final class Types implements Iterable<UserType>
                     out.writeUTF(field.toString());
                 out.writeInt(type.fieldTypes().size());
                 for (AbstractType<?> fieldType : type.fieldTypes())
-                    out.writeUTF(fieldType.asCQL3Type().toMetadataString(version));
+                    out.writeUTF(text(fieldType, version));
                 if (version.isAtLeast(Version.V8))
                 {
                     out.writeUTF(type.comment);
@@ -595,6 +596,11 @@ public final class Types implements Iterable<UserType>
                     serializeFieldMetadata(type, fieldIdentifiers, out);
                 }
             }
+        }
+
+        private static String text(AbstractType<?> fieldType, Version version)
+        {
+            return fieldType == EmptyType.instance ? CQL3Type.NESTED_EMPTY_TYPE : fieldType.asCQL3Type().toMetadataString(version);
         }
 
         public Types deserialize(String keyspace, DataInputPlus in, Version version) throws IOException
@@ -639,7 +645,7 @@ public final class Types implements Iterable<UserType>
                     size += sizeof(field.toString());
                 size += sizeof(type.fieldTypes().size());
                 for (AbstractType<?> fieldType : type.fieldTypes())
-                    size += sizeof(fieldType.asCQL3Type().toMetadataString(version));
+                    size += sizeof(text(fieldType, version));
                 if (version.isAtLeast(Version.V8))
                 {
                     size += sizeof(type.comment);

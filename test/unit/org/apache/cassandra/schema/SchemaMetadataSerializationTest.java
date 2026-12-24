@@ -39,6 +39,7 @@ import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.cql3.functions.masking.ColumnMask;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UserType;
@@ -319,6 +320,27 @@ public class SchemaMetadataSerializationTest
             assertTrue(function.monotonicOn().isEmpty());
         }
         assertFalse(((UDAggregate) deserialized.get(new FunctionName(KEYSPACE, "a_sum")).iterator().next()).isDeterministic());
+    }
+
+    /** DataStax 5.0 and Apache Cassandra 5.0 allow to replace the state function by one with a compatible return type. */
+    @Test
+    public void testAggregateWithOtherStateFunctionReturnType() throws IOException
+    {
+        UDFunction stateFunction = UDFunction.create(new FunctionName(KEYSPACE, "f_state"),
+                                                     Arrays.asList(ColumnIdentifier.getInterned("state", true), ColumnIdentifier.getInterned("input", true)),
+                                                     Arrays.asList(AsciiType.instance, Int32Type.instance), UTF8Type.instance,
+                                                     true, "java", "return state;", false, false, Collections.emptyList());
+        UDFunction finalFunction = UDFunction.create(new FunctionName(KEYSPACE, "f_final"),
+                                                     Collections.singletonList(ColumnIdentifier.getInterned("state", true)),
+                                                     Collections.singletonList(AsciiType.instance), Int32Type.instance,
+                                                     true, "java", "return 1;", false, false, Collections.emptyList());
+        UDAggregate aggregate = UDAggregate.create(Arrays.asList(stateFunction, finalFunction), new FunctionName(KEYSPACE, "a_state"),
+                                                   Collections.singletonList(Int32Type.instance), Int32Type.instance,
+                                                   stateFunction.name(), finalFunction.name(), AsciiType.instance, AsciiType.instance.decompose("a"), false);
+        UserFunctions original = UserFunctions.builder().add(stateFunction, finalFunction, aggregate).build();
+
+        for (Version version : new Version[]{ Version.V10, Version.V11, Version.DS_1_V11 })
+            assertEquals(original, serializeAndDeserializeFunctions(original, version));
     }
 
     // Helper methods for creating test objects

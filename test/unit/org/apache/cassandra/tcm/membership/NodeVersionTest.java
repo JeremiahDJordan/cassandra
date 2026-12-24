@@ -59,7 +59,7 @@ public class NodeVersionTest
         ByteBuffer bb;
         try (DataOutputBuffer dob = new DataOutputBuffer())
         {
-            NodeVersion.Serializer.serializeHelper(dob, "8.0.0", NodeVersion.CURRENT.serializationVersion + 1);
+            NodeVersion.Serializer.serializeHelper(dob, "8.0.0", Version.DS_1_V11.asInt() + 1);
             bb = dob.asNewBuffer();
         }
 
@@ -73,8 +73,8 @@ public class NodeVersionTest
     @Test
     public void laterApacheNodeVersionTest() throws IOException
     {
-        NodeVersion n = MembershipUtils.nodeVersion("6.1.0", Version.V10.asInt() + 1);
+        NodeVersion n = MembershipUtils.nodeVersion("6.1.0", Version.V11.asInt() + 1);
         assertEquals(Version.UNKNOWN, n.serializationVersion());
-        assertEquals(Version.V10.asInt() + 1, n.serializationVersion);
+        assertEquals(Version.V11.asInt() + 1, n.serializationVersion);
     }
 }

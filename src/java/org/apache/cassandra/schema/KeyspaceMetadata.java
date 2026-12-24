@@ -59,7 +59,6 @@ import static com.google.common.collect.Iterables.transform;
 import static com.google.common.collect.Maps.transformValues;
 import static java.lang.String.format;
 import static org.apache.cassandra.db.TypeSizes.sizeof;
-import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 /**
  * An immutable representation of keyspace metadata (name, params, tables, types, and functions).
@@ -448,9 +447,8 @@ public final class KeyspaceMetadata implements SchemaElement
 
             if (params.fastPath != null)
             {
-                builder.append("  AND fast_path = '")
-                       .append(toLowerCaseLocalized(params.fastPath.toString()))
-                       .append("'");
+                builder.append("  AND fast_path = ")
+                       .append(params.fastPath.asCQL());
             }
 
             builder.append(';');

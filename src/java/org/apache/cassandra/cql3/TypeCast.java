@@ -66,6 +66,6 @@ public class TypeCast extends Term.Raw
 
     public String getText()
     {
-        return "(" + type + ")" + term;
+        return "(" + type.toString(true) + ")" + term;
     }
 }

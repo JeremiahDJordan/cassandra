@@ -88,6 +88,11 @@ public enum Version
      * - SchemaTransformation CQL serialized as raw bytes to avoid utf string limit
      */
     V10(10),
+    /**
+     * - Serialize AutoRepairParams when serializing TableParams
+     * - Comments of tables, bodies of functions, WHERE clauses of views and INITCONDs can be longer than 64KiB
+     */
+    V11(11),
 
     /**
      * V10's layout and DataStax-only fields, written only when every node is DataStax. DataStax versions are
@@ -96,6 +101,10 @@ public enum Version
      *  - DETERMINISTIC and MONOTONIC of functions and aggregates
      */
     DS_1(1010),
+    /**
+     * V11's layout and the fields of {@link #DS_1}.
+     */
+    DS_1_V11(1011),
 
     UNKNOWN(Integer.MAX_VALUE);
 
