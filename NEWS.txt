@@ -882,6 +882,13 @@ Upgrading
       adaptive_min_scaling_parameter, but not the option adaptive. It uses the static controller for the table and
       ignores these options with a warning. Before, it didn't start. Setting them still needs the property or
       'adaptive': 'true'.
+    - ALTER TABLE keeps scaling_parameters and static_scaling_factors of a table that uses the adaptive controller of
+      UnifiedCompactionStrategy ('adaptive': 'true', or -Dunified_compaction.adaptive=true). Tables that were altered on
+      earlier releases, including HCD 1.1 and 1.2, may have lost them, whatever the ALTER TABLE changed. To check,
+      compare the compaction options in DESCRIBE TABLE or system_schema.tables with those the table was created with. To
+      set them again, run ALTER TABLE ... WITH compaction = {...} with all the options of the table, as it replaces the
+      whole map. A node that has stored scaling parameters for the table (<keyspace>.<table>-controller-config.JSON in
+      the metadata directory) keeps using those with the adaptive controller.
     - Storage-attached indexes (SAI) on DESC clustering columns of type inet, varint or decimal index their values in
       ascending order, as Apache Cassandra 5.0 does (CASSANDRA-20100). Before, range queries on inet and varint ones
       missed rows and flushing them failed. Flushing a decimal one wrote wrong terms, or failed when the encoded term of
