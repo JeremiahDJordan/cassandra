@@ -518,13 +518,21 @@ abstract class OnDiskWriteNodeType
         int pos = end;
         while (pos > start)
         {
-            int written = 0;
-            while (pos > start && written < MAX_CHAIN_LENGTH_INCLUSIVE)
+            int length = Math.min(pos - start, MAX_CHAIN_LENGTH_INCLUSIVE);
+            // The bytes and the node code are written in groups of up to eight.
+            long group = 0;
+            int groupLength = 0;
+            for (int i = 0; i <= length; ++i)
             {
-                out.writeByte(bytes[--pos]);
-                ++written;
+                int next = i < length ? bytes[--pos] & 0xFF : CHAIN_BITS | (length - 1);
+                group = group << 8 | next;
+                if (++groupLength == 8 || i == length)
+                {
+                    out.writeMostSignificantBytes(group << (8 - groupLength) * 8, groupLength);
+                    group = 0;
+                    groupLength = 0;
+                }
             }
-            out.writeByte(CHAIN_BITS | (written - 1));
         }
     }
 

@@ -226,14 +226,25 @@ public final class TrieTableSerDe
         public Object deserialize(DataInputPlus in, int length) throws IOException
         {
             long start = OnDiskCursor.position(in);
-            Object content = deserializeContent(in, start + length);
+            return deserialize(in.readUnsignedByte(), in, start, length);
+        }
+
+        /// Reads the rest of a payload that starts with the unsigned byte `first` at the position `start`.
+        Object deserialize(int first, DataInputPlus in, long start, int length) throws IOException
+        {
+            Object content = deserializeContent(first, in, start + length);
             checkReadToEnd(in, start, length);
             return content;
         }
 
-        private Object deserializeContent(DataInputPlus in, long end) throws IOException
+        /// The one to read what is after the row whose cells this reads.
+        ContentSerDe partition()
         {
-            int first = in.readUnsignedByte();
+            return partition;
+        }
+
+        private Object deserializeContent(int first, DataInputPlus in, long end) throws IOException
+        {
             int type = TrieCellCodec.type(first);
             switch (type)
             {

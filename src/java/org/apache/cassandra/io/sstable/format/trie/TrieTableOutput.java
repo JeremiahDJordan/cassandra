@@ -85,6 +85,15 @@ final class TrieTableOutput implements DataOutputPlus
     }
 
     @Override
+    public void writeMostSignificantBytes(long register, int bytes) throws IOException
+    {
+        if (checksum == null)
+            out.writeMostSignificantBytes(register, bytes);
+        else
+            writeBigEndian(register >>> (8 - bytes) * 8, bytes);
+    }
+
+    @Override
     public void writeBoolean(boolean v) throws IOException
     {
         write(v ? 1 : 0);

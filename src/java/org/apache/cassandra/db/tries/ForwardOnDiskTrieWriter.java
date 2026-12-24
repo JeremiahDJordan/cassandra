@@ -191,6 +191,16 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         });
     }
 
+    /// Add the entry `key[0, keyLength)` with the given content above the branch that `children` writes. Nothing else can be
+    /// added below the entry.
+    public void addBranch(byte[] key, int keyLength, T content, BranchWriter children) throws IOException
+    {
+        addBranch(key, keyLength, o -> {
+            children.writeTo(o);
+            OnDiskWriteNodeType.writePayload(o, serializer, content, null, 0, true);
+        });
+    }
+
     /// Add the entry `key[0, keyLength)` with the content `raw[offset, offset + length)`, already in the form the
     /// serializer would give it.
     public void addRaw(byte[] key, int keyLength, ByteBuffer raw, int offset, int length) throws IOException
@@ -397,6 +407,14 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         assert nodeCount == 0 && (contentBuffer == null || contentBuffer.getLength() == 0);
         keyLength = -1;
         return root;
+    }
+
+    /// Must be called before anything else is written to the output between the last entry and [#finish(Object, long)], like
+    /// the alternate branch of the root. If the node of the last entry is already written, this writes what must follow it.
+    public void completeLastEntry() throws IOException
+    {
+        if (nodeCount > 0 && nodes[nodeCount - 1].written)
+            completeTo(0);
     }
 
     /// Write the nodes still on the path, giving the root, which is the node of the empty key, the content `rootContent`

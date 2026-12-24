@@ -18,6 +18,9 @@ package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -25,6 +28,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.zip.CRC32C;
 
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
@@ -64,10 +68,16 @@ import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.TrieCellCodec;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.streaming.CassandraOutgoingFile;
 import org.apache.cassandra.db.streaming.DseStreamTestUtil;
+import org.apache.cassandra.db.tries.Cursor;
+import org.apache.cassandra.db.tries.DeletionAwareCursor;
+import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.compress.EncryptorTest;
@@ -635,6 +645,81 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         long seed = System.nanoTime();
         List<String> bti = compactRandomDeletions(BtiFormat.getInstance(), seed);
         List<String> trie = compactRandomDeletions(TrieTableFormat.getInstance(), seed);
+        assertSameContents(seed, bti, trie);
+
+        Config.CorruptedTombstoneStrategy strategy = DatabaseDescriptor.getCorruptedTombstoneStrategy();
+        try
+        {
+            DatabaseDescriptor.setCorruptedTombstoneStrategy(Config.CorruptedTombstoneStrategy.disabled);
+            assertSameContents(seed, bti, compactRandomDeletions(TrieTableFormat.getInstance(), seed));
+        }
+        finally
+        {
+            DatabaseDescriptor.setCorruptedTombstoneStrategy(strategy);
+        }
+    }
+
+    /// The deletions of a partition are recorded when they are merged, but only up to a number of them.
+    @Test
+    public void testCompactionOfRangesLeavesTheSameAsBti() throws Throwable
+    {
+        long seed = System.nanoTime();
+        for (int ranges : new int[]{ 10, 500, 5000 })
+            assertSameContents(seed, compactRandomRanges(BtiFormat.getInstance(), seed, ranges), compactRandomRanges(TrieTableFormat.getInstance(), seed, ranges));
+    }
+
+    /// Compacts two sstables of ranges that overlap or are adjacent, a part of which can be purged, and returns what is left
+    /// in both directions. No two of them have the same timestamp.
+    private List<String> compactRandomRanges(SSTableFormat<?, ?> format, long seed, int ranges) throws Throwable
+    {
+        Random random = new Random(seed);
+        DatabaseDescriptor.setSelectedSSTableFormat(format);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        List<Integer> timestamps = new ArrayList<>();
+        for (int i = 0; i < ranges; i++)
+            timestamps.add(1 + i);
+        Collections.shuffle(timestamps, random);
+        for (int i = 0; i < ranges; i++)
+        {
+            int start = random.nextInt(ranges);
+            PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(cfs.metadata(), 0)
+                                                                   .timestamp(timestamps.get(i))
+                                                                   .nowInSec(100 + random.nextInt(10));
+            builder.addRangeTombstone().start(start).end(start + random.nextInt(4));
+            builder.row(random.nextInt(ranges)).add("v", i);
+            builder.buildAsMutation().apply();
+            if (i == ranges / 2)
+                flush();
+        }
+        flush();
+        try (CompactionTasks tasks = cfs.getCompactionStrategy().getUserDefinedTasks(cfs.getLiveSSTables(), 105))
+        {
+            for (AbstractCompactionTask task : tasks)
+                task.execute();
+        }
+
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        assertEquals(format.name(), sstable.descriptor.getFormat().name());
+        List<String> contents = new ArrayList<>();
+        for (boolean isReversed : new boolean[]{ false, true })
+        {
+            StringBuilder content = new StringBuilder();
+            try (UnfilteredRowIterator it = sstable.rowIterator(sstable.decorateKey(Int32Type.instance.decompose(0)), Slices.ALL,
+                                                                ColumnFilter.all(cfs.metadata()), isReversed, SSTableReadsListener.NOOP_LISTENER))
+            {
+                while (it.hasNext())
+                    content.append('\n').append(it.next().toString(cfs.metadata(), true));
+            }
+            contents.add(withoutDeletionKinds(content));
+        }
+        return contents;
+    }
+
+    private static void assertSameContents(long seed, List<String> bti, List<String> trie)
+    {
         List<String> differences = new ArrayList<>();
         for (int pk = 0; pk < bti.size(); pk++)
         {
@@ -690,10 +775,15 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
                 while (it.hasNext())
                     content.append('\n').append(it.next().toString(cfs.metadata(), true));
             }
-            // Only the deletions of a trie give their kind.
-            contents.add(content.toString().replaceAll("\\[(PARTITION|RANGE|ROW|COLUMN|CELL)]", ""));
+            contents.add(withoutDeletionKinds(content));
         }
         return contents;
+    }
+
+    /// Only the deletions of a trie give their kind.
+    private static String withoutDeletionKinds(StringBuilder content)
+    {
+        return content.toString().replaceAll("\\[(PARTITION|RANGE|ROW|COLUMN|CELL)]", "");
     }
 
     private static UnfilteredRowIterator partitionOf(SSTableReader sstable, int pk)
@@ -949,8 +1039,219 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
                                   "DELETE FROM %s USING TIMESTAMP 40 WHERE pk = 0 AND ck = 2");
     }
 
-    /// Applies the statements, each of which can be FLUSH, with each format, compacts the sstables if there are several, and
-    /// compares the number of tombstones in the statistics.
+    @Test
+    public void testTombstoneCountOfCompactedDeletionsInsideOthers() throws Throwable
+    {
+        // a compaction moves the deletions of elements from the live content to the deletions
+        for (String step : new String[]{ "FLUSH", "COMPACT" })
+        {
+            // the deletions of the collection are only covered in the first row
+            assertSameTombstonesAsBti("DELETE m FROM %s USING TIMESTAMP 10 WHERE pk = 0 AND ck = 0",
+                                      "DELETE m[1] FROM %s USING TIMESTAMP 12 WHERE pk = 0 AND ck = 0",
+                                      "DELETE m FROM %s USING TIMESTAMP 30 WHERE pk = 0 AND ck = 1",
+                                      "DELETE m[1] FROM %s USING TIMESTAMP 32 WHERE pk = 0 AND ck = 1",
+                                      "DELETE m[1] FROM %s USING TIMESTAMP 32 WHERE pk = 0 AND ck = 2",
+                                      step,
+                                      "DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck = 0",
+                                      "DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck = 1",
+                                      "DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck = 2");
+            assertSameTombstonesAsBti("DELETE m FROM %s USING TIMESTAMP 10 WHERE pk = 0 AND ck = 0",
+                                      step,
+                                      "DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck = 0");
+        }
+    }
+
+    @Test
+    public void testCopiedRowWithInvalidCells() throws Throwable
+    {
+        int maxValueSize = DatabaseDescriptor.getMaxValueSize();
+        try
+        {
+            String value = "x".repeat(2 * 1024 * 1024 + 10);
+            SSTableReader sstable = Iterables.getOnlyElement(flushOverlapping("USING TIMESTAMP 1", value));
+            DatabaseDescriptor.setMaxValueSize(2 * 1024 * 1024);
+            assertCompactionBlames(sstable);
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaxValueSize(maxValueSize);
+        }
+
+        // a cell with the times of its row that is expiring when the row is not, and the other way around
+        for (String times : new String[]{ "USING TIMESTAMP 1", "USING TIMESTAMP 1 AND TTL 10000" })
+        {
+            SSTableReader sstable = Iterables.getOnlyElement(flushOverlapping(times, "a value to look for"));
+            byte[] data = Files.readAllBytes(sstable.getDataFile().toPath());
+            int header = new String(data, StandardCharsets.ISO_8859_1).indexOf("a value to look for") - 1;
+            data[header] ^= 0x02;
+            assertTrue(TrieCellCodec.isLiveCellWithRowTimes(data[header] & 0xFF, !times.contains("TTL")));
+            writeWithChecksum(sstable, data);
+            assertCompactionBlames(sstable);
+        }
+    }
+
+    /// Makes two sstables with rows of a partition, and returns the one that has a row with `value`.
+    private List<SSTableReader> flushOverlapping(String times, String value) throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compression = {'enabled': 'false'}");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 'other') USING TIMESTAMP 1");
+        flush();
+        Set<SSTableReader> others = new HashSet<>(cfs.getLiveSSTables());
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, ?) " + times, value);
+        flush();
+        List<SSTableReader> sstables = new ArrayList<>(cfs.getLiveSSTables());
+        sstables.removeAll(others);
+        return sstables;
+    }
+
+    /// Replaces the data of an uncompressed sstable that has one partition.
+    private static void writeWithChecksum(SSTableReader sstable, byte[] data) throws IOException
+    {
+        int root = data.length - FrameTrailer.WITH_CHECKSUM.size;
+        CRC32C checksum = new CRC32C();
+        checksum.update(data, 0, root);
+        ByteBuffer.wrap(data).putInt(root, (int) checksum.getValue());
+        try (RandomAccessFile file = new RandomAccessFile(sstable.getFilename(), "rw"))
+        {
+            file.write(data);
+        }
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFileNow(sstable.getDataFile());
+    }
+
+    private void assertCompactionBlames(SSTableReader sstable)
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Throwable error = assertThrows(Throwable.class, cfs::forceMajorCompaction);
+        assertTrue("Expected a CorruptSSTableException, got " + error, hasCause(error, CorruptSSTableException.class));
+        for (SSTableReader live : cfs.getLiveSSTables())
+        {
+            assertEquals(live.descriptor.toString(), live.descriptor.equals(sstable.descriptor), live.isMarkedSuspect());
+            live.unmarkSuspect();
+        }
+    }
+
+    @Test
+    public void testCorruptDeletionsAreBlamedOnTheirSSTable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compression = {'enabled': 'false'}");
+        disableCompaction();
+        for (int i = 0; i < 3; i++)
+        {
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, 0)", i);
+            execute("DELETE FROM %s WHERE pk = 0 AND ck > ? AND ck < ?", 10 * (i + 1), 10 * (i + 1) + 5);
+            flush();
+        }
+
+        // whichever the merge has first, and without the check that reads the deletions of each by themselves before
+        Config.CorruptedTombstoneStrategy strategy = DatabaseDescriptor.getCorruptedTombstoneStrategy();
+        try
+        {
+            DatabaseDescriptor.setCorruptedTombstoneStrategy(Config.CorruptedTombstoneStrategy.disabled);
+            for (SSTableReader sstable : getCurrentColumnFamilyStore().getLiveSSTables())
+            {
+                byte[] valid = Files.readAllBytes(sstable.getDataFile().toPath());
+                int corrupted = 0;
+                for (int position = 0; position < valid.length - FrameTrailer.WITH_CHECKSUM.size; position++)
+                {
+                    byte[] data = valid.clone();
+                    data[position] ^= (byte) 0xFF;
+                    writeWithChecksum(sstable, data);
+                    if (!hasOnlyInvalidDeletions((TrieTableReader) sstable))
+                        continue;
+                    ++corrupted;
+                    assertCompactionBlames(sstable);
+                }
+                assertTrue(corrupted > 0);
+                writeWithChecksum(sstable, valid);
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setCorruptedTombstoneStrategy(strategy);
+        }
+        getCurrentColumnFamilyStore().forceMajorCompaction();
+        assertEquals(1, getCurrentColumnFamilyStore().getLiveSSTables().size());
+    }
+
+    /// Whether the live content of the only partition can be read, but not its deletions.
+    private static boolean hasOnlyInvalidDeletions(TrieTableReader sstable)
+    {
+        try (TrieTableReader.Scan scan = sstable.openVerifyingScan();
+             TrieTablePartitions partitions = scan.partitions(null))
+        {
+            assertTrue(partitions.advance());
+            try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = partitions.trie().cursor(Direction.FORWARD))
+            {
+                for (long position = cursor.encodedPosition(); !Cursor.isExhausted(position); position = cursor.advance())
+                    cursor.content();
+            }
+            try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = partitions.trie().cursor(Direction.FORWARD);
+                 RangeCursor<TrieTombstoneMarker> deletions = cursor.deletionBranchCursor(Direction.FORWARD))
+            {
+                if (deletions == null)
+                    return false;
+                try
+                {
+                    for (long position = deletions.encodedPosition(); !Cursor.isExhausted(position); position = deletions.advance())
+                        deletions.content();
+                    return false;
+                }
+                catch (RuntimeException | AssertionError e)
+                {
+                    return true;
+                }
+            }
+        }
+        catch (RuntimeException | AssertionError e)
+        {
+            return false;
+        }
+    }
+
+    @Test
+    public void testCompactionLeavesNothingOfDeletionsInsideNewerRowDeletion() throws Throwable
+    {
+        String deleteRow = "DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck = 0";
+        countTombstones(TrieTableFormat.getInstance(), deleteRow);
+        int expected = onlyPartitionData().totalDeletionBranchMarkers;
+        for (String deletion : new String[]{ "DELETE m FROM %s USING TIMESTAMP 10 WHERE pk = 0 AND ck = 0",
+                                             "DELETE m[1] FROM %s USING TIMESTAMP 10 WHERE pk = 0 AND ck = 0" })
+        {
+            for (String step : new String[]{ "FLUSH", "COMPACT" })
+            {
+                countTombstones(TrieTableFormat.getInstance(), deletion, step, deleteRow);
+                assertEquals(deletion + ' ' + step, expected, onlyPartitionData().totalDeletionBranchMarkers);
+            }
+        }
+    }
+
+    private TrieTablePartitionData onlyPartitionData()
+    {
+        TrieTableReader sstable = (TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        try (TrieTableReader.Scan scan = sstable.openVerifyingScan();
+             TrieTablePartitions partitions = scan.partitions(null))
+        {
+            assertTrue(partitions.advance());
+            return partitions.partitionData();
+        }
+    }
+
+    @Test
+    public void testPartitionTombstoneCountWithRangeInsidePartitionDeletion() throws Throwable
+    {
+        assertSameTombstonesAsBti("DELETE FROM %s USING TIMESTAMP 10 WHERE pk = 0",
+                                  "FLUSH",
+                                  "DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck > 1 AND ck < 5");
+        assertEquals(2, onlyPartitionData().tombstoneCount);
+    }
+
+    /// Applies the statements, each of which can be FLUSH or COMPACT, with each format, compacts the sstables if there are
+    /// several, and compares the number of tombstones in the statistics.
     private void assertSameTombstonesAsBti(String... statements) throws Throwable
     {
         assertEquals(countTombstones(BtiFormat.getInstance(), statements), countTombstones(TrieTableFormat.getInstance(), statements), 0.01);
@@ -964,9 +1265,11 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         disableCompaction();
         for (String statement : statements)
         {
-            if (statement.equals("FLUSH"))
+            if (statement.equals("FLUSH") || statement.equals("COMPACT"))
                 flush();
-            else
+            if (statement.equals("COMPACT"))
+                Util.compactAll(getCurrentColumnFamilyStore(), 0L).get();
+            else if (!statement.equals("FLUSH"))
                 execute(statement);
         }
         flush();

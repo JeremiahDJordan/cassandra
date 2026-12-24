@@ -149,11 +149,18 @@ public final class TrieCellCodec
 
     private static boolean hasTimesOf(@Nullable LivenessInfo rowTimes, CellData<?, ?> cell)
     {
-        if (rowTimes == null || cell.timestamp() != rowTimes.timestamp())
+        if (rowTimes == null || rowTimes.isEmpty() || cell.timestamp() != rowTimes.timestamp())
             return false;
         return cell.isTombstone()
                || (cell.ttl() == rowTimes.ttl()
                    && (cell.ttl() == CellData.NO_TTL || cell.localDeletionTime() == rowTimes.localExpirationTime()));
+    }
+
+    /// Whether the payload that starts with the unsigned byte `header` is that of a cell that is not deleted and has the times
+    /// of its row, which is expiring or not as given, so that nothing but the value follows.
+    public static boolean isLiveCellWithRowTimes(int header, boolean isRowExpiring)
+    {
+        return header == (TYPE_CELL | HAS_ROW_TIMES | (isRowExpiring ? IS_EXPIRING : 0));
     }
 
     /// Writes a cell of a row whose payload will have `rowTimes`, or null if it is not known.
@@ -162,7 +169,8 @@ public final class TrieCellCodec
                                          SerializationHeader header,
                                          DataOutputPlus out) throws IOException
     {
-        if (hasTimes(cell, header) && hasTimesOf(rowTimes, cell))
+        // A live cell takes the times of its row even if they take no space, so that it does not depend on the stats.
+        if ((!cell.isTombstone() || hasTimes(cell, header)) && hasTimesOf(rowTimes, cell))
         {
             out.writeByte(TYPE_CELL | HAS_ROW_TIMES | (cell.isTombstone() ? IS_DELETED : cell.isExpiring() ? IS_EXPIRING : 0));
             if (cell.isTombstone())

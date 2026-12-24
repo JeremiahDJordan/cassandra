@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.tries;
 
 import java.util.function.BiFunction;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
@@ -89,6 +90,30 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
 
     @Override
     DeletionAwareCursor<T, D> tailCursor(Direction direction);
+
+    /// Whether `deletion` is known to delete all the content of the trie that is where it applies, so that a merge can skip
+    /// that content.
+    default boolean isDeletedBy(RangeState<?> deletion)
+    {
+        return false;
+    }
+
+    /// The cursor that alone gives the branch below the current position: this one, or for a merge the only source that is
+    /// in the branch if no deletion applies to any of it. Null if there is none, or it's not known.
+    ///
+    /// The caller can walk the branch with it. Once it has left the branch, this cursor must be moved after it with
+    /// [#followBranchSource] before any other use.
+    @Nullable
+    default DeletionAwareCursor<T, D> branchSource()
+    {
+        return null;
+    }
+
+    /// Moves this cursor after the [#branchSource], which was advanced beyond the branch. Returns the new position.
+    default long followBranchSource()
+    {
+        throw new UnsupportedOperationException();
+    }
 
     /// Returns a tail trie capturing this cursor's current position without holding any resources of this cursor open.
     default DeletionAwareTrie<T, D> snapshotTailTrie()

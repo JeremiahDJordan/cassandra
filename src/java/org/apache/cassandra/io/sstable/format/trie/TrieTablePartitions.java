@@ -18,6 +18,7 @@ package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.DecoratedKey;
@@ -29,6 +30,7 @@ import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskTrie;
+import org.apache.cassandra.db.tries.RangeState;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.utils.Throwables;
 
@@ -72,10 +74,14 @@ public final class TrieTablePartitions implements AutoCloseable
         this.inclusiveRight = inclusiveRight;
         int cmp = left != null && right != null ? left.compareTo(right) : -1;
         boolean isEmpty = cmp > 0 || (cmp == 0 && !(inclusiveLeft && inclusiveRight));
-        this.entries = isEmpty ? null
-                               : index.subtrie(left != null ? left.asComparableBound(inclusiveLeft) : null,
-                                               right != null ? right.asComparableBound(!inclusiveRight) : null)
-                                      .cursor(Direction.FORWARD);
+        if (isEmpty)
+            this.entries = null;
+        else if (left == null && right == null)
+            this.entries = index.cursor(Direction.FORWARD);
+        else
+            this.entries = index.subtrie(left != null ? left.asComparableBound(inclusiveLeft) : null,
+                                         right != null ? right.asComparableBound(!inclusiveRight) : null)
+                                .cursor(Direction.FORWARD);
     }
 
     /// Moves to the next partition. Returns false if there are no more.
@@ -155,6 +161,13 @@ public final class TrieTablePartitions implements AutoCloseable
     public DeletionAwareTrie<Object, TrieTombstoneMarker> trie()
     {
         return partitions.trie();
+    }
+
+    /// The current partition, to be walked once before this moves on or is closed, see
+    /// [OnDiskDeletionAwareTrie.RootReader#trieForWalk].
+    public DeletionAwareTrie<Object, TrieTombstoneMarker> trieForWalk(Predicate<RangeState<?>> deletedBy)
+    {
+        return partitions.trieForWalk(deletedBy);
     }
 
     @Override

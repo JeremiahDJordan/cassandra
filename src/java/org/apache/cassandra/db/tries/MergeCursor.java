@@ -488,6 +488,21 @@ abstract class MergeCursor<T, C extends Cursor<T>, U, D extends Cursor<U>, R> im
         }
 
         @Override
+        public DeletionAwareCursor<T, D> branchSource()
+        {
+            if (atC1 && atC2)
+                return null;
+            return atC1 ? c1.branchSource() : c2.branchSource();
+        }
+
+        @Override
+        public long followBranchSource()
+        {
+            return maybeAddDeletionsBranch(checkOrder(atC1 ? c1.followBranchSource() : c1.encodedPosition(),
+                                                      atC2 ? c2.followBranchSource() : c2.encodedPosition()));
+        }
+
+        @Override
         RangeCursor<D> makeRangeCursor(RangeCursor<D> c1, RangeCursor<D> c2)
         {
             return (c1 != null) ? (c2 != null) ? new Range<>(deletionResolver, c1, c2)

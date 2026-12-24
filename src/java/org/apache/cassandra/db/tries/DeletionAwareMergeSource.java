@@ -88,6 +88,9 @@ class DeletionAwareMergeSource<T, D extends RangeState<D>, E extends RangeState<
     @Override
     public long advance()
     {
+        if (isDeleted())
+            return skipDeleted();
+
         long newLivePosition = live.advance();
 
         if (deletions == null)
@@ -117,11 +120,28 @@ class DeletionAwareMergeSource<T, D extends RangeState<D>, E extends RangeState<
         if (deletions == null)
             return live.advanceMultiple(receiver);
 
+        if (isDeleted())
+            return skipDeleted();
+
         // While we are on a shared position, we must descend one byte at a time to maintain the cursor ordering.
         if (atDeletions)
             return skipDeletionsToLivePosition(live.advance());
         else // at live only
             return maybeSkipDeletions(live.advanceMultiple(receiver));
+    }
+
+    /// Whether all content up to the position of the deletions is known to be deleted.
+    private boolean isDeleted()
+    {
+        if (deletions == null || atDeletions)
+            return false;
+        E covering = deletions.precedingState();
+        return covering != null && live.isDeletedBy(covering);
+    }
+
+    private long skipDeleted()
+    {
+        return maybeSkipDeletions(live.skipTo(DepthAdjustedCursor.toAdjustedDepth(deletions.encodedPosition(), deletionsRootPosition)));
     }
 
     long maybeSkipDeletions(long livePosition)
@@ -202,6 +222,20 @@ class DeletionAwareMergeSource<T, D extends RangeState<D>, E extends RangeState<
     {
         // Return unchanged, to be handled by MergeCursor.
         return live.deletionBranchCursor(direction);
+    }
+
+    /// The deletions have all the positions that lead to a boundary, so none is in the branch if they are not at its root.
+    @Override
+    public DeletionAwareCursor<T, D> branchSource()
+    {
+        return deletions == null || !atDeletions && deletions.precedingState() == null ? live.branchSource() : null;
+    }
+
+    @Override
+    public long followBranchSource()
+    {
+        long livePosition = live.followBranchSource();
+        return deletions == null ? livePosition : maybeSkipDeletions(livePosition);
     }
 
     public void addDeletions(RangeCursor<E> deletions)

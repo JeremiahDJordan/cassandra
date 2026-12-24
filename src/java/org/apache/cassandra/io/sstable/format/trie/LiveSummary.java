@@ -203,6 +203,15 @@ public final class LiveSummary
             }
         }
 
+        /// Adds a regular row with cells that have its times.
+        void addRow(byte[] path, int length, LivenessInfo liveness, LiveRowCopy cells)
+        {
+            add(path, length, liveness);
+            cellCount += cells.cellCount();
+            columnCount += cells.columnCount();
+            rowDataSize += cells.cellDataSize();
+        }
+
         private void finishRow()
         {
             if (!inRow)

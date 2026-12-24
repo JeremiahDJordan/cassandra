@@ -16,6 +16,9 @@
 
 package org.apache.cassandra.db.tries;
 
+import java.util.function.Predicate;
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
@@ -27,6 +30,17 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor<T> implements DeletionAwareCursor<T, D>
 {
     final OnDiskCursor.DataDeserializer<D> deletionDeserializer;
+
+    /// Set on the cursor of a [OnDiskDeletionAwareTrie.RootReader], which releases it itself, so that a walk that uses it
+    /// does not.
+    boolean isReused;
+
+    /// See [#isDeletedBy].
+    @Nullable
+    private Predicate<RangeState<?>> deletedBy;
+
+    /// The deletion branch of the root in the walk of a [OnDiskDeletionAwareTrie.RootReader], or [#NO_CHILD] if it has none.
+    private long rootDeletionBranch = NO_CHILD;
 
     OnDiskDeletionAwareCursor(OnDiskCursor.DataDeserializer<T> contentDeserializer,
                               OnDiskCursor.DataDeserializer<D> deletionDeserializer,
@@ -59,6 +73,13 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
     }
 
     @Override
+    public void close()
+    {
+        if (!isReused)
+            super.close();
+    }
+
+    @Override
     public RangeCursor<D> deletionBranchCursor(Direction direction)
     {
         long root = alternateBranch();
@@ -71,6 +92,37 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
     public DeletionAwareCursor<T, D> tailCursor(Direction direction)
     {
         return new OnDiskDeletionAwareCursor<>(this, direction);
+    }
+
+    /// Prepares this cursor of a [OnDiskDeletionAwareTrie.RootReader], which must be at the root of a trie, for the walk of it.
+    void startWalk(Predicate<RangeState<?>> deletedBy)
+    {
+        this.deletedBy = deletedBy;
+        rootDeletionBranch = (encodedPosition() & MAY_HAVE_DELETION_BRANCH_BIT) != 0 ? alternateBranch() : NO_CHILD;
+    }
+
+    @Override
+    public long rootAlternateBranch()
+    {
+        return rootDeletionBranch;
+    }
+
+    @Override
+    public boolean isDeletedBy(RangeState<?> deletion)
+    {
+        return deletedBy != null && deletedBy.test(deletion);
+    }
+
+    @Override
+    public DeletionAwareCursor<T, D> branchSource()
+    {
+        return this;
+    }
+
+    @Override
+    public long followBranchSource()
+    {
+        return encodedPosition();
     }
 
     @Override

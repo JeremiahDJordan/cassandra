@@ -82,11 +82,14 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
 
     /// The smallest cursor, tracked separately to improve performance in single-source sections of the trie.
     C head;
+    long headPosition;
 
     /// Binary heap of the remaining cursors. The smallest element is at position 0.
     /// Every element `i` is smaller than or equal to its two children, i.e.
     /// ```heap[i] <= heap[i*2 + 1] && heap[i] <= heap[i*2 + 2]```
     final C[] heap;
+    /// The positions of the cursors in the heap, so that they can be compared without calls to them.
+    private final long[] heapPositions;
 
     /// A list used to collect contents during [#content()] calls.
     final List<T> contents;
@@ -103,6 +106,7 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
         int count = inputs.size();
         // Get cursors for all inputs. Put one of them in head and the rest in the heap.
         heap = cursorArrayConstructor.apply(count - 1);
+        heapPositions = new long[count - 1];
         contents = new ArrayList<>(count);
         int i = -1;
         try
@@ -115,7 +119,11 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
                 else
                     head = cursor;
                 ++i;
-                cursor.assertFresh();
+                long position = cursor.getPositionAndAssertFresh();
+                if (i > 0)
+                    heapPositions[i - 1] = position;
+                else
+                    headPosition = position;
             }
         }
         catch (Throwable t)
@@ -149,9 +157,9 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
     {
         void apply(CollectionMergeCursor<T, C> self, C cursor, int index);
 
-        default boolean shouldContinueWithChild(CollectionMergeCursor<T, C> self, C child, C head)
+        default boolean shouldContinueWithChild(CollectionMergeCursor<T, C> self, int index)
         {
-            return equalCursor(child, head);
+            return self.isEqualToHead(index);
         }
     }
 
@@ -188,17 +196,17 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
     /// the code to restore the heap structure after advancing the cursors.
     interface AdvancingHeapOp<T, C extends Cursor<T>> extends HeapOp<T, C>
     {
-        void apply(C cursor);
+        long apply(C cursor);
 
         default void apply(CollectionMergeCursor<T, C> self, C cursor, int index)
         {
             // Apply the operation, which should advance the position of the element.
-            apply(cursor);
+            long position = apply(cursor);
 
             // This method is called on the back path of the recursion. At this point the heaps at both children are
             // advanced and well-formed.
             // Place current node in its proper position.
-            self.heapifyDown(cursor, index);
+            self.heapifyDown(cursor, position, index);
             // The heap rooted at index is now advanced and well-formed.
         }
     }
@@ -226,7 +234,7 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
         if (index >= heap.length)
             return;
         C item = heap[index];
-        if (!action.shouldContinueWithChild(this, item, head))
+        if (!action.shouldContinueWithChild(this, index))
             return;
 
         // If the children are at the same position, they also need advancing and their subheap
@@ -257,7 +265,7 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
     /// This is called after advancing to ensure the position is always up-to-date.
     private long collectAndCachePositionFlags()
     {
-        long pos = head.encodedPosition();
+        long pos = headPosition;
         long mask = collectFlagsMask();
         if (Cursor.isExhausted(pos) || !branchHasMultipleSources())
         {
@@ -286,15 +294,15 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
         @Override
         public void apply(CollectionMergeCursor<T, C> self, C cursor, int index)
         {
-            self.currentPosition |= cursor.encodedPosition();
+            self.currentPosition |= self.heapPositions[index];
         }
 
         @Override
-        public boolean shouldContinueWithChild(CollectionMergeCursor<T, C> self, C child, C head)
+        public boolean shouldContinueWithChild(CollectionMergeCursor<T, C> self, int index)
         {
             long mask = self.collectFlagsMask();
             // Continue only if equal AND at least one flag in the mask is not yet collected in self.currentPosition.
-            return equalCursor(child, head) && (self.currentPosition & mask) != mask;
+            return self.isEqualToHead(index) && (self.currentPosition & mask) != mask;
         }
     }
 
@@ -303,7 +311,7 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
 
     /// Push the given state down in the heap from the given index until it finds its proper place among
     /// the subheap rooted at that position.
-    private void heapifyDown(C item, int index)
+    private void heapifyDown(C item, long position, int index)
     {
         while (true)
         {
@@ -311,15 +319,17 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
             if (next >= heap.length)
                 break;
             // Select the smaller of the two children to push down to.
-            if (next + 1 < heap.length && greaterCursor(heap[next], heap[next + 1]))
+            if (next + 1 < heap.length && Cursor.compare(heapPositions[next], heapPositions[next + 1]) > 0)
                 ++next;
             // If the child is greater or equal, the invariant has been restored.
-            if (!greaterCursor(item, heap[next]))
+            if (Cursor.compare(position, heapPositions[next]) <= 0)
                 break;
             heap[index] = heap[next];
+            heapPositions[index] = heapPositions[next];
             index = next;
         }
         heap[index] = item;
+        heapPositions[index] = position;
     }
 
     /// Check if the head is greater than the top element in the heap, and if so, swap them and push down the new
@@ -327,9 +337,10 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
     ///
     /// @param headPosition the position of the head cursor (as returned by e.g. advance).
     /// @return the new head element's position
-    private long maybeSwapHead(long headPosition)
+    long maybeSwapHead(long headPosition)
     {
-        long heap0Position = heap[0].encodedPosition();
+        this.headPosition = headPosition;
+        long heap0Position = heapPositions[0];
         long cmp = Cursor.compare(headPosition, heap0Position);
         if (cmp < 0)
         {
@@ -342,19 +353,26 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
             // otherwise we need to swap heap and heap[0]
             C newHeap0 = head;
             head = heap[0];
-            heapifyDown(newHeap0, 0);
+            this.headPosition = heap0Position;
+            heapifyDown(newHeap0, headPosition, 0);
         }
         return collectAndCachePositionFlags();
     }
 
     boolean branchHasMultipleSources()
     {
-        return equalCursor(heap[0], head);
+        return isEqualToHead(0);
+    }
+
+    /// Whether the cursor at the given index of the heap is at the same position as the head.
+    boolean isEqualToHead(int index)
+    {
+        return Cursor.compare(heapPositions[index], headPosition) == 0;
     }
 
     boolean isExhausted()
     {
-        return Cursor.isExhausted(head.encodedPosition());
+        return Cursor.isExhausted(headPosition);
     }
 
     @Override
@@ -393,22 +411,21 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
         class SkipTo implements AdvancingHeapOp<T, C>
         {
             @Override
-            public boolean shouldContinueWithChild(CollectionMergeCursor<T, C> self, C child, C head)
+            public boolean shouldContinueWithChild(CollectionMergeCursor<T, C> self, int index)
             {
                 // When the requested position descends, the implicit prefix bytes are those of the head cursor,
                 // and thus we need to check against that if it is a match.
-                if (equalCursor(child, head))
+                if (self.isEqualToHead(index))
                     return true;
                 // Otherwise we can compare the child's position against a cursor advanced as requested, and need
                 // to skip only if it would be before it.
-                long childPosition = child.encodedPosition();
-                return Cursor.compare(childPosition, encodedSkipPosition) < 0;
+                return Cursor.compare(self.heapPositions[index], encodedSkipPosition) < 0;
             }
 
             @Override
-            public void apply(C cursor)
+            public long apply(C cursor)
             {
-                cursor.skipTo(encodedSkipPosition);
+                return cursor.skipTo(encodedSkipPosition);
             }
         }
 
@@ -473,19 +490,6 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
 
     abstract T getContent(C item);
 
-    /// Compare the positions of two cursors. One is before the other when
-    /// - its depth is greater, or
-    /// - its depth is equal, and the incoming transition is smaller.
-    static <T> boolean greaterCursor(Cursor<T> c1, Cursor<T> c2)
-    {
-        return Cursor.compare(c1.encodedPosition(), c2.encodedPosition()) > 0;
-    }
-
-    static <T> boolean equalCursor(Cursor<T> c1, Cursor<T> c2)
-    {
-        return Cursor.compare(c1.encodedPosition(), c2.encodedPosition()) == 0;
-    }
-
     static class Plain<T> extends CollectionMergeCursor<T, Cursor<T>> implements Cursor<T>
     {
         public <I> Plain(Trie.CollectionMergeResolver<T> resolver, Direction direction, Collection<I> inputs, BiFunction<I, Direction, Cursor<T>> extractor)
@@ -539,27 +543,41 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
         {
             // Unlike the parent method, we need to collect the state of all cursors on the heap
             // (state for equal cursors, and preceding state for the ones that have moved ahead).
-            applyToAllSources(this::collectContent);
+            collectContent(head);
+            for (int i = 0; i < heap.length; ++i)
+            {
+                if (isEqualToHead(i))
+                {
+                    collectContent(heap[i]);
+                }
+                else
+                {
+                    S precedingState = heap[i].precedingState();
+                    if (precedingState != null)
+                        contents.add(precedingState);
+                }
+            }
             return resolveContent();
         }
 
         @Override
         S getContent(RangeCursor<S> item)
         {
-            return equalCursor(item, head) ? item.state() : item.precedingState();
+            return item.state();
         }
 
         @Override
         public RangeCursor<S> tailCursor(Direction direction)
         {
             List<RangeCursor<S>> inputs = new ArrayList<>(heap.length + 1);
-            applyToAllSources(cursor ->
-                             {
-                                 if (equalCursor(head, cursor))
-                                     inputs.add(cursor.tailCursor(direction));
-                                 else if (cursor.precedingState() != null)
-                                     inputs.add(cursor.precedingStateCursor(direction));
-                             });
+            inputs.add(head.tailCursor(direction));
+            for (int i = 0; i < heap.length; ++i)
+            {
+                if (isEqualToHead(i))
+                    inputs.add(heap[i].tailCursor(direction));
+                else if (heap[i].precedingState() != null)
+                    inputs.add(heap[i].precedingStateCursor(direction));
+            }
 
             if (inputs.size() == 1)
                 return inputs.get(0);
@@ -683,7 +701,23 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
         @Override
         public long advance()
         {
-            return processRelevantDeletions(super.advance());
+            D covering = coveringDeletion();
+            return processRelevantDeletions(covering == null ? super.advance() : advanceCovered(covering));
+        }
+
+        /// The deletion that applies to all positions before the one of the deletions, if the latter are ahead.
+        private D coveringDeletion()
+        {
+            return relevantDeletionsState == DeletionState.AHEAD ? relevantDeletions.precedingState() : null;
+        }
+
+        /// Advances like [#advance], but takes the sources that are known to be deleted by `covering` to where that ends.
+        private long advanceCovered(D covering)
+        {
+            contentCollected = false;
+            long end = relevantDeletions.encodedPosition();
+            advanceSelectedAndRestoreHeap(source -> source.isDeletedBy(covering) ? source.skipTo(end) : source.advance());
+            return maybeSwapHead(head.isDeletedBy(covering) ? head.skipTo(end) : head.advance());
         }
 
         @Override
@@ -695,9 +729,12 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
         @Override
         public long advanceMultiple(TransitionsReceiver receiver)
         {
-            return (branchHasMultipleSources() || relevantDeletionsState == DeletionState.MATCHING)
-                   ? advance()
-                   : processRelevantDeletions(super.advanceMultiple(receiver));
+            if (branchHasMultipleSources() || relevantDeletionsState == DeletionState.MATCHING)
+                return advance();
+
+            D covering = coveringDeletion();
+            return processRelevantDeletions(covering != null && head.isDeletedBy(covering) ? advanceCovered(covering)
+                                                                                           : super.advanceMultiple(receiver));
         }
 
         /// Returns the mask of flag bits to collect from sources. When we are already under a deletion, we
@@ -902,6 +939,24 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
             }
 
             return null;
+        }
+
+        /// The deletions have all the positions that lead to a boundary, so none is in the branch if they are ahead of it.
+        @Override
+        public DeletionAwareCursor<T, D> branchSource()
+        {
+            if (branchHasMultipleSources()
+                || relevantDeletionsState == DeletionState.MATCHING
+                || relevantDeletionsState == DeletionState.AHEAD && relevantDeletions.precedingState() != null)
+                return null;
+            return head.branchSource();
+        }
+
+        @Override
+        public long followBranchSource()
+        {
+            contentCollected = false;
+            return processRelevantDeletions(maybeSwapHead(head.followBranchSource()));
         }
 
         @Override

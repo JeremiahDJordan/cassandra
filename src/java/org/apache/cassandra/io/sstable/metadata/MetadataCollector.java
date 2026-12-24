@@ -269,6 +269,28 @@ public class MetadataCollector implements PartitionStatisticsCollector
     }
 
     /**
+     * Adds cells that have the timestamp and expiration time of {@code times} and are not deleted.
+     */
+    public void updateCells(LivenessInfo times, long cells)
+    {
+        if (cells == 0)
+            return;
+
+        currentPartitionCells += cells;
+        updateTimestamp(times.timestamp());
+        updateTTL(times.ttl());
+        long localExpirationTime = times.localExpirationTime();
+        localDeletionTimeTracker.update(localExpirationTime);
+        if (localExpirationTime == Cell.NO_DELETION_TIME)
+            return;
+
+        for (long i = 0; i < cells; ++i)
+            estimatedTombstoneDropTime.update(localExpirationTime);
+        if (!times.isLive(nowInSec))
+            totalTombstones += cells;
+    }
+
+    /**
      * Adds the content of a partition, or part of one, that has no deletions, tombstones or expiring data.
      */
     public void updateLivePartition(long minTimestamp, long maxTimestamp, long cells, long columnsSet, long rows)

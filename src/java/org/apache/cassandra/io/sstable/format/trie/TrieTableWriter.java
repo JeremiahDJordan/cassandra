@@ -208,6 +208,8 @@ public class TrieTableWriter extends SSTableWriter
     /// The rows of the partition being appended, for the observers. Null if there are none or the partition is too large.
     @Nullable
     private List<Row> activeObserverRows;
+    /// For [#copyPartition].
+    private byte[] copyBuffer = new byte[0];
 
     // Mark state for resetAndTruncate().
     private DataPosition dataMark;
@@ -545,9 +547,17 @@ public class TrieTableWriter extends SSTableWriter
         private byte[] complexPath = new byte[32];
         private int complexPathLength = -1;
         private boolean hasLegacyCounterShards;
+        /// The path of the last regular row, or none while the length is -1. Only the first and the last one can extend the
+        /// bounds of the clusterings.
+        private byte[] lastRowPath = new byte[32];
+        private int lastRowPathLength = -1;
+        private boolean hasSeveralRows;
+        private ClusteringComparator comparator;
 
         void start()
         {
+            lastRowPathLength = -1;
+            hasSeveralRows = false;
             inRow = false;
             rowColumns = 0;
             complexPathLength = -1;
@@ -571,7 +581,16 @@ public class TrieTableWriter extends SSTableWriter
                         recordMaxDeletionOrExpiringTimestamp(liveness.timestamp());
                 }
                 if (length > 0 && !TrieBackedPartition.isExactStaticClusteringPath(path, 0, length))
-                    metadataCollector.updateClusteringValues(clusteringOf(comparator, path, length));
+                {
+                    hasSeveralRows = lastRowPathLength >= 0;
+                    if (!hasSeveralRows)
+                        metadataCollector.updateClusteringValues(clusteringOf(comparator, path, length));
+                    if (lastRowPath.length < length)
+                        lastRowPath = new byte[Math.max(length, lastRowPath.length * 2)];
+                    System.arraycopy(path, 0, lastRowPath, 0, length);
+                    lastRowPathLength = length;
+                    this.comparator = comparator;
+                }
             }
             else if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
             {
@@ -594,6 +613,14 @@ public class TrieTableWriter extends SSTableWriter
             }
         }
 
+        /// Adds a regular row with cells that have its times.
+        void addRow(byte[] path, int length, LivenessInfo liveness, LiveRowCopy cells, ClusteringComparator comparator)
+        {
+            add(path, length, liveness, comparator);
+            metadataCollector.updateCells(liveness, cells.cellCount());
+            rowColumns += cells.columnCount();
+        }
+
         private boolean isInComplexColumn(byte[] path, int length)
         {
             if (complexPathLength < 0 || length <= complexPathLength)
@@ -606,6 +633,8 @@ public class TrieTableWriter extends SSTableWriter
             if (inRow)
                 metadataCollector.updateColumnSetPerRow(rowColumns);
             inRow = false;
+            if (hasSeveralRows)
+                metadataCollector.updateClusteringValues(clusteringOf(comparator, lastRowPath, lastRowPathLength));
             metadataCollector.updateHasLegacyCounterShards(hasLegacyCounterShards);
         }
     }
@@ -789,6 +818,21 @@ public class TrieTableWriter extends SSTableWriter
         }
     }
 
+    /// Adds a row to the partition started with [#startCompactedPartition], with the cells that `cells` copies from an sstable
+    /// that passes [#canCopyPartitionsOf].
+    public void addCompactedRow(byte[] path, int length, LivenessInfo liveness, LiveRowCopy cells)
+    {
+        try
+        {
+            liveStats.addRow(path, length, liveness, cells, writeMetadata.comparator);
+            partitionWriter.addLiveRow(path, length, liveness, cells);
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, getFilename());
+        }
+    }
+
     /// Completes the partition started with [#startCompactedPartition] with the given root content and deletion
     /// branch.
     public void finishCompactedPartition(TrieTablePartitionData partitionData,
@@ -919,10 +963,13 @@ public class TrieTableWriter extends SSTableWriter
             sourceStart = sourceTrailer.readStart(in, sourceRoot);
             frameLength = sourceRoot - sourceStart;
             in.seek(sourceStart);
-            byte[] buffer = new byte[(int) Math.min(frameLength, 1 << 16)];
+            int bufferLength = (int) Math.min(frameLength, 1 << 16);
+            if (copyBuffer.length < bufferLength)
+                copyBuffer = new byte[Math.min(bufferLength * 2, 1 << 16)];
+            byte[] buffer = copyBuffer;
             for (long copied = 0; copied < frameLength; )
             {
-                int chunk = (int) Math.min(frameLength - copied, buffer.length);
+                int chunk = (int) Math.min(frameLength - copied, bufferLength);
                 in.readFully(buffer, 0, chunk);
                 if (checksum != null)
                     checksum.update(buffer, 0, chunk);
@@ -961,6 +1008,11 @@ public class TrieTableWriter extends SSTableWriter
                                               summary.cellCount,
                                               summary.columnCount,
                                               summary.rowCountIncludingStatic());
+        if (writeMetadata.comparator.size() == 0)
+        {
+            metadataCollector.updateClusteringValues(Clustering.EMPTY);
+            return;
+        }
         // The first or the last regular row can be the only one that extends the bounds.
         metadataCollector.updateClusteringValues(clusteringOfFirstRow(partition, Direction.FORWARD));
         if (summary.rowCount > 1)

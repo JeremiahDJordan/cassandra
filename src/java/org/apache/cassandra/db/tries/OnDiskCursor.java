@@ -22,6 +22,8 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import javax.annotation.Nullable;
 
+import org.agrona.DirectBuffer;
+
 import org.apache.cassandra.io.util.ByteBufferRebufferer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.Rebufferer;
@@ -36,7 +38,7 @@ public class OnDiskCursor<T> implements Cursor<T>
 {
     /// Value returned by node implementations when they don't have further children when
     /// asked to advance or skip. Must compare smaller than valid encoded positions.
-    static final long NO_CHILD = Long.MIN_VALUE;
+    public static final long NO_CHILD = Long.MIN_VALUE;
 
     /// What the two content slots of the nodes of an on-disk trie hold, and on which path of a walk their content is
     /// presented. The readers and the writers are both given it. See [OnDiskTrie.md](./OnDiskTrie.md) for the slots,
@@ -549,6 +551,74 @@ public class OnDiskCursor<T> implements Cursor<T>
         return OnDiskReadNodeType.PREFIX.getFirstChild(this, Direction.FORWARD, code, currentFullNodePostCodePos);
     }
 
+    /// The position of the alternate branch of the root of the trie, or [#NO_CHILD] if it has none or it's not known. The
+    /// alternate branch can be written between the nodes of another branch.
+    public long rootAlternateBranch()
+    {
+        return NO_CHILD;
+    }
+
+    /// Visits the positions of a branch.
+    public interface BranchVisitor<T>
+    {
+        /// Called with the content of each position, or null if it has none, and its depth below the root of the branch.
+        /// Returns false to stop.
+        boolean visit(@Nullable T content, int depth);
+    }
+
+    private static final TransitionsReceiver NO_RECEIVER = new TransitionsReceiver()
+    {
+        @Override
+        public void addPathByte(int nextByte)
+        {
+        }
+
+        @Override
+        public void addPathBytes(DirectBuffer buffer, int pos, int count)
+        {
+        }
+    };
+
+    /// The deserializer that the content of the next position is read with.
+    public DataDeserializer<T> contentDeserializer()
+    {
+        return rdr.deserializer;
+    }
+
+    public void setContentDeserializer(DataDeserializer<T> deserializer)
+    {
+        rdr.deserializer = deserializer;
+    }
+
+    /// Walks the branch below the current node of this forward cursor, reading its content and that of the position after it
+    /// with `deserializer`, and leaves the cursor at the position after it. If `visitor` stops the walk, the cursor goes back
+    /// to the current node, with the deserializer it had, and this returns false. Only for tries without content on the
+    /// return path.
+    public boolean leaveBranch(DataDeserializer<T> deserializer, BranchVisitor<T> visitor)
+    {
+        long rootPosition = currentEncodedPosition;
+        int rootStackLength = stackLength;
+        long rootPostCodePos = currentFullNodePostCodePos;
+        int rootNodeCode = currentFullNodeCode;
+        DataDeserializer<T> rootDeserializer = rdr.deserializer;
+
+        int rootDepth = Cursor.depth(rootPosition);
+        rdr.deserializer = deserializer;
+        while (true)
+        {
+            int depth = Cursor.depth(advanceMultiple(NO_RECEIVER)) - rootDepth;
+            if (depth <= 0)
+                return true;
+            if (!visitor.visit(content, depth))
+                break;
+        }
+
+        rdr.deserializer = rootDeserializer;
+        stackLength = rootStackLength;
+        descendInto(rootPosition, rootPostCodePos, rootNodeCode);
+        return false;
+    }
+
     /// The part of the data from `position` on that is in one buffer, up to `end`. Valid until the next call that
     /// reads from this cursor.
     public ByteBuffer dataAt(long position, long end)
@@ -977,19 +1047,45 @@ public class OnDiskCursor<T> implements Cursor<T>
         cachedRebufferers = null;
         cachedCount = 0;
 
-        Throwable err = Throwables.perform((Throwable) null, activeBH::release);
+        Throwable err = release(activeBH, null);
         if (bhs != null)
         {
             for (int i = 0; i < count; i++)
-                err = Throwables.perform(err, bhs[i]::release);
+                err = release(bhs[i], err);
         }
-        err = Throwables.perform(err, toRelease::closeReader);
+        err = closeReader(toRelease, err);
         if (rebs != null)
         {
             for (int i = 0; i < count; i++)
-                err = Throwables.perform(err, rebs[i]::closeReader);
+                err = closeReader(rebs[i], err);
         }
         Throwables.maybeFail(err);
+    }
+
+    private static Throwable release(Rebufferer.BufferHolder holder, Throwable accumulate)
+    {
+        try
+        {
+            holder.release();
+            return accumulate;
+        }
+        catch (Throwable t)
+        {
+            return Throwables.merge(accumulate, t);
+        }
+    }
+
+    private static Throwable closeReader(Rebufferer rebufferer, Throwable accumulate)
+    {
+        try
+        {
+            rebufferer.closeReader();
+            return accumulate;
+        }
+        catch (Throwable t)
+        {
+            return Throwables.merge(accumulate, t);
+        }
     }
 
     /// Used for debugging.

@@ -22,7 +22,9 @@ import javax.annotation.Nullable;
 
 import com.google.common.base.Predicates;
 
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
@@ -76,7 +78,22 @@ final class TrieTablePartitionWriter implements AutoCloseable
     void addLive(byte[] path, int length, Object content) throws IOException
     {
         liveSummary.add(path, length, content);
-        live.add(path, length, content);
+        addLiveEntry(path, length, content);
+    }
+
+    private void addLiveEntry(byte[] path, int length, Object content) throws IOException
+    {
+        if (content instanceof CellData)
+            live.addLeaf(path, length, content);
+        else
+            live.add(path, length, content);
+    }
+
+    /// Adds a row at `path[0, length)`, which must come after the paths given so far, with the cells that `cells` copies.
+    void addLiveRow(byte[] path, int length, LivenessInfo liveness, LiveRowCopy cells) throws IOException
+    {
+        liveSummary.addRow(path, length, liveness, cells);
+        live.addBranch(path, length, liveness, cells);
     }
 
     /// Adds all the content of `trie` under `prefix[0, prefixLength)`, which must come after the paths given so far.
@@ -98,7 +115,7 @@ final class TrieTablePartitionWriter implements AutoCloseable
                         pathBuffer = Arrays.copyOf(pathBuffer, Math.max(length, pathBuffer.length * 2));
                     System.arraycopy(path.keyBytes, 0, pathBuffer, prefixLength, path.keyPos);
                     liveSummary.add(pathBuffer, length, content);
-                    live.add(pathBuffer, length, content);
+                    addLiveEntry(pathBuffer, length, content);
                 }
                 content = cursor.advanceToContent(path);
                 if (content == null)
@@ -160,7 +177,10 @@ final class TrieTablePartitionWriter implements AutoCloseable
         RangeTrie<TrieTombstoneMarker> branch = deletionBranch != null ? deletionBranch : deletions;
         long branchRoot = 0;
         if (branch != null)
+        {
+            live.completeLastEntry();
             branchRoot = OnDiskTrieWriter.write(branch, markerSerializer, out, OnDiskNodeWriter.Type.IMMEDIATE);
+        }
         long root = live.finish(rootContent, branchRoot);
         deletions = null;
         deletionMutator = null;

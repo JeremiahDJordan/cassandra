@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
 
@@ -389,11 +390,14 @@ implements DeletionAwareTrie<T, D>
         /// Moves to the trie whose root is at `root`.
         public void moveTo(long root)
         {
-            if (cursor == null)
-                cursor = new OnDiskDeletionAwareCursor<>(contentDeserializer, deletionDeserializer, rebuffererFactory,
-                                                         byteComparableVersion, Direction.FORWARD, root);
-            else
+            if (cursor != null)
+            {
                 cursor.moveToTrie(root);
+                return;
+            }
+            cursor = new OnDiskDeletionAwareCursor<>(contentDeserializer, deletionDeserializer, rebuffererFactory,
+                                                     byteComparableVersion, Direction.FORWARD, root);
+            cursor.isReused = true;
         }
 
         /// The content of the root of the current trie.
@@ -417,12 +421,47 @@ implements DeletionAwareTrie<T, D>
             return cursor.snapshotTailTrie();
         }
 
+        /// Like [#trie], but the first forward walk of the returned trie uses the cursor of this reader. It must be over
+        /// before this reader moves on or is closed, and nothing can be read through this reader until then. `deletedBy` tells
+        /// what [DeletionAwareCursor#isDeletedBy] gives in that walk.
+        public DeletionAwareTrie<T, D> trieForWalk(Predicate<RangeState<?>> deletedBy)
+        {
+            OnDiskDeletionAwareCursor<T, D> walk = cursor;
+            walk.startWalk(deletedBy);
+            DeletionAwareTrie<T, D> trie = walk.snapshotTailTrie();
+            return new DeletionAwareTrie<>()
+            {
+                private boolean walked;
+
+                @Override
+                public DeletionAwareCursor<T, D> makeCursor(Direction direction)
+                {
+                    if (walked || !direction.isForward())
+                        return trie.cursor(direction);
+                    walked = true;
+                    return walk;
+                }
+
+                @Override
+                public boolean hasDeletionBranchAtRoot()
+                {
+                    return trie.hasDeletionBranchAtRoot();
+                }
+
+                @Override
+                public D deletionAtRoot()
+                {
+                    return trie.deletionAtRoot();
+                }
+            };
+        }
+
         @Override
         public void close()
         {
             if (cursor != null)
             {
-                cursor.close();
+                cursor.releaseBuffers();
                 cursor = null;
             }
         }
