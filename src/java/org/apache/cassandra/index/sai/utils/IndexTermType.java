@@ -139,9 +139,10 @@ public class IndexTermType
         this.columnMetadata = columnMetadata;
         this.indexTargetType = indexTargetType;
         this.capabilities = calculateCapabilities(columnMetadata, partitionColumns, indexTargetType);
-        this.indexType = calculateIndexType(columnMetadata.type, capabilities, indexTargetType);
-
+        AbstractType<?> indexType = calculateIndexType(columnMetadata.type, capabilities, indexTargetType);
         AbstractType<?> baseType = indexType.unwrap();
+        // The clustering order has no meaning for a vector index
+        this.indexType = isVector() ? baseType : indexType;
 
         // We only need to inspect subtypes when it is possible for them to be queried individually.
         if (baseType.subTypes().isEmpty() || indexTargetType == IndexTarget.Type.SIMPLE || indexTargetType == IndexTarget.Type.FULL)
@@ -687,7 +688,10 @@ public class IndexTermType
             capabilities.add(Capability.LITERAL);
 
         if (indexType instanceof VectorType<?>)
+        {
             capabilities.add(Capability.VECTOR);
+            reversed = false;
+        }
 
         if (indexType instanceof InetAddressType)
         {

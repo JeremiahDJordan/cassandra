@@ -486,6 +486,29 @@ public class VectorTypeTest extends VectorTester
     }
 
     @Test
+    public void descendingClusteringKeyIndexTest() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck vector<float, 2>, PRIMARY KEY(pk, ck)) WITH CLUSTERING ORDER BY (ck DESC)");
+        execute("INSERT INTO %s (pk, ck) VALUES (1, [1.0, 2.0])");
+        execute("INSERT INTO %s (pk, ck) VALUES (1, [2.0, 1.0])");
+        flush();
+
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, ck) VALUES (1, [1.0, 1.0])");
+        execute("INSERT INTO %s (pk, ck) VALUES (2, [-1.0, -2.0])");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT * FROM %s ORDER BY ck ANN OF [1.0, 2.0] LIMIT 4"),
+                       row(1, vector(1.0F, 2.0F)),
+                       row(1, vector(1.0F, 1.0F)),
+                       row(1, vector(2.0F, 1.0F)),
+                       row(2, vector(-1.0F, -2.0F)));
+            assertRows(execute("SELECT * FROM %s WHERE pk = 1 ORDER BY ck ANN OF [-2.0, -1.0] LIMIT 1"), row(1, vector(1.0F, 2.0F)));
+            assertRows(execute("SELECT * FROM %s WHERE pk = 1 AND ck = [2.0, 1.0]"), row(1, vector(2.0F, 1.0F)));
+        });
+    }
+
+    @Test
     public void rangeSearchTest() throws Throwable
     {
         createTable("CREATE TABLE %s (partition int, val vector<float, 2>, PRIMARY KEY(partition))");
