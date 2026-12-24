@@ -945,7 +945,7 @@ public abstract class CQLTester
 
     private void closeClientCluster(User user, ProtocolVersion protocolVersion)
     {
-        Pair<User, ProtocolVersion> key = Pair.create(user, protocolVersion);
+        ClusterSettings key = new ClusterSettings(user, protocolVersion, false, false);
         Session session = sessions.remove(key);
         if (session != null)
         {
