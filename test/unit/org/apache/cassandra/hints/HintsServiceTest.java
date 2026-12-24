@@ -17,7 +17,9 @@
  */
 package org.apache.cassandra.hints;
 
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -76,6 +78,7 @@ import static org.apache.cassandra.hints.HintsTestUtil.sendHintsAndResponses;
 import static org.apache.cassandra.hints.HintsTestUtil.sendHintsWithRetryDifferentSystemUUID;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.notNull;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -230,6 +233,37 @@ public class HintsServiceTest
             InputPosition dispatchOffset = store.getDispatchOffset(descriptor);
             assertTrue(dispatchOffset != null);
             assertTrue(((ChecksummedDataInput.Position) dispatchOffset).sourcePosition > 0);
+        }
+    }
+
+    @Test
+    public void testTransferFailsWhenDispatchedHintsAreNotDelivered() throws Exception
+    {
+        // no periodic dispatch, and no response to the hint
+        HintsService.instance.shutdownBlocking();
+        HintsService.instance = new HintsService(failureDetector);
+        try (MockMessagingSpy spy = sendHintsAndResponses(metadata, 1, 0))
+        {
+            UUID hostId = StorageService.instance.getLocalHostUUID();
+            HintsStore store = HintsService.instance.getCatalog().get(hostId);
+            HintsDispatchExecutor executor = HintsService.instance.dispatchExecutor;
+
+            // the same hints are dispatched during each attempt of the transfer
+            Future<?> transfer = HintsService.instance.transferHints(() -> {
+                executor.dispatch(store);
+                while (executor.isScheduled(store) && store.hasFiles())
+                    Thread.yield();
+                return hostId;
+            });
+            try
+            {
+                transfer.get(1, TimeUnit.MINUTES);
+                fail("The hint was not delivered");
+            }
+            catch (ExecutionException e)
+            {
+                assertTrue(e.getMessage(), e.getMessage().contains("Failed to transfer all hints"));
+            }
         }
     }
 
