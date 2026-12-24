@@ -268,6 +268,12 @@ Upgrading
       The new new_feature_peer_version_check setting in cassandra.yaml (messaging, the default, or none, also set at
       runtime through the StorageService MBean) turns these checks off with none, and a read with these options then
       fails on an older node.
+    - An SAI range read that groups its token ranges by replica, with one multi-range read per replica, sends one
+      request per range and replica instead for a batch of ranges with a replica that isn't known to be on DataStax
+      messaging version DS 10 or later, such as an Apache Cassandra 5.0 node, which doesn't know multi-range reads, or a
+      node whose version isn't known yet, which may not. During an upgrade from Apache Cassandra 5.0 such a read timed
+      out. A multi-range read is never serialized for a version below DS 10, so a read sent before this node learns that
+      a peer is on such a version fails for that replica. new_feature_peer_version_check doesn't change this.
 
 5.0.7
 ======

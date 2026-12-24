@@ -83,7 +83,7 @@ public final class DataStaxFeatureSupport
         {
             if (!node.equals(local)
                 && (datacenter == null || datacenter.equals(snitch.getDatacenter(node)))
-                && !supports(node, supportedVersion))
+                && !supports(node, supportedVersion, false))
                 nodes.add(node);
         }
         return nodes;
@@ -92,9 +92,9 @@ public final class DataStaxFeatureSupport
     /**
      * Whether the given peer supports what the given messaging versions support. The version it announced and every
      * connection to it must be supported. A peer whose version isn't known doesn't while it's alive, as it's about to
-     * announce it.
+     * announce it, or always if {@code unknownIsUnsupported}.
      */
-    private static boolean supports(InetAddressAndPort node, IntPredicate supportedVersion)
+    public static boolean supports(InetAddressAndPort node, IntPredicate supportedVersion, boolean unknownIsUnsupported)
     {
         MessagingService messaging = MessagingService.instance();
         Integer messagingVersion = messaging.versions.getRawIfKnown(node);
@@ -106,6 +106,9 @@ public final class DataStaxFeatureSupport
 
         if (messagingVersion != null)
             return true;
+
+        if (unknownIsUnsupported)
+            return false;
 
         // the failure detector logs an error for a node without a gossip state, such as one of a custom token metadata provider
         return Gossiper.instance.getEndpointStateForEndpoint(node) == null || !IFailureDetector.instance.isAlive(node);
