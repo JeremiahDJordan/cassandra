@@ -39,6 +39,7 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.SequentialWriter;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
@@ -724,6 +725,8 @@ public class OnDiskDeletionAwareTrieTest
             int pointerPos = codePos - 2;
             int slotStart = pointerPos;
             assertTrue("slot start must fit a one-byte delta", slotStart <= 0xFF);
+            OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> valid =
+                OnDiskDeletionAwareTrie.open(ByteBufferUtil.clone(buffer), LIVE, MARKER, VERSION, -1);
 
             // Delta slotStart would put the root at 0, where no branch can end; anything larger is negative.
             for (int delta : new int[]{ slotStart, 0xFF })
@@ -736,8 +739,62 @@ public class OnDiskDeletionAwareTrieTest
                 UncheckedIOException e = assertThrows(UncheckedIOException.class,
                                                       () -> read.cursor(Direction.FORWARD).deletionBranchCursor(Direction.FORWARD));
                 assertTrue(e.getMessage(), e.getMessage().contains("Corrupt serialized trie"));
+
+                // The cursors that read the branch pointer when they are made close their source if that fails.
+                TrieUtil.CountingRebuffererFactory factory = new TrieUtil.CountingRebuffererFactory(read.rebuffererFactory());
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> counted = TrieUtil.readThrough(read, factory);
+                assertThrows(UncheckedIOException.class,
+                             () -> new TrieTailsIterator.AsEntriesDeletionAware<>(counted.makeCursor(Direction.FORWARD), v -> true, true));
+                assertThrows(UncheckedIOException.class,
+                             () -> new DeletionAwareCursor.DeletionsTrieCursor<>(counted.makeCursor(Direction.FORWARD)));
+                assertThrows(UncheckedIOException.class,
+                             () -> new DeletionAwareCursor.AsBasic<>(counted.makeCursor(Direction.FORWARD)));
+                assertEquals(0, factory.outstanding);
+
+                for (boolean deletionsAtFixedPoints : new boolean[]{ false, true })
+                    checkMergeOfCorruptDeletionBranchClosesItsSources(valid, read, deletionsAtFixedPoints);
             }
         }
+    }
+
+    /// The merges read the branch pointers of their sources when they are made, or when the walk gets to the branches. If
+    /// one fails, they close the branches they have already opened as well as their sources.
+    private static void checkMergeOfCorruptDeletionBranchClosesItsSources(OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> valid,
+                                                                          OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> corrupt,
+                                                                          boolean deletionsAtFixedPoints)
+    {
+        TrieUtil.CountingRebuffererFactory validFactory = new TrieUtil.CountingRebuffererFactory(valid.rebuffererFactory());
+        TrieUtil.CountingRebuffererFactory corruptFactory = new TrieUtil.CountingRebuffererFactory(corrupt.rebuffererFactory());
+        OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> countedValid = TrieUtil.readThrough(valid, validFactory);
+        OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> countedCorrupt = TrieUtil.readThrough(corrupt, corruptFactory);
+
+        // The branch of the second source is opened first.
+        assertThrows(UncheckedIOException.class,
+                     () -> new MergeCursor.DeletionAware<>(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive,
+                                                           countedCorrupt.makeCursor(Direction.FORWARD),
+                                                           countedValid.makeCursor(Direction.FORWARD),
+                                                           deletionsAtFixedPoints));
+        assertEquals(0, validFactory.outstanding);
+        assertEquals(0, corruptFactory.outstanding);
+
+        List<OnDiskDeletionAwareTrie<LivePoint, DeletionMarker>> sources = List.of(countedValid, countedCorrupt, countedValid);
+        assertThrows(UncheckedIOException.class,
+                     () -> new CollectionMergeCursor.DeletionAware<>(LivePoint::combineCollection, DeletionMarker::combineCollection, DataPoint::deleteLive,
+                                                                     deletionsAtFixedPoints, Direction.FORWARD, sources,
+                                                                     OnDiskDeletionAwareTrie::makeCursor));
+        assertEquals(0, validFactory.outstanding);
+        assertEquals(0, corruptFactory.outstanding);
+
+        ByteComparable prefix = ByteComparable.preencoded(VERSION, new byte[]{ 1 });
+        try (Cursor<LivePoint> merged =
+                 new CollectionMergeCursor.DeletionAware<>(LivePoint::combineCollection, DeletionMarker::combineCollection, DataPoint::deleteLive,
+                                                           deletionsAtFixedPoints, Direction.FORWARD, sources,
+                                                           (trie, direction) -> new PrefixedCursor.DeletionAware<>(prefix, trie.makeCursor(direction))))
+        {
+            assertThrows(UncheckedIOException.class, merged::advance);
+        }
+        assertEquals(0, validFactory.outstanding);
+        assertEquals(0, corruptFactory.outstanding);
     }
 
     /// A node without children has its deletion branch immediately before it, and the delta 0 to it takes no bytes: the

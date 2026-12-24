@@ -19,6 +19,7 @@ package org.apache.cassandra.db.tries;
 
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// A merge of a cursor with a second one that can be attached at any position of the first, to be walked together
@@ -79,6 +80,21 @@ abstract class BasicFlexibleMergeCursor<C extends BasicCursor<?>, D extends Basi
     }
 
     abstract long postAdvance(long depth);
+
+    /// Calls [#postAdvance] for the root, at the end of the concrete class's constructor. If that fails, nothing else can
+    /// close the sources, so they are closed here.
+    void postConstruct()
+    {
+        try
+        {
+            postAdvance(currentPosition);
+        }
+        catch (Throwable t)
+        {
+            Throwables.closeNonNullAndAddSuppressed(t, c1, c2);
+            throw t;
+        }
+    }
 
     @Override
     public void close()
