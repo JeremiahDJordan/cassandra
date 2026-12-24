@@ -142,6 +142,27 @@ public class CompactionCursorTest extends CQLTester
         assertCorrupt(sstable);
     }
 
+    @Test(timeout = 60000)
+    public void testCellCountDoesNotFitInt() throws IOException
+    {
+        testCellCountDoesNotFitInt(0xF0, 0x80, 0, 0, 0); // 0x80000000
+        testCellCountDoesNotFitInt(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF); // -1
+    }
+
+    private void testCellCountDoesNotFitInt(int... count) throws IOException
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, m map<int, int>, PRIMARY KEY (pk, ck)) WITH compression = {'enabled': 'false'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        execute("INSERT INTO %s (pk, ck, m) VALUES (0, 1, ?) USING TIMESTAMP 1", map(0x11111111, 1));
+        flush();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        // the flags and the path length are between the cell count and the path of the first cell
+        overwriteData(sstable, dataOffsetOf(sstable, 0x11111111) - 3, count);
+
+        assertCorrupt(sstable);
+    }
+
     private static int dataOffsetOf(SSTableReader sstable, int value) throws IOException
     {
         return Bytes.indexOf(Files.readAllBytes(Paths.get(sstable.getFilename())), Ints.toByteArray(value));
