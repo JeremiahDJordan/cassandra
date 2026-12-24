@@ -766,7 +766,7 @@ public class RepairedDataTombstonesTest extends CQLTester
 
     private void readTestUnrepairedDeletionAtEncodingEpoch(String index) throws Throwable
     {
-        createTable("create table %s (id int, id2 int, t text, t2 text, primary key (id, id2)) with gc_grace_seconds=0 and compaction = {'class':'SizeTieredCompactionStrategy', 'only_purge_repaired_tombstones':true}");
+        createTable("create table %s (id int, id2 int, t text, t2 text, primary key (id, id2)) with memtable = 'skiplist' and gc_grace_seconds=0 and compaction = {'class':'SizeTieredCompactionStrategy', 'only_purge_repaired_tombstones':true}");
         if (index != null)
             createIndex(index);
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
