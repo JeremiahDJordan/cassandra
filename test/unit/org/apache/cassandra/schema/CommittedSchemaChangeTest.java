@@ -163,15 +163,28 @@ public class CommittedSchemaChangeTest extends CQLTester
     @Test
     public void testUnsafeAggressiveSSTableExpiration() throws Throwable
     {
-        String compaction = " WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'unsafe_aggressive_sstable_expiration': 'true'}";
-        String message = "unsafe_aggressive_sstable_expiration is requested but not allowed";
+        testCompactionOption("TimeWindowCompactionStrategy", "unsafe_aggressive_sstable_expiration", "true",
+                             "unsafe_aggressive_sstable_expiration is requested but not allowed");
+    }
+
+    @Test
+    public void testAdaptiveCompactionOption() throws Throwable
+    {
+        testCompactionOption("UnifiedCompactionStrategy", "adaptive_min_scaling_parameter", "-5",
+                             "Properties specified [adaptive_min_scaling_parameter] are not understood by UnifiedCompactionStrategy");
+    }
+
+    /** A compaction option that needs a system property, which only the node that committed the change has. */
+    private void testCompactionOption(String strategy, String option, String value, String message) throws Throwable
+    {
+        String compaction = String.format(" WITH compaction = {'class': '%s', '%s': '%s'}", strategy, option, value);
         createTableName();
         assertAppliedOnlyWhenCommitted("CREATE TABLE %s (pk int PRIMARY KEY)" + compaction, message);
         assertAppliedOnlyWhenCommitted("CREATE TABLE %s_copy LIKE %<s", message);
 
         createTable("CREATE TABLE %s (pk int PRIMARY KEY)");
         assertAppliedOnlyWhenCommitted("ALTER TABLE %s" + compaction, message);
-        assertThat(currentTableMetadata().params.compaction.options()).containsEntry("unsafe_aggressive_sstable_expiration", "true");
+        assertThat(currentTableMetadata().params.compaction.options()).containsEntry(option, value);
     }
 
     /**
