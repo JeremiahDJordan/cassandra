@@ -161,7 +161,7 @@ public interface CellData<V, C extends CellData<?, ?>> extends IDataSize
 
     default boolean hasInvalidDeletions()
     {
-        return ttl() < 0 || localDeletionTime() < 0 || (isExpiring() && localDeletionTimeAsUnsignedInt() == NO_DELETION_TIME_UNSIGNED_INTEGER);
+        return ttl() < 0 || localDeletionTime() == INVALID_DELETION_TIME || localDeletionTime() < 0 || (isExpiring() && localDeletionTimeAsUnsignedInt() == NO_DELETION_TIME_UNSIGNED_INTEGER);
     }
 
     long unsharedHeapSize();

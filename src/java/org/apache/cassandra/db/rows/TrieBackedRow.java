@@ -217,7 +217,7 @@ public class TrieBackedRow extends AbstractRow
 
             ComplexColumnData ccd = (ComplexColumnData) cd;
             DeletionTime complexDeletion = ccd.complexDeletion();
-            if (!complexDeletion.isLive())
+            if (complexDeletion.markedForDeleteAt() != Long.MIN_VALUE)
             {
                 ByteComparable columnKey = columnKey(columnIds, column);
                 Preconditions.checkArgument(columnKey != MISSING_COLUMN_KEY, "Column %s not present in row columns set.", column);
@@ -1907,7 +1907,8 @@ public class TrieBackedRow extends AbstractRow
         @Override
         public void addComplexDeletion(ColumnMetadata column, DeletionTime deletion)
         {
-            if (deletion.isLive())
+            // a collection written at the lowest timestamp that CQL accepts has a deletion that deletes nothing
+            if (deletion.markedForDeleteAt() == Long.MIN_VALUE)
                 return;
 
             ByteComparable key = columnKey(columnIds, column);

@@ -202,7 +202,8 @@ public final class TrieWriteEncoder
         @Override
         public void addComplexDeletion(ColumnMetadata column, DeletionTime complexDeletion)
         {
-            if (complexDeletion.isLive())
+            // a collection written at the lowest timestamp that CQL accepts has a deletion that deletes nothing
+            if (complexDeletion.markedForDeleteAt() == Long.MIN_VALUE)
                 return;
             if (row.complexDeletions == null)
             {

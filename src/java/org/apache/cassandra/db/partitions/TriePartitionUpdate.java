@@ -789,7 +789,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         public void addComplexDeletion(byte[] clusteringPath, byte[] colPath, DeletionTime deletionTime)
         {
             assertNotBuilt();
-            if (deletionTime.isLive())
+            // a collection written at the lowest timestamp that CQL accepts has a deletion that deletes nothing
+            if (deletionTime.markedForDeleteAt() == Long.MIN_VALUE)
                 return;
             hasAnyMutation = true;
             ByteComparable rowKey = ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, clusteringPath);

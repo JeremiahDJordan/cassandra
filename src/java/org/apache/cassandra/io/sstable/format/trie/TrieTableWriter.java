@@ -173,6 +173,7 @@ public class TrieTableWriter extends SSTableWriter
     private final Supplier<Double> crcCheckChanceSupplier;
     private final LiveStats liveStats = new LiveStats();
     private final LiveSummary.Collector liveSummary = new LiveSummary.Collector();
+    private EncodingStats partitionEncodingStats;
     private final TrieTableSerDe.ContentSerDe contentSerDe;
     private final TrieTableSerDe.MarkerSerDe markerSerDe;
     /// The ones for the partition being written, which has stats of its own.
@@ -326,6 +327,7 @@ public class TrieTableWriter extends SSTableWriter
 
     private void encodeAgainst(DecoratedKey key, EncodingStats encodingStats)
     {
+        partitionEncodingStats = encodingStats;
         partitionSerDe = contentSerDe.forPartition(key.getKey(), encodingStats);
         partitionMarkerSerDe = markerSerDe.forPartition(encodingStats);
     }
@@ -408,7 +410,7 @@ public class TrieTableWriter extends SSTableWriter
                 checkKeyOrder(key);
                 long frameStart = beginFrame();
                 collectPartitionStats(partition.trie, sourceMetadata.comparator);
-                flushedPartitionData = TrieTablePartitionData.of(partition.content).withLiveSummary(liveSummary.finish());
+                flushedPartitionData = TrieTablePartitionData.of(partition.content).withLiveSummary(liveSummary.finish(liveSummary.encodingStats()));
                 encodeAgainst(key, liveSummary.encodingStats());
                 long root = trieWriter.writeFrom(partition.trie);
                 endFrame(key, frameStart, root, flushedPartitionData);
@@ -663,7 +665,7 @@ public class TrieTableWriter extends SSTableWriter
             {
                 if (!Cursor.isOnReturnPath(dpos))
                 {
-                    collectCoveringStats(marker.rightDeletion());
+                    collectBoundaryStats(marker.leftDeletion(), marker.rightDeletion(), dpath.keyPos == 0);
                     collectCoveringStats(marker.pointDeletion());
                 }
 
@@ -732,6 +734,20 @@ public class TrieTableWriter extends SSTableWriter
         return kind == TrieTombstoneMarker.Kind.ROW
                || kind == TrieTombstoneMarker.Kind.COLUMN
                || kind == TrieTombstoneMarker.Kind.CELL;
+    }
+
+    /// Counts the deletions that start at a position with these around it, and as other formats have a marker for each end of
+    /// a range, the ranges that end there.
+    private void collectBoundaryStats(@Nullable TrieTombstoneMarker.Covering left, @Nullable TrieTombstoneMarker.Covering right, boolean isRoot)
+    {
+        if (Objects.equals(left, right))
+            return;
+        boolean startsInside = isSubRowCovering(right);
+        if (left != null && left.deletionKind() == TrieTombstoneMarker.Kind.RANGE && !startsInside)
+            collectCoveringStats(left);
+        // after a range the partition deletion goes on
+        if (right != null && (right.deletionKind() != TrieTombstoneMarker.Kind.PARTITION || isRoot))
+            collectCoveringStats(right);
     }
 
     private void collectCoveringStats(@Nullable TrieTombstoneMarker.Covering covering)
@@ -806,7 +822,7 @@ public class TrieTableWriter extends SSTableWriter
     {
         if (deletionBranch != null || partitionWriter.deletions() != null)
             liveSummary.addDeletions();
-        TrieTablePartitionData summarized = partitionData.withLiveSummary(liveSummary.finish());
+        TrieTablePartitionData summarized = partitionData.withLiveSummary(liveSummary.finish(partitionEncodingStats));
         long root = partitionWriter.finish(summarized, deletionBranch);
         endFrame(activeKey, activeFrameStart, root, summarized);
         return root;
@@ -1204,9 +1220,9 @@ public class TrieTableWriter extends SSTableWriter
                 if (ccd.cellsCount() > 0)
                     ++colCount;
                 DeletionTime cdel = ccd.complexDeletion();
-                metadataCollector.update(cdel);
-                if (!cdel.isLive())
+                if (cdel.markedForDeleteAt() != Long.MIN_VALUE)
                 {
+                    metadataCollector.update(cdel);
                     activeFlags |= TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH;
                     if (isStatic)
                         activeFlags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;

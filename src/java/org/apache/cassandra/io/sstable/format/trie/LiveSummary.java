@@ -107,6 +107,17 @@ public final class LiveSummary
                              rowCount, hasStaticRow, cellCount, columnCount, dataSize, staticDataSize, maxTimestamp, minLocalExpirationTime);
     }
 
+    /// Whether a row can have `liveness` where only live data is expected. Neither the expired liveness of a view row nor one
+    /// with an invalid expiration time can be.
+    static boolean isLiveOrExpiring(LivenessInfo liveness)
+    {
+        return !liveness.isExpiring()
+               || (liveness.ttl() > 0
+                   && liveness.ttl() != LivenessInfo.EXPIRED_LIVENESS_TTL
+                   && liveness.localExpirationTime() >= 0
+                   && liveness.localExpirationTime() <= CellData.MAX_DELETION_TIME);
+    }
+
     /// Makes the summary of a partition from its live content, given in ascending order of paths, and the stats to encode
     /// that content against.
     static final class Collector
@@ -163,6 +174,8 @@ public final class LiveSummary
                 rowHasLiveContent = !liveness.isEmpty();
                 rowDataSize = inStaticRow ? 0 : length + liveness.dataSize();
                 complexPathLength = -1;
+                if (!isLiveOrExpiring(liveness))
+                    summarizable = false;
                 if (liveness.isExpiring())
                     minLocalExpirationTime = Math.min(minLocalExpirationTime, liveness.localExpirationTime());
             }
@@ -177,7 +190,7 @@ public final class LiveSummary
                 encodingStats.update(cell);
                 maxTimestamp = Math.max(maxTimestamp, cell.timestamp());
                 ++cellCount;
-                if (!inRow || cell.isTombstone() || cell.isCounterCell())
+                if (!inRow || cell.isTombstone() || cell.isCounterCell() || cell.hasInvalidDeletions())
                     summarizable = false;
                 rowHasLiveContent = true;
                 rowDataSize += cell.dataSizeWithoutPath();
@@ -210,11 +223,13 @@ public final class LiveSummary
         }
 
         /// The summary of the content added since [#start], or null if the partition cannot have one.
+        /// `encodedAgainst` is what the partition is encoded against. As compactions that copy the partition take the minimum
+        /// timestamp from it, there is no summary if it is above the timestamp of some of the content.
         @Nullable
-        LiveSummary finish()
+        LiveSummary finish(EncodingStats encodedAgainst)
         {
             finishRow();
-            if (!summarizable || rowCount == 0)
+            if (!summarizable || rowCount == 0 || encodedAgainst.minTimestamp > encodingStats.get().minTimestamp)
                 return null;
             return new LiveSummary(rowCount, hasStaticRow, cellCount, columnCount, dataSize, staticDataSize, maxTimestamp, minLocalExpirationTime);
         }

@@ -232,6 +232,8 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
     private final class ScannerRowIterator implements WrappingUnfilteredRowIterator
     {
         private final UnfilteredRowIterator wrapped;
+        @Nullable
+        private Unfiltered next;
         private boolean initialized;
         private boolean closed;
 
@@ -300,13 +302,23 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
             return wrapped.stats();
         }
 
+        /// Leaves out the rows without content. An sstable has them where a deletion covers all that a row of it had, and
+        /// they keep their number in its indexes, but other writers don't accept them.
         @Override
         public boolean hasNext()
         {
             maybeInit();
             try
             {
-                return wrapped.hasNext();
+                while (next == null && wrapped.hasNext())
+                {
+                    Unfiltered unfiltered = wrapped.next();
+                    if (unfiltered.isRow() && unfiltered.isEmpty())
+                        continue;
+                    UnfilteredValidation.maybeValidateUnfiltered(unfiltered, metadata, wrapped.partitionKey(), sstable);
+                    next = unfiltered;
+                }
+                return next != null;
             }
             catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
             {
@@ -317,17 +329,11 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
         @Override
         public Unfiltered next()
         {
-            maybeInit();
-            try
-            {
-                Unfiltered u = wrapped.next();
-                UnfilteredValidation.maybeValidateUnfiltered(u, metadata, wrapped.partitionKey(), sstable);
-                return u;
-            }
-            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
-            {
-                throw sstable.corrupt(e);
-            }
+            if (!hasNext())
+                throw new NoSuchElementException();
+            Unfiltered unfiltered = next;
+            next = null;
+            return unfiltered;
         }
 
         @Override

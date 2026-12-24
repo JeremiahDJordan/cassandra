@@ -24,8 +24,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -37,10 +39,13 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.db.compaction.CompactionManager;
@@ -54,7 +59,11 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.streaming.CassandraOutgoingFile;
@@ -65,6 +74,7 @@ import org.apache.cassandra.io.compress.EncryptorTest;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.sstable.SSTableTxnWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
@@ -874,6 +884,98 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
                    hasCause(err, CorruptSSTableException.class));
         assertTrue("Expected corrupted sstable to be marked suspect", toCorrupt.isMarkedSuspect());
         toCorrupt.unmarkSuspect();
+    }
+
+    @Test
+    public void testNoSummaryWithExpiredOrInvalidLiveness() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        long now = FBUtilities.nowInSeconds();
+        List<LivenessInfo> livenesses = List.of(LivenessInfo.create(1, now),
+                                                LivenessInfo.withExpirationTime(1, 100, now + 100),
+                                                LivenessInfo.withExpirationTime(1, LivenessInfo.EXPIRED_LIVENESS_TTL, now + 100),
+                                                LivenessInfo.withExpirationTime(1, -5, now + 100),
+                                                LivenessInfo.withExpirationTime(1, 100, CellData.INVALID_DELETION_TIME));
+        TreeMap<DecoratedKey, PartitionUpdate> partitions = new TreeMap<>();
+        TableMetadata metadata = currentTableMetadata();
+        for (int pk = 0; pk < livenesses.size(); pk++)
+        {
+            Row.Builder row = BTreeRow.unsortedBuilder();
+            row.newRow(Clustering.make(Int32Type.instance.decompose(0)));
+            row.addPrimaryKeyLivenessInfo(livenesses.get(pk));
+            DecoratedKey key = metadata.partitioner.decorateKey(Int32Type.instance.decompose(pk));
+            partitions.put(key, PartitionUpdate.singleRowUpdate(metadata, key, row.build()));
+        }
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), EncodingStats.NO_STATS);
+        Set<Integer> summarized = new HashSet<>();
+        try (SSTableTxnWriter writer = SSTableTxnWriter.create(cfs, cfs.newSSTableDescriptor(cfs.getDirectories().getDirectoryForNewSSTables()),
+                                                               partitions.size(), 0, null, false, header))
+        {
+            for (PartitionUpdate partition : partitions.values())
+                writer.append(partition.unfilteredIterator());
+            TrieTableReader sstable = (TrieTableReader) Iterables.getOnlyElement(writer.finish(true, null));
+            try (TrieTableReader.Scan scan = sstable.openVerifyingScan();
+                 TrieTablePartitions written = scan.partitions(null))
+            {
+                while (written.advance())
+                {
+                    if (written.partitionData().liveSummary != null)
+                        summarized.add(Int32Type.instance.compose(written.key().getKey()));
+                }
+            }
+            finally
+            {
+                sstable.selfRef().release();
+            }
+        }
+        assertEquals(Sets.newHashSet(0, 1), summarized);
+    }
+
+    @Test
+    public void testTombstoneCountOfDeletionsInsideOthers() throws Throwable
+    {
+        assertSameTombstonesAsBti("DELETE FROM %s USING TIMESTAMP 10 WHERE pk = 0 AND ck = 0",
+                                  "DELETE m[1] FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck = 0",
+                                  "DELETE FROM %s USING TIMESTAMP 10 WHERE pk = 0 AND ck > 1 AND ck < 5",
+                                  "DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck = 3",
+                                  "DELETE m FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck = 4",
+                                  "DELETE v FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck = 4");
+        assertSameTombstonesAsBti("DELETE FROM %s USING TIMESTAMP 10 WHERE pk = 0",
+                                  "DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0 AND ck > 1 AND ck < 5",
+                                  "DELETE FROM %s USING TIMESTAMP 30 WHERE pk = 0 AND ck > 3 AND ck < 8",
+                                  "DELETE FROM %s USING TIMESTAMP 40 WHERE pk = 0 AND ck = 2");
+    }
+
+    /// Applies the statements, each of which can be FLUSH, with each format, compacts the sstables if there are several, and
+    /// compares the number of tombstones in the statistics.
+    private void assertSameTombstonesAsBti(String... statements) throws Throwable
+    {
+        assertEquals(countTombstones(BtiFormat.getInstance(), statements), countTombstones(TrieTableFormat.getInstance(), statements), 0.01);
+    }
+
+    private double countTombstones(SSTableFormat<?, ?> format, String... statements) throws Throwable
+    {
+        DatabaseDescriptor.setSelectedSSTableFormat(format);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, m map<int, int>, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        disableCompaction();
+        for (String statement : statements)
+        {
+            if (statement.equals("FLUSH"))
+                flush();
+            else
+                execute(statement);
+        }
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        if (cfs.getLiveSSTables().size() > 1)
+            Util.compactAll(cfs, 0L).get();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        assertEquals(format.name(), sstable.descriptor.getFormat().name());
+        return sstable.getDroppableTombstonesBefore(FBUtilities.nowInSeconds() + 1000);
     }
 
     private static boolean hasCause(Throwable t, Class<? extends Throwable> expected)
