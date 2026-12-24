@@ -383,6 +383,47 @@ public class TrieReadPathDistributedTest extends TestBaseImpl
     }
 
     @Test
+    public void testElementsOfRowsWithColumnThatTheCoordinatorDropped() throws Throwable
+    {
+        try (Cluster cluster = buildTrieCluster(3, true, 64))
+        {
+            cluster.schemaChange("CREATE KEYSPACE ks_dropped WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+            cluster.schemaChange("CREATE TABLE ks_dropped.t (pk int PRIMARY KEY, a int, b int, m map<int, int>)");
+            for (int pk = 0; pk < 20; pk++)
+                cluster.coordinator(1).execute("UPDATE ks_dropped.t SET a = 1, b = 2 WHERE pk = ?", ConsistencyLevel.ALL, pk);
+
+            // Reads of this table can have data of two replicas, the first of which is the coordinator.
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_dropped (pk int PRIMARY KEY, a map<int, int>, b int, m map<int, int>) WITH speculative_retry = 'ALWAYS'"));
+            cluster.coordinator(1).execute(withKeyspace("UPDATE %s.t_dropped SET a[1] = 1, b = 2 WHERE pk = 1"), ConsistencyLevel.ALL);
+            cluster.forEach(node -> node.flush(KEYSPACE));
+
+            cluster.filters().verbs(Verb.SCHEMA_PUSH_REQ.id, Verb.SCHEMA_PULL_REQ.id, Verb.SCHEMA_PULL_RSP.id).drop();
+            cluster.get(1).schemaChangeInternal("ALTER TABLE ks_dropped.t DROP a");
+            cluster.get(1).schemaChangeInternal(withKeyspace("ALTER TABLE %s.t_dropped DROP a"));
+            for (int silent = 2; silent <= 3; silent++)
+            {
+                IMessageFilters.Filter filter = cluster.filters().verbs(Verb.TRIE_READ_REQ.id).to(silent).drop();
+                assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT pk, m[1] FROM %s.t_dropped WHERE pk = 1"), ConsistencyLevel.QUORUM), row(1, null));
+                filter.off();
+            }
+
+            int remote = 0;
+            for (int pk = 0; pk < 20; pk++)
+            {
+                if (cluster.get(1).executeInternal("SELECT pk FROM ks_dropped.t WHERE pk = ?", pk).length == 0)
+                    remote++;
+                for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.ALL })
+                {
+                    assertRows(cluster.coordinator(1).execute("SELECT pk, m[1] FROM ks_dropped.t WHERE pk = ?", cl, pk), row(pk, null));
+                    assertRows(cluster.coordinator(1).execute("SELECT pk, m[1] FROM ks_dropped.t WHERE token(pk) = token(?)", cl, pk), row(pk, null));
+                }
+            }
+            // Reads of these only have responses of replicas that still have the column.
+            assertTrue(remote > 0);
+        }
+    }
+
+    @Test
     public void testLocalReadSizeThresholdsAndWarnings() throws Throwable
     {
         try (Cluster cluster = buildTrieCluster(2, true, 16))
@@ -420,6 +461,23 @@ public class TrieReadPathDistributedTest extends TestBaseImpl
                        warnRes.warnings().get(0).contains("local_read_size_warn_threshold"));
             long histAfterWarn = cluster.get(1).metrics().getCounter("org.apache.cassandra.metrics.keyspace.LocalReadSize." + KEYSPACE);
             assertTrue("Expected localReadSize histogram to update when enabled", histAfterWarn > histAfterDisabled);
+
+            // What is not queried counts too.
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_size_of_map (pk int PRIMARY KEY, m map<text, int>)"));
+            for (int i = 10; i < 22; i++)
+                cluster.coordinator(1).execute(withKeyspace("UPDATE %s.t_size_of_map SET m[?] = 1 WHERE pk = 1"), ConsistencyLevel.ALL, String.format("%0100d", i));
+            String element = withKeyspace("SELECT m['a'] FROM %s.t_size_of_map WHERE pk = 1");
+            assertEquals(1, cluster.coordinator(1).executeWithResult(element, ConsistencyLevel.ALL).warnings().size());
+            // Also if the coordinator does not have the thresholds that a replica has.
+            cluster.get(1).runOnInstance(() -> {
+                DatabaseDescriptor.setLocalReadSizeWarnThreshold(null);
+                DatabaseDescriptor.setLocalReadSizeFailThreshold(null);
+            });
+            assertEquals(1, cluster.coordinator(1).executeWithResult(element, ConsistencyLevel.ALL).warnings().size());
+            cluster.get(1).runOnInstance(() -> {
+                DatabaseDescriptor.setLocalReadSizeWarnThreshold(new DataStorageSpec.LongBytesBound(1, KIBIBYTES));
+                DatabaseDescriptor.setLocalReadSizeFailThreshold(new DataStorageSpec.LongBytesBound(2, KIBIBYTES));
+            });
 
             // Push past fail threshold (5 * 512B > 2KiB).
             for (int ck = 3; ck <= 5; ck++)

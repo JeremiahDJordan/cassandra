@@ -26,6 +26,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.NavigableSet;
 import java.util.Random;
@@ -45,6 +46,7 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.ClusteringComparator;
@@ -104,6 +106,7 @@ import org.apache.cassandra.metrics.LatencyMetrics;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.trie.TrieReadRequest.ResponseUse;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -1161,28 +1164,32 @@ public class TrieLocalReadExecutorTest extends CQLTester
                     writer.write(random, ++timestamp);
             }
             List<List<String>> expected = readAll(commands, cfs);
-            List<List<String>> expectedRows = readQueriedData(withSlices, cfs, false);
+            List<List<String>> expectedProjected = readAll(commands, cfs, ResponseUse.COMPARED);
+            List<List<String>> expectedRows = readQueriedData(withSlices, cfs, ResponseUse.MERGED);
             checkQueriedData(expectedRows, withSlices, cfs);
             flush();
             assertEquals(expected, readAll(commands, cfs));
+            assertEquals(expectedProjected, readAll(commands, cfs, ResponseUse.COMPARED));
             checkQueriedData(expectedRows, withSlices, cfs);
             compact();
             assertEquals(1, cfs.getLiveSSTables().size());
             assertEquals(expected, readAll(commands, cfs));
+            assertEquals(expectedProjected, readAll(commands, cfs, ResponseUse.COMPARED));
             checkQueriedData(expectedRows, withSlices, cfs);
         }
     }
 
     private static void checkQueriedData(List<List<String>> expected, List<ReadCommand> commands, ColumnFamilyStore cfs)
     {
-        assertEquals(expected, readQueriedData(commands, cfs, true));
+        assertEquals(expected, readQueriedData(commands, cfs, ResponseUse.SINGLE));
+        assertEquals(expected, readQueriedData(commands, cfs, ResponseUse.COMPARED));
         int budget = DatabaseDescriptor.getTrieReadExactTombstoneBudget();
         try
         {
             // Too few to list the deletions of a partition before its rows are merged
             DatabaseDescriptor.setTrieReadExactTombstoneBudget(1);
-            assertEquals(expected, readQueriedData(commands, cfs, true));
-            assertEquals(expected, readQueriedData(commands, cfs, false));
+            for (ResponseUse use : EnumSet.complementOf(EnumSet.of(ResponseUse.COUNT)))
+                assertEquals(expected, readQueriedData(commands, cfs, use));
         }
         finally
         {
@@ -1191,17 +1198,12 @@ public class TrieLocalReadExecutorTest extends CQLTester
     }
 
     /// The rows that the client gets.
-    private static List<List<String>> readQueriedData(List<ReadCommand> commands, ColumnFamilyStore cfs, boolean isSingleResponse)
+    private static List<List<String>> readQueriedData(List<ReadCommand> commands, ColumnFamilyStore cfs, ResponseUse use)
     {
         List<List<String>> results = new ArrayList<>();
         for (ReadCommand cmd : commands)
         {
-            TrieReadResponse.TrieDataResponse rsp;
-            try (ReadExecutionController controller = cmd.executionController(false))
-            {
-                rsp = isSingleResponse ? (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller)
-                                       : TrieLocalReadExecutor.executeData(cmd, cfs, controller);
-            }
+            TrieReadResponse.TrieDataResponse rsp = read(cmd, cfs, use);
             List<String> rows = new ArrayList<>();
             try (PartitionIterator pi = TrieReadResult.single(cmd, cfs.metadata(), rsp).toPartitionIterator())
             {
@@ -1223,6 +1225,245 @@ public class TrieLocalReadExecutorTest extends CQLTester
         return results;
     }
 
+    private static TrieReadResponse.TrieDataResponse read(ReadCommand cmd, ColumnFamilyStore cfs, ResponseUse use)
+    {
+        try (ReadExecutionController controller = cmd.executionController(false))
+        {
+            switch (use)
+            {
+                case SINGLE:
+                    return (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller);
+                case COMPARED:
+                    return (TrieReadResponse.TrieDataResponse) TrieLocalReadExecutor.executeProjected(cmd, cfs, controller);
+                default:
+                    return TrieLocalReadExecutor.executeData(cmd, cfs, controller);
+            }
+        }
+    }
+
+    private static ByteBuffer projectedDigest(ReadCommand cmd, ColumnFamilyStore cfs)
+    {
+        ReadCommand digestCmd = cmd.copyAsDigestQuery(ReplicaUtils.full(FBUtilities.getBroadcastAddressAndPort()));
+        try (ReadExecutionController controller = digestCmd.executionController(false))
+        {
+            TrieReadResponse response = TrieLocalReadExecutor.executeProjected(digestCmd, cfs, controller);
+            assertTrue(response.isDigestResponse());
+            return response.digest();
+        }
+    }
+
+    @Test
+    public void testWhatProjectedResponsesTellApart() throws Throwable
+    {
+        for (int packedSize : new int[]{ 16384, 0 })
+        {
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.TRIE_SSTABLE_MAX_PACKED_CELLS_SIZE, packedSize))
+            {
+                createTable("CREATE TABLE %s (pk int, ck int, m map<int, int>, o map<int, int>, s map<int, int> static, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+                disableCompaction();
+                checkWhatProjectedResponsesTellApart();
+            }
+        }
+    }
+
+    private void checkWhatProjectedResponsesTellApart() throws Throwable
+    {
+        TableMetadata meta = getCurrentColumnFamilyStore().metadata();
+        ColumnFilter element = elementFilter(meta);
+        String live = "INSERT INTO %s (pk, ck) VALUES (?, 0) USING TIMESTAMP 10";
+        String expiring = "INSERT INTO %s (pk, ck) VALUES (?, 0) USING TIMESTAMP 10 AND TTL 10000";
+        String queried = "UPDATE %s USING TIMESTAMP 10 SET m[1] = 1 WHERE pk = ? AND ck = 0";
+        String other = "UPDATE %s USING TIMESTAMP 12 SET o[1] = 1 WHERE pk = ? AND ck = 0";
+        String another = "UPDATE %s USING TIMESTAMP 12 SET o[2] = 1 WHERE pk = ? AND ck = 0";
+        String sameCollection = "UPDATE %s USING TIMESTAMP 12 SET m[2] = 1 WHERE pk = ? AND ck = 0";
+        String deleteRow = "DELETE FROM %s USING TIMESTAMP 11 WHERE pk = ? AND ck = 0";
+        String deleteOther = "DELETE o[1] FROM %s USING TIMESTAMP 13 WHERE pk = ? AND ck = 0";
+        String deleteOtherCollection = "DELETE o FROM %s USING TIMESTAMP 13 WHERE pk = ? AND ck = 0";
+
+        // Rows with a liveness, in replicas that differ in what is not queried
+        checkProjectedDigests(true, List.of(live, queried, other, sameCollection), List.of(live, queried));
+        checkProjectedDigests(true, List.of(live, queried, other, deleteOther), List.of(live, queried));
+        checkProjectedDigests(true, List.of(live, deleteOtherCollection), List.of(live));
+        checkProjectedDigests(true, List.of(expiring, other), List.of(expiring));
+
+        // or in what is
+        checkProjectedDigests(false, List.of(live, queried), List.of(live));
+        checkProjectedDigests(false, List.of(live, "DELETE m[1] FROM %s USING TIMESTAMP 9 WHERE pk = ? AND ck = 0"), List.of(live));
+        checkProjectedDigests(false, List.of(live, "DELETE m FROM %s USING TIMESTAMP 9 WHERE pk = ? AND ck = 0"), List.of(live));
+        checkProjectedDigests(false, List.of(live, "DELETE FROM %s USING TIMESTAMP 9 WHERE pk = ? AND ck = 0"), List.of(live));
+        checkProjectedDigests(false, List.of(live, "DELETE FROM %s USING TIMESTAMP 9 WHERE pk = ? AND ck >= 0"), List.of(live));
+        checkProjectedDigests(false, List.of(live, "DELETE FROM %s USING TIMESTAMP 9 WHERE pk = ?"), List.of(live));
+        checkProjectedDigests(false, List.of(live), List.of(expiring));
+
+        // Only one replica has the deletion of the row, or both have it and only one has a newer cell.
+        checkProjectedDigests(false, List.of(live, other), List.of(live, deleteRow));
+        checkProjectedDigests(false, List.of(live, deleteRow, other), List.of(live, deleteRow));
+        checkProjectedDigests(false, List.of(live, deleteRow, other), List.of(live, other));
+        checkProjectedDigests(false, List.of("INSERT INTO %s (pk, ck) VALUES (?, 0) USING TIMESTAMP 11 AND TTL 10000", deleteRow, other),
+                              List.of("INSERT INTO %s (pk, ck) VALUES (?, 0) USING TIMESTAMP 11 AND TTL 10000", deleteRow));
+
+        // Rows without a liveness are there for their first live cell.
+        checkProjectedDigests(false, List.of(other), List.of(another));
+        checkProjectedDigests(false, List.of(other), List.of());
+        checkProjectedDigests(true, List.of(other, another), List.of(other));
+        checkProjectedDigests(true, List.of(deleteOther, another), List.of(another));
+        checkProjectedDigests(true, List.of(deleteOther, sameCollection), List.of(sameCollection));
+
+        // Read repair does not send the deletions of what is not queried.
+        checkProjectedDigests(true, List.of(deleteOther), List.of());
+        checkProjectedDigests(true, List.of(deleteOtherCollection), List.of());
+        checkProjectedDigests(false, List.of("DELETE m[1] FROM %s USING TIMESTAMP 9 WHERE pk = ? AND ck = 0"), List.of());
+        checkProjectedDigests(false, List.of(deleteRow), List.of());
+
+        // The static row
+        String otherStatic = "UPDATE %s USING TIMESTAMP 10 SET s[1] = 1 WHERE pk = ?";
+        checkProjectedDigests(true, List.of(otherStatic, "UPDATE %s USING TIMESTAMP 10 SET s[2] = 1 WHERE pk = ?"), List.of(otherStatic));
+        checkProjectedDigests(false, List.of(otherStatic), List.of("UPDATE %s USING TIMESTAMP 10 SET s[2] = 1 WHERE pk = ?"));
+        checkProjectedDigests(false, List.of("DELETE s[3] FROM %s USING TIMESTAMP 10 WHERE pk = ?"), List.of());
+
+        // Once the liveness has expired
+        checkProjectedDigests(element, 20000, false, List.of(expiring, other), List.of(expiring));
+        checkProjectedDigests(element, 20000, true, List.of(expiring, other, another), List.of(expiring, other));
+        checkProjectedDigests(element, 20000, false, List.of(expiring, other), List.of(other));
+
+        // One replica has all that is queried since after a deletion. The other has something older that is not queried.
+        ColumnFilter column = ColumnFilter.selection(meta, RegularAndStaticColumns.of(meta.getColumn(ByteBufferUtil.bytes("v"))), false);
+        String newer = "INSERT INTO %s (pk, ck, v) VALUES (?, 0, 1) USING TIMESTAMP 12";
+        String older = "UPDATE %s USING TIMESTAMP 10 SET o[1] = 1 WHERE pk = ? AND ck = 0";
+        for (String deletion : List.of(deleteRow,
+                                       "DELETE FROM %s USING TIMESTAMP 11 WHERE pk = ? AND ck >= 0 AND ck < 5",
+                                       "DELETE FROM %s USING TIMESTAMP 11 WHERE pk = ?"))
+        {
+            checkProjectedDigests(column, 0, false, List.of(newer, deletion), List.of(newer, older));
+            checkProjectedDigests(column, 0, true, List.of(newer, deletion, older), List.of(newer, deletion));
+        }
+    }
+
+    private void checkProjectedDigests(boolean areEqual, List<String> writesOfOne, List<String> writesOfOther) throws Throwable
+    {
+        checkProjectedDigests(elementFilter(getCurrentColumnFamilyStore().metadata()), 0, areEqual, writesOfOne, writesOfOther);
+    }
+
+    /// Selects `m[1]` and `s[3]`.
+    private static ColumnFilter elementFilter(TableMetadata meta)
+    {
+        ColumnMetadata m = meta.getColumn(ByteBufferUtil.bytes("m"));
+        ColumnMetadata s = meta.getColumn(ByteBufferUtil.bytes("s"));
+        return ColumnFilter.allRegularColumnsBuilder(meta, true).select(m, elementPath(1)).select(s, elementPath(3)).build();
+    }
+
+    /// Whether reads with the given filter have the same projected digest in partitions with the given writes.
+    private void checkProjectedDigests(ColumnFilter columns, int secondsLater, boolean areEqual, List<String> writesOfOne, List<String> writesOfOther) throws Throwable
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        long nowInSec = FBUtilities.nowInSeconds();
+        for (String write : writesOfOne)
+            QueryProcessor.executeInternalWithNowInSec(formatQuery(write), nowInSec, 0);
+        for (String write : writesOfOther)
+            QueryProcessor.executeInternalWithNowInSec(formatQuery(write), nowInSec, 1);
+        NavigableSet<Clustering<?>> row = FBUtilities.singleton(Clustering.make(ByteBufferUtil.bytes(0)), meta.comparator);
+        for (boolean isFlushed : new boolean[]{ false, true })
+        {
+            if (isFlushed)
+                flush();
+            for (ClusteringIndexFilter filter : List.of(new ClusteringIndexNamesFilter(row, false),
+                                                        new ClusteringIndexSliceFilter(Slices.ALL, false),
+                                                        new ClusteringIndexSliceFilter(Slices.ALL, true)))
+            {
+                ByteBuffer[] digests = new ByteBuffer[2];
+                for (int pk = 0; pk < 2; pk++)
+                    digests[pk] = projectedDigest(SinglePartitionReadCommand.create(meta, nowInSec + secondsLater, columns, RowFilter.none(), DataLimits.NONE,
+                                                                                    meta.partitioner.decorateKey(ByteBufferUtil.bytes(pk)), filter), cfs);
+                assertEquals(writesOfOne + " and " + writesOfOther + " with " + filter.toString(meta), areEqual, digests[0].equals(digests[1]));
+            }
+        }
+        cfs.truncateBlocking();
+    }
+
+    @Test
+    public void testEqualProjectedResponsesHaveWhatMergedReplicasHave() throws Throwable
+    {
+        checkEqualProjectedResponsesHaveWhatMergedReplicasHave();
+    }
+
+    @Test
+    public void testEqualProjectedResponsesWithSummarizedDeletionsHaveWhatMergedReplicasHave() throws Throwable
+    {
+        int budget = DatabaseDescriptor.getTrieReadExactTombstoneBudget();
+        DatabaseDescriptor.setTrieReadExactTombstoneBudget(1);
+        try
+        {
+            checkEqualProjectedResponsesHaveWhatMergedReplicasHave();
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadExactTombstoneBudget(budget);
+        }
+    }
+
+    private void checkEqualProjectedResponsesHaveWhatMergedReplicasHave() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck text, s map<int, int> static, a int, c set<int>, m map<int, int>, z int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        ColumnMetadata m = meta.getColumn(ByteBufferUtil.bytes("m"));
+        ColumnFilter[] columnFilters = { ColumnFilter.allRegularColumnsBuilder(meta, false).select(m, elementPath(1)).build(),
+                                         ColumnFilter.allRegularColumnsBuilder(meta, false).slice(m, elementPath(1), CellPath.TOP).select(meta.getColumn(ByteBufferUtil.bytes("s")), elementPath(1)).build(),
+                                         ColumnFilter.allRegularColumnsBuilder(meta, true).add(meta.getColumn(ByteBufferUtil.bytes("a"))).build() };
+        ClusteringIndexFilter[] filters = { rowsFilter(meta, false, CLUSTERINGS[0]), rowsFilter(meta, false, CLUSTERINGS),
+                                            new ClusteringIndexSliceFilter(Slices.ALL, false), new ClusteringIndexSliceFilter(Slices.ALL, true) };
+        long now = FBUtilities.nowInSeconds();
+        Random random = new Random(20261224);
+        int equal = 0;
+        int equalOnlyIfProjected = 0;
+        int different = 0;
+        for (int round = 0; round < 200; round++)
+        {
+            // Partitions 0 and 1 are those of two replicas, and 2 has all that they have.
+            for (int write = 1 + random.nextInt(4); write > 0; write--)
+            {
+                boolean[] isWritten = { random.nextInt(5) > 0, random.nextInt(5) > 0, true };
+                if (!isWritten[0] && !isWritten[1])
+                    continue;
+                long seed = random.nextLong();
+                long timestamp = 10 + random.nextInt(6);
+                for (int pk = 0; pk < 3; pk++)
+                {
+                    if (isWritten[pk])
+                        writeMoreColumnsAtRandom(new Random(seed), 3 * round + pk, timestamp);
+                }
+                if (random.nextInt(50) == 0)
+                    flush();
+            }
+
+            for (long nowInSec : new long[]{ now, now + 20000 })
+                for (ColumnFilter columns : columnFilters)
+                    for (ClusteringIndexFilter filter : filters)
+                        for (DataLimits limits : new DataLimits[]{ DataLimits.NONE, DataLimits.cqlLimits(1) })
+                        {
+                            List<ReadCommand> commands = new ArrayList<>();
+                            for (int pk = 0; pk < 3; pk++)
+                                commands.add(SinglePartitionReadCommand.create(meta, nowInSec, columns, RowFilter.none(), limits,
+                                                                               meta.partitioner.decorateKey(ByteBufferUtil.bytes(3 * round + pk)), filter));
+                            if (!projectedDigest(commands.get(0), cfs).equals(projectedDigest(commands.get(1), cfs)))
+                            {
+                                different++;
+                                continue;
+                            }
+                            equal++;
+                            if (!read(commands.get(0), cfs, ResponseUse.MERGED).digest().equals(read(commands.get(1), cfs, ResponseUse.MERGED).digest()))
+                                equalOnlyIfProjected++;
+                            List<List<String>> projected = readQueriedData(commands.subList(0, 2), cfs, ResponseUse.COMPARED);
+                            List<List<String>> merged = readQueriedData(commands.subList(2, 3), cfs, ResponseUse.MERGED);
+                            for (int pk = 0; pk < 2; pk++)
+                                assertEquals("round " + round + " with " + filter.toString(meta), merged.get(0), projected.get(pk));
+                        }
+        }
+        assertTrue(equal + " " + equalOnlyIfProjected + " " + different, equal > 500 && equalOnlyIfProjected > 500 && different > 500);
+    }
+
     private static String queriedCells(Row row, ColumnFilter columnFilter)
     {
         Row queried = row.withOnlyQueriedData(columnFilter);
@@ -1231,7 +1472,11 @@ public class TrieLocalReadExecutorTest extends CQLTester
 
     private void writeMoreColumnsAtRandom(Random random, long timestamp) throws Throwable
     {
-        int pk = random.nextInt(3);
+        writeMoreColumnsAtRandom(random, random.nextInt(3), timestamp);
+    }
+
+    private void writeMoreColumnsAtRandom(Random random, int pk, long timestamp) throws Throwable
+    {
         String ck = CLUSTERINGS[random.nextInt(4)];
         int key = random.nextInt(3);
         switch (random.nextInt(12))
@@ -1246,13 +1491,17 @@ public class TrieLocalReadExecutorTest extends CQLTester
                 execute("UPDATE %s USING TIMESTAMP ? AND TTL 10000 SET c = ?, m[5] = 5 WHERE pk = ? AND ck = ?", timestamp, set(key), pk, ck);
                 break;
             default:
-                writeCollectionsAtRandom(random, timestamp);
+                writeCollectionsAtRandom(random, pk, timestamp);
         }
     }
 
     private void writeCollectionsAtRandom(Random random, long timestamp) throws Throwable
     {
-        int pk = random.nextInt(3);
+        writeCollectionsAtRandom(random, random.nextInt(3), timestamp);
+    }
+
+    private void writeCollectionsAtRandom(Random random, int pk, long timestamp) throws Throwable
+    {
         String ck = CLUSTERINGS[random.nextInt(4)];
         int key = random.nextInt(3);
         int value = (int) timestamp;
@@ -1452,7 +1701,7 @@ public class TrieLocalReadExecutorTest extends CQLTester
                                                                     new ClusteringIndexSliceFilter(Slices.ALL, false));
             Integer value = new Integer[]{ null, 10, 20, 30, null, 5, null, null, null, 9, null }[key];
             String expected = value == null ? "[]" : String.format("[m[%08x]=%08x@%d/0]", key, value, value == 5 || value == 9 ? 10 : value == 30 ? 30 : 20);
-            List<List<String>> actual = readQueriedData(Collections.singletonList(command), cfs, true);
+            List<List<String>> actual = readQueriedData(Collections.singletonList(command), cfs, ResponseUse.SINGLE);
             assertEquals(1, actual.get(0).size());
             assertTrue(key + ": " + actual, actual.get(0).get(0).endsWith("[] " + expected));
         }
@@ -1567,11 +1816,12 @@ public class TrieLocalReadExecutorTest extends CQLTester
                                                                                      new ClusteringIndexNamesFilter(FBUtilities.singleton(Clustering.EMPTY, meta.comparator), false))));
         for (int i = 0; i < 2; i++)
         {
-            assertEquals(1, readQueriedData(commands.get(0), cfs, true).get(0).size());
-            assertThrows(RuntimeException.class, () -> readQueriedData(commands.get(1), cfs, true));
-            assertThrows(RuntimeException.class, () -> readQueriedData(commands.get(2), cfs, true));
-            // The digest covers all columns.
-            assertThrows(RuntimeException.class, () -> readQueriedData(commands.get(0), cfs, false));
+            assertEquals(1, readQueriedData(commands.get(0), cfs, ResponseUse.SINGLE).get(0).size());
+            assertThrows(RuntimeException.class, () -> readQueriedData(commands.get(1), cfs, ResponseUse.SINGLE));
+            assertThrows(RuntimeException.class, () -> readQueriedData(commands.get(2), cfs, ResponseUse.SINGLE));
+            // Other replicas can lack the deletions that the older sstable has.
+            assertThrows(RuntimeException.class, () -> readQueriedData(commands.get(0), cfs, ResponseUse.COMPARED));
+            assertThrows(RuntimeException.class, () -> readQueriedData(commands.get(0), cfs, ResponseUse.MERGED));
             flush();
         }
     }
@@ -1915,14 +2165,17 @@ public class TrieLocalReadExecutorTest extends CQLTester
 
     private static List<List<String>> readAll(List<ReadCommand> commands, ColumnFamilyStore cfs)
     {
+        return readAll(commands, cfs, ResponseUse.MERGED);
+    }
+
+    private static List<List<String>> readAll(List<ReadCommand> commands, ColumnFamilyStore cfs, ResponseUse use)
+    {
         List<List<String>> results = new ArrayList<>();
         for (ReadCommand cmd : commands)
         {
-            TrieReadResponse.TrieDataResponse rsp;
-            try (ReadExecutionController controller = cmd.executionController(false))
-            {
-                rsp = TrieLocalReadExecutor.executeData(cmd, cfs, controller);
-            }
+            TrieReadResponse.TrieDataResponse rsp = read(cmd, cfs, use);
+            if (use == ResponseUse.COMPARED)
+                assertEquals(rsp.digest(), projectedDigest(cmd, cfs));
             List<String> rows = new ArrayList<>();
             byte[] lastClustering = rsp.lastClusteringPath != null
                                     ? rsp.lastClusteringPath

@@ -57,8 +57,8 @@ final class TrieDeletionSummaryBuilder
     private final boolean singlePartition;
     private final long purgeBefore;
     private final Columns fetchedStatics;
-    /// Whether the column or cell at a path in a partition is fetched.
-    private final Predicate<byte[]> isPathFetched;
+    /// Whether a deletion of the column or cell at a path in a partition is listed.
+    private final Predicate<byte[]> isPathListed;
     private final int exactMaxEntries;
     private final int exactMaxBytes;
     private final TrieReadLimitTracker limitTracker;
@@ -79,7 +79,7 @@ final class TrieDeletionSummaryBuilder
                                boolean singlePartition,
                                long purgeBefore,
                                Columns fetchedStatics,
-                               Predicate<byte[]> isPathFetched,
+                               Predicate<byte[]> isPathListed,
                                TrieReadLimitTracker limitTracker,
                                boolean describesDeletions)
     {
@@ -87,22 +87,23 @@ final class TrieDeletionSummaryBuilder
         this.singlePartition = singlePartition;
         this.purgeBefore = purgeBefore;
         this.fetchedStatics = fetchedStatics;
-        this.isPathFetched = isPathFetched;
+        this.isPathListed = isPathListed;
         this.exactMaxEntries = DatabaseDescriptor.getTrieReadExactTombstoneBudget();
         this.exactMaxBytes = DatabaseDescriptor.getTrieReadExactDeletionByteBudget();
         this.limitTracker = limitTracker;
         this.describesDeletions = describesDeletions;
     }
 
-    void recordOmittedCell(byte[] fullCellPath, CellData<?, ?> cell)
+    /// Counts a deleted or expired cell, and lists it if `isListed` is set.
+    void recordOmittedCell(byte[] fullCellPath, CellData<?, ?> cell, boolean isListed)
     {
         if (cell.isTombstone())
         {
-            recordCellDeletion(fullCellPath, cell.timestamp(), cell.localDeletionTime());
+            recordCellDeletion(fullCellPath, cell.timestamp(), cell.localDeletionTime(), isListed);
             return;
         }
         limitTracker.countVisitedTombstone();
-        if (cell.localDeletionTime() < purgeBefore || !describesDeletions)
+        if (cell.localDeletionTime() < purgeBefore || !describesDeletions || !isListed)
             return;
         recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
             fullCellPath,
@@ -115,10 +116,10 @@ final class TrieDeletionSummaryBuilder
 
     /// Records the deletion of a cell. Compacted sstables have it in the deletion branch, others and memtables as a cell,
     /// so it must not show in the summary where it is from.
-    private void recordCellDeletion(byte[] fullCellPath, long timestamp, long localDeletionTime)
+    private void recordCellDeletion(byte[] fullCellPath, long timestamp, long localDeletionTime, boolean isListed)
     {
         limitTracker.countVisitedTombstone();
-        if (localDeletionTime < purgeBefore || !describesDeletions)
+        if (localDeletionTime < purgeBefore || !describesDeletions || !isListed)
             return;
         recordOmittedEntry(new TrieReadResponse.OmittedLiveEntry(
             fullCellPath,
@@ -347,8 +348,8 @@ final class TrieDeletionSummaryBuilder
         TrieTombstoneMarker.Covering point = marker.pointDeletion();
         if (point != null && point.deletionKind() == TrieTombstoneMarker.Kind.CELL)
         {
-            if (isPathFetched.test(path) && !isIrrelevant(point))
-                recordCellDeletion(fullPath(pkPrefix, path), point.markedForDeleteAt(), point.localDeletionTime());
+            if (isPathListed.test(path) && !isIrrelevant(point))
+                recordCellDeletion(fullPath(pkPrefix, path), point.markedForDeleteAt(), point.localDeletionTime(), true);
             return exactMode;
         }
 
@@ -362,7 +363,7 @@ final class TrieDeletionSummaryBuilder
                     return true;
                 break;
             case COLUMN:
-                if (!isPathFetched.test(path))
+                if (!isPathListed.test(path))
                     return true;
                 break;
             default:

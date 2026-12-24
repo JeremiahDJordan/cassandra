@@ -47,7 +47,8 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 ///
 /// Like the names reads of [SinglePartitionReadCommand], this needs the liveness of each row to know that it exists. Unlike
 /// those, it needs all the fetched columns and not only the queried ones if the liveness has expired, because the cells of
-/// the others can also keep a row alive, and if the response is merged, because they are part of its digest. Of a collection
+/// the others can also keep a row alive, and if the response is compared or merged. The columns are then part of it, or if
+/// it is projected, another replica can lack a deletion that is newer than what it has for one of them. Of a collection
 /// or UDT, it needs the deletion that replacing it leaves, because it does not know all the elements.
 final class RequestedRows
 {
@@ -112,7 +113,7 @@ final class RequestedRows
         {
             examineRows(sources);
             examineColumns(sources);
-            boolean[] isNeeded = isResponseMerged || !liveness.isLive(nowInSec) ? columns.isFetched : columns.isQueried;
+            boolean[] isNeeded = needsAllColumns || !liveness.isLive(nowInSec) ? columns.isFetched : columns.isQueried;
             long since = columns.isStatic ? Long.MAX_VALUE : liveness.timestamp();
             for (int i = 0; i < columnTimestamps.length; i++)
             {
@@ -192,7 +193,7 @@ final class RequestedRows
     private final NavigableSet<Clustering<?>> clusterings;
     private final ColumnFilter columnFilter;
     private final long nowInSec;
-    private final boolean isResponseMerged;
+    private final boolean needsAllColumns;
     /// Created when first needed, with the static row first, which most often has nothing new.
     @Nullable
     private RowTimestamps[] rows;
@@ -202,23 +203,23 @@ final class RequestedRows
     /// The rows before this one are known to be newer than the last timestamp asked for.
     private int next;
 
-    private RequestedRows(SinglePartitionReadCommand command, NavigableSet<Clustering<?>> clusterings, TableMetadata metadata, boolean isResponseMerged)
+    private RequestedRows(SinglePartitionReadCommand command, NavigableSet<Clustering<?>> clusterings, TableMetadata metadata, boolean needsAllColumns)
     {
         this.metadata = metadata;
         this.clusterings = clusterings;
         this.columnFilter = command.columnFilter();
         this.nowInSec = command.nowInSec();
-        this.isResponseMerged = isResponseMerged;
+        this.needsAllColumns = needsAllColumns;
     }
 
     /// Returns null if the command does not read rows by their clusterings, or reads counters.
     @Nullable
-    static RequestedRows of(SinglePartitionReadCommand command, TableMetadata metadata, boolean isResponseMerged)
+    static RequestedRows of(SinglePartitionReadCommand command, TableMetadata metadata, boolean needsAllColumns)
     {
         if (!(command.clusteringIndexFilter() instanceof ClusteringIndexNamesFilter) || metadata.isCounter())
             return null;
         NavigableSet<Clustering<?>> clusterings = ((ClusteringIndexNamesFilter) command.clusteringIndexFilter()).requestedRows();
-        return clusterings.isEmpty() ? null : new RequestedRows(command, clusterings, metadata, isResponseMerged);
+        return clusterings.isEmpty() ? null : new RequestedRows(command, clusterings, metadata, needsAllColumns);
     }
 
     /// The paths of the rows without the static one, or null if the only row is all of the partition.

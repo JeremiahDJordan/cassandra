@@ -104,6 +104,7 @@ import org.apache.cassandra.service.paxos.v1.PrepareVerbHandler;
 import org.apache.cassandra.service.paxos.v1.ProposeVerbHandler;
 import org.apache.cassandra.service.reads.trie.TrieDeletionCheckRequest;
 import org.apache.cassandra.service.reads.trie.TrieDeletionCheckResponse;
+import org.apache.cassandra.service.reads.trie.TrieReadCommand;
 import org.apache.cassandra.service.reads.trie.TrieReadResponse;
 import org.apache.cassandra.service.reads.trie.TrieReadVerbHandlers;
 import org.apache.cassandra.streaming.ReplicationDoneVerbHandler;
@@ -246,9 +247,9 @@ public class Verb
     // CUSTOM VERBS
     public static Verb UNUSED_CUSTOM_VERB       = new Verb("UNUSED_CUSTOM_VERB",       CUSTOM, 0,   P1, rpcTimeout,   INTERNAL_RESPONSE, () -> null,                                  () -> null                                                 );
     public static Verb TRIE_READ_RSP            = new Verb("TRIE_READ_RSP",            CUSTOM, 502, P2, readTimeout,  REQUEST_RESPONSE,  () -> TrieReadResponse.serializer,           () -> ResponseVerbHandler.instance                         );
-    public static Verb TRIE_READ_REQ            = new Verb("TRIE_READ_REQ",            CUSTOM, 501, P3, readTimeout,  READ,              () -> ReadCommand.serializer,                () -> TrieReadVerbHandlers.READ_DISPATCHER,          TRIE_READ_RSP);
+    public static Verb TRIE_READ_REQ            = new Verb("TRIE_READ_REQ",            CUSTOM, 501, P3, readTimeout,  READ,              () -> TrieReadCommand.serializer,            () -> TrieReadVerbHandlers.READ_DISPATCHER,          TRIE_READ_RSP);
     public static Verb TRIE_RANGE_RSP           = new Verb("TRIE_RANGE_RSP",           CUSTOM, 504, P2, rangeTimeout, REQUEST_RESPONSE,  () -> TrieReadResponse.serializer,           () -> ResponseVerbHandler.instance                         );
-    public static Verb TRIE_RANGE_REQ           = new Verb("TRIE_RANGE_REQ",           CUSTOM, 503, P3, rangeTimeout, READ,              () -> ReadCommand.serializer,                () -> TrieReadVerbHandlers.READ_DISPATCHER,          TRIE_RANGE_RSP);
+    public static Verb TRIE_RANGE_REQ           = new Verb("TRIE_RANGE_REQ",           CUSTOM, 503, P3, rangeTimeout, READ,              () -> TrieReadCommand.serializer,            () -> TrieReadVerbHandlers.READ_DISPATCHER,          TRIE_RANGE_RSP);
     public static Verb TRIE_DELETION_CHECK_RSP  = new Verb("TRIE_DELETION_CHECK_RSP",  CUSTOM, 506, P2, readTimeout,  REQUEST_RESPONSE,  () -> TrieDeletionCheckResponse.serializer,  () -> ResponseVerbHandler.instance                         );
     public static Verb TRIE_DELETION_CHECK_REQ  = new Verb("TRIE_DELETION_CHECK_REQ",  CUSTOM, 505, P3, readTimeout,  READ,              () -> TrieDeletionCheckRequest.serializer,   () -> TrieReadVerbHandlers.DELETION_CHECK_DISPATCHER, TRIE_DELETION_CHECK_RSP);
 

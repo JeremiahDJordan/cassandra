@@ -79,6 +79,7 @@ import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.service.reads.trie.TrieReadRequest.ResponseUse;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.ObjectSizes;
@@ -107,7 +108,21 @@ public final class TrieLocalReadExecutor
                                            ColumnFamilyStore cfs,
                                            ReadExecutionController controller)
     {
-        return execute(command, cfs, controller, command.isDigestQuery(), true, false);
+        return execute(command, cfs, controller, command.isDigestQuery(), ResponseUse.MERGED);
+    }
+
+    /// Like [#execute], for a response that is only compared with those of other replicas. It leaves out the cells and
+    /// deletions that are not queried, except for the first live cell of a row that has no live liveness and no queried cell
+    /// before it, as that tells that the row exists.
+    ///
+    /// If such responses are equal, each has what merging all of the replicas gives, as whatever is live in the merged data is
+    /// live in the replica that it is from, and what all replicas return as live is not deleted in any of them. If they
+    /// differ, they do not tell what is missing, so full responses have to be merged.
+    static TrieReadResponse executeProjected(ReadCommand command,
+                                             ColumnFamilyStore cfs,
+                                             ReadExecutionController controller)
+    {
+        return execute(command, cfs, controller, command.isDigestQuery(), ResponseUse.COMPARED);
     }
 
     /// Like [#execute], for a response that is not compared or merged with others. It does not tell what is deleted.
@@ -115,7 +130,7 @@ public final class TrieLocalReadExecutor
                                                      ColumnFamilyStore cfs,
                                                      ReadExecutionController controller)
     {
-        return execute(command, cfs, controller, false, false, false);
+        return execute(command, cfs, controller, false, ResponseUse.SINGLE);
     }
 
     /// Like [#executeForSingleResponse], for a response of which only the number of rows and the last one are used. It has
@@ -124,7 +139,7 @@ public final class TrieLocalReadExecutor
                                             ColumnFamilyStore cfs,
                                             ReadExecutionController controller)
     {
-        return execute(command, cfs, controller, false, false, true);
+        return execute(command, cfs, controller, false, ResponseUse.COUNT);
     }
 
     /// Test convenience returning an unpooled heap-backed data response that requires no release.
@@ -132,7 +147,7 @@ public final class TrieLocalReadExecutor
                                                                 ColumnFamilyStore cfs,
                                                                 ReadExecutionController controller)
     {
-        TrieReadResponse.TrieDataResponse pooled = (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, false, true, false);
+        TrieReadResponse.TrieDataResponse pooled = (TrieReadResponse.TrieDataResponse) execute(command, cfs, controller, false, ResponseUse.MERGED);
         try
         {
             byte[] copy = pooled.liveTrieBytesCopy();
@@ -164,8 +179,7 @@ public final class TrieLocalReadExecutor
                                             ColumnFamilyStore cfs,
                                             ReadExecutionController controller,
                                             boolean digestOnly,
-                                            boolean describesDeletions,
-                                            boolean countsRows)
+                                            ResponseUse use)
     {
         assert controller != null;
         boolean isSinglePartition = command instanceof SinglePartitionReadCommand;
@@ -173,7 +187,7 @@ public final class TrieLocalReadExecutor
         long startNanos = Clock.Global.nanoTime();
         try
         {
-            return executeUnrecorded(command, cfs, controller, digestOnly, describesDeletions, countsRows, startNanos);
+            return executeUnrecorded(command, cfs, controller, digestOnly, use, startNanos);
         }
         finally
         {
@@ -185,8 +199,7 @@ public final class TrieLocalReadExecutor
                                                       ColumnFamilyStore cfs,
                                                       ReadExecutionController controller,
                                                       boolean digestOnly,
-                                                      boolean describesDeletions,
-                                                      boolean countsRows,
+                                                      ResponseUse use,
                                                       long startNanos)
     {
         if (command.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan)
@@ -204,9 +217,9 @@ public final class TrieLocalReadExecutor
             }
         }
         if (command instanceof SinglePartitionReadCommand)
-            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, describesDeletions, countsRows, startNanos);
+            return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, use, startNanos);
         if (command instanceof PartitionRangeReadCommand)
-            return executeRange((PartitionRangeReadCommand) command, cfs, controller, digestOnly, describesDeletions);
+            return executeRange((PartitionRangeReadCommand) command, cfs, controller, digestOnly, use);
         throw new UnsupportedOperationException("Unsupported read command for trie read path: " + command.getClass().getName());
     }
 
@@ -214,8 +227,7 @@ public final class TrieLocalReadExecutor
                                                            ColumnFamilyStore cfs,
                                                            ReadExecutionController controller,
                                                            boolean digestOnly,
-                                                           boolean describesDeletions,
-                                                           boolean countsRows,
+                                                           ResponseUse use,
                                                            long startNanos)
     {
         DecoratedKey key = command.partitionKey();
@@ -224,13 +236,13 @@ public final class TrieLocalReadExecutor
 
         try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(View.select(SSTableSet.LIVE, key)))
         {
-            long tokenBefore = viewToken(cfs, view, key, describesDeletions);
+            long tokenBefore = viewToken(cfs, view, key, use);
             long truncGen = cfs.getTrieTruncateGeneration();
-            RequestedRows requestedRows = RequestedRows.of(command, currentMeta, describesDeletions);
+            RequestedRows requestedRows = RequestedRows.of(command, currentMeta, use == ResponseUse.MERGED || use == ResponseUse.COMPARED);
             List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
                 key, forwardSlices, command.columnFilter(), command, requestedRows, view, currentMeta, !command.isReversed(), false);
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             true, key, requestedRows, view, sources, digestOnly, true, describesDeletions, countsRows))
+                                                             true, key, requestedRows, view, sources, digestOnly, true, use))
             {
                 try
                 {
@@ -243,7 +255,7 @@ public final class TrieLocalReadExecutor
                     }
                     cfs.metric.updateSSTableIterated(sstablesRead, view.sstables.size(), Clock.Global.nanoTime() - startNanos);
                     controller.updateSstablesIteratedPerRow(sstablesRead);
-                    long tokenAfter = viewToken(cfs, view, key, describesDeletions);
+                    long tokenAfter = viewToken(cfs, view, key, use);
                     if (tokenBefore == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
                         || tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
                         || tokenBefore != tokenAfter)
@@ -265,20 +277,20 @@ public final class TrieLocalReadExecutor
     }
 
     /// The token that shows whether a later read sees the same data (see [TrieReadMergeResolver#computeViewToken]). It is
-    /// only of use together with the deletions.
+    /// only of use if the response is merged.
     private static long viewToken(ColumnFamilyStore cfs,
                                   ColumnFamilyStore.ViewFragment view,
                                   @Nullable DecoratedKey key,
-                                  boolean describesDeletions)
+                                  ResponseUse use)
     {
-        return describesDeletions ? TrieReadMergeResolver.computeViewToken(cfs, view, key) : TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN;
+        return use == ResponseUse.MERGED ? TrieReadMergeResolver.computeViewToken(cfs, view, key) : TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN;
     }
 
     private static TrieReadResponse executeRange(PartitionRangeReadCommand command,
                                                  ColumnFamilyStore cfs,
                                                  ReadExecutionController controller,
                                                  boolean digestOnly,
-                                                 boolean describesDeletions)
+                                                 ResponseUse use)
     {
         DataRange dataRange = command.dataRange();
         AbstractBounds<PartitionPosition> keyRange = dataRange.keyRange();
@@ -286,10 +298,10 @@ public final class TrieLocalReadExecutor
 
         try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(View.selectLive(keyRange)))
         {
-            long tokenBefore = viewToken(cfs, view, null, describesDeletions);
+            long tokenBefore = viewToken(cfs, view, null, use);
             long truncGen = cfs.getTrieTruncateGeneration();
             try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             false, null, null, view, null, digestOnly, true, describesDeletions, false))
+                                                             false, null, null, view, null, digestOnly, true, use))
             {
                 List<TrieSourceCollector.RangeSourceCursor> cursors = TrieSourceCollector.openRangeSourceCursors(command, keyRange, view, currentMeta);
                 cfs.metric.updateSSTableIteratedInRangeRead(cursors.size() - Iterables.size(view.memtables));
@@ -346,7 +358,7 @@ public final class TrieLocalReadExecutor
                         }
                     }
 
-                    long tokenAfter = viewToken(cfs, view, null, describesDeletions);
+                    long tokenAfter = viewToken(cfs, view, null, use);
                     if (tokenBefore == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
                         || tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
                         || tokenBefore != tokenAfter)
@@ -447,6 +459,8 @@ public final class TrieLocalReadExecutor
         /// matter if the response is merged, and to the size of the read.
         private final boolean omitsUnqueriedColumns;
         private final boolean describesDeletions;
+        /// Whether the deletions of what is not queried are part of the response, if it has any.
+        private final boolean listsUnqueriedDeletions;
         /// Whether only the number of rows is used, so that no column matters once a row is known to exist.
         private final boolean countsRows;
         /// The least that a row counts towards the size of the read, to stand for the columns a count leaves out.
@@ -490,8 +504,7 @@ public final class TrieLocalReadExecutor
                          @Nullable List<TrieSourceCollector.PartitionSource> singlePartitionSources,
                          boolean digestOnly,
                          boolean allowStreaming,
-                         boolean describesDeletions,
-                         boolean countsRows)
+                         ResponseUse use)
         {
             this.command = command;
             this.cfs = cfs;
@@ -581,20 +594,24 @@ public final class TrieLocalReadExecutor
             EncodingStats streamStats = allowStreaming && !digestOnly
                                         ? TrieSourceCollector.streamingStatsLowerBound(view, singlePartitionSources)
                                         : EncodingStats.NO_STATS;
+            this.countsRows = use == ResponseUse.COUNT;
             this.sink = countsRows ? new TrieLiveSink.EmptySink()
                                    : TrieLiveSink.create(command, currentMeta, singlePartition, digestOnly, allowStreaming, streamStats);
-            this.countsRows = countsRows;
             this.minRowSize = countsRows ? averageRowSize(view) : 0;
-            this.describesDeletions = describesDeletions;
-            this.omitsUnqueriedColumns = !describesDeletions
-                                         && (limitTracker.bytesLimit == DataLimits.NO_LIMIT || minRowSize > 0)
-                                         && !limitTracker.trackLocalReadSize;
+            this.describesDeletions = use == ResponseUse.MERGED || use == ResponseUse.COMPARED;
+            this.listsUnqueriedDeletions = use != ResponseUse.COMPARED;
+            // Whether a projected response leaves them out must not depend on the settings of this node.
+            this.omitsUnqueriedColumns = use == ResponseUse.COMPARED
+                                         || (!describesDeletions
+                                             && (limitTracker.bytesLimit == DataLimits.NO_LIMIT || minRowSize > 0)
+                                             && !limitTracker.trackLocalReadSize);
             if (countsRows && omitsUnqueriedColumns)
                 Arrays.fill(queriedRegularIdx, false);
             this.queriedStatics = omitsUnqueriedColumns ? QueriedPaths.of(staticByIdx, queriedStaticIdx, columnFilter) : null;
             this.queriedRegulars = omitsUnqueriedColumns ? QueriedPaths.of(regularByIdx, queriedRegularIdx, columnFilter) : null;
             this.deletionSummaryBuilder = new TrieDeletionSummaryBuilder(currentMeta, singlePartition, purgeBefore,
-                                                                         fetchedStatics, this::isPathFetched,
+                                                                         fetchedStatics,
+                                                                         listsUnqueriedDeletions ? this::isPathFetched : this::isPathQueried,
                                                                          limitTracker, describesDeletions);
         }
 
@@ -1080,6 +1097,17 @@ public final class TrieLocalReadExecutor
         /// Whether the column or cell at a path in a partition is fetched.
         private boolean isPathFetched(byte[] path)
         {
+            return isPathSelected(path, false);
+        }
+
+        /// Whether the column or cell at a path in a partition is queried. A column is if any of its cells are.
+        private boolean isPathQueried(byte[] path)
+        {
+            return isPathSelected(path, true);
+        }
+
+        private boolean isPathSelected(byte[] path, boolean mustBeQueried)
+        {
             boolean isStatic = TrieBackedPartition.isStaticClusteringPath(path, 0, path.length);
             int rowEnd = TrieSchemaNormalizer.findClusteringPrefixEnd(path, path.length, currentMeta);
             if (rowEnd <= 0 || rowEnd >= path.length)
@@ -1088,11 +1116,16 @@ public final class TrieLocalReadExecutor
             boolean[] fetched = isStatic ? fetchedStaticIdx : fetchedRegularIdx;
             if (colIdx < 0 || colIdx >= fetched.length || !fetched[colIdx])
                 return false;
+            if (mustBeQueried && !(isStatic ? queriedStaticIdx : queriedRegularIdx)[colIdx])
+                return false;
             ColumnMetadata col = (isStatic ? staticByIdx : regularByIdx)[colIdx];
             if (onlyWholeColumns || !col.isComplex() || colEndScratch[0] >= path.length)
                 return true;
             ColumnFilter.Tester tester = columnFilter.newTester(col);
-            return tester == null || tester.fetches(decodeCellPath(col, path, path.length));
+            if (tester == null)
+                return true;
+            CellPath cellPath = decodeCellPath(col, path, path.length);
+            return tester.fetches(cellPath) && (!mustBeQueried || tester.fetchedCellIsQueried(cellPath));
         }
 
         /// The path of the cell at a path whose column ends where the last call to
@@ -1905,7 +1938,7 @@ public final class TrieLocalReadExecutor
                         deletions.dropCellDeletion(cellPath, pkPrefixLength);
                     if (!isLive)
                     {
-                        deletionSummaryBuilder.recordOmittedCell(cellPath, cell.cell());
+                        deletionSummaryBuilder.recordOmittedCell(cellPath, cell.cell(), isQueried || listsUnqueriedDeletions);
                         if (isWhole)
                         {
                             isWhole = false;
@@ -2008,7 +2041,7 @@ public final class TrieLocalReadExecutor
             byte[] fullCellPath = (omittedPrefix.length == 0)
                                   ? Arrays.copyOf(keyBytes, keyLen)
                                   : TrieReadMergeResolver.concat(omittedPrefix, keyBytes, keyLen);
-            deletionSummaryBuilder.recordOmittedCell(fullCellPath, cell);
+            deletionSummaryBuilder.recordOmittedCell(fullCellPath, cell, cellQueried || listsUnqueriedDeletions);
             return null;
         }
 

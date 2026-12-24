@@ -66,19 +66,19 @@ public final class TrieReadVerbHandlers
     private static final Logger logger = LoggerFactory.getLogger(TrieReadVerbHandlers.class);
     private static final String OUT_OF_RANGE_LOG = "Receiving trie read(s) for token(s) neither owned nor pending. Example: from {} for token {} in {}.{}";
 
-    public static volatile IVerbHandler<ReadCommand> readHandler = TrieReadVerbHandlers::handleRead;
+    public static volatile IVerbHandler<TrieReadCommand> readHandler = TrieReadVerbHandlers::handleRead;
     public static volatile IVerbHandler<TrieDeletionCheckRequest> deletionCheckHandler = TrieReadVerbHandlers::handleDeletionCheck;
 
-    public static final IVerbHandler<ReadCommand> READ_DISPATCHER = msg -> readHandler.doVerb(msg);
+    public static final IVerbHandler<TrieReadCommand> READ_DISPATCHER = msg -> readHandler.doVerb(msg);
     public static final IVerbHandler<TrieDeletionCheckRequest> DELETION_CHECK_DISPATCHER = msg -> deletionCheckHandler.doVerb(msg);
 
     private TrieReadVerbHandlers()
     {
     }
 
-    private static void handleRead(Message<ReadCommand> message)
+    private static void handleRead(Message<TrieReadCommand> message)
     {
-        ReadCommand command = message.payload;
+        ReadCommand command = message.payload.command;
         TableMetadata metadata = command.metadata();
         ColumnFamilyStore cfs = Keyspace.openAndGetStore(metadata);
         if (!cfs.isReadyToServeData())
@@ -127,7 +127,8 @@ public final class TrieReadVerbHandlers
         {
             try (ReadExecutionController controller = command.executionController(false))
             {
-                response = TrieLocalReadExecutor.execute(command, cfs, controller);
+                response = message.payload.isProjected ? TrieLocalReadExecutor.executeProjected(command, cfs, controller)
+                                                       : TrieLocalReadExecutor.execute(command, cfs, controller);
             }
         }
         catch (RejectException e)

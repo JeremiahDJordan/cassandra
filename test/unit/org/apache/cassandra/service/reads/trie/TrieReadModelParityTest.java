@@ -65,6 +65,7 @@ import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.trie.TrieReadRequest.ResponseUse;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -461,11 +462,11 @@ public class TrieReadModelParityTest extends CQLTester
                                                                         filter);
 
                     List<List<Object>> expected = expectedRows(model.get(pk), pk, shape, lo, hi, reversed, wholePartition, rowLimit, projection, loKey, hiKey);
-                    for (boolean isSingleResponse : new boolean[]{ false, true })
+                    for (ResponseUse use : new ResponseUse[]{ ResponseUse.MERGED, ResponseUse.SINGLE, ResponseUse.COMPARED })
                     {
                         assertEquals("seed=" + seed + " step=" + step + " shape=" + shape + " reversed=" + reversed + " pk=" + pk + " lo=" + lo + " hi=" + hi
-                                     + " projection=" + projection + " keys=" + loKey + ".." + hiKey + " single=" + isSingleResponse,
-                                     expected, readViaTrieExecutor(cmd, cfs, meta, projection, isSingleResponse));
+                                     + " projection=" + projection + " keys=" + loKey + ".." + hiKey + " use=" + use,
+                                     expected, readViaTrieExecutor(cmd, cfs, meta, projection, use));
                     }
                 }
             }
@@ -533,13 +534,14 @@ public class TrieReadModelParityTest extends CQLTester
         return vals;
     }
 
-    private static List<List<Object>> readViaTrieExecutor(ReadCommand cmd, ColumnFamilyStore cfs, TableMetadata meta, Projection projection, boolean isSingleResponse)
+    private static List<List<Object>> readViaTrieExecutor(ReadCommand cmd, ColumnFamilyStore cfs, TableMetadata meta, Projection projection, ResponseUse use)
     {
         List<List<Object>> actual = new ArrayList<>();
         try (ReadExecutionController controller = cmd.executionController(false);
              PartitionIterator partitions = TrieReadResult.single(cmd, meta, (TrieReadResponse.TrieDataResponse)
-                                                                             (isSingleResponse ? TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller)
-                                                                                               : TrieLocalReadExecutor.execute(cmd, cfs, controller))).toPartitionIterator())
+                                                                             (use == ResponseUse.SINGLE ? TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller)
+                                                                              : use == ResponseUse.COMPARED ? TrieLocalReadExecutor.executeProjected(cmd, cfs, controller)
+                                                                              : TrieLocalReadExecutor.execute(cmd, cfs, controller))).toPartitionIterator())
         {
             while (partitions.hasNext())
             {

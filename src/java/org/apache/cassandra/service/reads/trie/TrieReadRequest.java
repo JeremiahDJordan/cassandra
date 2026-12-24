@@ -91,8 +91,10 @@ final class TrieReadRequest
     /// What the responses are used for.
     enum ResponseUse
     {
-        /// They are compared or merged.
+        /// They are merged, or compared and then merged if they differ.
         MERGED,
+        /// They are only compared, so they are projected (see [TrieReadCommand#isProjected]). If they differ, others are read.
+        COMPARED,
         /// The first one is used as it is.
         SINGLE,
         /// Like `SINGLE`, but only the number of rows is used and what a further read needs to continue after them.
@@ -228,6 +230,12 @@ final class TrieReadRequest
     {
         return new TrieReadRequest(replicas, commands, verb, cl, blockFor, true, responseUse,
                                    null, null, baseCommand, SpeculationMode.NONE, requestTime, deadlineNanos);
+    }
+
+    /// Whether the responses are projected, so that they can only be compared.
+    boolean isProjected()
+    {
+        return responseUse == ResponseUse.COMPARED;
     }
 
     /// Dispatches remote replicas first, then local replicas. A local read of one partition runs on the calling thread if
@@ -486,7 +494,9 @@ final class TrieReadRequest
         }
 
         List<MessageFlag> flags = cmd.isTrackingWarnings() ? READ_FLAGS_WITH_WARNINGS : READ_FLAGS_BASE;
-        Message<ReadCommand> msg = Message.outWithFlags(verb, cmd, requestTime, flags);
+        boolean isProjected = isProjected()
+                              || (responseUse != ResponseUse.MERGED && TrieReadEligibility.isProjected(baseCommand));
+        Message<TrieReadCommand> msg = Message.outWithFlags(verb, new TrieReadCommand(cmd, isProjected), requestTime, flags);
         if (cmd instanceof PartitionRangeReadCommand)
             msg = ((PartitionRangeReadCommand) cmd).addReplicatedRanges(msg);
         MessagingService.instance().sendWithCallback(msg, replica.endpoint(), new ReadRequestCallback<TrieReadResponse>()
@@ -671,6 +681,9 @@ final class TrieReadRequest
                         break;
                     case SINGLE:
                         response = TrieLocalReadExecutor.executeForSingleResponse(cmd, cfs, controller);
+                        break;
+                    case COMPARED:
+                        response = TrieLocalReadExecutor.executeProjected(cmd, cfs, controller);
                         break;
                     default:
                         response = TrieLocalReadExecutor.execute(cmd, cfs, controller);

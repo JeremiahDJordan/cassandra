@@ -427,6 +427,15 @@ New features
       Internode trie read digests use logical XXH3-128 hashes over canonical live entries, the deletion summary mode,
       and (in `EXACT` mode) the deletion summary contents at these messaging versions when `trie_read_path_enabled:
       true`. Legacy read digests, repair Merkle trees, and SSTable checksums are unchanged.
+      When a read of several replicas selects only some of the columns or collection elements, the replicas first skip
+      the others, and only the queried ones are compared, with their deletions, the liveness of the rows, the deletions
+      of rows, ranges and partitions and, for rows without a live liveness, the first live cell. If that differs, or the
+      deletion summaries are `SUMMARIZED`, the same replicas are read again in full, and the result is merged and
+      repaired. Differences in columns or elements that are not queried are not detected. A read of a single replica
+      skips them too, and its response is used as it is. The tombstones of those that are skipped do not count towards
+      `tombstone_warn_threshold` and `tombstone_failure_threshold`. Pages limited in bytes do not skip anything, and
+      neither do reads of several or of remote replicas with `read_thresholds_enabled: true`, so that all counts towards
+      `local_read_size_warn_threshold` and `local_read_size_fail_threshold`.
     - An opt-in trie native protocol extension (`trie_native_protocol_enabled`, default `false`) is available on native
       protocol V5+ connections when clients negotiate `TRIE_FORMAT=1` in `STARTUP` (when enabled, other `TRIE_FORMAT`
       versions are rejected with a `ProtocolException`). When enabled alongside `trie_read_path_enabled: true`, eligible

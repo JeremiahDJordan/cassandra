@@ -28,7 +28,10 @@ import java.util.UUID;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
@@ -37,23 +40,31 @@ import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public class TrieReadMessagesTest
 {
+    private static final String KEYSPACE = "trie_read_messages";
+    private static final String TABLE = "t";
+
     /// A live trie holding only a partition marker at its root.
     private static byte[] LIVE_TRIE;
 
     @BeforeClass
     public static void setupDD()
     {
-        DatabaseDescriptor.daemonInitialization();
+        SchemaLoader.prepareServer();
+        SchemaLoader.createKeyspace(KEYSPACE, KeyspaceParams.simple(1), SchemaLoader.standardCFMD(KEYSPACE, TABLE));
         LIVE_TRIE = partitionMarkerTrie();
     }
 
@@ -320,6 +331,37 @@ public class TrieReadMessagesTest
         catch (IllegalStateException expected)
         {
             // expected
+        }
+    }
+
+    @Test
+    public void testTrieReadCommandRoundTripAndUnknownFlags() throws IOException
+    {
+        int version = MessagingService.VERSION_DS_23;
+        TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
+        ReadCommand read = SinglePartitionReadCommand.fullPartitionRead(table, 1000, table.partitioner.decorateKey(ByteBufferUtil.bytes("key")));
+        for (boolean isProjected : new boolean[]{ false, true })
+        {
+            TrieReadCommand command = new TrieReadCommand(read, isProjected);
+            byte[] bytes;
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                TrieReadCommand.serializer.serialize(command, out, version);
+                bytes = out.toByteArray();
+            }
+            assertEquals(bytes.length, TrieReadCommand.serializer.serializedSize(command, version));
+            try (DataInputBuffer in = new DataInputBuffer(bytes))
+            {
+                TrieReadCommand decoded = TrieReadCommand.serializer.deserialize(in, version);
+                assertEquals(isProjected, decoded.isProjected);
+                assertEquals(read.toCQLString(Redaction.NONE), decoded.command.toCQLString(Redaction.NONE));
+            }
+
+            bytes[0] |= 0x40;
+            try (DataInputBuffer in = new DataInputBuffer(bytes))
+            {
+                assertThrows(IOException.class, () -> TrieReadCommand.serializer.deserialize(in, version));
+            }
         }
     }
 

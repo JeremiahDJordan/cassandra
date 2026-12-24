@@ -23,6 +23,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -122,6 +123,24 @@ public final class TrieReadEligibility
                 return false;
         }
         return true;
+    }
+
+    /// Whether the responses to `command` are projected if they are not merged. They are if something of what it fetches is not
+    /// queried and does not count towards a limit. The replicas can have limits of the local read size that this node does not
+    /// know, but only apply them to reads that track warnings.
+    static boolean isProjected(ReadCommand command)
+    {
+        if (command.indexQueryPlan() != null
+            || command.limits().bytes() != DataLimits.NO_LIMIT
+            || command.isTrackingWarnings())
+            return false;
+        ColumnFilter filter = command.columnFilter();
+        for (ColumnMetadata column : filter.fetchedColumns())
+        {
+            if (!filter.fetchedColumnIsQueried(column) || filter.newTester(column) != null)
+                return true;
+        }
+        return false;
     }
 
     /// Whether `group` can run on the trie read path as a whole; top-k reads of several partitions are reordered

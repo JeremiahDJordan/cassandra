@@ -431,7 +431,7 @@ public final class TrieCoordinatorExecutor
                                                   plan.consistencyLevel,
                                                   blockFor,
                                                   true,
-                                                  blockFor == 1 ? singleUse : TrieReadRequest.ResponseUse.MERGED,
+                                                  blockFor == 1 ? singleUse : useOfSeveral(plan.command),
                                                   plan.cfs,
                                                   plan.replicaPlan,
                                                   plan.command,
@@ -440,6 +440,12 @@ public final class TrieCoordinatorExecutor
                                                   deadlineNanos);
         req.start(allowInlineLocal);
         return req;
+    }
+
+    /// Projected responses are read first if that saves something, and the full ones only if those differ.
+    private static TrieReadRequest.ResponseUse useOfSeveral(ReadCommand command)
+    {
+        return TrieReadEligibility.isProjected(command) ? TrieReadRequest.ResponseUse.COMPARED : TrieReadRequest.ResponseUse.MERGED;
     }
 
     private static TrieDataResolver.ResolvedRead resolveSinglePartitionRequest(TrieReadPlan.SinglePartitionPlan plan,
@@ -451,6 +457,7 @@ public final class TrieCoordinatorExecutor
         TrieReadRequest.ParallelReadResult initialResult = initialRequest.await();
 
         TrieReadResponse.TrieDataResponse dataRsp = null;
+        Replica dataReplica = null;
         List<Replica> respondingReplicas = new ArrayList<>(initialResult.replicas.size());
         List<TrieReadResponse> respondingPayloads = new ArrayList<>(initialResult.replicas.size());
         for (int i = 0; i < initialResult.responses.length; i++)
@@ -461,23 +468,32 @@ public final class TrieCoordinatorExecutor
             respondingReplicas.add(initialResult.replicas.get(i));
             respondingPayloads.add(rsp);
             if (dataRsp == null && !rsp.isDigestResponse())
+            {
                 dataRsp = (TrieReadResponse.TrieDataResponse) rsp;
+                dataReplica = initialResult.replicas.get(i);
+            }
         }
 
         assert dataRsp != null : "Parallel single-partition read completed without a data response";
         if (respondingPayloads.size() == 1 || plan.replicaPlan.readQuorum() == 1)
         {
-            releaseAllBut(dataRsp, respondingPayloads);
+            boolean isUsable = hasSchemaOf(plan.command, dataRsp);
+            releaseAllBut(isUsable ? dataRsp : null, respondingPayloads);
+            if (!isUsable)
+                dataRsp = sendSingleRequest(dataReplica, plan.command, Verb.TRIE_READ_REQ, plan.consistencyLevel, 1, requestTime, deadlineNanos);
             return new TrieDataResolver.ResolvedRead(dataRsp, null);
         }
 
-        if (areEqual(dataRsp, respondingPayloads, plan.command))
+        if (areEqual(initialRequest, dataRsp, respondingPayloads, plan.command))
         {
             releaseAllBut(dataRsp, respondingPayloads);
             return new TrieDataResolver.ResolvedRead(dataRsp, null);
         }
 
-        // Digest mismatch: fetch full data from every responding digest-only replica and run TrieDataResolver.
+        // The data cannot be used as it is. Fetch full data from every responding replica that did not send it and run
+        // TrieDataResolver.
+        if (initialRequest.isProjected())
+            releaseAllBut(null, respondingPayloads);
         List<TrieDataResolver.ReplicaResponse> allData = new ArrayList<>(respondingReplicas.size());
         List<Replica> needDataReplicas = new ArrayList<>(respondingReplicas.size());
         List<ReadCommand> dataCommands = new ArrayList<>(respondingReplicas.size());
@@ -485,7 +501,7 @@ public final class TrieCoordinatorExecutor
         {
             Replica r = respondingReplicas.get(i);
             TrieReadResponse rsp = respondingPayloads.get(i);
-            if (!rsp.isDigestResponse())
+            if (!rsp.isDigestResponse() && !initialRequest.isProjected())
             {
                 allData.add(new TrieDataResolver.ReplicaResponse(r, (TrieReadResponse.TrieDataResponse) rsp));
             }
@@ -550,17 +566,21 @@ public final class TrieCoordinatorExecutor
     }
 
     /// Whether the replica knows the same columns as this node. If not, its response can have cells of a column that is not known
-    /// here, which a digest needs the type of.
+    /// here, which a digest needs the type of. One that leaves out what is not queried does not tell which rows exist then, as
+    /// the cell that it has for a row can be of a column that was dropped.
     private static boolean hasSchemaOf(ReadCommand command, TrieReadResponse.TrieDataResponse data)
     {
         return data.tableSchemaVersion.equals(TrieReadMergeResolver.tableSchemaVersion(command.metadata()));
     }
 
-    /// Whether all responses have the digest of `data`, which is one of them, so that it can be used. Releases them if it fails.
-    private static boolean areEqual(TrieReadResponse.TrieDataResponse data, List<TrieReadResponse> responses, ReadCommand command)
+    /// Whether all responses have the digest of `data`, which is one of them, so that it can be used. Projected ones cannot if
+    /// they only have a summary of the deletions, as that is not in the digest. Releases them if it fails.
+    private static boolean areEqual(TrieReadRequest request, TrieReadResponse.TrieDataResponse data, List<TrieReadResponse> responses, ReadCommand command)
     {
         try
         {
+            if (request.isProjected() && data.summaryMode() == TrieSummaryMode.SUMMARIZED)
+                return false;
             for (int i = 0; i < responses.size(); i++)
             {
                 if (!responses.get(i).isDigestResponse() && !hasSchemaOf(command, (TrieReadResponse.TrieDataResponse) responses.get(i)))
@@ -602,17 +622,18 @@ public final class TrieCoordinatorExecutor
         ConsistencyLevel cl = plan.replicaPlan.consistencyLevel();
         int blockFor = plan.replicaPlan.readQuorum();
 
+        TrieReadRequest.ResponseUse use = contacts.size() == 1 ? TrieReadRequest.ResponseUse.SINGLE : useOfSeveral(plan.command);
         List<Replica> queried = new ArrayList<>(contacts.size());
         List<ReadCommand> cmds = new ArrayList<>(contacts.size());
         for (int i = 0; i < contacts.size(); i++)
         {
             queried.add(contacts.get(i));
-            cmds.add(plan.command);
+            cmds.add(i > 0 && use == TrieReadRequest.ResponseUse.COMPARED ? plan.command.copyAsDigestQuery(contacts.get(i)) : plan.command);
         }
 
         TrieReadRequest req = TrieReadRequest.simple(queried, cmds, Verb.TRIE_RANGE_REQ, cl,
                                                      contacts.size() == 1 ? 1 : blockFor,
-                                                     contacts.size() == 1 ? TrieReadRequest.ResponseUse.SINGLE : TrieReadRequest.ResponseUse.MERGED,
+                                                     use,
                                                      plan.command, requestTime, deadlineNanos);
         req.start(allowInlineLocal);
         return req;
@@ -625,7 +646,43 @@ public final class TrieCoordinatorExecutor
     {
         TrieReadRequest.ParallelReadResult result = req.await();
         if (plan.replicaPlan.contacts().size() == 1)
-            return (TrieReadResponse.TrieDataResponse) result.responses[0];
+        {
+            TrieReadResponse.TrieDataResponse only = (TrieReadResponse.TrieDataResponse) result.responses[0];
+            if (hasSchemaOf(plan.command, only))
+                return only;
+            only.release();
+            return sendSingleRequest(result.replicas.get(0), plan.command, Verb.TRIE_RANGE_REQ, plan.replicaPlan.consistencyLevel(), 1,
+                                     requestTime, deadlineNanos);
+        }
+
+        if (req.isProjected())
+        {
+            List<Replica> replicas = new ArrayList<>(result.responses.length);
+            List<ReadCommand> commands = new ArrayList<>(result.responses.length);
+            List<TrieReadResponse> projected = new ArrayList<>(result.responses.length);
+            for (int i = 0; i < result.responses.length; i++)
+            {
+                if (result.responses[i] == null)
+                    continue;
+                replicas.add(result.replicas.get(i));
+                commands.add(plan.command);
+                projected.add(result.responses[i]);
+            }
+            // Only the first replica was asked for data.
+            TrieReadResponse.TrieDataResponse data = (TrieReadResponse.TrieDataResponse) projected.get(0);
+            if (areEqual(req, data, projected, plan.command))
+            {
+                releaseAllBut(data, projected);
+                return data;
+            }
+            releaseAllBut(null, projected);
+
+            TrieReadRequest fullReq = TrieReadRequest.simple(replicas, commands, Verb.TRIE_RANGE_REQ, plan.replicaPlan.consistencyLevel(),
+                                                             replicas.size(), TrieReadRequest.ResponseUse.MERGED,
+                                                             plan.command, requestTime, deadlineNanos);
+            fullReq.start(true);
+            result = fullReq.await();
+        }
 
         List<TrieDataResolver.ReplicaResponse> dataList = new ArrayList<>(result.responses.length);
         for (int i = 0; i < result.responses.length; i++)
