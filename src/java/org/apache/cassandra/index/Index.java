@@ -965,7 +965,11 @@ public interface Index
         @Override
         default int compareTo(QueryPlan other)
         {
-            // initially, we prefer the plan with less estimated results
+            // the ordering of a top-k query can only be answered by a top-k plan
+            if (isTopK() != other.isTopK())
+                return isTopK() ? -1 : 1;
+
+            // then, we prefer the plan with less estimated results
             int results = Long.compare(getEstimatedResultRows(), other.getEstimatedResultRows());
             if (results != 0)
                 return results;

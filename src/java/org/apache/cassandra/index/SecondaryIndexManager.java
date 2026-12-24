@@ -1229,7 +1229,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * which support the standard expressions in the RowFilter.
      * <p>
      * The filtered set then sorted by selectivity, as reported by the Index implementations' getEstimatedResultRows
-     * method.
+     * method. A top-k plan is always preferred, because no other plan can answer the ordering of the query.
      * <p>
      * Implementation specific validation of the target expression, either custom or standard, by the selected
      * index should be performed in the searcherFor method to ensure that we pick the right index regardless of

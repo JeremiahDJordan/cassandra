@@ -489,6 +489,29 @@ public class VectorTypeTest extends VectorTester
     }
 
     @Test
+    public void legacyIndexesOnRestrictedColumnsTest() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, val vector<float, 2>, c int, d int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s(val) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(c) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(c) USING 'legacy_local_table'");
+        createIndex("CREATE INDEX ON %s(d) USING 'legacy_local_table'");
+        createIndex("CREATE INDEX ON %s(ck) USING 'legacy_local_table'");
+
+        execute("INSERT INTO %s (pk, ck, val, c, d) VALUES (1, 1, [1.0, 2.0], 1, 1)");
+        execute("INSERT INTO %s (pk, ck, val, c, d) VALUES (1, 2, [2.0, 1.0], 1, 2)");
+        execute("INSERT INTO %s (pk, ck, val, c, d) VALUES (2, 3, [2.0, 1.1], 2, 2)");
+
+        // the nearest row, (2, 3), doesn't match
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk, ck FROM %s WHERE c = 1 ORDER BY val ANN OF [2.0, 1.1] LIMIT 1"), row(1, 2));
+            assertRows(execute("SELECT pk, ck FROM %s WHERE d = 1 ORDER BY val ANN OF [2.0, 1.1] LIMIT 1 ALLOW FILTERING"), row(1, 1));
+            assertRows(execute("SELECT pk, ck FROM %s WHERE c = 1 AND d = 1 ORDER BY val ANN OF [2.0, 1.1] LIMIT 1 ALLOW FILTERING"), row(1, 1));
+            assertRows(execute("SELECT pk, ck FROM %s WHERE token(pk) >= token(1) AND ck = 1 ORDER BY val ANN OF [2.0, 1.1] LIMIT 1 ALLOW FILTERING"), row(1, 1));
+        });
+    }
+
+    @Test
     public void rangeSearchTest() throws Throwable
     {
         createTable("CREATE TABLE %s (partition int, val vector<float, 2>, PRIMARY KEY(partition))");
