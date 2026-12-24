@@ -922,6 +922,11 @@ Upgrading
     - With the cluster metadata service, CREATE CUSTOM INDEX with the simple name of a class in
       -Dcassandra.trusted_index_implementations stores the full name of the class, so the other nodes don't need the
       property.
+    - With the cluster metadata service, a node that doesn't have the class of a custom index starts and receives schema
+      changes, and logs an error. The index isn't available on that node until it starts with the class and builds it.
+      The table can still be altered there, but not the column of the index. This is also the case with
+      -Dcassandra.index.unknown_custom_class.ignore=true, which replaces such an index with one that ignores writes only
+      before the service is initialized.
     - ZstdDictionaryCompressor is refused in schema changes until the cluster metadata service is initialized, as
       described above, and in CASSANDRA_4, HCD_1, CASSANDRA_5 and HCD_2 as a local compression override through JMX.
       Cassandra 4.x and 5.0 and HCD 1 and 2 have no dictionary compression and can't load the schema of a table that

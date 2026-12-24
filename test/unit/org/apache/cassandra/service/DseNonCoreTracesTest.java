@@ -36,7 +36,6 @@ import org.msgpack.jackson.dataformat.MessagePackFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.exceptions.StartupException;
@@ -53,7 +52,6 @@ import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.INDEX_UNKNOWN_IGNORE;
 import static org.apache.cassandra.cql3.QueryProcessor.executeOnceInternal;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -213,7 +211,7 @@ public class DseNonCoreTracesTest extends CQLTester
         IndexMetadata index = IndexMetadata.fromSchemaMetadata("t_solr_query_index", IndexMetadata.Kind.CUSTOM,
                                                                Map.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, SOLR_INDEX,
                                                                       IndexTarget.TARGET_OPTION_NAME, "v"));
-        // DSE wrote it in the schema the node loads; here the table can only carry it as a no-op index
+        // DSE wrote it in the schema the node loads; here it is unavailable
         swap(table.unbuild().indexes(table.indexes.with(index)).build());
         dse6();
         assertThat(refusal()).isEqualTo(REFUSAL + "[search index " + table + ".t_solr_query_index]");
@@ -330,17 +328,14 @@ public class DseNonCoreTracesTest extends CQLTester
         }
     }
 
-    /** Puts {@code table} in the schema, its indexes of a class not found loaded as no-op indexes. */
+    /** Puts {@code table} in the schema, its indexes of a class not found as unavailable. */
     private static void swap(TableMetadata table)
     {
-        try (WithProperties ignore = new WithProperties().set(INDEX_UNKNOWN_IGNORE, true))
-        {
-            SchemaTestUtil.submit(metadata -> {
-                Keyspaces schema = metadata.schema.getKeyspaces();
-                KeyspaceMetadata ksm = schema.getNullable(table.keyspace);
-                return schema.withAddedOrUpdated(ksm.withSwapped(ksm.tables.withSwapped(table)));
-            });
-        }
+        SchemaTestUtil.submit(metadata -> {
+            Keyspaces schema = metadata.schema.getKeyspaces();
+            KeyspaceMetadata ksm = schema.getNullable(table.keyspace);
+            return schema.withAddedOrUpdated(ksm.withSwapped(ksm.tables.withSwapped(table)));
+        });
     }
 
     /** Installs the nodes files DSE 6.9 wrote for a Cassandra node, then applies {@code edit} to nodes/local. */

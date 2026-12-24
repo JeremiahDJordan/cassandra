@@ -690,7 +690,7 @@ public class TableMetadata implements SchemaElement
         if (partitionKeyColumns.isEmpty())
             except("Missing partition keys for table %s", toString());
 
-        indexes.validate(this);
+        indexes.validate(this, previous);
 
         for (ColumnMetadata columnMetadata : columns())
         {

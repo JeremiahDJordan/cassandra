@@ -919,7 +919,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                 tableBuilder.alterColumnConstraints(columnName, newConstraints);
 
                 TableMetadata newTable = tableBuilder.build();
-                newTable.validate();
+                newTable.validate(table);
 
                 return keyspace.withSwapped(keyspace.tables.withSwapped(newTable));
             }

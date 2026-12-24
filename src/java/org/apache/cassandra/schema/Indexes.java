@@ -23,6 +23,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Stream;
 
+import javax.annotation.Nullable;
+
 import com.google.common.collect.ImmutableMap;
 
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -174,9 +176,17 @@ public final class Indexes implements Iterable<IndexMetadata>
         return this == o || (o instanceof Indexes && indexesByName.equals(((Indexes) o).indexesByName));
     }
 
-    public void validate(TableMetadata table)
+    /**
+     * @param previous the table before the schema change, or {@code null} for a new table. Its indexes were validated when
+     *                 they were created, and this node may not have their classes.
+     */
+    public void validate(TableMetadata table, @Nullable TableMetadata previous)
     {
-        indexesByName.values().forEach(i -> i.validate(table));
+        for (IndexMetadata index : this)
+        {
+            if (previous == null || !index.equals(previous.indexes.indexesByName.get(index.name)))
+                index.validate(table);
+        }
     }
 
     @Override

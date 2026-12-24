@@ -38,6 +38,9 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.StubClusterMetadataService;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import ch.qos.logback.classic.Level;
@@ -48,7 +51,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Index classes in a schema that came from DataStax Enterprise: the 6.8 name of the storage-attached index
- * resolves to ours, and an index type this software does not have is refused in every mode, DSE's included.
+ * resolves to ours, and an index type this software does not have is refused in every mode, DSE's included, before
+ * the cluster metadata service is initialized.
  */
 public class Dse6IndexClassesTest extends CQLTester
 {
@@ -180,18 +184,39 @@ public class Dse6IndexClassesTest extends CQLTester
                                                                  Map.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, FOREIGN_INDEX,
                                                                         IndexTarget.TARGET_OPTION_NAME, "c"));
 
-        // a DSE index class is refused like any other missing class
-        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ modeBefore, StorageCompatibilityMode.DSE_6_8 })
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(mode);
-            for (IndexMetadata index : new IndexMetadata[]{ solrLike, foreign })
+        inGossipMode(() -> {
+            // a DSE index class is refused like any other missing class
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ modeBefore, StorageCompatibilityMode.DSE_6_8 })
             {
-                assertThatThrownBy(() -> cfs.indexManager.addIndex(index, true))
-                .as(mode + " " + index.name)
-                .hasMessageContaining("Unable to find Index class")
-                .hasMessageContaining(index.options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME));
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                for (IndexMetadata index : new IndexMetadata[]{ solrLike, foreign })
+                {
+                    assertThatThrownBy(() -> cfs.indexManager.addIndex(index, true))
+                    .as(mode + " " + index.name)
+                    .hasMessageContaining("Unable to find Index class")
+                    .hasMessageContaining(index.options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME));
+                }
+                assertThat(cfs.indexManager.listIndexes()).isEmpty();
             }
-            assertThat(cfs.indexManager.listIndexes()).isEmpty();
+        });
+    }
+
+    /** Runs the test with this node's cluster metadata before the metadata service is initialized. */
+    private static void inGossipMode(CheckedFunction test) throws Throwable
+    {
+        ClusterMetadataService service = ClusterMetadataService.instance();
+        StubClusterMetadataService gossipMode = StubClusterMetadataService.forTesting();
+        gossipMode.setMetadata(service.metadata().forceEpoch(Epoch.UPGRADE_GOSSIP));
+        ClusterMetadataService.unsetInstance();
+        ClusterMetadataService.setInstance(gossipMode);
+        try
+        {
+            test.apply();
+        }
+        finally
+        {
+            ClusterMetadataService.unsetInstance();
+            ClusterMetadataService.setInstance(service);
         }
     }
 
@@ -217,7 +242,7 @@ public class Dse6IndexClassesTest extends CQLTester
                                                                       true))
             {
                 withLogAppender(SecondaryIndexManager.class, managerLog -> withLogAppender(NoopIndex.class, noopLog -> {
-                    cfs.indexManager.addIndex(foreign, true);
+                    inGossipMode(() -> cfs.indexManager.addIndex(foreign, true));
                     // the index build logs from another thread: read the events under the appender's lock
                     List<ILoggingEvent> managerEvents;
                     synchronized (managerLog)
@@ -250,12 +275,12 @@ public class Dse6IndexClassesTest extends CQLTester
     }
 
     @Test
-    public void tableWithUnknownIndexClassCannotBeAltered() throws Throwable
+    public void tableWithUnknownIndexClassCanBeAltered() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.INDEX_UNKNOWN_IGNORE, true))
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.INDEX_UNKNOWN_IGNORE, true)
+                                                             .set(CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
         {
-            // the property loads the index as a no-op index
             TableMetadata current = currentTableMetadata();
             IndexMetadata unknown = IndexMetadata.fromSchemaMetadata("foreign_index",
                                                                      IndexMetadata.Kind.CUSTOM,
@@ -266,25 +291,17 @@ public class Dse6IndexClassesTest extends CQLTester
                 KeyspaceMetadata keyspace = metadata.schema.getKeyspaces().getNullable(KEYSPACE);
                 return metadata.schema.getKeyspaces().withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(withUnknown)));
             });
-            assertThat(getCurrentColumnFamilyStore().indexManager.getIndexByName("foreign_index")).isInstanceOf(NoopIndex.class);
+            // unavailable, not a no-op index, once the metadata service is initialized
+            assertThat(getCurrentColumnFamilyStore().indexManager.getIndexByName("foreign_index")).isNull();
 
-            // but the table cannot be altered while the index is in its schema, in any mode
             for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ modeBefore, StorageCompatibilityMode.DSE_6_8 })
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
-                assertThatThrownBy(() -> execute("ALTER TABLE %s ADD d int"))
-                .as(mode.toString())
-                .hasMessageContaining("Unable to find custom indexer class '" + FOREIGN_INDEX + "'");
+                execute("ALTER TABLE %s ADD " + mode + " int");
             }
-
-            // and dropping it works (the loop ends in the DSE 6 mode, whose schema freeze the property lifts)
-            try (WithProperties allowDdl = new WithProperties()
-                                           .set(CassandraRelevantProperties.STORAGE_COMPATIBILITY_MODE_ALLOW_DDL, true))
-            {
-                execute("DROP INDEX " + KEYSPACE + ".foreign_index");
-                assertThat(currentTableMetadata().indexes.isEmpty()).isTrue();
-                execute("ALTER TABLE %s ADD d int");
-            }
+            assertInvalidMessage("dependent secondary indexes (foreign_index)", "ALTER TABLE %s DROP v");
+            execute("DROP INDEX " + KEYSPACE + ".foreign_index");
+            assertThat(currentTableMetadata().indexes.isEmpty()).isTrue();
         }
     }
 }

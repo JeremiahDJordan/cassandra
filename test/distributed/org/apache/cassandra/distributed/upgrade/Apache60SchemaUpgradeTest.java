@@ -54,10 +54,11 @@ public class Apache60SchemaUpgradeTest extends UpgradeTestBase
     {
         Version apache = dtestJarVersion(TEST_APACHE_60_DTEST_JAR_DIR);
         int old = 3 - upgraded;
-        try (UpgradeableCluster cluster = startCluster(2, config -> {}, apache, apache))
+        try (UpgradeableCluster cluster = startCluster(2, config -> config.set("sasi_indexes_enabled", true), apache, apache))
         {
             cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int CHECK v > 0)"));
+            cluster.get(upgraded).config().set("sasi_indexes_enabled", false);
             restart(cluster, upgraded, CURRENT_VERSION, "CASSANDRA_6");
             assertVersions(cluster, 11, 11);
 
@@ -89,6 +90,12 @@ public class Apache60SchemaUpgradeTest extends UpgradeTestBase
                                      .until(() -> cluster.coordinator(old).execute(query, ALL), Objects::nonNull);
             assertRows(rows, row(3));
 
+            // The upgraded node doesn't have this index class.
+            cluster.schemaChange("CREATE TABLE replayed.with_sasi (k int PRIMARY KEY, v text)", false, cluster.get(upgraded));
+            cluster.schemaChange("CREATE CUSTOM INDEX sasi_idx ON replayed.with_sasi (v) USING 'org.apache.cassandra.index.sasi.SASIIndex'",
+                                 false, cluster.get(old));
+            cluster.coordinator(old).execute("INSERT INTO replayed.with_sasi (k, v) VALUES (1, 'a')", ALL);
+
             cluster.schemaChange(withKeyspace("COMMENT ON COLUMN %s.tbl.v IS 'value'"), false, cluster.get(old));
             cluster.schemaChange(withKeyspace("SECURITY LABEL ON COLUMN %s.tbl.v IS 'restricted'"), false, cluster.get(upgraded));
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH nodesync = {'enabled': 'false'} AND comment = 'kept'"), false, cluster.get(upgraded));
@@ -109,6 +116,7 @@ public class Apache60SchemaUpgradeTest extends UpgradeTestBase
                 assertRows(cluster.get(i).executeInternal(withKeyspace("SELECT comment FROM system_schema.tables WHERE keyspace_name = '%s' AND table_name = 'tbl'")), row("kept"));
                 assertThat(cluster.get(i).executeInternal(withKeyspace("SELECT label FROM %s.dictionary"))).isEmpty();
                 assertRows(cluster.get(i).executeInternal(query), row(3));
+                assertRows(cluster.get(i).executeInternal("SELECT k FROM replayed.with_sasi WHERE v = 'a' ALLOW FILTERING"), row(1));
             }
         }
     }

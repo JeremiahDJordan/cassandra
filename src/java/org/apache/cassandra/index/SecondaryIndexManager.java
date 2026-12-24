@@ -136,6 +136,8 @@ import org.apache.cassandra.schema.Indexes;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.SinglePartitionPager;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.FBUtilities;
@@ -229,9 +231,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     private final Map<String, Index> writableIndexes = Maps.newConcurrentMap();
 
     /**
-     * The indexes of the schema that this node can't serve, which Apache Cassandra creates (see
-     * {@link StorageAttachedIndex#isSupportedTarget}): they have no instance, nothing writes or builds them, and their
-     * status is {@link Index.Status#BUILD_FAILED}.
+     * The indexes of the schema that this node can't serve (see {@link #unavailabilityReason}): they have no instance,
+     * nothing writes or builds them, and their status is {@link Index.Status#BUILD_FAILED}.
      */
     private final Map<String, IndexMetadata> unavailableIndexes = Maps.newConcurrentMap();
 
@@ -418,15 +419,18 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     private synchronized Future<?> addIndex(IndexMetadata indexDef, boolean isNewCF, boolean isBuilt)
     {
-        if (IndexMetadata.isSAIIndex(indexDef.getIndexClassName()) && !StorageAttachedIndex.isSupportedTarget(baseCfs.metadata(), indexDef))
+        String unavailable = unavailabilityReason(indexDef);
+        if (unavailable != null)
         {
             if (indexes.containsKey(indexDef.name))
                 removeIndex(indexDef.name);
             if (unavailableIndexes.put(indexDef.name, indexDef) == null)
             {
-                logger.error("Index [{}] isn't available on this node: storage-attached indexes on the whole of a non-frozen " +
-                             "collection, or on the vector elements of a collection, aren't supported. Queries on its column " +
-                             "need ALLOW FILTERING.", indexDef.name);
+                logger.error("Index [{}] isn't available on this node: {}. Queries on its column need ALLOW FILTERING.",
+                             indexDef.name, unavailable);
+                // it misses the writes from here on, so it's built when it is available again
+                if (DatabaseDescriptor.isDaemonInitialized() && SystemKeyspace.isIndexBuilt(baseCfs.getKeyspaceName(), indexDef.name))
+                    SystemKeyspace.setIndexRemoved(baseCfs.getKeyspaceName(), indexDef.name);
                 IndexStatusManager.instance.propagateLocalIndexStatus(keyspace.getName(), indexDef.name, Index.Status.BUILD_FAILED);
             }
             return ImmediateFuture.success(null);
@@ -1451,6 +1455,39 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     public Index getIndexByName(String indexName)
     {
         return indexes.get(indexName);
+    }
+
+    /**
+     * Why this node can't serve an index that is in the schema, or null if it can. The other nodes accepted the index:
+     * Apache Cassandra creates storage-attached indexes that aren't supported here
+     * (see {@link StorageAttachedIndex#isSupportedTarget}), and the class of a custom index may only be installed on them.
+     */
+    private String unavailabilityReason(IndexMetadata indexDef)
+    {
+        if (!indexDef.isCustom())
+            return null;
+
+        String className = indexDef.getIndexClassName();
+        if (IndexMetadata.isSAIIndex(className))
+            return StorageAttachedIndex.isSupportedTarget(baseCfs.metadata(), indexDef)
+                   ? null
+                   : "storage-attached indexes on the whole of a non-frozen collection, or on the vector elements of a collection, aren't supported";
+
+        try
+        {
+            loadIndexClass(className);
+            return null;
+        }
+        catch (ConfigurationException e)
+        {
+            // Before the metadata service is initialized, GossipSchemaCoordinator refuses the schema change. A client that
+            // writes sstables needs all indexes, and an offline tool none. It opens the tables before it has metadata.
+            ClusterMetadata metadata = ClusterMetadata.currentNullable();
+            if (!DatabaseDescriptor.isToolInitialized() &&
+                (DatabaseDescriptor.isClientInitialized() || metadata == null || GossipSchemaCoordinator.isGossipMode(metadata)))
+                return null;
+            return e.getMessage();
+        }
     }
 
     static Class<? extends Index> loadIndexClass(String className)
