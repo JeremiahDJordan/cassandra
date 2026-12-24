@@ -604,6 +604,9 @@ public final class SchemaCompatibility
         {
             if (!(((VectorType<?>) indexedType).elementType instanceof FloatType))
                 incompatibilities.add(String.format("%s: vector index on non-float vector column %s", element, target.left.name));
+            // Apache accepts this index but can't build it
+            if (target.left.type.isReversed())
+                incompatibilities.add(String.format("%s: vector index on descending clustering column %s", element, target.left.name));
             if (checkLocalSettings && DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations().length > 1)
                 incompatibilities.add(String.format("%s: vector index with more than one data directory", element));
         }

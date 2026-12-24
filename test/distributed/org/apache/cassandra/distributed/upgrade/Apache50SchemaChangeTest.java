@@ -92,6 +92,9 @@ public class Apache50SchemaChangeTest extends ApacheMixedClusterTestBase
             assertRefused(cluster, "CREATE MATERIALIZED VIEW %s.invalid_view AS SELECT * FROM %<s.events " +
                                    "WHERE k IS NOT NULL AND c IS NOT NULL AND c NOT IN (1, 2) PRIMARY KEY (c, k)", "NOT IN");
 
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.vectors (k int, v vector<float, 2>, PRIMARY KEY (k, v)) WITH CLUSTERING ORDER BY (v DESC)"));
+            assertRefused(cluster, "CREATE INDEX descending ON %s.vectors(v) USING 'sai'", "vector index on descending clustering column v");
+
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH comment = 'changed on Apache'"));
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v, extra) VALUES (1, 'text', 42)"), ALL);
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT * FROM %s.tbl WHERE k = 1"), ALL), row(1, 42, "text"));

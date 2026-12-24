@@ -99,6 +99,10 @@ public class SchemaCompatibilityTest extends CQLTester
         assertRefused("option 'maximum_node_connections' needs cassandra.sai.vector.allow_custom_parameters",
                       "CREATE INDEX v_index ON " + table + " (v) USING 'sai' WITH OPTIONS = {'maximum_node_connections': '32'}");
 
+        createTable("CREATE TABLE %s (k int, v vector<float, 2>, PRIMARY KEY (k, v)) WITH CLUSTERING ORDER BY (v DESC)");
+        assertRefused("vector index on descending clustering column v",
+                      "CREATE INDEX v_descending ON " + KEYSPACE + '.' + currentTable() + " (v) USING 'sai'");
+
         String longColumn = "c".repeat(49);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, " + longColumn + " int)");
         assertRefused("target column name '" + longColumn + "' isn't a word of at most 48 characters",

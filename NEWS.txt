@@ -122,8 +122,9 @@ schema changes are refused, including on nodes in UPGRADING.
       memtable configurations on every node.
     - DataStax-only index implementations and options, custom index target names outside Apache's
       limit of 48 letters, digits or underscores, multiple SAI indexes on one column, and analysis options
-      on primary keys or types other than text and ascii. Use float vectors, one data directory and the
-      same settings for custom vector index parameters on every node.
+      on primary keys or types other than text and ascii. Create vector indexes only on float vectors and not on
+      clustering columns with descending order, and use one data directory and the same settings for custom vector
+      index parameters on every node.
 Nodes expand custom index aliases to class names in the log. Install those classes on every node.
 Nodes remove the obsolete graph_engine option from keyspace changes and the nodesync and vertex and edge
 label options from table changes, including CREATE TABLE ... LIKE. Apache 6.0 options such as parallelize_output_shards
@@ -761,9 +762,9 @@ Upgrading
           may contain only letters, digits and underscores and must be at most 48 characters long.
         - SAI options Apache lacks, including index_analyzer and query_analyzer, analysis options on primary
           key or non-string columns, indexes on blob values, multiple indexes on one target and vector indexes
-          on non-float vectors. Use one data directory for vector indexes and carry over
-          -Dcassandra.sai.vector.allow_custom_parameters=true if indexes set maximum_node_connections or
-          construction_beam_width. Use LATENCY or RECALL for optimize_for.
+          on non-float vectors or clustering columns with descending order. Use one data directory for vector
+          indexes and carry over -Dcassandra.sai.vector.allow_custom_parameters=true if indexes set
+          maximum_node_connections or construction_beam_width. Use LATENCY or RECALL for optimize_for.
       Until initialization, also avoid materialized views that combine IN on the partition key with a filter
       on a clustering column after an unrestricted one, such as `a IN (1, 2) AND b IS NOT NULL AND c = 1`
       for PRIMARY KEY (a, b, c). This release accepts the view, but Apache 5.0 cannot prepare its WHERE
