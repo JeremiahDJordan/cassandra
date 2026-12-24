@@ -274,7 +274,18 @@ public class VectorDistributedTest extends TestBaseImpl
     @Test
     public void testVectorSearchOnClusteringColumn()
     {
-        cluster.schemaChange(formatQuery("CREATE TABLE %s (pk int, ck vector<float, 2>, PRIMARY KEY (pk, ck))"));
+        testVectorSearchOnClusteringColumn("ASC");
+    }
+
+    @Test
+    public void testVectorSearchOnDescendingClusteringColumn()
+    {
+        testVectorSearchOnClusteringColumn("DESC");
+    }
+
+    private void testVectorSearchOnClusteringColumn(String order)
+    {
+        cluster.schemaChange(formatQuery("CREATE TABLE %s (pk int, ck vector<float, 2>, PRIMARY KEY (pk, ck)) WITH CLUSTERING ORDER BY (ck " + order + ')'));
         cluster.schemaChange(formatQuery(String.format(CREATE_INDEX, "ck")));
         SAIUtil.waitForIndexQueryable(cluster, KEYSPACE);
 
