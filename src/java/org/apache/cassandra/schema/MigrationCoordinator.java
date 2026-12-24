@@ -23,6 +23,7 @@ import java.net.UnknownHostException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -107,7 +108,7 @@ public class MigrationCoordinator
     /**
      * Holds the timestamps in ms for last pull request attempts.
      */
-    private final WeakHashMap<InetAddressAndPort, Long> lastPullAttemptTimestamps = new WeakHashMap<>();
+    private final Map<InetAddressAndPort, Long> lastPullAttemptTimestamps = Collections.synchronizedMap(new WeakHashMap<>());
 
     private static ImmutableSet<UUID> getIgnoredVersions()
     {
