@@ -264,12 +264,13 @@ public class VectorDistributedTest extends TestBaseImpl
         int sstableCount = getRandom().nextIntBetween(7, 10);
         List<float[]> allVectors = new ArrayList<>(sstableCount * vectorCountPerSSTable);
 
-        int pk = 0;
         for (int i = 0; i < sstableCount; i++)
         {
             List<float[]> vectors = generateUSBoundedGeoVectors(vectorCountPerSSTable);
-            for (float[] vector : vectors)
-                execute("INSERT INTO %s (pk, val) VALUES (" + (pk++) + ", " + vectorString(vector) + " )");
+            int firstPk = allVectors.size();
+            IntStream.range(0, vectors.size())
+                     .parallel()
+                     .forEach(n -> execute("INSERT INTO %s (pk, val) VALUES (" + (firstPk + n) + ", " + vectorString(vectors.get(n)) + " )"));
 
             allVectors.addAll(vectors);
             cluster.forEach(n -> n.flush(KEYSPACE));
