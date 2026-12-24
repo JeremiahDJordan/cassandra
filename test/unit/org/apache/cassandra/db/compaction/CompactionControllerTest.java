@@ -166,6 +166,32 @@ public class CompactionControllerTest extends SchemaLoader
     }
 
     @Test
+    public void testMaxPurgeableTimestampOfMaxTimestamp()
+    {
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF1);
+        cfs.truncateBlocking();
+
+        DecoratedKey key = Util.dk("k1");
+
+        applyDeleteMutation(cfs.metadata(), key, Long.MAX_VALUE);
+        cfs.forceBlockingFlush(UNIT_TESTS);
+        Set<SSTableReader> compacting = Sets.newHashSet(cfs.getLiveSSTables());
+
+        applyMutation(cfs.metadata(), key, Long.MAX_VALUE);
+        try (CompactionController controller = new CompactionController(cfs, compacting, 0))
+        {
+            assertPurgeBoundary(controller.getPurgeEvaluator(key), Long.MAX_VALUE); //memtable only
+        }
+
+        cfs.forceBlockingFlush(UNIT_TESTS);
+        try (CompactionController controller = new CompactionController(cfs, compacting, 0))
+        {
+            assertPurgeBoundary(controller.getPurgeEvaluator(key), Long.MAX_VALUE); //sstable only
+        }
+    }
+
+    @Test
     public void testGetFullyExpiredSSTables()
     {
         Keyspace keyspace = Keyspace.open(KEYSPACE);
