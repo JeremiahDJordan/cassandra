@@ -26,6 +26,7 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -128,7 +129,8 @@ public class SchemaTest extends TestBaseImpl
     @Test
     public void unsafeAggressiveSSTableExpirationNotAllowedAfterRestart() throws Throwable
     {
-        testCompactionOptionNotAllowedAfterRestart(CassandraRelevantProperties.ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION,
+        testCompactionOptionNotAllowedAfterRestart(() -> new WithProperties().set(CassandraRelevantProperties.ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION, true),
+                                                   WithProperties::new,
                                                    "{'class': 'TimeWindowCompactionStrategy', 'unsafe_aggressive_sstable_expiration': 'true'}",
                                                    "Ignoring unsafe_aggressive_sstable_expiration",
                                                    "unsafe_aggressive_sstable_expiration is requested but not allowed");
@@ -137,21 +139,43 @@ public class SchemaTest extends TestBaseImpl
     @Test
     public void adaptiveCompactionOptionNotAllowedAfterRestart() throws Throwable
     {
-        testCompactionOptionNotAllowedAfterRestart(CassandraRelevantProperties.UCS_ADAPTIVE_ENABLED,
+        testCompactionOptionNotAllowedAfterRestart(() -> new WithProperties().set(CassandraRelevantProperties.UCS_ADAPTIVE_ENABLED, true),
+                                                   WithProperties::new,
                                                    "{'class': 'UnifiedCompactionStrategy', 'adaptive_min_scaling_parameter': '-5'}",
                                                    "Ignoring .adaptive_min_scaling_parameter. of " + KEYSPACE + ".tbl",
                                                    "Properties specified [adaptive_min_scaling_parameter] are not understood by UnifiedCompactionStrategy");
     }
 
+    @Test
+    public void scalingParameterBoundNotAllowedAfterRestart() throws Throwable
+    {
+        testCompactionOptionNotAllowedAfterRestart(WithProperties::new,
+                                                   () -> new WithProperties().set(CassandraRelevantProperties.UCS_ADAPTIVE_MAX_SCALING_PARAMETER, 0),
+                                                   "{'class': 'UnifiedCompactionStrategy', 'adaptive': 'true', 'adaptive_min_scaling_parameter': '0'}",
+                                                   "Using the scaling parameter bounds 0 and 36 for " + KEYSPACE + ".tbl",
+                                                   "Invalid configuration for the scaling parameter: 0, min: 0, max: 0");
+    }
+
+    @Test
+    public void timeBucketWithTabsNotAllowedAfterRestart() throws Throwable
+    {
+        testCompactionOptionNotAllowedAfterRestart(WithProperties::new,
+                                                   () -> new WithProperties().set(CassandraRelevantProperties.UCS_ADAPTIVE_ENABLED, true),
+                                                   "{'class': 'UnifiedCompactionStrategy', 'scaling_parameters': 'T4\tevery\t1d'}",
+                                                   "Ignoring the time buckets in",
+                                                   "Scaling parameter T4\tevery\t1d must match");
+    }
+
     /**
-     * A table is created with a compaction option that needs a system property, and the node restarts without it.
+     * A table is created with a compaction option that is allowed with some system properties, and the node restarts with
+     * others that don't allow it.
      */
-    private void testCompactionOptionNotAllowedAfterRestart(CassandraRelevantProperties property, String compaction, String warning, String error) throws Throwable
+    private void testCompactionOptionNotAllowedAfterRestart(Supplier<WithProperties> creation, Supplier<WithProperties> restart, String compaction, String warning, String error) throws Throwable
     {
         try (Cluster cluster = Cluster.build(1).createWithoutStarting())
         {
             IInvokableInstance node = cluster.get(1);
-            try (WithProperties properties = new WithProperties().set(property, true))
+            try (WithProperties properties = creation.get())
             {
                 node.startup();
                 init(cluster);
@@ -160,20 +184,23 @@ public class SchemaTest extends TestBaseImpl
                 node.shutdown().get();
             }
 
-            node.startup();
-            assertFalse(node.logs().grep(warning).getResult().isEmpty());
-            cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH comment = 'altered'"));
-            node.flush(KEYSPACE);
-            node.forceCompact(KEYSPACE, "tbl");
-            assertRows(node.executeInternal(withKeyspace("SELECT * FROM %s.tbl")), row(1, 1));
+            try (WithProperties properties = restart.get())
+            {
+                node.startup();
+                assertFalse(node.logs().grep(warning).getResult().isEmpty());
+                cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH comment = 'altered'"));
+                node.flush(KEYSPACE);
+                node.forceCompact(KEYSPACE, "tbl");
+                assertRows(node.executeInternal(withKeyspace("SELECT * FROM %s.tbl")), row(1, 1));
 
-            Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl2 (pk int PRIMARY KEY) WITH compaction = " + compaction)))
-                      .hasMessageContaining(error);
-            Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH compaction = " + compaction)))
-                      .hasMessageContaining(error);
-            String json = compaction.replace('\'', '"');
-            Assertions.assertThatThrownBy(() -> node.runOnInstance(() -> ColumnFamilyStore.getIfExists(KEYSPACE, "tbl").setCompactionParametersJson(json)))
-                      .hasMessageContaining(error);
+                Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl2 (pk int PRIMARY KEY) WITH compaction = " + compaction)))
+                          .hasMessageContaining(error);
+                Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH compaction = " + compaction)))
+                          .hasMessageContaining(error);
+                String json = compaction.replace('\'', '"').replace("\t", "\\t");
+                Assertions.assertThatThrownBy(() -> node.runOnInstance(() -> ColumnFamilyStore.getIfExists(KEYSPACE, "tbl").setCompactionParametersJson(json)))
+                          .hasMessageContaining(error);
+            }
         }
     }
 
