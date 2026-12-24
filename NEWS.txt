@@ -874,6 +874,11 @@ Upgrading
     - A node started without -Dcassandra.allow_unsafe_aggressive_sstable_expiration=true starts if a table has the
       TimeWindowCompactionStrategy option unsafe_aggressive_sstable_expiration, and ignores the option with a warning.
       Before, it didn't start. Setting the option still needs the property.
+    - A node whose default UnifiedCompactionStrategy controller is the static one (without
+      -Dunified_compaction.adaptive=true) starts if a table has options of the adaptive controller, such as
+      adaptive_min_scaling_parameter, but not the option adaptive. It uses the static controller for the table and
+      ignores these options with a warning. Before, it didn't start. Setting them still needs the property or
+      'adaptive': 'true'.
     - Storage-attached indexes (SAI) on DESC clustering columns of type inet, varint or decimal index their values in
       ascending order, as Apache Cassandra 5.0 does (CASSANDRA-20100). Before, range queries on inet and varint ones
       missed rows and flushing them failed. Flushing a decimal one wrote wrong terms, or failed when the encoded term of
