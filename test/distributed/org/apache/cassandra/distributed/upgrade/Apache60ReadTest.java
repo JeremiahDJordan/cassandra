@@ -20,6 +20,7 @@ import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
@@ -196,13 +197,19 @@ public class Apache60ReadTest extends UpgradeTestBase
 
     private static void checkRows(UpgradeableCluster cluster, int node, String restriction, int... matches)
     {
-        List<Integer> keys = new ArrayList<>();
         List<Integer> expected = new ArrayList<>();
         for (int k = 0; k < 16; k += 4)
             for (int match : matches)
                 expected.add(k + match);
         String query = withKeyspace("SELECT k FROM %s.tbl WHERE " + restriction + " ALLOW FILTERING");
-        cluster.coordinator(node).executeWithPaging(query, ALL, 2).forEachRemaining(row -> keys.add((Integer) row[0]));
+        // The coordinator may still see the other node's index build in progress through gossip.
+        List<Integer> keys = await().atMost(1, TimeUnit.MINUTES)
+                                    .ignoreExceptionsMatching(t -> t.getMessage() != null && t.getMessage().contains("INDEX_BUILD_IN_PROGRESS"))
+                                    .until(() -> {
+                                        List<Integer> read = new ArrayList<>();
+                                        cluster.coordinator(node).executeWithPaging(query, ALL, 2).forEachRemaining(row -> read.add((Integer) row[0]));
+                                        return read;
+                                    }, Objects::nonNull);
         assertThat(keys).as("%s on node %s", query, node).containsExactlyInAnyOrderElementsOf(expected);
     }
 }
