@@ -54,6 +54,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.Util.dk;
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -92,16 +93,16 @@ public class CompactionsPurgeTest
     public void setCompactionParams()
     {
         originalDiskAccessMode = DatabaseDescriptor.getCompactionReadDiskAccessMode();
-        originalCursorCompactionEnabled = DatabaseDescriptor.cursorCompactionEnabled();
+        originalCursorCompactionEnabled = ALLOW_CURSOR_COMPACTION.getBoolean();
         DatabaseDescriptor.setCompactionReadDiskAccessMode(compactionReadDiskAccessMode);
-        DatabaseDescriptor.setCursorCompactionEnabled(cursorCompactionEnabled);
+        ALLOW_CURSOR_COMPACTION.setBoolean(cursorCompactionEnabled);
     }
 
     @After
     public void restoreCompactionParams()
     {
         DatabaseDescriptor.setCompactionReadDiskAccessMode(originalDiskAccessMode);
-        DatabaseDescriptor.setCursorCompactionEnabled(originalCursorCompactionEnabled);
+        ALLOW_CURSOR_COMPACTION.setBoolean(originalCursorCompactionEnabled);
     }
 
     @BeforeClass

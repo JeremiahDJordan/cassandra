@@ -106,6 +106,7 @@ import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.Ref;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -156,10 +157,10 @@ public class CompactionsTest
     public void setCompactionParams()
     {
         originalDiskAccessMode = DatabaseDescriptor.getCompactionReadDiskAccessMode();
-        originalCursorCompactionEnabled = DatabaseDescriptor.cursorCompactionEnabled();
+        originalCursorCompactionEnabled = ALLOW_CURSOR_COMPACTION.getBoolean();
         originalBackgroundWriteDiskAccessMode = DatabaseDescriptor.getBackgroundWriteDiskAccessMode();
         DatabaseDescriptor.setCompactionReadDiskAccessMode(compactionReadDiskAccessMode);
-        DatabaseDescriptor.setCursorCompactionEnabled(cursorCompactionEnabled);
+        ALLOW_CURSOR_COMPACTION.setBoolean(cursorCompactionEnabled);
         DatabaseDescriptor.setBackgroundWriteDiskAccessMode(backgroundWriteDiskAccessMode);
     }
 
@@ -167,7 +168,7 @@ public class CompactionsTest
     public void restoreCompactionParams()
     {
         DatabaseDescriptor.setCompactionReadDiskAccessMode(originalDiskAccessMode);
-        DatabaseDescriptor.setCursorCompactionEnabled(originalCursorCompactionEnabled);
+        ALLOW_CURSOR_COMPACTION.setBoolean(originalCursorCompactionEnabled);
         DatabaseDescriptor.setBackgroundWriteDiskAccessMode(originalBackgroundWriteDiskAccessMode);
     }
 

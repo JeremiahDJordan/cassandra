@@ -21,6 +21,8 @@ package org.apache.cassandra.cql3;
 import java.util.Arrays;
 import java.util.Collection;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -28,7 +30,9 @@ import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.distributed.shared.WithProperties;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION;
 import static org.junit.Assert.assertEquals;
 
 @RunWith(Parameterized.class)
@@ -38,6 +42,20 @@ public class RangeTombstoneBoundaryTest extends CQLTester
     public static void setup()
     {
         DatabaseDescriptor.setColumnIndexSizeInKiB(1);
+    }
+
+    private WithProperties properties;
+
+    @Before
+    public void selectCompactionPath()
+    {
+        properties = new WithProperties().set(ALLOW_CURSOR_COMPACTION, usCursorCompaction);
+    }
+
+    @After
+    public void restoreCompactionPath()
+    {
+        properties.close();
     }
 
     @Parameterized.Parameter
@@ -52,8 +70,6 @@ public class RangeTombstoneBoundaryTest extends CQLTester
     @Test
     public void testOpenRangeTombstoneInLastBlock()
     {
-        DatabaseDescriptor.setCursorCompactionEnabled(usCursorCompaction);
-
         createTable("CREATE TABLE %s (pk text, ck text, v1 text, PRIMARY KEY (pk, ck))" +
                     " WITH compression = {'enabled': 'false'} AND compaction = {'class': 'LeveledCompactionStrategy', 'enabled': false}");
 
@@ -80,8 +96,6 @@ public class RangeTombstoneBoundaryTest extends CQLTester
     @Test
     public void testOpenRangeTombstoneInMiddleBlock()
     {
-        DatabaseDescriptor.setCursorCompactionEnabled(usCursorCompaction);
-
         createTable("CREATE TABLE %s (pk text, ck text, v1 text, PRIMARY KEY (pk, ck))" +
                     " WITH compression = {'enabled': 'false'} AND compaction = {'class': 'LeveledCompactionStrategy', 'enabled': false}");
 
@@ -108,8 +122,6 @@ public class RangeTombstoneBoundaryTest extends CQLTester
     @Test
     public void testMidBlockRangeTombstoneInLastBlock()
     {
-        DatabaseDescriptor.setCursorCompactionEnabled(usCursorCompaction);
-
         createTable("CREATE TABLE %s (pk text, ck text, v1 text, PRIMARY KEY (pk, ck))" +
                     " WITH compression = {'enabled': 'false'} AND compaction = {'class': 'LeveledCompactionStrategy', 'enabled': false}");
 
