@@ -160,6 +160,20 @@ public class CommittedSchemaChangeTest extends CQLTester
         assertThat(Schema.instance.getTableMetadata(KEYSPACE, currentTable() + "_copy")).isNotNull();
     }
 
+    @Test
+    public void testUnsafeAggressiveSSTableExpiration() throws Throwable
+    {
+        String compaction = " WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'unsafe_aggressive_sstable_expiration': 'true'}";
+        String message = "unsafe_aggressive_sstable_expiration is requested but not allowed";
+        createTableName();
+        assertAppliedOnlyWhenCommitted("CREATE TABLE %s (pk int PRIMARY KEY)" + compaction, message);
+        assertAppliedOnlyWhenCommitted("CREATE TABLE %s_copy LIKE %<s", message);
+
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY)");
+        assertAppliedOnlyWhenCommitted("ALTER TABLE %s" + compaction, message);
+        assertThat(currentTableMetadata().params.compaction.options()).containsEntry("unsafe_aggressive_sstable_expiration", "true");
+    }
+
     /**
      * Apache Cassandra creates SAI indexes on the keys, values and entries of frozen collections (CASSANDRA-18492):
      * committed ones are built and serve queries.

@@ -32,6 +32,7 @@ import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.cql3.functions.types.utils.Bytes;
 import org.apache.cassandra.cql3.statements.PropertyDefinitions;
+import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategyOptions;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
@@ -54,6 +55,7 @@ import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
@@ -309,7 +311,12 @@ public final class TableAttributes extends PropertyDefinitions
             if (hasUnsupportedDseCompaction())
                 builder.compaction(CompactionParams.defaultForNewTable());
             else
-                builder.compaction(CompactionParams.fromMap(getMap(Option.COMPACTION)));
+            {
+                CompactionParams compaction = CompactionParams.fromMap(getMap(Option.COMPACTION));
+                if (!AlterSchema.isExecuting())
+                    TimeWindowCompactionStrategyOptions.validateAllowed(compaction);
+                builder.compaction(compaction);
+            }
         }
 
         if (hasOption(COMPRESSION))

@@ -20,26 +20,34 @@ package org.apache.cassandra.distributed.test;
 
 import java.util.concurrent.Callable;
 
+import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
 import org.awaitility.core.ConditionFactory;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.transformations.AlterSchema;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.time.Duration.ofSeconds;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.pauseAfterEnacting;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.pauseBeforeCommit;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.pauseBeforeEnacting;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.unpauseCommits;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.unpauseEnactment;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 @RequiresClusterMetadataService
@@ -139,6 +147,51 @@ public class SchemaTest extends TestBaseImpl
             cluster.coordinator(1).execute(withKeyspace("SELECT * FROM %s.tbl WHERE pk = ?"), ConsistencyLevel.ALL, 1);
             cluster.get(2).forceCompact(KEYSPACE, "tbl");
             cluster.coordinator(1).execute(withKeyspace("SELECT * FROM %s.tbl WHERE pk = ?"), ConsistencyLevel.ALL, 1);
+        }
+    }
+
+    @Test
+    public void unsafeAggressiveSSTableExpirationNotAllowedAfterRestart() throws Throwable
+    {
+        unsafeAggressiveSSTableExpirationNotAllowedAfterRestart(StorageCompatibilityMode.NONE);
+    }
+
+    @Test
+    public void unsafeAggressiveSSTableExpirationNotAllowedAfterRestartWithoutMetadataService() throws Throwable
+    {
+        unsafeAggressiveSSTableExpirationNotAllowedAfterRestart(StorageCompatibilityMode.HCD_2);
+    }
+
+    private void unsafeAggressiveSSTableExpirationNotAllowedAfterRestart(StorageCompatibilityMode mode) throws Throwable
+    {
+        String compaction = " WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'unsafe_aggressive_sstable_expiration': 'true'}";
+        String error = "unsafe_aggressive_sstable_expiration is requested but not allowed";
+        try (Cluster cluster = Cluster.build(1).withConfig(c -> c.set("storage_compatibility_mode", mode.toString())).createWithoutStarting())
+        {
+            IInvokableInstance node = cluster.get(1);
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION, true))
+            {
+                node.startup();
+                init(cluster);
+                cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)" + compaction));
+                node.executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (1, 1)"));
+                node.shutdown().get();
+            }
+
+            node.startup();
+            assertFalse(node.logs().grep("Ignoring unsafe_aggressive_sstable_expiration").getResult().isEmpty());
+            cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl WITH comment = 'altered'"));
+            node.flush(KEYSPACE);
+            node.forceCompact(KEYSPACE, "tbl");
+            assertRows(node.executeInternal(withKeyspace("SELECT * FROM %s.tbl")), row(1, 1));
+
+            Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl2 (pk int PRIMARY KEY)" + compaction)))
+                      .hasMessageContaining(error);
+            Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl" + compaction)))
+                      .hasMessageContaining(error);
+            Assertions.assertThatThrownBy(() -> node.runOnInstance(() -> ColumnFamilyStore.getIfExists(KEYSPACE, "tbl").setCompactionParametersJson(
+                      "{\"class\": \"TimeWindowCompactionStrategy\", \"unsafe_aggressive_sstable_expiration\": \"true\"}")))
+                      .hasMessageContaining(error);
         }
     }
 

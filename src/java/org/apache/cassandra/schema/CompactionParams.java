@@ -35,6 +35,7 @@ import org.apache.cassandra.db.compaction.CompactionStrategyOptions;
 import org.apache.cassandra.db.compaction.LeveledCompactionStrategy;
 import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy;
+import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategyOptions;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -101,6 +102,7 @@ public final class CompactionParams
         {
             DEFAULT = create(classFromName(defaultCompaction.class_name),
                              defaultCompaction.parameters);
+            TimeWindowCompactionStrategyOptions.validateAllowed(DEFAULT);
         }
     }
 

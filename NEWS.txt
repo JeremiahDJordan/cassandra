@@ -1726,6 +1726,9 @@ Upgrading
       the indexes on such columns (nodetool rebuild_index) for consistent results. Until then, these restrictions
       find the zero-byte values of the memtables and of the new SSTables but not those of the older SSTables, which
       get them only when they are compacted.
+    - A node started without -Dcassandra.allow_unsafe_aggressive_sstable_expiration=true starts if a table has the
+      TimeWindowCompactionStrategy option unsafe_aggressive_sstable_expiration, and ignores the option with a warning.
+      Before, it didn't start. Setting the option still needs the property.
     - Storage-attached indexes (SAI) on DESC clustering columns of type inet, varint or decimal index their values in
       ascending order, as Apache Cassandra 5.0 does (CASSANDRA-20100). Before, range queries on inet and varint ones
       missed rows and flushing them failed. Flushing a decimal one wrote wrong terms, or failed when the encoded term of
