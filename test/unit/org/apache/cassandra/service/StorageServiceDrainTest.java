@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.service;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.concurrent.Executors;
 import java.io.IOException;
@@ -198,8 +199,15 @@ public class StorageServiceDrainTest
         assertTrue("dse_system_local is not among the keyspaces that own ranges", nonLocalStrategyTables < distributedTables);
         assertEquals("Drained 0/" + distributedTables + " ColumnFamilies", StorageService.instance.getDrainProgress());
 
+        // other threads may log meanwhile: read the events under the appender's lock
+        List<ILoggingEvent> events;
+        synchronized (logAppender)
+        {
+            events = new ArrayList<>(logAppender.list);
+        }
+
         // Collect all INFO level log messages
-        List<String> infoMessages = logAppender.list.stream()
+        List<String> infoMessages = events.stream()
                 .filter(event -> Level.INFO == event.getLevel())
                 .map(ILoggingEvent::getFormattedMessage)
                 .collect(Collectors.toList());
