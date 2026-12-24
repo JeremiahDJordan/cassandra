@@ -18,6 +18,9 @@
 package org.apache.cassandra.cql3.validation.operations;
 
 import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -67,6 +70,14 @@ import static org.junit.Assert.fail;
 
 public class AlterTest extends CQLTester
 {
+    // A schema change doesn't replace what another one wrote with the same timestamp, which has millisecond resolution
+    @Override
+    protected void alterTable(String query)
+    {
+        Uninterruptibles.sleepUninterruptibly(1, TimeUnit.MILLISECONDS);
+        super.alterTable(query);
+    }
+
     @BeforeClass
     public static void setUpClass()
     {
