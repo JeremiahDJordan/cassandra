@@ -19,6 +19,7 @@ package org.apache.cassandra.net;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.List;
@@ -262,15 +263,21 @@ public class DseDialectVersionsTest
             DseDialectVersions.seedFromSavedPeers(versions);
             // nothing assumed: the minimum is still the current version
             assertThat(versions.minClusterVersion).isEqualTo(current_version);
-            // the debug lines of connections other tests left reconnecting may be collected too
-            assertThat(appender.list).filteredOn(e -> e.getLevel().isGreaterOrEqual(Level.WARN))
-                                     .singleElement()
-                                     .satisfies(e -> {
-                                         assertThat(e.getLevel()).isEqualTo(Level.WARN);
-                                         assertThat(e.getFormattedMessage())
-                                         .startsWith("DSE compatibility mode: could not read the saved peers");
-                                         assertThat(e.getThrowableProxy().getMessage()).isEqualTo("unreadable");
-                                     });
+            // connections other tests left reconnecting may log debug lines meanwhile: read the events under the
+            // appender's lock
+            List<ILoggingEvent> events;
+            synchronized (appender)
+            {
+                events = new ArrayList<>(appender.list);
+            }
+            assertThat(events).filteredOn(e -> e.getLevel().isGreaterOrEqual(Level.WARN))
+                              .singleElement()
+                              .satisfies(e -> {
+                                  assertThat(e.getLevel()).isEqualTo(Level.WARN);
+                                  assertThat(e.getFormattedMessage())
+                                  .startsWith("DSE compatibility mode: could not read the saved peers");
+                                  assertThat(e.getThrowableProxy().getMessage()).isEqualTo("unreadable");
+                              });
         }
         finally
         {
