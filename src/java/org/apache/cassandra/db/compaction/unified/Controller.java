@@ -1107,7 +1107,7 @@ public abstract class Controller
             else
                 logger.trace("Using non-vector UCS configuration for {}.{}", realm.getKeyspaceName(), realm.getTableName());
         }
-        boolean adaptive = options.containsKey(ADAPTIVE_OPTION) ? Boolean.parseBoolean(options.get(ADAPTIVE_OPTION)) : DEFAULT_ADAPTIVE;
+        boolean adaptive = isAdaptive(options);
         Set<String> ignoredOptions = ignoredAdaptiveOptions(options);
         if (!ignoredOptions.isEmpty())
             logger.warn("Ignoring {} of {}.{}, set '{}' to 'true' in the compaction options or restart cassandra with -D{}=true to use them",
@@ -1521,8 +1521,9 @@ public abstract class Controller
     }
 
     /**
-     * Refuses the options of the adaptive controller for a table that doesn't use it. Only done where the options are
-     * set, because a node whose default controller is the static one ignores them in a table that already has them.
+     * Refuses the options that aren't valid with the defaults of this node, such as those of the adaptive controller for
+     * a table that doesn't use it. Only done where the options are set, because a node ignores them, or its defaults, in
+     * a table that already has them.
      */
     public static void validateAllowed(Map<String, String> options) throws ConfigurationException
     {
@@ -1531,6 +1532,13 @@ public abstract class Controller
             throw new ConfigurationException(String.format("Properties specified %s are not understood by %s",
                                                            ignoredOptions,
                                                            UnifiedCompactionStrategy.class.getSimpleName()));
+        if (DEFAULT_ADAPTIVE || isAdaptive(options))
+            AdaptiveController.validateWithNodeDefaults(options);
+    }
+
+    static boolean isAdaptive(Map<String, String> options)
+    {
+        return options.containsKey(ADAPTIVE_OPTION) ? Boolean.parseBoolean(options.get(ADAPTIVE_OPTION)) : DEFAULT_ADAPTIVE;
     }
 
     /**
@@ -1768,9 +1776,9 @@ public abstract class Controller
      * time-bucket definitions ({@code until <duration>} and {@code every <duration>} clauses).
      *
      * <p>Returns a {@link TimeBucket.ParseResult} that bundles the base scaling parameters together with
-     * the ordered list of time bucket definitions. Controllers that need time-bucket awareness call this
-     * method during construction; controllers that do not (e.g. {@link AdaptiveController}) continue to
-     * call {@link #parseScalingParameters(String)} for simplicity.
+     * the ordered list of time bucket definitions. Controllers call this method during
+     * construction; those without time-bucket awareness (e.g. {@link AdaptiveController}) only use the base
+     * parameters.
      *
      * @param str the raw value of the {@code scaling_parameters} option
      * @return the structured parse result
