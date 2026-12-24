@@ -70,7 +70,7 @@ final class LiveRowIterator extends AbstractUnfilteredRowIterator
         this.buildingFilter = mayFilterColumns && !isReverseOrder ? RowBuildingFilter.create(selectedColumns, metadata, metadata.regularColumns()) : null;
         this.regularColumns = metadata.regularColumns();
         // A walk in reverse gives the cells of each row in reverse too.
-        this.builder = isReverseOrder ? BTreeRow.unsortedBuilder() : BTreeRow.sortedBuilder();
+        this.builder = isReverseOrder ? BTreeRow.unsortedBuilder() : BTreeRow.trieOrderedBuilder();
     }
 
     @Override

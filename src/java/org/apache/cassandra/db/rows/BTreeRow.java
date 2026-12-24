@@ -615,6 +615,12 @@ public class BTreeRow extends AbstractRow
         return new Builder(true);
     }
 
+    /// A sorted builder for cells that are added in the order of a walk of one trie.
+    public static Builder trieOrderedBuilder()
+    {
+        return new Builder(true, Builder.CellResolver.trieInstance);
+    }
+
     public static Builder unsortedBuilder()
     {
         return new Builder(false);
@@ -961,7 +967,16 @@ public class BTreeRow extends AbstractRow
         // converts a run of Cell with equal column into a ColumnData
         private static class CellResolver implements BTree.Builder.Resolver
         {
-            static final CellResolver instance = new CellResolver();
+            static final CellResolver instance = new CellResolver(false);
+            static final CellResolver trieInstance = new CellResolver(true);
+
+            // whether the cells are added in the order of a walk of one trie
+            private final boolean areCellsFromTrie;
+
+            private CellResolver(boolean areCellsFromTrie)
+            {
+                this.areCellsFromTrie = areCellsFromTrie;
+            }
 
             public ColumnData resolve(Object[] cells, int lb, int ub)
             {
@@ -974,19 +989,22 @@ public class BTreeRow extends AbstractRow
                     return cell;
                 }
 
-                // the cells usually arrive sorted and without duplicates, which one pass can tell
                 Comparator<Object> comparator = (Comparator<Object>) column.cellComparator();
                 boolean mayHaveDuplicates = false;
-                for (int i = lb + 1; i < ub; i++)
+                if (!areCellsFromTrie || !column.hasExactCellPathOrderInTries())
                 {
-                    int cmp = comparator.compare(cells[i - 1], cells[i]);
-                    if (cmp > 0)
+                    // the cells usually arrive sorted and without duplicates, which one pass can tell
+                    for (int i = lb + 1; i < ub; i++)
                     {
-                        Arrays.sort(cells, lb, ub, comparator);
-                        mayHaveDuplicates = true;
-                        break;
+                        int cmp = comparator.compare(cells[i - 1], cells[i]);
+                        if (cmp > 0)
+                        {
+                            Arrays.sort(cells, lb, ub, comparator);
+                            mayHaveDuplicates = true;
+                            break;
+                        }
+                        mayHaveDuplicates |= cmp == 0;
                     }
-                    mayHaveDuplicates |= cmp == 0;
                 }
 
                 DeletionTime deletion = DeletionTime.LIVE;
@@ -1040,6 +1058,7 @@ public class BTreeRow extends AbstractRow
         protected Deletion deletion = Deletion.LIVE;
 
         private final boolean isSorted;
+        private final CellResolver resolver;
         private BTree.Builder<Cell<?>> cells_;
         private boolean hasComplex = false;
 
@@ -1047,8 +1066,14 @@ public class BTreeRow extends AbstractRow
 
         protected Builder(boolean isSorted)
         {
+            this(isSorted, CellResolver.instance);
+        }
+
+        private Builder(boolean isSorted, CellResolver resolver)
+        {
             cells_ = null;
             this.isSorted = isSorted;
+            this.resolver = resolver;
         }
 
         private BTree.Builder<Cell<?>> getCells()
@@ -1068,6 +1093,7 @@ public class BTreeRow extends AbstractRow
             deletion = builder.deletion;
             cells_ = builder.cells_ == null ? null : builder.cells_.copy();
             isSorted = builder.isSorted;
+            resolver = builder.resolver;
             hasComplex = builder.hasComplex;
         }
 
@@ -1142,7 +1168,7 @@ public class BTreeRow extends AbstractRow
             // we can avoid resolving if we're sorted and have no complex values
             // (because we'll only have unique simple cells, which are already in their final condition)
             if (!isSorted | hasComplex)
-                getCells().resolve(CellResolver.instance);
+                getCells().resolve(resolver);
             Object[] btree = getCells().build();
 
             if (deletion.isShadowedBy(primaryKeyLivenessInfo))
