@@ -219,6 +219,22 @@ public class RowFilter
     }
 
     /**
+     * @return {@code true} if this filter contains any custom index expression, {@code false} otherwise.
+     */
+    public boolean hasCustomExpression()
+    {
+        if (isEmpty())
+            return false;
+
+        for (Expression expression : expressions())
+        {
+            if (expression.isCustom())
+                return true;
+        }
+        return false;
+    }
+
+    /**
      * Returns a copy of this {@link RowFilter} with ordering expressions removed
      */
     public RowFilter withoutOrderingExpressions()

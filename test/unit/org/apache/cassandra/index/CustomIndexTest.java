@@ -582,6 +582,30 @@ public class CustomIndexTest extends CQLTester
     }
 
     @Test
+    public void testCustomExpressionWithFullPrimaryKey() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex(String.format("CREATE CUSTOM INDEX skinny_index ON %%s(v) USING '%s'", SearcherFilteringIndex.class.getName()));
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+        execute("INSERT INTO %s (k, v) VALUES (1, 1)");
+
+        assertRows(execute("SELECT * FROM %s WHERE expr(skinny_index, 1)"), row(1, 1));
+        assertRows(execute("SELECT * FROM %s WHERE k = 1 AND expr(skinny_index, 1)"), row(1, 1));
+        assertEmpty(execute("SELECT * FROM %s WHERE k = 0 AND expr(skinny_index, 1)"));
+        assertRows(execute("SELECT * FROM %s WHERE k IN (0, 1) AND expr(skinny_index, 1)"), row(1, 1));
+
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        createIndex(String.format("CREATE CUSTOM INDEX wide_index ON %%s(v) USING '%s'", SearcherFilteringIndex.class.getName()));
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 0, 0)");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 1, 1)");
+
+        assertRows(execute("SELECT * FROM %s WHERE k = 0 AND expr(wide_index, 1)"), row(0, 1, 1));
+        assertRows(execute("SELECT * FROM %s WHERE k = 0 AND c = 1 AND expr(wide_index, 1)"), row(0, 1, 1));
+        assertEmpty(execute("SELECT * FROM %s WHERE k = 0 AND c = 0 AND expr(wide_index, 1)"));
+        assertRows(execute("SELECT * FROM %s WHERE k = 0 AND c IN (0, 1) AND expr(wide_index, 1)"), row(0, 1, 1));
+    }
+
+    @Test
     public void testCustomExpressionValueType() throws Throwable
     {
         // verify that the type of the expression value is determined by Index::customExpressionValueType
@@ -1067,6 +1091,44 @@ public class CustomIndexTest extends CQLTester
         public AbstractType<?> customExpressionValueType()
         {
             return Int32Type.instance;
+        }
+    }
+
+    /**
+     * An index that evaluates its custom expression, the wanted value of the indexed column, only in its searcher.
+     */
+    public static final class SearcherFilteringIndex extends StubIndex
+    {
+        private final ColumnMetadata column;
+
+        public SearcherFilteringIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+            column = baseCfs.metadata().getColumn(UTF8Type.instance.decompose(metadata.options.get(IndexTarget.TARGET_OPTION_NAME)));
+        }
+
+        public AbstractType<?> customExpressionValueType()
+        {
+            return Int32Type.instance;
+        }
+
+        public Searcher searcherFor(ReadCommand command)
+        {
+            RowFilter.Builder filter = RowFilter.builder(false);
+            for (RowFilter.Expression expression : command.rowFilter().expressions())
+            {
+                if (expression.isCustom())
+                    filter.add(column, Operator.EQ, ((RowFilter.CustomExpression) expression).getValue());
+            }
+
+            return new Searcher(command)
+            {
+                @Override
+                public UnfilteredPartitionIterator search(ReadExecutionController executionController)
+                {
+                    return filter.build().filter(super.search(executionController), command.nowInSec());
+                }
+            };
         }
     }
 
