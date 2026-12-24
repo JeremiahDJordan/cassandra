@@ -62,7 +62,7 @@ public class Apache60StartupTest extends UpgradeTestBase
                 cluster.forEach(ClusterUtils::awaitRingHealthy);
                 node.nodetoolResult("drain").asserts().success();
                 restart(cluster, 1, apache, "NONE");
-                assertVersions(cluster, 10, 10);
+                assertVersions(cluster, 11, 11);
                 assertRows(node.executeInternal(withKeyspace("SELECT v FROM %s.tbl WHERE k = 1")), row(10));
                 cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl ADD after_" + mode + " int"));
             }
@@ -85,7 +85,7 @@ public class Apache60StartupTest extends UpgradeTestBase
             node.startup(cluster);
             assertUpgradeMode(node, apache.version);
             cluster.forEach(ClusterUtils::awaitRingHealthy);
-            assertVersions(cluster, 10, 10, 10);
+            assertVersions(cluster, 11, 11, 11);
             assertRows(cluster.coordinator(3).execute(withKeyspace("SELECT v FROM %s.tbl WHERE k = 1"), ALL), row(10));
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl ADD w int"), false, node);
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl ADD x int"), false, cluster.get(1));

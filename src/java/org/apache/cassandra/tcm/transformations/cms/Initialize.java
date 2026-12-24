@@ -20,24 +20,15 @@ package org.apache.cassandra.tcm.transformations.cms;
 
 import java.io.IOException;
 
-import org.apache.cassandra.auth.AuthKeyspace;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.DistributedSchema;
-import org.apache.cassandra.schema.KeyspaceMetadata;
-import org.apache.cassandra.schema.Keyspaces;
-import org.apache.cassandra.schema.SystemDistributedKeyspace;
-import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
 import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tcm.transformations.ForceSnapshot;
-import org.apache.cassandra.tracing.TraceKeyspace;
 
 public class Initialize extends ForceSnapshot
 {
@@ -76,34 +67,9 @@ public class Initialize extends ForceSnapshot
         ClusterMetadata next = baseState;
         // when upgrading the schema is read from disk and set correctly in baseState, but we still need to
         // make sure that lastModified is bumped, otherwise the keyspace instances are not created
-        DistributedSchema initialSchema = new DistributedSchema(next.schema.getKeyspaces().get(SystemDistributedKeyspace.NAME).isEmpty()
-                                                                ? setUpDistributedSystemKeyspaces(next)
-                                                                : next.schema.getKeyspaces());
+        DistributedSchema initialSchema = new DistributedSchema(next.schema.withDistributedSystemKeyspaces(next.directory).getKeyspaces());
         ClusterMetadata.Transformer transformer = next.transformer().with(initialSchema);
         return Transformation.success(transformer, LockedRanges.AffectedRanges.EMPTY);
-    }
-
-    public Keyspaces setUpDistributedSystemKeyspaces(ClusterMetadata next)
-    {
-        Keyspaces keyspaces = next.schema.getKeyspaces();
-        Keyspaces system = Keyspaces.of(TraceKeyspace.metadata(), SystemDistributedKeyspace.metadata(), AuthKeyspace.metadata());
-        // INITIALIZE_CMS does not carry these tables. Replaying an Apache log before its first snapshot
-        // must recreate Apache's default even if the node has already restarted in UPGRADING or NONE.
-        if (Version.isAtLeast(next.directory.minSerializationVersion(), Version.DS_1.asInt()) ||
-            DatabaseDescriptor.getDefaultCompaction() != null)
-            return keyspaces.withAddedOrReplaced(system);
-
-        CompactionParams apacheDefault = CompactionParams.stcs(CompactionParams.DEFAULT_THRESHOLDS);
-        for (KeyspaceMetadata keyspace : system)
-        {
-            Tables.Builder tables = Tables.builder();
-            for (TableMetadata table : keyspace.tables)
-                tables.add(table.params.compaction == CompactionParams.DEFAULT
-                           ? table.unbuild().compaction(apacheDefault).build()
-                           : table);
-            keyspaces = keyspaces.withAddedOrReplaced(keyspace.withSwapped(tables.build()));
-        }
-        return keyspaces;
     }
 
     @Override

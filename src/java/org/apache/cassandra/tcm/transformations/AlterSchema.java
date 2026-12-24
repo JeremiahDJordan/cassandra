@@ -36,9 +36,10 @@ import com.google.common.collect.Streams;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.AccordConfig;
+import org.apache.cassandra.config.AccordConfig.TransactionalRangeMigration;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
+import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.AlreadyExistsException;
@@ -52,6 +53,7 @@ import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata.KeyspaceDiff;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.ReplicationParams;
+import org.apache.cassandra.schema.SchemaDelta;
 import org.apache.cassandra.schema.SchemaTransformation;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
@@ -69,6 +71,7 @@ import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
 import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
@@ -98,7 +101,9 @@ public class AlterSchema implements Transformation
         }
     };
 
+    // null if this is resolved
     private final SchemaTransformation schemaTransformation;
+    private final Resolved resolved;
 
     /**
      * Whether this thread executes a schema change of the metadata log: commits it on a CMS member, or applies a
@@ -113,7 +118,13 @@ public class AlterSchema implements Transformation
 
     public AlterSchema(SchemaTransformation schemaTransformation)
     {
+        this(schemaTransformation, null);
+    }
+
+    private AlterSchema(SchemaTransformation schemaTransformation, Resolved resolved)
+    {
         this.schemaTransformation = schemaTransformation;
+        this.resolved = resolved;
     }
 
     @Override
@@ -124,12 +135,71 @@ public class AlterSchema implements Transformation
 
     public boolean eligibleToCommit(ClusterMetadata metadata)
     {
-        return schemaTransformation.compatibleWith(metadata);
+        return resolved != null
+               ? metadata.schema.lastModified().is(resolved.schemaEpoch) && metadata.directory.lastModified().is(resolved.directoryEpoch)
+               : schemaTransformation.compatibleWith(metadata);
+    }
+
+    /**
+     * Returns this change as the schema elements that it created, altered or dropped when it was executed. That gives
+     * the same schema on every node, while executing a statement again depends on the configuration of the node.
+     *
+     * @param prev the metadata that this was executed on. The result can only be committed while its schema and directory,
+     *             which has the datacenters, are current.
+     */
+    public AlterSchema resolve(ClusterMetadata prev, Success result)
+    {
+        checkState(resolved == null, "%s is resolved already", this);
+        try
+        {
+            SchemaDelta delta = SchemaDelta.between(prev.schema.getKeyspaces(),
+                                                    result.metadata.schema.getKeyspaces(),
+                                                    prev.directory.commonSerializationVersion);
+            return new AlterSchema(null, new Resolved(schemaTransformation.cql(),
+                                                      prev.schema.lastModified(),
+                                                      prev.directory.lastModified(),
+                                                      delta,
+                                                      DatabaseDescriptor.getTransactionalRangeMigration()));
+        }
+        catch (IOException e)
+        {
+            throw new InvalidRequestException("The schema change can't be serialized: " + e.getMessage());
+        }
+    }
+
+    /**
+     * @return true if a change that was resolved on one of these can be committed on the other
+     */
+    public static boolean dependsOnSameState(ClusterMetadata a, ClusterMetadata b)
+    {
+        return a.schema.lastModified().is(b.schema.lastModified()) && a.directory.lastModified().is(b.directory.lastModified());
     }
 
     @Override
     public final Result execute(ClusterMetadata prev)
     {
+        if (resolved != null)
+        {
+            try
+            {
+                Keyspaces keyspaces = resolved.delta.applyTo(prev.schema.getKeyspaces());
+                // share the ReplicationParams with the keys of the placements, for a fast lookup
+                for (KeyspaceMetadata keyspace : keyspaces)
+                {
+                    ReplicationParams replication = prev.placements().deduplicateReplicationParams(keyspace.params.replication);
+                    if (replication != keyspace.params.replication)
+                        keyspaces = keyspaces.withAddedOrUpdated(keyspace.withSwapped(keyspace.params.withSwapped(replication)));
+                }
+                return execute(prev, keyspaces, resolved.rangeMigration);
+            }
+            catch (Throwable t)
+            {
+                JVMStabilityInspector.inspectThrowable(t);
+                logger.error("Failed to apply {}", this, t);
+                return new Rejected(SERVER_ERROR, t.getMessage());
+            }
+        }
+
         Keyspaces newKeyspaces;
         try
         {
@@ -182,6 +252,11 @@ public class AlterSchema implements Transformation
             schemaTransformation.exitExecution();
         }
 
+        return execute(prev, newKeyspaces, DatabaseDescriptor.getTransactionalRangeMigration());
+    }
+
+    private static Result execute(ClusterMetadata prev, Keyspaces newKeyspaces, TransactionalRangeMigration rangeMigration)
+    {
         Keyspaces.KeyspacesDiff diff = Keyspaces.diff(prev.schema.getKeyspaces(), newKeyspaces);
 
         // Used to ensure that any new or modified TableMetadata has the correct epoch
@@ -278,7 +353,7 @@ public class AlterSchema implements Transformation
             });
             next = next.with(newPlacementsBuilder.build());
         }
-        next = maybeUpdateConsensusMigrationState(prev.consensusMigrationState, next, diff.altered, diff.dropped);
+        next = maybeUpdateConsensusMigrationState(prev.consensusMigrationState, next, diff.altered, diff.dropped, rangeMigration);
         return Transformation.success(next, LockedRanges.AffectedRanges.EMPTY);
     }
 
@@ -295,6 +370,11 @@ public class AlterSchema implements Transformation
     }
 
     public static Transformer maybeUpdateConsensusMigrationState(ConsensusMigrationState prev, Transformer next, ImmutableList<KeyspaceDiff> altered, Keyspaces dropped)
+    {
+        return maybeUpdateConsensusMigrationState(prev, next, altered, dropped, DatabaseDescriptor.getTransactionalRangeMigration());
+    }
+
+    private static Transformer maybeUpdateConsensusMigrationState(ConsensusMigrationState prev, Transformer next, ImmutableList<KeyspaceDiff> altered, Keyspaces dropped, TransactionalRangeMigration migration)
     {
         ConsensusMigrationState migrationState = prev;
 
@@ -337,7 +417,6 @@ public class AlterSchema implements Transformation
         if (!started.isEmpty())
         {
             List<Range<Token>> ranges;
-            AccordConfig.TransactionalRangeMigration migration = DatabaseDescriptor.getTransactionalRangeMigration();
             switch (migration)
             {
                 default: throw new IllegalStateException("Unhandled transactional range migration: " + migration);
@@ -379,11 +458,52 @@ public class AlterSchema implements Transformation
                      .collect(Collectors.toList());
     }
 
+    /**
+     * What a schema transformation did when it was executed.
+     */
+    private static class Resolved
+    {
+        // only to show in the log and the virtual tables
+        private final String cql;
+        private final Epoch schemaEpoch;
+        private final Epoch directoryEpoch;
+        private final SchemaDelta delta;
+        private final TransactionalRangeMigration rangeMigration;
+
+        private Resolved(String cql, Epoch schemaEpoch, Epoch directoryEpoch, SchemaDelta delta, TransactionalRangeMigration rangeMigration)
+        {
+            this.cql = cql;
+            this.schemaEpoch = schemaEpoch;
+            this.directoryEpoch = directoryEpoch;
+            this.delta = delta;
+            this.rangeMigration = rangeMigration;
+        }
+    }
+
     static class Serializer implements AsymmetricMetadataSerializer<Transformation, AlterSchema>
     {
         @Override
         public void serialize(Transformation t, DataOutputPlus out, Version version) throws IOException
         {
+            Resolved resolved = ((AlterSchema) t).resolved;
+            if (version.isAtLeast(Version.V11))
+            {
+                out.writeBoolean(resolved != null);
+                if (resolved != null)
+                {
+                    ByteBufferUtil.writeWithVIntLength(ByteBufferUtil.bytes(resolved.cql), out);
+                    Epoch.serializer.serialize(resolved.schemaEpoch, out, version);
+                    Epoch.serializer.serialize(resolved.directoryEpoch, out, version);
+                    SchemaDelta.serializer.serialize(resolved.delta, out, version);
+                    out.writeUTF(resolved.rangeMigration.name());
+                    return;
+                }
+            }
+            else if (resolved != null)
+            {
+                throw new IllegalStateException("Serialization version is before V11, can't serialize a resolved schema change: " + t);
+            }
+
             SchemaTransformation.serializer.serialize(((AlterSchema) t).schemaTransformation, out, version);
             if (version.isAtLeast(Version.V5))
             {
@@ -395,6 +515,15 @@ public class AlterSchema implements Transformation
         @Override
         public AlterSchema deserialize(DataInputPlus in, Version version) throws IOException
         {
+            if (version.isAtLeast(Version.V11) && in.readBoolean())
+            {
+                String cql = ByteBufferUtil.string(ByteBufferUtil.readWithVIntLength(in));
+                Epoch schemaEpoch = Epoch.serializer.deserialize(in, version);
+                Epoch directoryEpoch = Epoch.serializer.deserialize(in, version);
+                SchemaDelta delta = SchemaDelta.serializer.deserialize(in, version);
+                return new AlterSchema(null, new Resolved(cql, schemaEpoch, directoryEpoch, delta, TransactionalRangeMigration.valueOf(in.readUTF())));
+            }
+
             SchemaTransformation transformation = SchemaTransformation.serializer.deserialize(in, version);
             if (version.isAtLeast(Version.V5))
             {
@@ -408,7 +537,17 @@ public class AlterSchema implements Transformation
         @Override
         public long serializedSize(Transformation t, Version version)
         {
-            long size = SchemaTransformation.serializer.serializedSize(((AlterSchema) t).schemaTransformation, version);
+            long size = version.isAtLeast(Version.V11) ? TypeSizes.BOOL_SIZE : 0;
+            Resolved resolved = ((AlterSchema) t).resolved;
+            if (resolved != null)
+                return size
+                       + ByteBufferUtil.serializedSizeWithVIntLength(ByteBufferUtil.bytes(resolved.cql))
+                       + Epoch.serializer.serializedSize(resolved.schemaEpoch, version)
+                       + Epoch.serializer.serializedSize(resolved.directoryEpoch, version)
+                       + SchemaDelta.serializer.serializedSize(resolved.delta, version)
+                       + TypeSizes.sizeof(resolved.rangeMigration.name());
+
+            size += SchemaTransformation.serializer.serializedSize(((AlterSchema) t).schemaTransformation, version);
             if (version.isAtLeast(Version.V5))
                 size += VIntCoding.computeVIntSize(((AlterSchema)t).schemaTransformation.fixedTimestampMicros().orElse(NO_EXECUTION_TIMESTAMP));
             return size;
@@ -419,7 +558,7 @@ public class AlterSchema implements Transformation
     public String toString()
     {
         return "AlterSchema{" +
-               "schemaTransformation=" + schemaTransformation +
+               (resolved != null ? "cql='" + resolved.cql + '\'' : "schemaTransformation=" + schemaTransformation) +
                '}';
     }
 }

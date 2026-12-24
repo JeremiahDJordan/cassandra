@@ -179,8 +179,8 @@ public class CompressionSelectorTest extends CQLTester
             selectorField.set(null, selector);
             Mockito.when(selector.newTableCompression(Mockito.any())).thenReturn(CompressionParams.NOOP);
             createTable("CREATE TABLE %s (k text PRIMARY KEY, v text)");
-            assertSame(CompressionParams.NOOP,
-                       getCurrentColumnFamilyStore().metadata().params.compression);
+            assertEquals(CompressionParams.NOOP,
+                         getCurrentColumnFamilyStore().metadata().params.compression);
 
             var compression = CompressionParams.snappy(8 * 1024);
             Mockito.when(selector.newTableCompression(Mockito.any())).thenReturn(compression);

@@ -80,7 +80,7 @@ public class Register implements Transformation
         if (!prev.directory.isEmpty())
         {
             int clusterVersion = prev.directory.minSerializationVersion();
-            if (version.serializationVersion < clusterVersion)
+            if (!Version.canRead(version.serializationVersion, clusterVersion))
             {
                 return new Rejected(INVALID,
                                     String.format("Cannot register node: this node's metadata serialization version V%d " +

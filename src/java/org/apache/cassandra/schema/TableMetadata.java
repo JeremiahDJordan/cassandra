@@ -2359,7 +2359,7 @@ public class TableMetadata implements SchemaElement
             builder.epoch(epoch);
             builder.partitioner(FBUtilities.newPartitioner(in.readUTF()));
             builder.kind(Kind.valueOf(in.readUTF()));
-            builder.params(TableParams.serializer.deserialize(in, version));
+            builder.params(TableParams.serializer.deserialize(in, version, ks, name));
             int flagCount = in.readInt();
             Set<Flag> flags = new HashSet<>();
             for (int i = 0; i < flagCount; i++)

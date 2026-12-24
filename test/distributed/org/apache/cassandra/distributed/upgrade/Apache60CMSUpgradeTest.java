@@ -55,7 +55,7 @@ public class Apache60CMSUpgradeTest extends UpgradeTestBase
             {
                 cluster.get(n).nodetoolResult("drain").asserts().success();
                 restart(cluster, n, CURRENT_VERSION, "CASSANDRA_6");
-                assertVersions(cluster, 10, 10, 10);
+                assertVersions(cluster, 11, 11, 11);
                 for (IUpgradeableInstance member : cluster)
                     cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl ADD c" + column++ + " int"), false, member);
                 cluster.get(n).nodetoolResult("cms", "snapshot").asserts().success();

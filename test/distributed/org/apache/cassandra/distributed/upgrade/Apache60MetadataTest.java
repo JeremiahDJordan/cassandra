@@ -73,8 +73,8 @@ public class Apache60MetadataTest extends UpgradeTestBase
                                              "pairs frozen<list<tuple<int, text>>>, t frozen<tuple<int, text>> MASKED WITH mask_replace((0, 'x')))"));
             cms.nodetoolResult("cms", "snapshot").asserts().success();
             restart(cluster, 2, CURRENT_VERSION, "CASSANDRA_6");
-            assertVersions(cluster, 10, 10);
-            // Compare the schemas each process produced by applying the change. The log entry itself only holds CQL.
+            assertVersions(cluster, 11, 11);
+            // Compare the schemas each process produced by applying the change.
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl ADD extra frozen<map<int, tuple<int, text>>>"), false, peer);
             // Table option maps need not have the same iteration order. Omitting frozen prefixes changes the size.
             byte[] schema = schemaBytes(peer);
@@ -82,7 +82,7 @@ public class Apache60MetadataTest extends UpgradeTestBase
             assertThat(((IInvokableInstance) cms).callOnInstance(() -> {
                 try (DataInputBuffer in = new DataInputBuffer(schema))
                 {
-                    DistributedSchema received = DistributedSchema.serializer.deserialize(in, org.apache.cassandra.tcm.serialization.Version.V10);
+                    DistributedSchema received = DistributedSchema.serializer.deserialize(in, org.apache.cassandra.tcm.serialization.Version.V11);
                     return ClusterMetadata.current().schema.equals(received);
                 }
                 catch (IOException e)
@@ -107,14 +107,14 @@ public class Apache60MetadataTest extends UpgradeTestBase
             }
             restart(cluster, 1, CURRENT_VERSION, "CASSANDRA_6");
             restart(cluster, 1, CURRENT_VERSION, "UPGRADING");
-            assertVersions(cluster, 10, 1010);
+            assertVersions(cluster, 11, 1011);
             checkNewWrites(cluster, "a");
             restart(cluster, 2, CURRENT_VERSION, "UPGRADING");
-            assertVersions(cluster, 1010, 1010);
+            assertVersions(cluster, 1011, 1011);
             checkNewWrites(cluster, "b");
             for (int n = 1; n <= 2; n++)
                 restart(cluster, n, CURRENT_VERSION, "NONE");
-            assertVersions(cluster, 1010, 1010);
+            assertVersions(cluster, 1011, 1011);
             checkNewWrites(cluster, "c");
 
             peer.nodetoolResult("drain").asserts().success();
@@ -122,7 +122,7 @@ public class Apache60MetadataTest extends UpgradeTestBase
             peer.config().set("uuid_sstable_identifiers_enabled", true)
                          .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false);
             peer.setVersion(apache);
-            assertThatThrownBy(() -> peer.startup()).hasStackTraceContaining("Unsupported metadata version (1010)");
+            assertThatThrownBy(() -> peer.startup()).hasStackTraceContaining("Unsupported metadata version (1011)");
         }
     }
 
@@ -135,8 +135,8 @@ public class Apache60MetadataTest extends UpgradeTestBase
                 ClusterMetadata original = MetadataSnapshots.fromBytes(ByteBuffer.wrap(expected));
                 if (metadata.metadataIdentifier != original.metadataIdentifier || !metadata.equals(original))
                     throw new AssertionError("Snapshot contents changed at " + original.epoch);
-                Directory.serializer.serialize(metadata.directory, out, org.apache.cassandra.tcm.serialization.Version.V10);
-                DistributedSchema.serializer.serialize(metadata.schema, out, org.apache.cassandra.tcm.serialization.Version.V10);
+                Directory.serializer.serialize(metadata.directory, out, org.apache.cassandra.tcm.serialization.Version.V11);
+                DistributedSchema.serializer.serialize(metadata.schema, out, org.apache.cassandra.tcm.serialization.Version.V11);
                 return ByteBufferUtil.getArray(out.buffer());
             }
             catch (IOException e)
@@ -151,7 +151,7 @@ public class Apache60MetadataTest extends UpgradeTestBase
         return ((IInvokableInstance) node).callOnInstance(() -> {
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
-                DistributedSchema.serializer.serialize(ClusterMetadata.current().schema, out, org.apache.cassandra.tcm.serialization.Version.V10);
+                DistributedSchema.serializer.serialize(ClusterMetadata.current().schema, out, org.apache.cassandra.tcm.serialization.Version.V11);
                 return ByteBufferUtil.getArray(out.buffer());
             }
             catch (IOException e)

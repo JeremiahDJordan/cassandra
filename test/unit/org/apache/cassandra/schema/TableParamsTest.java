@@ -85,6 +85,19 @@ public class TableParamsTest
     }
 
     @Test
+    public void testStoredCompressionRatioOfEarlierVersions() throws IOException
+    {
+        CompressionParams compression = CompressionParams.fromStoredMap(ImmutableMap.of("class", "LZ4Compressor", "min_compress_ratio", "NaN"), "ks", "t");
+        TableParams params = TableParams.builder("ks").compression(compression).build();
+        DataOutputBuffer output = new DataOutputBuffer();
+        TableParams.serializer.serialize(params, output, NodeVersion.CURRENT_METADATA_VERSION);
+        try (DataInputBuffer input = new DataInputBuffer(output.buffer(), false))
+        {
+            assertEquals(compression.asMap(), TableParams.serializer.deserialize(input, NodeVersion.CURRENT_METADATA_VERSION).compression.asMap());
+        }
+    }
+
+    @Test
     public void testUnknownMemtableConfiguration() throws IOException
     {
         TableParams params = TableParams.builder("ks").memtable(MemtableParams.getWithFallback("unknown")).build();
@@ -104,6 +117,7 @@ public class TableParamsTest
                                 .withKnownMemtables()
                                 .withTransactionalMode()
                                 .withFastPathStrategy()
+                                .withAutoRepair()
                                 .build());
     }
 }

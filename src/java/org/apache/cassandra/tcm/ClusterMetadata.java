@@ -499,7 +499,7 @@ public class ClusterMetadata
         return new ClusterMetadata(clusterIdentifier,
                                    epoch,
                                    partitioner,
-                                   schema,
+                                   schema.withDistributedSystemKeyspaces(withRegistered),
                                    withRegistered,
                                    tokenMap,
                                    placements,

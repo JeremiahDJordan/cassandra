@@ -47,6 +47,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataValue;
+import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tracing.TraceKeyspace;
@@ -150,6 +151,36 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
     public boolean hasAccordKeyspaces()
     {
         return keyspaces.stream().anyMatch(ksm -> ksm.tables.stream().anyMatch(TableMetadata::requiresAccordSupport));
+    }
+
+    /**
+     * Adds the distributed system keyspaces unless they were read from disk, when upgrading. Their replication depends
+     * on the configuration of the node, so only the node that initializes the CMS should do this.
+     */
+    public DistributedSchema withDistributedSystemKeyspaces(Directory directory)
+    {
+        if (keyspaces.containsKeyspace(SystemDistributedKeyspace.NAME))
+            return this;
+
+        Keyspaces system = Keyspaces.of(TraceKeyspace.metadata(), SystemDistributedKeyspace.metadata(), AuthKeyspace.metadata());
+        // INITIALIZE_CMS does not carry these tables before V11. Replaying an Apache log before its first snapshot
+        // must recreate Apache's default even if the node has already restarted in UPGRADING or NONE.
+        if (Version.isAtLeast(directory.minSerializationVersion(), Version.DS_1.asInt()) ||
+            DatabaseDescriptor.getDefaultCompaction() != null)
+            return new DistributedSchema(keyspaces.withAddedOrReplaced(system), epoch);
+
+        CompactionParams apacheDefault = CompactionParams.stcs(CompactionParams.DEFAULT_THRESHOLDS);
+        Keyspaces updated = keyspaces;
+        for (KeyspaceMetadata keyspace : system)
+        {
+            Tables.Builder tables = Tables.builder();
+            for (TableMetadata table : keyspace.tables)
+                tables.add(table.params.compaction == CompactionParams.DEFAULT
+                           ? table.unbuild().compaction(apacheDefault).build()
+                           : table);
+            updated = updated.withAddedOrReplaced(keyspace.withSwapped(tables.build()));
+        }
+        return new DistributedSchema(updated, epoch);
     }
 
     /**

@@ -59,7 +59,7 @@ public class Apache60SchemaUpgradeTest extends UpgradeTestBase
             cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int CHECK v > 0)"));
             restart(cluster, upgraded, CURRENT_VERSION, "CASSANDRA_6");
-            assertVersions(cluster, 10, 10);
+            assertVersions(cluster, 11, 11);
 
             // Neither a remote nor a local CMS should see an unsupported change from this coordinator.
             assertThatThrownBy(() -> cluster.coordinator(upgraded).execute(withKeyspace("ALTER TABLE %s.tbl ADD d map<int, frozen<list<'DateRangeType'>>>"), ALL))
@@ -102,7 +102,7 @@ public class Apache60SchemaUpgradeTest extends UpgradeTestBase
 
             restart(cluster, old, apache, "NONE");
             restart(cluster, upgraded, CURRENT_VERSION, "CASSANDRA_6");
-            assertVersions(cluster, 10, 10);
+            assertVersions(cluster, 11, 11);
             for (int i = 1; i <= 2; i++)
             {
                 assertRows(cluster.get(i).executeInternal(withKeyspace("SELECT extra FROM %s.tbl WHERE k = 1")), row(42));

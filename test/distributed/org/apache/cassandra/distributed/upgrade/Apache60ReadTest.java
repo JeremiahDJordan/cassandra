@@ -83,19 +83,19 @@ public class Apache60ReadTest extends UpgradeTestBase
 
             // Leave the Apache CMS member until last.
             restart(cluster, 2, CURRENT_VERSION, "CASSANDRA_6");
-            assertVersions(cluster, 10, 10);
+            assertVersions(cluster, 11, 11);
             checkRows(cluster);
             writeTTL(cluster, 2, 2);
             restart(cluster, 1, CURRENT_VERSION, "CASSANDRA_6");
-            assertVersions(cluster, 10, 10);
+            assertVersions(cluster, 11, 11);
             checkRows(cluster);
 
             restart(cluster, 1, CURRENT_VERSION, "UPGRADING");
-            assertVersions(cluster, 10, 1010);
+            assertVersions(cluster, 11, 1011);
             checkRows(cluster);
             writeTTL(cluster, 1, 3);
             restart(cluster, 2, CURRENT_VERSION, "UPGRADING");
-            assertVersions(cluster, 1010, 1010);
+            assertVersions(cluster, 1011, 1011);
             checkRows(cluster);
             for (int n = 1; n <= 2; n++)
             {

@@ -45,7 +45,7 @@ import static org.junit.Assert.assertFalse;
 public class CustomConstraintProviderRemovalTest extends TestBaseImpl
 {
     private static final String TABLE = KEYSPACE + ".tbl";
-    private static final String UNRECOGNIZED = "Unrecognized constraint function: my_custom_constraint";
+    private static final String UNRECOGNIZED = "Unrecognized constraint function: MY_CUSTOM_CONSTRAINT";
 
     @Test
     public void testNodeDoesNotStartWithoutProviderOfConstraintInUse() throws Exception
@@ -56,7 +56,7 @@ public class CustomConstraintProviderRemovalTest extends TestBaseImpl
 
             cluster.get(1).shutdown().get();
 
-            assertThatThrownBy(() -> cluster.get(1).startup()).hasMessage(UNRECOGNIZED);
+            assertThatThrownBy(() -> cluster.get(1).startup()).hasMessageContaining(UNRECOGNIZED);
         }
     }
 
@@ -67,12 +67,12 @@ public class CustomConstraintProviderRemovalTest extends TestBaseImpl
         {
             createTableWithCustomConstraint(cluster);
             // this snapshot can not be read without the provider, the node then replays the whole log instead,
-            // where it can not read the statement which created the constraint
+            // where it can not apply the change which created the constraint
             snapshotClusterMetadata(cluster);
 
             cluster.get(1).shutdown().get();
 
-            assertThatThrownBy(() -> cluster.get(1).startup()).hasMessage(UNRECOGNIZED);
+            assertThatThrownBy(() -> cluster.get(1).startup()).hasMessageContaining(UNRECOGNIZED);
         }
     }
 
@@ -82,12 +82,12 @@ public class CustomConstraintProviderRemovalTest extends TestBaseImpl
         try (Cluster cluster = init(Cluster.build(1).start()))
         {
             createTableWithCustomConstraint(cluster);
-            // the constraint is not in the schema anymore, but the statement which created it is still replayed
+            // the constraint is not in the schema anymore, but the change which created it is still replayed
             cluster.schemaChange("ALTER TABLE " + TABLE + " ALTER v DROP CHECK");
 
             cluster.get(1).shutdown().get();
 
-            assertThatThrownBy(() -> cluster.get(1).startup()).hasMessage(UNRECOGNIZED);
+            assertThatThrownBy(() -> cluster.get(1).startup()).hasMessageContaining(UNRECOGNIZED);
         }
     }
 

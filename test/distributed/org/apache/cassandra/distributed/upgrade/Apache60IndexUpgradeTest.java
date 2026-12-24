@@ -53,7 +53,7 @@ public class Apache60IndexUpgradeTest extends UpgradeTestBase
             IUpgradeableInstance node = cluster.get(2);
             checkIndexes(node, 1);
             restart(cluster, 2, CURRENT_VERSION, "CASSANDRA_6");
-            assertVersions(cluster, 10, 10);
+            assertVersions(cluster, 11, 11);
             checkIndexes(node, 1);
             write(cluster, 2);
             cluster.coordinator(2).execute(withKeyspace("INSERT INTO %s.tbl (k, s) VALUES (4, {blobAsInt(0x), 4})"), ALL);

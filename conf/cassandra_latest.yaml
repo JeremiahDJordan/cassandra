@@ -2700,7 +2700,7 @@ default_secondary_index_enabled: true
 #                including the system_schema tables. Use it when upgrading from HCD 2 nodes that run in UPGRADING or
 #                NONE.
 # ** CASSANDRA_6: Joins the existing metadata service of an Apache Cassandra 6.0 cluster. Uses Apache metadata
-#                version V10, messaging version 14, big pa, bti ea and Apache aa SAI components. Use this mode
+#                version V11, messaging version 14, big pa, bti ea and Apache aa SAI components. Use this mode
 #                only after initializing the metadata service on Apache Cassandra 6.0.
 # ** UPGRADING:   The stage of an upgrade between the mode of the version upgraded from and NONE. Writes this
 #                version's formats, and checks the versions of the other nodes before using the features that need
@@ -2750,8 +2750,8 @@ default_secondary_index_enabled: true
 # the cluster metadata service is initialized.
 # From Apache Cassandra 6.0, start with all Apache nodes in NONE and an initialized metadata service. Roll all
 # nodes to this release in CASSANDRA_6, then restart each in UPGRADING and finally each in NONE. When the last
-# member advertising V10 (Apache or CASSANDRA_6) restarts in UPGRADING or leaves the ring, the cluster moves
-# to metadata version DS_1 (1010), ending rollback. Do not initialize the metadata service again.
+# member advertising V11 (Apache or CASSANDRA_6) restarts in UPGRADING or leaves the ring, the cluster moves
+# to metadata version 1011, ending rollback. Do not initialize the metadata service again.
 # After a refused first start in HCD_2 or NONE, start once in CASSANDRA_6 and run nodetool drain before rollback.
 # A node with a cluster metadata log can't start in a mode before 6.0.
 # See NEWS.txt for the details.

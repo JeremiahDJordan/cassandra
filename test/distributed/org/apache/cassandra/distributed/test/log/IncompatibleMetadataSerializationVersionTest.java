@@ -151,7 +151,7 @@ public class IncompatibleMetadataSerializationVersionTest extends TestBaseImpl
                 NodeId later = ClusterMetadataTestHelper.register(InetAddressAndPort.getByName("127.0.0.6"), "datacenter0", "rack0");
                 ClusterMetadata metadata = ClusterMetadata.current();
                 Directory directory = metadata.directory.withNodeVersion(apache60, new NodeVersion(new CassandraVersion("6.0.0"), Version.V10))
-                                                        .withNodeVersion(later, MembershipUtils.nodeVersion("6.1.0", Version.V10.asInt() + 1));
+                                                        .withNodeVersion(later, MembershipUtils.nodeVersion("6.1.0", Version.V11.asInt() + 1));
                 ClusterMetadataTestHelper.commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
             }
             catch (Exception e)
@@ -163,7 +163,7 @@ public class IncompatibleMetadataSerializationVersionTest extends TestBaseImpl
         static void assertStartupRefused(IInvokableInstance instance)
         {
             Assertions.assertThatThrownBy(instance::startup)
-                      .hasStackTraceContaining("advertises Apache Cassandra metadata serialization version V11, later than V10");
+                      .hasStackTraceContaining("advertises Apache Cassandra metadata serialization version V12, later than V11");
         }
     }
 

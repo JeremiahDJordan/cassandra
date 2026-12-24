@@ -205,8 +205,15 @@ public class DirectoryTest
                                        .with(apache, DC1_R1, withSerializationVersion(Version.V10));
         assertEquals(Version.V10, dir.commonSerializationVersion);
 
-        dir = dir.withNodeVersion(dir.peerId(apache.broadcastAddress), NodeVersion.CURRENT);
+        dir = dir.withNodeVersion(dir.peerId(apache.broadcastAddress), withSerializationVersion(Version.V11));
+        assertEquals(Version.V11, dir.commonSerializationVersion);
+
+        // an earlier DataStax build
+        dir = dir.withNodeVersion(dir.peerId(apache.broadcastAddress), withSerializationVersion(Version.DS_1));
         assertEquals(Version.DS_1, dir.commonSerializationVersion);
+
+        dir = dir.withNodeVersion(dir.peerId(apache.broadcastAddress), NodeVersion.CURRENT);
+        assertEquals(Version.DS_1_V11, dir.commonSerializationVersion);
     }
 
     @Test
@@ -216,12 +223,12 @@ public class DirectoryTest
         NodeAddresses apache60 = addresses(2);
         Directory dir = new Directory().with(addresses(1), DC1_R1, NodeVersion.CURRENT)
                                        .with(apache60, DC1_R1, withSerializationVersion(Version.V10))
-                                       .with(addresses(3), DC1_R1, MembershipUtils.nodeVersion("6.1.0", Version.V10.asInt() + 1));
+                                       .with(addresses(3), DC1_R1, MembershipUtils.nodeVersion("6.1.0", Version.V11.asInt() + 1));
         assertEquals(Version.V10, dir.commonSerializationVersion);
 
-        // the Apache nodes of the later version read V10, and so do the nodes of this build
+        // the Apache nodes of the later version read V11, and so do the nodes of this build
         dir = dir.withNodeState(dir.peerId(apache60.broadcastAddress), NodeState.LEFT);
-        assertEquals(Version.V10, dir.commonSerializationVersion);
+        assertEquals(Version.V11, dir.commonSerializationVersion);
     }
 
     /** The upgraded node hides the other one of the same release from the lowest version. */

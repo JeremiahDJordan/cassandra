@@ -38,9 +38,9 @@ public class NodeVersion implements Comparable<NodeVersion>
 {
     public static final Serializer serializer = new Serializer();
     /** The native version of this release. Use current() for the version this node advertises. */
-    public static final Version CURRENT_METADATA_VERSION = Version.DS_1;
+    public static final Version CURRENT_METADATA_VERSION = Version.DS_1_V11;
     public static final NodeVersion CURRENT = new NodeVersion(new CassandraVersion(FBUtilities.getReleaseVersionString()), CURRENT_METADATA_VERSION);
-    private static final NodeVersion APACHE_6 = new NodeVersion(CURRENT.cassandraVersion, Version.V10);
+    private static final NodeVersion APACHE_6 = new NodeVersion(CURRENT.cassandraVersion, Version.V11);
     private static final CassandraVersion SINCE_VERSION = CassandraVersion.CASSANDRA_5_1;
 
     public final CassandraVersion cassandraVersion;

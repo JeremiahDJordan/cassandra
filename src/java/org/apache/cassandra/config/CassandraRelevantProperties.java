@@ -1350,7 +1350,7 @@ public enum CassandraRelevantProperties
     TEST_ACCORD_STORE_THREAD_CHECKS_ENABLED("cassandra.test.accord.store.thread_checks_enabled", "true"),
     TEST_ALLOW_LOCAL_STRATEGY("test.allow.local_strategy"),
     /** Directory with the Apache Cassandra 6.0 dtest jar for upgrades within the same major release. */
-    TEST_APACHE_60_DTEST_JAR_DIR("cassandra.test.apache_60_dtest_jar_dir"),
+    TEST_APACHE_60_DTEST_JAR_DIR("cassandra.test.apache_60_v11_dtest_jar_dir"),
     /** Directory with the Apache Cassandra dtest jar that mixed-cluster tests run their Apache nodes from. */
     TEST_APACHE_DTEST_JAR_DIR("cassandra.test.apache_dtest_jar_dir"),
     TEST_BBFAILHELPER_ENABLED("test.bbfailhelper.enabled"),

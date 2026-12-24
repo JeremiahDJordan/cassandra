@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.cql3.statements.schema;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -58,6 +59,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.io.compress.IDictionaryCompressor.DEFAULT_TRAINING_MIN_FREQUENCY;
 import static org.apache.cassandra.io.compress.IDictionaryCompressor.TRAINING_MIN_FREQUENCY_PARAMETER_NAME;
@@ -121,6 +123,29 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
         ClientState localState = state;
         if (localState != null)
             localState.resumeGuardrails();
+    }
+
+    @Override
+    public void validateAgain(ClusterMetadata metadata)
+    {
+        if (state != null)
+            validate(state);
+        checkCompatibility(metadata, Keyspaces.diff(metadata.schema.getKeyspaces(), apply(metadata)));
+
+        // the client doesn't need the same warning twice
+        List<String> warnings = ClientWarn.instance.getWarnings();
+        if (warnings != null)
+            for (int i = warnings.size() - 1; i > 0; i--)
+                if (warnings.indexOf(warnings.get(i)) < i)
+                    warnings.remove(i);
+    }
+
+    /** Only the node that gets the statement can check its own settings, such as its memtable configurations. */
+    private static void checkCompatibility(ClusterMetadata metadata, KeyspacesDiff diff)
+    {
+        String refusal = SchemaCompatibility.refusal(metadata, diff);
+        if (refusal != null)
+            throw new InvalidRequestException(refusal);
     }
 
     // TODO: validation should be performed during application
@@ -225,13 +250,10 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
         DseCompressors.checkSchemaChange(proposed);
         Dse51ColumnTypes.checkSchemaChange(proposed);
 
-        String refusal = SchemaCompatibility.refusal(metadata, localDiff);
-        if (refusal != null)
-            throw new InvalidRequestException(refusal);
+        checkCompatibility(metadata, localDiff);
 
-        ClusterMetadata result = commit(metadata);
-
-        KeyspacesDiff diff = Keyspaces.diff(metadata.schema.getKeyspaces(), result.schema.getKeyspaces());
+        Pair<ClusterMetadata, KeyspacesDiff> result = commit(metadata);
+        KeyspacesDiff diff = result.right;
         clientWarnings(diff).forEach(ClientWarn.instance::warn);
 
         // Even though the preliminary local application produced a non-empty diff, there may have been concurrent
@@ -253,14 +275,14 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
             createdResources(diff).forEach(r -> grantPermissionsOnResource(r, user));
 
         // if the changes affected accord, wait for accord to apply them
-        AccordTopology.awaitTopologyReadiness(diff, result.epoch);
+        AccordTopology.awaitTopologyReadiness(diff, result.left.epoch);
 
         return new ResultMessage.SchemaChange(schemaChangeEvent(diff));
     }
 
-    protected ClusterMetadata commit(ClusterMetadata metadata)
+    protected Pair<ClusterMetadata, KeyspacesDiff> commit(ClusterMetadata metadata)
     {
-        return Schema.instance.submit(this);
+        return Schema.instance.submitWithDiff(this, metadata);
     }
 
     protected void validateDefaultTimeToLive(TableParams params)

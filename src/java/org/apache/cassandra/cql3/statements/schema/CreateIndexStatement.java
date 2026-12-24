@@ -56,12 +56,14 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.transport.Event.SchemaChange.Target;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static com.google.common.collect.Iterables.transform;
@@ -254,8 +256,8 @@ public final class CreateIndexStatement extends AlterSchemaStatement
 
         Map<String, String> options = attrs.isCustom ? attrs.getOptions() : Collections.emptyMap();
 
-        // Apache can replay its built-in aliases, but does not have this node's trusted index aliases.
-        if (attrs.isCustom && !metadata.directory.commonSerializationVersion.isAtLeast(Version.DS_1))
+        // The nodes that apply the change know the built-in aliases, but may not have this node's trusted index aliases.
+        if (attrs.isCustom && !GossipSchemaCoordinator.isGossipMode(metadata))
         {
             String alias = options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME);
             if (!alias.contains(".") && !alias.equalsIgnoreCase("sai") && !alias.equalsIgnoreCase("StorageAttachedIndex"))
@@ -330,7 +332,20 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     }
 
     @Override
-    protected ClusterMetadata commit(ClusterMetadata metadata)
+    protected Pair<ClusterMetadata, KeyspacesDiff> commit(ClusterMetadata metadata)
+    {
+        validateCreatedSaiIndex(metadata);
+        return super.commit(metadata);
+    }
+
+    @Override
+    public void validateAgain(ClusterMetadata metadata)
+    {
+        super.validateAgain(metadata);
+        validateCreatedSaiIndex(metadata);
+    }
+
+    private void validateCreatedSaiIndex(ClusterMetadata metadata)
     {
         if (createdSaiIndex != null)
         {
@@ -339,8 +354,6 @@ public final class CreateIndexStatement extends AlterSchemaStatement
             // only the node that runs the statement checks its builds, not the nodes that apply the change
             StorageAttachedIndex.validateNoBuildOfDroppedIndex(createdSaiIndexTable, createdSaiIndex.name);
         }
-
-        return super.commit(metadata);
     }
 
     @Override

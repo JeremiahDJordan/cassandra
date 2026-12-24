@@ -66,7 +66,7 @@ public class StartupTest
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 ClusterMetadata metadata = new ClusterMetadata(Murmur3Partitioner.instance);
-                assertEquals(mode == StorageCompatibilityMode.CASSANDRA_6 ? Version.V10 : Version.DS_1, metadata.directory.commonSerializationVersion);
+                assertEquals(mode == StorageCompatibilityMode.CASSANDRA_6 ? Version.V11 : Version.DS_1_V11, metadata.directory.commonSerializationVersion);
             }
         }
         finally
@@ -106,7 +106,7 @@ public class StartupTest
         Directory upgraded = mixed.withNodeState(one, NodeState.LEFT);
         checkMetadataMode(upgraded, StorageCompatibilityMode.UPGRADING, true);
         checkMetadataMode(upgraded, StorageCompatibilityMode.NONE, true);
-        assertThatThrownBy(() -> checkMetadataMode(upgraded, StorageCompatibilityMode.CASSANDRA_6, true)).hasMessageContaining("1010");
+        assertThatThrownBy(() -> checkMetadataMode(upgraded, StorageCompatibilityMode.CASSANDRA_6, true)).hasMessageContaining("1011");
     }
 
     /**

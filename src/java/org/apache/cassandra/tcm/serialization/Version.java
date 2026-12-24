@@ -91,6 +91,8 @@ public enum Version
     /**
      * - Serialize AutoRepairParams when serializing TableParams
      * - Comments of tables, bodies of functions, WHERE clauses of views and INITCONDs can be longer than 64KiB
+     * - AlterSchema has the schema elements that changed instead of the statement
+     * - Initialize has the distributed system keyspaces in its base state
      */
     V11(11),
 
@@ -177,6 +179,15 @@ public enum Version
         return dataStaxLevel(required) == 0
                ? apacheBaseline(version) >= apacheBaseline(required)
                : dataStaxLevel(version) >= dataStaxLevel(required);
+    }
+
+    /**
+     * Whether a node of {@code version} can read metadata written in {@code written}, so neither its Apache baseline nor
+     * its DataStax level is lower.
+     */
+    public static boolean canRead(int version, int written)
+    {
+        return apacheBaseline(version) >= apacheBaseline(written) && dataStaxLevel(version) >= dataStaxLevel(written);
     }
 
     /**

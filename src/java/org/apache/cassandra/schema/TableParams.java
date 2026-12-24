@@ -22,6 +22,8 @@ import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.Map.Entry;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Objects;
@@ -720,6 +722,12 @@ public final class TableParams
 
         public TableParams deserialize(DataInputPlus in, Version version) throws IOException
         {
+            return deserialize(in, version, null, null);
+        }
+
+        /** The names of the keyspace and the table are for logging. */
+        TableParams deserialize(DataInputPlus in, Version version, @Nullable String keyspace, @Nullable String table) throws IOException
+        {
             TableParams.Builder builder = new TableParams.Builder();
             builder.comment(LongTextSerializer.instance.deserialize(in, version))
                    .bloomFilterFpChance(in.readDouble())
@@ -734,7 +742,7 @@ public final class TableParams
                    .memtable(version.isAtLeast(Version.V2) ? MemtableParams.getWithFallback(in.readUTF()) : MemtableParams.DEFAULT)
                    .caching(CachingParams.fromMap(deserializeMap(in)))
                    .compaction(CompactionParams.fromMap(deserializeMap(in)))
-                   .compression(CompressionParams.fromMap(deserializeMap(in)))
+                   .compression(CompressionParams.fromStoredMap(deserializeMap(in), keyspace, table))
                    .extensions(deserializeMapBB(in))
                    .cdc(in.readBoolean())
                    .readRepair(ReadRepairStrategy.fromString(in.readUTF()))

@@ -74,13 +74,13 @@ public class Apache60UpgradeTest extends UpgradeTestBase
             assertThat(dataFiles).hasSize(1).allMatch(name -> name.startsWith("ea-") && name.endsWith("-bti-Data.db"));
             UUID firstId = hostId(first);
             UUID secondId = hostId(second);
-            assertVersions(cluster, 10, 10);
+            assertVersions(cluster, 11, 11);
             // Replay from INITIALIZE_CMS, before the first snapshot records the system table definitions.
             assertRows(first.executeInternal("SELECT snapshot FROM system.metadata_snapshots"));
 
             // Move the CMS member first. The native Apache node must replay its changes.
             restart(cluster, 1, CURRENT_VERSION, "CASSANDRA_6");
-            assertVersions(cluster, 10, 10);
+            assertVersions(cluster, 11, 11);
             assertThat(hostId(first)).isEqualTo(firstId);
             for (String keyspace : new String[]{ "system_auth", "system_distributed", "system_traces" })
             {
@@ -95,7 +95,7 @@ public class Apache60UpgradeTest extends UpgradeTestBase
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.apache (k int PRIMARY KEY)"), false, second);
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT extra FROM %s.tbl WHERE k = 2"), ALL), row(21));
             restart(cluster, 2, CURRENT_VERSION, "CASSANDRA_6");
-            assertVersions(cluster, 10, 10);
+            assertVersions(cluster, 11, 11);
             assertThat(hostId(second)).isEqualTo(secondId);
             first.nodetoolResult("cms", "snapshot").asserts().success();
 
@@ -107,7 +107,7 @@ public class Apache60UpgradeTest extends UpgradeTestBase
             {
                 cluster.get(n).nodetoolResult("drain").asserts().success();
                 restart(cluster, n, apache, "NONE");
-                assertVersions(cluster, 10, 10);
+                assertVersions(cluster, 11, 11);
                 assertRows(cluster.get(n).executeInternal(withKeyspace("SELECT extra FROM %s.tbl WHERE k = 2")), row(21));
             }
             assertThat(hostId(first)).isEqualTo(firstId);
@@ -148,7 +148,7 @@ public class Apache60UpgradeTest extends UpgradeTestBase
 
     private static void assertApacheMetadata(IUpgradeableInstance node)
     {
-        // Both formats start with the metadata version as an unsigned vint. V10 takes one byte.
+        // Both formats start with the metadata version as an unsigned vint. V11 takes one byte.
         for (String query : new String[]{ "SELECT snapshot FROM system.metadata_snapshots",
                                          "SELECT transformation FROM system.local_metadata_log" })
         {
@@ -158,7 +158,7 @@ public class Apache60UpgradeTest extends UpgradeTestBase
                 for (Object[] row : rows)
                 {
                     ByteBuffer bytes = (ByteBuffer) row[0];
-                    assertThat(bytes.get(bytes.position())).as(query).isEqualTo((byte) 10);
+                    assertThat(bytes.get(bytes.position())).as(query).isEqualTo((byte) 11);
                 }
             });
         }

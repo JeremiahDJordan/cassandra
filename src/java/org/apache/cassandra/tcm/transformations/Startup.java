@@ -70,7 +70,7 @@ public class Startup implements Transformation
         // Prevent downgrade to a version that cannot read cluster metadata.
         // This protects against restarting a node with an older binary.
         int clusterVersion = prev.directory.minSerializationVersion();
-        if (nodeVersion.serializationVersion < clusterVersion)
+        if (!Version.canRead(nodeVersion.serializationVersion, clusterVersion))
         {
             return new Rejected(INVALID,
                                 String.format("Cannot start node: this node's metadata serialization version V%d " +

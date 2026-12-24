@@ -61,7 +61,7 @@ public class Apache60TopologyTest extends UpgradeTestBase
             Apache50ReadRefusalTest.assertKnownVersion(cluster, 2, 1, 14);
             Apache50RepairTest.repairBothWays(cluster, 10);
             restart(cluster, 1, CURRENT_VERSION, "UPGRADING");
-            assertVersions(cluster, 1010, 1010);
+            assertVersions(cluster, 1011, 1011);
             for (int n = 1; n <= 2; n++)
                 restart(cluster, n, CURRENT_VERSION, "NONE");
             Apache50RepairTest.repairBothWays(cluster, 20);
@@ -103,7 +103,7 @@ public class Apache60TopologyTest extends UpgradeTestBase
             restart(cluster, 1, CURRENT_VERSION, "CASSANDRA_6");
             restart(cluster, 2, CURRENT_VERSION, "CASSANDRA_6");
             restart(cluster, 2, CURRENT_VERSION, "UPGRADING");
-            assertVersions(cluster, 10, 1010);
+            assertVersions(cluster, 11, 1011);
 
             // Only the non-CMS member has started writing DataStax index components.
             IUpgradeableInstance departing = cluster.get(2);

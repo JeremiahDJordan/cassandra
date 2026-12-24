@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.cql3.validation.entities;
 
+
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -24,11 +25,14 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -55,12 +59,12 @@ public class Apache60SchemaTest extends CQLTester
     @Before
     public void registerApachePeer() throws Throwable
     {
-        // Start this node before adding a V10 peer to its directory.
+        // Start this node before adding a V11 peer to its directory.
         requireNetwork();
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
         peerId = ClusterMetadataTestHelper.register(peer, "dc1", "rack1");
         ClusterMetadata metadata = ClusterMetadata.current();
-        Directory directory = metadata.directory.withNodeVersion(peerId, new NodeVersion(new CassandraVersion("6.0.0"), Version.V10));
+        Directory directory = metadata.directory.withNodeVersion(peerId, new NodeVersion(new CassandraVersion("6.0.0"), Version.V11));
         ClusterMetadataTestHelper.commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
     }
 
@@ -73,7 +77,7 @@ public class Apache60SchemaTest extends CQLTester
     @Test
     public void testSchemaCompatibilityBeforeCommit() throws Throwable
     {
-        String table = KEYSPACE + ".apache_v10";
+        String table = KEYSPACE + ".apache_v11";
         executeNet("CREATE TABLE " + table + " (k int PRIMARY KEY, v int CHECK v > 0)");
         String addType = "ALTER TABLE " + table + " ADD d map<int, frozen<list<'DateRangeType'>>>";
         assertRefused(addType, "DateRangeType");
@@ -168,13 +172,34 @@ public class Apache60SchemaTest extends CQLTester
     @Test
     public void testCoordinatorSettings() throws Throwable
     {
-        String table = KEYSPACE + ".memtable_v10";
+        String table = KEYSPACE + ".memtable_v11";
         executeNet("CREATE TABLE " + table + " (k int PRIMARY KEY)");
         String statement = "ALTER TABLE " + table + " WITH memtable = 'trie_stage1'";
         assertInvalidMessageNet("trie_stage1", statement);
         // A change validated by another coordinator must survive different settings on the CMS.
         ClusterMetadataService.instance().commit(new AlterSchema((AlterSchemaStatement) QueryProcessor.parseStatement(statement, ClientState.forInternalCalls())));
         executeNet("ALTER TABLE " + table + " ADD other int");
+    }
+
+    /**
+     * The new table only gets a memtable configuration that Apache doesn't have once the statement is made again.
+     */
+    @Test
+    public void testChangeMadeAgain()
+    {
+        String source = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY)");
+        AlterSchemaStatement copy = parse("CREATE TABLE " + KEYSPACE + ".copied LIKE " + source);
+        ClusterMetadata validated = ClusterMetadata.current();
+        // another coordinator with other settings
+        ClusterMetadataService.instance().commit(new AlterSchema(parse("ALTER TABLE " + source + " WITH memtable = 'trie_stage1'")));
+
+        assertThatThrownBy(() -> Schema.instance.submitWithDiff(copy, validated)).isInstanceOf(InvalidRequestException.class).hasMessageContaining("trie_stage1");
+        assertThat(Schema.instance.getTableMetadata(KEYSPACE, "copied")).isNull();
+    }
+
+    private static AlterSchemaStatement parse(String statement)
+    {
+        return (AlterSchemaStatement) QueryProcessor.parseStatement(statement, ClientState.forInternalCalls());
     }
 
     @Test
@@ -184,10 +209,10 @@ public class Apache60SchemaTest extends CQLTester
         {
             IndexMetadata.loadTrustedIndexImplementations(StubIndex.class.getName());
             executeNet("CREATE TABLE " + KEYSPACE + ".alias_base (k int PRIMARY KEY, v int)");
-            String statement = "CREATE CUSTOM INDEX ON " + KEYSPACE + ".alias_base (v) USING 'StubIndex'";
+            String statement = "CREATE CUSTOM INDEX stub_index ON " + KEYSPACE + ".alias_base (v) USING 'StubIndex'";
             AlterSchemaStatement parsed = (AlterSchemaStatement) QueryProcessor.parseStatement(statement, ClientState.forInternalCalls());
-            parsed.apply(ClusterMetadata.current());
-            assertThat(parsed.cql()).contains(StubIndex.class.getName());
+            assertThat(parsed.apply(ClusterMetadata.current()).getNullable(KEYSPACE).getTableNullable("alias_base").indexes.get("stub_index").get().options)
+            .containsEntry(IndexTarget.CUSTOM_INDEX_OPTION_NAME, StubIndex.class.getName());
         }
         finally
         {

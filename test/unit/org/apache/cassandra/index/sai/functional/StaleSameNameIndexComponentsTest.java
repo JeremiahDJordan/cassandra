@@ -36,6 +36,9 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.CQLStatement;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -58,7 +61,10 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -207,10 +213,19 @@ public class StaleSameNameIndexComponentsTest extends SAITester
             writerArmed = true;
             createIndexAsync("CREATE INDEX " + INDEX + " ON %s(t) USING 'sai'");
             armedWriterHold.awaitHeld();
+            ClusterMetadata beforeDrop = ClusterMetadata.current();
             dropIndex("DROP INDEX %s." + INDEX);
+            String message = String.format(StorageAttachedIndex.DROPPED_INDEX_STILL_BUILDING_MESSAGE, INDEX);
             assertThatThrownBy(() -> createIndex("CREATE INDEX " + INDEX + " ON %s(a) USING 'sai'"))
             .isInstanceOf(InvalidRequestException.class)
-            .hasMessage(String.format(StorageAttachedIndex.DROPPED_INDEX_STILL_BUILDING_MESSAGE, INDEX));
+            .hasMessage(message);
+
+            // the index is dropped after the statement was validated
+            CQLStatement statement = QueryProcessor.parseStatement(formatQuery("CREATE INDEX " + INDEX + " ON %s(a) USING 'sai'"),
+                                                                   ClientState.forInternalCalls());
+            assertThatThrownBy(() -> Schema.instance.submitWithDiff((AlterSchemaStatement) statement, beforeDrop))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessage(message);
             armedWriterHold.release();
         }
         finally

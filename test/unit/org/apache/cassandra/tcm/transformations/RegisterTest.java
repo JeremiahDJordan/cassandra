@@ -88,6 +88,26 @@ public class RegisterTest
         assertEquals(ExceptionCode.INVALID, result.rejected().code);
     }
 
+    @Test
+    public void rejectsLowerApacheBaseline() throws UnknownHostException
+    {
+        NodeAddresses addresses = new NodeAddresses(InetAddressAndPort.getByName("127.0.0.1"));
+        for (Version clusterVersion : new Version[]{ Version.V11, Version.DS_1_V11 })
+        {
+            Directory directory = Directory.EMPTY
+                                  .unsafeWithNodeForTesting(new NodeId(1), addresses, LOCATION, new NodeVersion(NodeVersion.CURRENT.cassandraVersion, clusterVersion))
+                                  .withNodeState(new NodeId(1), NodeState.JOINED);
+            ClusterMetadata metadata = ClusterMetadataTestHelper.minimalForTesting(Murmur3Partitioner.instance)
+                                                                .transformer()
+                                                                .with(directory)
+                                                                .build().metadata;
+
+            NodeVersion version = new NodeVersion(NodeVersion.CURRENT.cassandraVersion, Version.DS_1);
+            assertTrue(new Register(new NodeAddresses(InetAddressAndPort.getByName("127.0.0.2")), LOCATION, version).execute(metadata).isRejected());
+            assertTrue(new Startup(new NodeId(1), addresses, version).execute(metadata).isRejected());
+        }
+    }
+
     /**
      * Tests that registering nodes with serialization version equal to or higher than
      * the cluster's commonSerializationVersion is allowed.

@@ -80,18 +80,18 @@ public class Apache60FunctionsTest extends ApacheMixedClusterTestBase
             await().atMost(1, TimeUnit.MINUTES).until(() -> cluster.get(2).executeInternal(withKeyspace("SELECT table_name FROM system_schema.tables WHERE keyspace_name = '%s' AND table_name = 'after_snapshot'")).length == 1);
             assertTrue(cluster.get(2).logs().grep(mark, "Enacted ForceSnapshot").getResult().size() > 0);
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT %s.f(4), %<s.a_sum(v) FROM %<s.grouped WHERE k = 1"), ALL), row(2, 4));
-            assertLowestVersion(cluster.get(2), 10);
+            assertLowestVersion(cluster.get(2), 11);
 
             Apache60UpgradeTest.restart(cluster, 2, CURRENT, "CASSANDRA_6");
-            Apache60UpgradeTest.assertVersions(cluster, 10, 10);
+            Apache60UpgradeTest.assertVersions(cluster, 11, 11);
             Apache60UpgradeTest.restart(cluster, 1, CURRENT, "UPGRADING");
-            Apache60UpgradeTest.assertVersions(cluster, 10, 1010);
+            Apache60UpgradeTest.assertVersions(cluster, 11, 1011);
             assertThatThrownBy(() -> schemaChangeOn(cluster.get(1), withKeyspace("CREATE FUNCTION %s.f_flagged (input int) CALLED ON NULL INPUT " +
                                                                                   "RETURNS int DETERMINISTIC LANGUAGE java AS 'return input;'")))
-            .hasMessageContaining("metadata serialization version of the cluster is V10");
+            .hasMessageContaining("metadata serialization version of the cluster is V11");
             Apache60UpgradeTest.restart(cluster, 2, CURRENT, "UPGRADING");
-            assertLowestVersion(cluster.get(1), 1010);
-            assertLowestVersion(cluster.get(2), 1010);
+            assertLowestVersion(cluster.get(1), 1011);
+            assertLowestVersion(cluster.get(2), 1011);
             schemaChangeOn(cluster.get(2), withKeyspace("CREATE FUNCTION %s.f_monotonic (input int) CALLED ON NULL INPUT RETURNS int " +
                                                       "DETERMINISTIC MONOTONIC LANGUAGE java AS 'return input / 2;'"));
             String groupBy = withKeyspace("SELECT k, %s.f_monotonic(c), count(*) FROM %<s.grouped WHERE k = 1 GROUP BY k, %<s.f_monotonic(c)");

@@ -44,7 +44,9 @@ import org.apache.cassandra.exceptions.UnknownKeyspaceException;
 import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.locator.LocalStrategy;
+import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.utils.Pair;
 
 public interface SchemaProvider
 {
@@ -52,6 +54,18 @@ public interface SchemaProvider
     int getNumberOfTables();
 
     ClusterMetadata submit(SchemaTransformation transformation);
+
+    /**
+     * @param validated the metadata that the caller applied the transformation to, which can have changed since then
+     * @return the metadata after the transformation was committed, which can have later changes too, and what the
+     * transformation itself changed
+     */
+    default Pair<ClusterMetadata, KeyspacesDiff> submitWithDiff(SchemaTransformation transformation, ClusterMetadata validated)
+    {
+        Keyspaces before = ClusterMetadata.current().schema.getKeyspaces();
+        ClusterMetadata committed = submit(transformation);
+        return Pair.create(committed, Keyspaces.diff(before, committed.schema.getKeyspaces()));
+    }
 
     default UUID getVersion()
     {

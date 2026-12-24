@@ -34,9 +34,11 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInstance;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -56,6 +58,7 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.dcAndRack;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.networkTopology;
 import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeCondition;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
 
 /*
@@ -82,6 +85,11 @@ public class UpdateSystemAuthAfterDCExpansionTest extends TestBaseImpl
                                                           SchemaConstants.AUTH_KEYSPACE_NAME, ROLES),
                                             username),
                                             row(username));
+    }
+
+    static String replication(IInvokableInstance instance)
+    {
+        return instance.callOnInstance(() -> Schema.instance.getKeyspaceMetadata(SchemaConstants.AUTH_KEYSPACE_NAME).params.replication.toString());
     }
 
     static void assertQueryThrowsConfigurationException(Cluster cluster, String query)
@@ -158,6 +166,8 @@ public class UpdateSystemAuthAfterDCExpansionTest extends TestBaseImpl
             cluster.bootstrap(config).startup();
 
             assertRolePresent(cluster.get(1));
+            // the new node replays the change from before dc2 existed
+            assertEquals(replication(cluster.get(1)), replication(cluster.get(2)));
 
             // Update options to make sure a replica is in the remote DC
             logger.debug("Altering '{}' keyspace to use NTS with dc1 & dc2", SchemaConstants.AUTH_KEYSPACE_NAME);

@@ -985,17 +985,17 @@ public class UFTest extends CQLTester
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
         NodeId peerId = ClusterMetadataTestHelper.register(peer, "dc1", "rack1");
         ClusterMetadata metadata = ClusterMetadata.current();
-        Directory directory = metadata.directory.withNodeVersion(peerId, new NodeVersion(new CassandraVersion("6.0.0"), Version.V10));
+        Directory directory = metadata.directory.withNodeVersion(peerId, new NodeVersion(new CassandraVersion("6.0.0"), Version.V11));
         ClusterMetadataTestHelper.commit(new ForceSnapshot(metadata.transformer().with(directory).build().metadata));
         try
         {
             for (String flags : Arrays.asList("DETERMINISTIC", "MONOTONIC", "MONOTONIC ON input"))
             {
                 String statement = String.format(function, "f_flagged", flags);
-                assertInvalidMessageNet("DETERMINISTIC and MONOTONIC functions are not supported while the metadata serialization version of the cluster is V10", statement);
+                assertInvalidMessageNet("DETERMINISTIC and MONOTONIC functions are not supported while the metadata serialization version of the cluster is V11", statement);
                 assertCommitRejected(statement);
             }
-            assertInvalidMessageNet("DETERMINISTIC aggregates are not supported while the metadata serialization version of the cluster is V10", aggregate);
+            assertInvalidMessageNet("DETERMINISTIC aggregates are not supported while the metadata serialization version of the cluster is V11", aggregate);
             assertCommitRejected(aggregate);
             executeNet(String.format(function, "f_unflagged", ""));
 
@@ -1080,7 +1080,9 @@ public class UFTest extends CQLTester
                                                             false,
                                                             Collections.emptyList(),
                                                             new InvalidRequestException("foo bar is broken"));
-        SchemaTestUtil.addOrUpdateKeyspace(ksm.withSwapped(ksm.userFunctions.without(f.name(), f.argTypes()).with(broken)), false);
+        KeyspaceMetadata withBroken = ksm.withSwapped(ksm.userFunctions.without(f.name(), f.argTypes()).with(broken));
+        // not through Schema, which would submit the function in serialized form
+        ClusterMetadataService.instance().commit(new AlterSchema(SchemaTestUtil.toTransformation(metadata -> metadata.schema.getKeyspaces().withAddedOrUpdated(withBroken))));
 
         assertInvalidThrowMessage("foo bar is broken", InvalidRequestException.class,
                                   "SELECT key, " + fName + "(dval) FROM %s");

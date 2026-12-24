@@ -40,12 +40,12 @@ public class NodeVersionTest
         try
         {
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
-            assertEquals(Version.DS_1, NodeVersion.fromCassandraVersion(null).serializationVersion());
+            assertEquals(Version.DS_1_V11, NodeVersion.fromCassandraVersion(null).serializationVersion());
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_6);
-            assertEquals(Version.V10, NodeVersion.fromCassandraVersion(null).serializationVersion());
-            assertEquals(Version.V10, new Directory().commonSerializationVersion);
+            assertEquals(Version.V11, NodeVersion.fromCassandraVersion(null).serializationVersion());
+            assertEquals(Version.V11, new Directory().commonSerializationVersion);
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
-            assertEquals(Version.DS_1, new Directory().commonSerializationVersion);
+            assertEquals(Version.DS_1_V11, new Directory().commonSerializationVersion);
         }
         finally
         {
