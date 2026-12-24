@@ -113,6 +113,12 @@ public class ReversedType<T> extends AbstractType<T>
     }
 
     @Override
+    public boolean hasExactByteComparableOrder()
+    {
+        return false; // empty values can be before the others, as they are for the base type
+    }
+
+    @Override
     public <V> V fromComparableBytes(ValueAccessor<V> accessor, ByteSource.Peekable comparableBytes, ByteComparable.Version version)
     {
         return baseType.fromComparableBytes(accessor, ReversedPeekableByteSource.of(comparableBytes), version);

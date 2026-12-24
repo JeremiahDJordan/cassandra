@@ -25,9 +25,16 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.apache.cassandra.db.rows.BufferCellData;
+import org.apache.cassandra.db.rows.PackedCells;
+import org.apache.cassandra.db.rows.PackedCellsBuilder;
+import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.junit.AfterClass;
 import org.junit.Test;
 
@@ -909,6 +916,86 @@ public class TrieTableFormatTest extends CQLTester
             assertRows(execute(queries.get(i)), expected.get(i));
     }
 
+    /// Elements can have times below the ones that their partition is encoded against.
+    @Test
+    public void testPackedCellsBelowTheStatsOfTheirPartition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, m map<int, int>)");
+        TableMetadata metadata = currentTableMetadata();
+        EncodingStats stats = new EncodingStats(1_000_000L, 1_700_000_000L, 5000);
+        SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), stats);
+        PackedCellsBuilder cells = new PackedCellsBuilder();
+        cells.add(ByteBufferUtil.bytes(1), new BufferCellData(ByteBufferUtil.bytes(10), 1000L, 1_600_000_000L, 100, false));
+        cells.add(ByteBufferUtil.bytes(2), new BufferCellData(ByteBufferUtil.bytes(20), 2_000_000L, 1_700_000_100L, 6000, false));
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            TrieCellCodec.serializePackedCells(cells, null, header, out);
+            PackedCells.Reader reader = new PackedCells(out.asNewBuffer(), stats, null, null).reader();
+            for (int i = 0; i < cells.count(); i++)
+            {
+                assertTrue(reader.next());
+                assertEquals(cells.cell(i).toString(), reader.cell().toString());
+                assertEquals(cells.path(i), reader.path());
+            }
+            assertFalse(reader.next());
+        }
+    }
+
+    /// Collections of every size are read the same from an sstable as from the memtable, whole and by element, also after
+    /// others were dropped and added again.
+    @Test
+    public void testReadsOfCollectionsOfAllSizes() throws Throwable
+    {
+        String udt = createType("CREATE TYPE %s (a int, b text)");
+        createTable("CREATE TABLE %s (pk int, ck int, gone map<text, text>, m map<text, text>, s set<int>, l list<text>, u " + udt + ", z int, sm map<int, text> static, "
+                    + "PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        int[] sizes = { 1, 2, 60, 130, 700 };
+        for (int ck = 0; ck < sizes.length; ck++)
+        {
+            Map<String, String> m = new TreeMap<>();
+            Set<Integer> s = new TreeSet<>();
+            List<String> l = new ArrayList<>();
+            for (int i = 0; i < sizes[ck]; i++)
+            {
+                m.put(i == 0 ? "" : "key" + i, i == 1 ? "" : "value" + i);
+                s.add(i - 1);
+                l.add("element" + i);
+            }
+            execute("INSERT INTO %s (pk, ck, gone, m, s, l, u, z) VALUES (1, ?, ?, ?, ?, ?, {a: 1, b: null}, 1) USING TIMESTAMP 10", ck, m, m, s, l);
+            execute("UPDATE %s USING TIMESTAMP 20 SET m['key1'] = 'newer', s = s + {77} WHERE pk = 1 AND ck = ?", ck);
+            execute("UPDATE %s USING TIMESTAMP 20 AND TTL 100000 SET m['key3'] = 'expiring' WHERE pk = 1 AND ck = ?", ck);
+            execute("DELETE m['key2'], s[0] FROM %s USING TIMESTAMP 30 WHERE pk = 1 AND ck = ?", ck);
+        }
+        execute("UPDATE %s SET sm = {1: 'one', 2: 'two'} WHERE pk = 1");
+        execute("ALTER TABLE %s DROP gone");
+        execute("ALTER TABLE %s ADD gone map<text, text>");
+        execute("UPDATE %s SET gone = gone + {'back': 'again'} WHERE pk = 1 AND ck = 2");
+
+        List<String> queries = new ArrayList<>();
+        for (String selection : List.of("*", "m", "gone", "m['key1'], m['key2'], m['key3']", "m['']", "m['key55']", "m['key1'..'key3']", "s[77], s[0]", "s[-1..5]", "u, l", "u.a, z", "sm[2]", "sm"))
+            for (String restriction : List.of("", " AND ck = 2", " AND ck >= 1", " AND ck IN (0, 4)", " ORDER BY ck DESC"))
+                queries.add("SELECT " + selection + " FROM %s WHERE pk = 1" + restriction);
+        List<Object[][]> expected = new ArrayList<>();
+        for (String query : queries)
+            expected.add(getRows(execute(query)));
+        SSTableFormat<?, ?> prev = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+        try
+        {
+            flush();
+            for (int i = 0; i < queries.size(); i++)
+                assertRows(execute(queries.get(i)), expected.get(i));
+            compact();
+            for (int i = 0; i < queries.size(); i++)
+                assertRows(execute(queries.get(i)), expected.get(i));
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(prev);
+        }
+    }
+
     @Test
     public void testOverlappingComplexSliceFilter() throws Throwable
     {
@@ -1109,13 +1196,16 @@ public class TrieTableFormatTest extends CQLTester
                 InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> mutator = deletions.mutator(TrieBackedPartition.mergeTombstoneRanges(), x -> false);
                 for (TrieTombstoneMarker.Kind kind : TrieTombstoneMarker.Kind.values())
                 {
+                    // sstables have the deletions of columns at the nodes of these
+                    if (kind == TrieTombstoneMarker.Kind.COLUMN)
+                        continue;
                     byte[] path = { 0x40, (byte) kind.ordinal() };
                     mutator.apply(RangeTrie.branch(ByteComparable.preencoded(version, path), version, TrieTombstoneMarker.covering(timestamp, 1_700_000_000L, kind)));
                     path[0] = 0x41;
                     mutator.apply(RangeTrie.point(ByteComparable.preencoded(version, path), version, true, TrieTombstoneMarker.point(timestamp, 1_700_000_000L, kind)));
                 }
                 TrieSchemaNormalizer.applyLevelMarkerBothSides(mutator, new byte[]{ 0x40, 0x02 }, TrieTombstoneMarker.LevelMarker.ROW);
-                TrieSchemaNormalizer.applyLevelMarkerBothSides(mutator, new byte[]{ 0x42 }, TrieTombstoneMarker.LevelMarker.COLUMN);
+                TrieSchemaNormalizer.applyLevelMarkerBothSides(mutator, new byte[]{ 0x42 }, TrieTombstoneMarker.LevelMarker.ROW);
                 // Points inside a wider deletion.
                 mutator.apply(RangeTrie.branch(ByteComparable.preencoded(version, new byte[]{ 0x41 }), version, TrieTombstoneMarker.covering(Long.MIN_VALUE + 1, 1_600_000_000L, TrieTombstoneMarker.Kind.ROW)));
 

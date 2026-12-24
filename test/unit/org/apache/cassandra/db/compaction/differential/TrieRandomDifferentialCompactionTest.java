@@ -39,11 +39,13 @@ import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.compaction.writers.MaxSSTableSizeWriter;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DIFFERENTIAL_EXAMPLES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DIFFERENTIAL_SEED;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_SSTABLE_MAX_PACKED_CELLS_SIZE;
 import static org.junit.Assert.assertEquals;
 
 /**
@@ -63,6 +65,11 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
     private static final String[] COMPLEX_TYPES = { "set<int>", "set<text>", "set<decimal>", "map<text, int>", "map<int, text>",
                                                     "map<frozen<tuple<int, text>>, blob>", "list<int>", "list<text>" };
     private static final int[] TTLS = { 100, 5000, 1000000 };
+    private static final int PACKED_SIZE_OF_SOME = 40;
+    /** Limits of the size of the collections that trie sstables pack, for all, none and some of those here. */
+    private static final int[] PACKED_SIZES = { 16384, 0, PACKED_SIZE_OF_SOME };
+    private boolean changesPackedSize;
+    private final WithProperties properties = new WithProperties();
 
     @Parameterized.Parameter
     public String format;
@@ -87,6 +94,7 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
     @After
     public void restoreFormat()
     {
+        properties.close();
         restoreSelectedFormat();
         DatabaseDescriptor.setReadThresholdsEnabled(readThresholdsEnabled);
     }
@@ -123,6 +131,12 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
         }
     }
 
+    @Override
+    protected boolean packsSameElementsAlike()
+    {
+        return !changesPackedSize && TRIE_SSTABLE_MAX_PACKED_CELLS_SIZE.getInt() != PACKED_SIZE_OF_SOME;
+    }
+
     private static final class Column
     {
         final String name;
@@ -143,6 +157,8 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
     private final class Example
     {
         private final Random random;
+        /** Another one, so that the limits don't change which table a seed gives. */
+        private final Random packedSizes;
         private final DifferentialTimestamps timestamps;
         private final List<Column> partitionKey = new ArrayList<>();
         private final List<Column> clustering = new ArrayList<>();
@@ -163,6 +179,7 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
         Example(long seed)
         {
             random = new Random(seed);
+            packedSizes = new Random(seed);
             timestamps = DifferentialTimestamps.forSeed(seed);
             addColumns(partitionKey, "pk", 1 + random.nextInt(2), KEY_TYPES);
             addColumns(clustering, "ck", random.nextInt(4), KEY_TYPES);
@@ -208,6 +225,8 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
 
         void run() throws Throwable
         {
+            changesPackedSize = packedSizes.nextBoolean();
+            pickPackedSize();
             createTable();
             ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
             cfs.disableAutoCompaction();
@@ -222,6 +241,8 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
                     write();
                 if (random.nextInt(8) == 0)
                     changeSchema();
+                if (changesPackedSize)
+                    pickPackedSize();
                 run("-- flush");
                 TrieRandomDifferentialCompactionTest.this.flush();
             }
@@ -231,9 +252,12 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
                 return;
 
             long now = FBUtilities.nowInSeconds();
-            assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskWithFixedNow(now), cfs.gcBefore(now));
-            for (long later : new long[]{ now + 200, now + 10000, now + 2000000 })
+            for (long later : new long[]{ now, now + 200, now + 10000, now + 2000000 })
+            {
+                if (changesPackedSize)
+                    pickPackedSize();
                 assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskWithFixedNow(later), cfs.gcBefore(later));
+            }
             for (SSTableReader sstable : cfs.getLiveSSTables())
                 assertTrieMatchesBti(cfs, Collections.singleton(sstable), taskWithFixedNow(now + 10000), cfs.gcBefore(now + 10000));
 
@@ -250,11 +274,18 @@ public class TrieRandomDifferentialCompactionTest extends TrieDifferentialCompac
 
             List<String> before = select(false);
             assertEquals(before, select(true));
+            if (changesPackedSize)
+                pickPackedSize();
             commitCompaction(cfs, cfs.getLiveSSTables(), cfs.gcBefore(now), () -> now);
             assertEquals(before, select(false));
             assertEquals(before, select(true));
             if (!cfs.getLiveSSTables().isEmpty())
                 assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskWithFixedNow(now + 10000), cfs.gcBefore(now + 10000));
+        }
+
+        private void pickPackedSize()
+        {
+            properties.set(TRIE_SSTABLE_MAX_PACKED_CELLS_SIZE, PACKED_SIZES[packedSizes.nextInt(PACKED_SIZES.length)]);
         }
 
         private TaskFactory taskOver(Range<Token> range, long now)

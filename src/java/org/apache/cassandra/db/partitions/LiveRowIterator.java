@@ -26,6 +26,7 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.Unfiltered;
@@ -37,7 +38,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
-/// The rows of a partition without deletions, built in one walk of its trie.
+/// The rows of a partition without a deletion branch, built in one walk of its trie.
 final class LiveRowIterator extends AbstractUnfilteredRowIterator
 {
     private final Cursor<Object> cursor;
@@ -93,11 +94,21 @@ final class LiveRowIterator extends AbstractUnfilteredRowIterator
         builder.addPrimaryKeyLivenessInfo((LivenessInfo) next);
         while ((next = cursor.advanceToContent(path)) != null && !(next instanceof LivenessInfo))
         {
+            boolean isPacked = next instanceof PackedCells;
             // Complex columns have markers too.
-            if (!(next instanceof CellData))
+            if (!isPacked && !(next instanceof CellData))
                 continue;
             int index = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, rowEnd, path.keyPos, columnEnd);
             ColumnMetadata column = regularColumns.getSimple(index);
+            if (isPacked)
+            {
+                DeletionTime deletion = ((PackedCells) next).deletion();
+                if (!deletion.isLive())
+                    builder.addComplexDeletion(column, deletion);
+                for (PackedCells.Reader cell = ((PackedCells) next).reader(); cell.next(); )
+                    builder.addCell(cell.toCell(column));
+                continue;
+            }
             CellPath cellPath = column.isComplex()
                                 ? TrieBackedRow.cellPath(column, ByteSource.preencoded(path.keyBytes, columnEnd[0], path.keyPos - columnEnd[0]))
                                 : null;

@@ -56,9 +56,9 @@ public class StartupMessage extends Message.Request
     public static final String PAGE_UNIT = "PAGE_UNIT";
     public static final String SERVER_VERSION = "SERVER_VERSION";
     public static final String PRODUCT_TYPE = "PRODUCT_TYPE";
-    /// Negotiated `TRIE_FORMAT` version `"1"` covers the `OnDiskTrie` node layout, `OSS50` byte-comparable key
-    /// encoding, `TrieCellCodec` payload tags, [TrieLayoutDescriptor], and `TRIE_ROWS` segments including optional
-    /// per-segment row ordering and column remapping.
+    /// Negotiated `TRIE_FORMAT` version `"1"` covers the compact `OnDiskTrie` node layout, `OSS50` byte-comparable key
+    /// encoding, `TrieCellCodec` payload tags with the payloads of [org.apache.cassandra.db.rows.PackedCells],
+    /// [TrieLayoutDescriptor], and `TRIE_ROWS` segments including optional per-segment row ordering and column remapping.
     public static final String TRIE_FORMAT = "TRIE_FORMAT";
     public static final List<String> SUPPORTED_TRIE_FORMATS = Collections.singletonList("1");
 

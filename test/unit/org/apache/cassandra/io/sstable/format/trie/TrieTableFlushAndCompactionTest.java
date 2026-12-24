@@ -22,8 +22,10 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
@@ -78,6 +80,7 @@ import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.compress.EncryptorTest;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.IScrubber;
@@ -657,6 +660,44 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         }
     }
 
+    /// A deletion of a collection that is purged covers an older one in an sstable whose row has nothing else.
+    @Test
+    public void testPurgedDeletionOfCollectionCoversOlderOne() throws Throwable
+    {
+        List<String> bti = compactDeletionsOfCollection(BtiFormat.getInstance());
+        List<String> trie = compactDeletionsOfCollection(TrieTableFormat.getInstance());
+        assertEquals(bti, trie);
+    }
+
+    private List<String> compactDeletionsOfCollection(SSTableFormat<?, ?> format) throws Throwable
+    {
+        DatabaseDescriptor.setSelectedSSTableFormat(format);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND gc_grace_seconds = 864000");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        PartitionUpdate.SimpleBuilder older = PartitionUpdate.simpleBuilder(cfs.metadata(), 1).timestamp(2).nowInSec(109);
+        older.row(1).delete("m");
+        older.buildAsMutation().apply();
+        flush();
+        PartitionUpdate.SimpleBuilder newer = PartitionUpdate.simpleBuilder(cfs.metadata(), 1).timestamp(8).nowInSec(103);
+        newer.row(1).add("v", 1).add("m", Collections.singletonMap(1, 1));
+        newer.buildAsMutation().apply();
+        flush();
+        try (CompactionTasks tasks = cfs.getCompactionStrategy().getUserDefinedTasks(cfs.getLiveSSTables(), 105))
+        {
+            for (AbstractCompactionTask task : tasks)
+                task.execute();
+        }
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        List<String> rows = new ArrayList<>();
+        try (UnfilteredRowIterator it = partitionOf(sstable, 1))
+        {
+            while (it.hasNext())
+                rows.add(it.next().toString(cfs.metadata(), true));
+        }
+        return rows;
+    }
+
     /// The deletions of a partition are recorded when they are merged, but only up to a number of them.
     @Test
     public void testCompactionOfRangesLeavesTheSameAsBti() throws Throwable
@@ -894,6 +935,57 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         assertRows(execute("SELECT pk, ck, payload FROM %s WHERE pk = 2"), row(2, 1, "small"));
     }
 
+    /// Deletions of collections, with and without elements, arrive the same in both ways of streaming.
+    @Test
+    public void testStreamingOfDeletedCollections() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, m map<int, int>, sm map<int, int> static, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        Map<Integer, Integer> large = new HashMap<>();
+        for (int i = 0; i < 1000; i++)
+            large.put(i, i);
+        execute("INSERT INTO %s (pk, ck, m, sm) VALUES (1, 1, ?, {1: 1}) USING TIMESTAMP 100", large);
+        execute("INSERT INTO %s (pk, ck, m) VALUES (1, 2, {1: 1}) USING TIMESTAMP 100");
+        execute("DELETE m FROM %s USING TIMESTAMP 100 WHERE pk = 1 AND ck = 3");
+        execute("DELETE m[1], m[2] FROM %s USING TIMESTAMP 100 WHERE pk = 1 AND ck IN (1, 2, 4)");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader source = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        List<String> expected = rowsOf(source, 1);
+        boolean prevEntire = DatabaseDescriptor.streamEntireSSTables();
+        StorageCompatibilityMode prevMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+            for (boolean entire : new boolean[]{ false, true })
+            {
+                Set<SSTableReader> before = new HashSet<>(cfs.getLiveSSTables());
+                DatabaseDescriptor.setStreamEntireSSTables(entire);
+                DseStreamTestUtil.streamToThisNode(cfs, source, entire);
+                SSTableReader received = Iterables.getOnlyElement(Sets.difference(cfs.getLiveSSTables(), before));
+                assertEquals(expected, rowsOf(received, 1));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(prevMode);
+            DatabaseDescriptor.setStreamEntireSSTables(prevEntire);
+        }
+    }
+
+    private List<String> rowsOf(SSTableReader sstable, int pk) throws Throwable
+    {
+        List<String> rows = new ArrayList<>();
+        try (UnfilteredRowIterator it = partitionOf(sstable, pk))
+        {
+            rows.add(it.staticRow().toString(sstable.metadata(), true));
+            while (it.hasNext())
+                rows.add(it.next().toString(sstable.metadata(), true));
+        }
+        return rows;
+    }
+
     @Test
     public void testInvalidRowDeletionMarkedSuspectOnReadAndCompaction() throws Throwable
     {
@@ -1069,6 +1161,34 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
             SSTableReader sstable = Iterables.getOnlyElement(flushOverlapping("USING TIMESTAMP 1", value));
             DatabaseDescriptor.setMaxValueSize(2 * 1024 * 1024);
             assertCompactionBlames(sstable);
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaxValueSize(maxValueSize);
+        }
+    }
+
+    @Test
+    public void testPackedElementLongerThanMaxValueSize() throws Throwable
+    {
+        int maxValueSize = DatabaseDescriptor.getMaxValueSize();
+        try (WithProperties packedSize = new WithProperties().set(CassandraRelevantProperties.TRIE_SSTABLE_MAX_PACKED_CELLS_SIZE, 4 << 20))
+        {
+            Map<Integer, String> m = Map.of(1, "x".repeat((2 << 20) + 10));
+            for (String write : new String[]{ "INSERT INTO %s (pk, ck, m) VALUES (0, 1, ?)", "UPDATE %s SET m = m + ? WHERE pk = 0 AND ck = 1" })
+            {
+                createTable("CREATE TABLE %s (pk int, ck int, m map<int, text>, PRIMARY KEY (pk, ck)) " +
+                            "WITH memtable = 'trie' AND compression = {'enabled': 'false'}");
+                disableCompaction();
+                execute("INSERT INTO %s (pk, ck, m) VALUES (0, 0, {1: 'other'})");
+                flush();
+                Set<SSTableReader> others = new HashSet<>(getCurrentColumnFamilyStore().getLiveSSTables());
+                execute(write, m);
+                flush();
+                DatabaseDescriptor.setMaxValueSize(2 << 20);
+                assertCompactionBlames(Iterables.getOnlyElement(Sets.difference(getCurrentColumnFamilyStore().getLiveSSTables(), others)));
+                DatabaseDescriptor.setMaxValueSize(maxValueSize);
+            }
         }
         finally
         {

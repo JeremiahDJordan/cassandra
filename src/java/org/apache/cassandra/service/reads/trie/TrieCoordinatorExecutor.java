@@ -471,27 +471,7 @@ public final class TrieCoordinatorExecutor
             return new TrieDataResolver.ResolvedRead(dataRsp, null);
         }
 
-        boolean allMatch = true;
-        try
-        {
-            ByteBuffer expectedDigest = dataRsp.digest();
-            for (int i = 0; i < respondingPayloads.size(); i++)
-            {
-                if (!expectedDigest.equals(respondingPayloads.get(i).digest()))
-                {
-                    allMatch = false;
-                    break;
-                }
-            }
-        }
-        catch (Throwable t)
-        {
-            for (int i = 0; i < respondingPayloads.size(); i++)
-                respondingPayloads.get(i).release();
-            throw t;
-        }
-
-        if (allMatch)
+        if (areEqual(dataRsp, respondingPayloads, plan.command))
         {
             releaseAllBut(dataRsp, respondingPayloads);
             return new TrieDataResolver.ResolvedRead(dataRsp, null);
@@ -569,7 +549,42 @@ public final class TrieCoordinatorExecutor
         }
     }
 
-    private static void releaseAllBut(TrieReadResponse used, List<TrieReadResponse> responses)
+    /// Whether the replica knows the same columns as this node. If not, its response can have cells of a column that is not known
+    /// here, which a digest needs the type of.
+    private static boolean hasSchemaOf(ReadCommand command, TrieReadResponse.TrieDataResponse data)
+    {
+        return data.tableSchemaVersion.equals(TrieReadMergeResolver.tableSchemaVersion(command.metadata()));
+    }
+
+    /// Whether all responses have the digest of `data`, which is one of them, so that it can be used. Releases them if it fails.
+    private static boolean areEqual(TrieReadResponse.TrieDataResponse data, List<TrieReadResponse> responses, ReadCommand command)
+    {
+        try
+        {
+            for (int i = 0; i < responses.size(); i++)
+            {
+                if (!responses.get(i).isDigestResponse() && !hasSchemaOf(command, (TrieReadResponse.TrieDataResponse) responses.get(i)))
+                    return false;
+            }
+            ByteBuffer expectedDigest = data.withMetadata(command.metadata()).digest();
+            for (int i = 0; i < responses.size(); i++)
+            {
+                TrieReadResponse response = responses.get(i);
+                if (!response.isDigestResponse())
+                    ((TrieReadResponse.TrieDataResponse) response).withMetadata(command.metadata());
+                if (!expectedDigest.equals(response.digest()))
+                    return false;
+            }
+            return true;
+        }
+        catch (Throwable t)
+        {
+            releaseAllBut(null, responses);
+            throw t;
+        }
+    }
+
+    private static void releaseAllBut(@Nullable TrieReadResponse used, List<TrieReadResponse> responses)
     {
         for (int i = 0; i < responses.size(); i++)
         {

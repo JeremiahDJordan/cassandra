@@ -655,7 +655,7 @@ public abstract class TrieDifferentialCompactionTester extends DifferentialCorpu
      * The merger copies partitions and rows with their statistics: they must be what the writer collects when it's given the
      * same data row by row. The iterators count some deleted data as well, so this is for sstables without deletions.
      */
-    private static void assertSameStatsAsWrittenByRow(ColumnFamilyStore cfs, TrieTableReader sstable)
+    private void assertSameStatsAsWrittenByRow(ColumnFamilyStore cfs, TrieTableReader sstable)
     {
         Map<DecoratedKey, LiveSummary> summaries = liveSummaries(sstable);
         if (summaries.containsValue(null))
@@ -675,8 +675,12 @@ public abstract class TrieDifferentialCompactionTester extends DifferentialCorpu
 
             for (Map.Entry<DecoratedKey, LiveSummary> entry : liveSummaries(rewritten).entrySet())
             {
-                if (entry.getValue() != null)
+                if (entry.getValue() == null)
+                    continue;
+                if (packsSameElementsAlike())
                     assertEquals("summary of " + entry.getKey(), entry.getValue(), summaries.get(entry.getKey()));
+                else
+                    assertEquals("summary of " + entry.getKey(), withoutDataSizes(entry.getValue()), withoutDataSizes(summaries.get(entry.getKey())));
             }
         }
         finally
@@ -684,6 +688,21 @@ public abstract class TrieDifferentialCompactionTester extends DifferentialCorpu
             rewritten.selfRef().release();
             deleteFiles(rewrittenDescriptor);
         }
+    }
+
+    /**
+     * Whether collections with the same live elements are all packed, or all not. A summary counts the paths of elements as
+     * they are written, and a copied collection stays packed or not as it was in its sstable. That can have been written
+     * with another size limit, or with deleted elements that were purged since.
+     */
+    protected boolean packsSameElementsAlike()
+    {
+        return true;
+    }
+
+    private static String withoutDataSizes(LiveSummary summary)
+    {
+        return String.valueOf(summary).replaceAll("[dD]ataSize=\\d+", "");
     }
 
     /** The summary of each partition, or null for one that has none. */

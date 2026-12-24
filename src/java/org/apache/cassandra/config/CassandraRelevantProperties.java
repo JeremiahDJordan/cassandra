@@ -1394,6 +1394,12 @@ public enum CassandraRelevantProperties
      */
     TRIE_MEMTABLE_SHARD_LOCK_FAIRNESS("cassandra.trie.memtable.shard.lock.fairness", "false"),
 
+    /**
+     * The size in bytes up to which the cells of a non-frozen collection or user type are written together in sstables of
+     * the trie format. 0 writes each cell on its own.
+     */
+    TRIE_SSTABLE_MAX_PACKED_CELLS_SIZE("cassandra.sstable.trie.max_packed_cells_size", "16384"),
+
     TRIGGERS_DIR("cassandra.triggers_dir"),
     TRUNCATE_BALLOT_METADATA("cassandra.truncate_ballot_metadata"),
     /**

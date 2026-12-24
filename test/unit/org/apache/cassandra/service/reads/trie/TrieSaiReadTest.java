@@ -22,9 +22,12 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -897,6 +900,58 @@ public class TrieSaiReadTest extends SAITester
         {
             releaseTrackedResponses();
             DatabaseDescriptor.setTrieReadPathEnabled(false);
+        }
+    }
+
+    /// Elements of collections on both sides of the size up to which trie sstables pack them, whose deletions are in another
+    /// sstable or the memtable.
+    @Test
+    public void testIndexedCollectionsDeletedInOtherSources() throws Throwable
+    {
+        SSTableFormat<?, ?> previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        try
+        {
+            for (SSTableFormat<?, ?> format : Arrays.asList(BtiFormat.getInstance(), TrieTableFormat.getInstance()))
+            {
+                DatabaseDescriptor.setSelectedSSTableFormat(format);
+                createTable("CREATE TABLE %s (pk int, ck int, b int, m map<int, text>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+                createIndex("CREATE CUSTOM INDEX ON %s(values(m)) USING 'StorageAttachedIndex'");
+                disableCompaction();
+                for (int ck = 0; ck < 8; ck++)
+                {
+                    Map<Integer, String> m = new HashMap<>();
+                    for (int i = 0; i < (ck % 2 == 0 ? 3 : 700); i++)
+                        m.put(i, "v" + i);
+                    execute("INSERT INTO %s (pk, ck, m) VALUES (1, ?, ?)", ck, m);
+                }
+                flush();
+                execute("DELETE m FROM %s WHERE pk = 1 AND ck IN (0, 1)");
+                execute("UPDATE %s SET m = {1 : 'other'} WHERE pk = 1 AND ck IN (2, 3)");
+                flush();
+                execute("DELETE m FROM %s WHERE pk = 1 AND ck IN (4, 5)");
+                for (int stage = 0; stage < 4; stage++)
+                {
+                    if (stage == 1)
+                        execute("ALTER TABLE %s ADD a int");
+                    else if (stage == 2)
+                        flush();
+                    else if (stage == 3)
+                        compact();
+                    for (boolean enabled : new boolean[]{ false, true })
+                    {
+                        DatabaseDescriptor.setTrieReadPathEnabled(enabled);
+                        assertRowsNet(executeNet("SELECT ck FROM %s WHERE m CONTAINS 'v1'"), row(6), row(7));
+                        assertRowsNet(executeNet("SELECT ck, m FROM %s WHERE m CONTAINS 'other'"),
+                                      row(2, Map.of(1, "other")),
+                                      row(3, Map.of(1, "other")));
+                        assertRowsNet(executeNet("SELECT ck FROM %s WHERE m CONTAINS 'v600'"), row(7));
+                    }
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
         }
     }
 }

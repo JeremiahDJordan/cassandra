@@ -54,11 +54,13 @@ public final class TrieCellCodec
     // The types that are combined with flags, which take the bits below them.
     public static final int TYPE_LIVENESS = 0x20;
     public static final int TYPE_CELL = 0x40;
+    /// The cells of a complex column in one payload, see [PackedCells].
+    public static final int TYPE_PACKED_CELLS = 0x80;
 
-    private static final int IS_DELETED = 0x01;
-    private static final int IS_EXPIRING = 0x02;
-    private static final int HAS_TIMES = 0x04;
-    private static final int HAS_ROW_TIMES = 0x08;
+    static final int IS_DELETED = 0x01;
+    static final int IS_EXPIRING = 0x02;
+    static final int HAS_TIMES = 0x04;
+    static final int HAS_ROW_TIMES = 0x08;
     /// The first byte of the payload of a live cell with the times of its row. The writers leave it out in the leaves of the
     /// trie (see [org.apache.cassandra.db.tries.OnDiskTrieWriter.DataSerializer#serializeLeaf]).
     public static final int LIVE_CELL_WITH_ROW_TIMES = TYPE_CELL | HAS_ROW_TIMES;
@@ -78,6 +80,8 @@ public final class TrieCellCodec
     {
         if (header <= FLAGS_MASK)
             return header;
+        if (header >= TYPE_PACKED_CELLS)
+            return TYPE_PACKED_CELLS;
         int type = header & ~FLAGS_MASK;
         return type == TYPE_LIVENESS && (header & IS_DELETED) != 0 ? TYPE_EMPTY_LIVENESS : type;
     }
@@ -109,7 +113,7 @@ public final class TrieCellCodec
             in.readUnsignedVInt();
     }
 
-    private static int timeCount(int header)
+    static int timeCount(int header)
     {
         if ((header & HAS_TIMES) != 0)
             return (header & IS_EXPIRING) != 0 ? 3 : (header & IS_DELETED) != 0 ? 2 : 1;
@@ -135,7 +139,7 @@ public final class TrieCellCodec
         return hasTimes(cell.isTombstone(), cell.timestamp(), cell.localDeletionTime(), cell.ttl(), header.stats());
     }
 
-    private static boolean hasTimes(boolean isDeleted, long timestamp, long localDeletionTime, int ttl, EncodingStats stats)
+    static boolean hasTimes(boolean isDeleted, long timestamp, long localDeletionTime, int ttl, EncodingStats stats)
     {
         boolean isExpiring = !isDeleted && ttl != CellData.NO_TTL;
         return timestamp != stats.minTimestamp
@@ -150,20 +154,20 @@ public final class TrieCellCodec
                                   : LivenessInfo.withExpirationTime(cell.timestamp(), cell.ttl(), cell.localDeletionTime());
     }
 
-    private static boolean hasTimesOf(@Nullable LivenessInfo rowTimes, CellData<?, ?> cell)
+    private static boolean hasTimesOf(@Nullable LivenessInfo rowTimes, boolean isDeleted, long timestamp, long localDeletionTime, int ttl)
     {
-        if (rowTimes == null || rowTimes.isEmpty() || cell.timestamp() != rowTimes.timestamp())
+        if (rowTimes == null || rowTimes.isEmpty() || timestamp != rowTimes.timestamp())
             return false;
-        return cell.isTombstone()
-               || (cell.ttl() == rowTimes.ttl()
-                   && (cell.ttl() == CellData.NO_TTL || cell.localDeletionTime() == rowTimes.localExpirationTime()));
+        return isDeleted
+               || (ttl == rowTimes.ttl()
+                   && (ttl == CellData.NO_TTL || localDeletionTime == rowTimes.localExpirationTime()));
     }
 
     /// Whether nothing but the value of a cell follows the first byte of its payload when it is written with
     /// [#serializeCell], as that byte is [#LIVE_CELL_WITH_ROW_TIMES].
     public static boolean isLiveCellWithRowTimes(CellData<?, ?> cell, @Nullable LivenessInfo rowTimes)
     {
-        return !cell.isTombstone() && hasTimesOf(rowTimes, cell);
+        return !cell.isTombstone() && hasTimesOf(rowTimes, false, cell.timestamp(), cell.localDeletionTime(), cell.ttl());
     }
 
     /// Writes a cell of a row whose payload will have `rowTimes`, or null if it is not known.
@@ -172,18 +176,57 @@ public final class TrieCellCodec
                                          SerializationHeader header,
                                          DataOutputPlus out) throws IOException
     {
+        serializeCellHeader(0, cell.isTombstone(), cell.timestamp(), cell.localDeletionTime(), cell.ttl(), rowTimes, header.stats(), out);
+        cell.accessor().write(cell.value(), out);
+    }
+
+    /// Writes what comes before the value of a cell. `extraFlags` are added to those of the cell.
+    static void serializeCellHeader(int extraFlags,
+                                    boolean isDeleted,
+                                    long timestamp,
+                                    long localDeletionTime,
+                                    int ttl,
+                                    @Nullable LivenessInfo rowTimes,
+                                    EncodingStats stats,
+                                    DataOutputPlus out) throws IOException
+    {
         // A live cell takes the times of its row even if they take no space, so that it does not depend on the stats.
-        if ((!cell.isTombstone() || hasTimes(cell, header)) && hasTimesOf(rowTimes, cell))
+        if ((!isDeleted || hasTimes(true, timestamp, localDeletionTime, ttl, stats))
+            && hasTimesOf(rowTimes, isDeleted, timestamp, localDeletionTime, ttl))
         {
-            out.writeByte(LIVE_CELL_WITH_ROW_TIMES | (cell.isTombstone() ? IS_DELETED : 0));
-            if (cell.isTombstone())
-                header.writeLocalDeletionTime(cell.localDeletionTime(), out);
+            out.writeByte(LIVE_CELL_WITH_ROW_TIMES | extraFlags | (isDeleted ? IS_DELETED : 0));
+            if (isDeleted)
+                writeLocalDeletionTime(localDeletionTime, stats, out);
         }
         else
         {
-            writeHeader(TYPE_CELL, cell.isTombstone(), cell.timestamp(), cell.localDeletionTime(), cell.ttl(), header, out);
+            writeHeader(TYPE_CELL | extraFlags, isDeleted, timestamp, localDeletionTime, ttl, stats, out);
         }
-        cell.accessor().write(cell.value(), out);
+    }
+
+    /// Writes `cells` for a row whose payload will have `rowTimes`, or null if it is not known.
+    public static void serializePackedCells(PackedCellsBuilder cells,
+                                            @Nullable LivenessInfo rowTimes,
+                                            SerializationHeader header,
+                                            DataOutputPlus out) throws IOException
+    {
+        cells.writeTo(out, rowTimes, header.stats());
+    }
+
+    /// Reads the rest of a payload of [#TYPE_PACKED_CELLS], for what the parameters are see [#deserializeCell].
+    public static PackedCells deserializePackedCells(int header,
+                                                     DataInputPlus in,
+                                                     long end,
+                                                     EncodingStats stats,
+                                                     @Nullable LivenessInfo rowTimes,
+                                                     @Nullable DeserializationHelper desHelper) throws IOException
+    {
+        // The first byte is not read again, as that could move the input to another buffer.
+        int length = valueLength(in, end);
+        byte[] payload = new byte[length + 1];
+        payload[0] = (byte) header;
+        in.readFully(payload, 1, length);
+        return new PackedCells(ByteBuffer.wrap(payload), stats, rowTimes, desHelper);
     }
 
     /// Writes the liveness of a row. If it is empty, `cellTimes` are the times that cells of the row were written with, or
@@ -194,9 +237,9 @@ public final class TrieCellCodec
                                          DataOutputPlus out) throws IOException
     {
         if (!info.isEmpty())
-            writeHeader(TYPE_LIVENESS, false, info.timestamp(), info.localExpirationTime(), info.ttl(), header, out);
+            writeHeader(TYPE_LIVENESS, false, info.timestamp(), info.localExpirationTime(), info.ttl(), header.stats(), out);
         else if (cellTimes != null && !cellTimes.isEmpty())
-            writeHeader(TYPE_LIVENESS | IS_DELETED, false, cellTimes.timestamp(), cellTimes.localExpirationTime(), cellTimes.ttl(), header, out);
+            writeHeader(TYPE_LIVENESS | IS_DELETED, false, cellTimes.timestamp(), cellTimes.localExpirationTime(), cellTimes.ttl(), header.stats(), out);
         else
             out.writeByte(TYPE_EMPTY_LIVENESS);
     }
@@ -206,19 +249,24 @@ public final class TrieCellCodec
                                     long timestamp,
                                     long localDeletionTime,
                                     int ttl,
-                                    SerializationHeader header,
+                                    EncodingStats stats,
                                     DataOutputPlus out) throws IOException
     {
         boolean isExpiring = !isDeleted && ttl != CellData.NO_TTL;
-        boolean hasTimes = hasTimes(isDeleted, timestamp, localDeletionTime, ttl, header.stats());
+        boolean hasTimes = hasTimes(isDeleted, timestamp, localDeletionTime, ttl, stats);
         out.writeByte(type | (isDeleted ? IS_DELETED : 0) | (isExpiring ? IS_EXPIRING : 0) | (hasTimes ? HAS_TIMES : 0));
         if (!hasTimes)
             return;
-        header.writeTimestamp(timestamp, out);
+        out.writeUnsignedVInt(timestamp - stats.minTimestamp);
         if (isDeleted || isExpiring)
-            header.writeLocalDeletionTime(localDeletionTime, out);
+            writeLocalDeletionTime(localDeletionTime, stats, out);
         if (isExpiring)
-            header.writeTTL(ttl, out);
+            out.writeUnsignedVInt32(ttl - stats.minTTL);
+    }
+
+    private static void writeLocalDeletionTime(long localDeletionTime, EncodingStats stats, DataOutputPlus out) throws IOException
+    {
+        out.writeUnsignedVInt32((int) (localDeletionTime - stats.minLocalDeletionTime));
     }
 
     /// Reads the rest of a cell that starts with the unsigned byte `header` and ends at the position `end`. `rowTimes` are
@@ -287,7 +335,7 @@ public final class TrieCellCodec
         return LivenessInfo.withExpirationTime(timestamp, ttl, decodeLocalDeletionTime(localExpirationTime, ttl, desHelper));
     }
 
-    private static void checkFlags(int header) throws IOException
+    static void checkFlags(int header) throws IOException
     {
         int flags = header & FLAGS_MASK;
         if ((flags & ~KNOWN_FLAGS) != 0)
@@ -298,7 +346,7 @@ public final class TrieCellCodec
             throw new IOException("Invalid combination of trie " + (isCell ? "cell" : "liveness") + " flags: " + flags);
     }
 
-    private static void checkRowTimes(boolean hasRowTimes) throws IOException
+    static void checkRowTimes(boolean hasRowTimes) throws IOException
     {
         if (!hasRowTimes)
             throw new IOException("Cell with the times of its row in a row without any");
@@ -341,7 +389,7 @@ public final class TrieCellCodec
         return (int) length;
     }
 
-    private static long decodeLocalDeletionTime(long localDeletionTime, int ttl, @Nullable DeserializationHelper desHelper)
+    static long decodeLocalDeletionTime(long localDeletionTime, int ttl, @Nullable DeserializationHelper desHelper)
     {
         if (desHelper != null)
             return Cell.decodeLocalDeletionTime(localDeletionTime, ttl, desHelper);
@@ -364,6 +412,7 @@ public final class TrieCellCodec
         public int ttl;
         public long localDeletionTime;
         public ByteBuffer valueSlice = ByteBufferUtil.EMPTY_BYTE_BUFFER;
+        public PackedCells packedCells;
 
         /// The times of the row last visited.
         private boolean hasRowTimes;
@@ -425,11 +474,20 @@ public final class TrieCellCodec
                     readTimes(header, in);
                     valueSlice = OnDiskCursor.readSliceOrCopy(in, valueLength(in, start + length));
                     break;
+                case TYPE_PACKED_CELLS:
+                    packedCells = deserializePackedCells(header, in, start + length, stats, rowTimes(), null);
+                    break;
                 default:
                     throw new IOException("Unexpected live trie content type tag: " + type);
             }
             checkReadToEnd(in, start, length);
             return this;
+        }
+
+        @Nullable
+        private LivenessInfo rowTimes()
+        {
+            return hasRowTimes ? LivenessInfo.withExpirationTime(rowTimestamp, rowTTL, rowLocalExpirationTime) : null;
         }
 
         private void readRowTimes(int header, DataInputPlus in) throws IOException

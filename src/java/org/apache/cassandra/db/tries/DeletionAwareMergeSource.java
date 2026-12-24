@@ -139,6 +139,12 @@ class DeletionAwareMergeSource<T, D extends RangeState<D>, E extends RangeState<
         return covering != null && live.isDeletedBy(covering);
     }
 
+    @Override
+    public boolean isDeletedBy(RangeState<?> deletion)
+    {
+        return live.isDeletedBy(deletion);
+    }
+
     private long skipDeleted()
     {
         return maybeSkipDeletions(live.skipTo(DepthAdjustedCursor.toAdjustedDepth(deletions.encodedPosition(), deletionsRootPosition)));

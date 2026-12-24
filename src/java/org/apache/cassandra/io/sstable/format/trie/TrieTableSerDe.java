@@ -29,6 +29,8 @@ import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.PackedCells;
+import org.apache.cassandra.db.rows.PackedCellsBuilder;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
@@ -42,7 +44,7 @@ import org.apache.cassandra.utils.FBUtilities;
 
 /// On-disk payload serializers and deserializers for [TrieTableFormat] SSTables.
 ///
-/// The live content is encoded by [TrieCellCodec].
+/// The live content is encoded by [TrieCellCodec], and the cells of small complex columns as [PackedCells].
 /// The payload of the root of a partition encodes [TrieTablePartitionData] as one of two types. Both start with their flags and
 /// what the live content of the partition is encoded against, the times of its [EncodingStats] as differences to the ones of the
 /// sstable, and end with the partition key:
@@ -52,7 +54,8 @@ import org.apache.cassandra.utils.FBUtilities;
 /// ```
 /// What is below the root depends on nothing outside of the partition, so a partition is copied to another sstable, or to a
 /// read response, by copying that and writing a new root (see [#rawPartitionRoot]).
-/// The deletion branch [MarkerSerDe] additionally supports on-disk-only [TrieTombstoneMarker.Kind#CELL] markers.
+/// The deletion branch [MarkerSerDe] additionally supports on-disk-only [TrieTombstoneMarker.Kind#CELL] markers. What is
+/// deleted of complex columns is either there or with their cells, see [org.apache.cassandra.db.rows.PackedCells].
 public final class TrieTableSerDe
 {
     public static final int TYPE_COMPLEX_MARKER = TrieCellCodec.TYPE_COMPLEX_MARKER;
@@ -75,13 +78,13 @@ public final class TrieTableSerDe
     /// There is a byte with more flags.
     private static final int LIVE_HAS_MORE_FLAGS = 1 << 4;
 
-    // Flags in the second byte, besides the ones of TrieMemtable.PartitionData.
+    // Flags in the second byte, besides the ones of TrieTablePartitionData.
     /// The minimum local deletion time and TTL of the stats follow the minimum timestamp.
     private static final int HAS_DELETION_TIME_STATS = 1 << 4;
     private static final int LIVE_HAS_EXPIRING = 1 << 5;
     /// The stats have a minimum timestamp. Not set for TYPE_LIVE_PARTITION, which always has one.
     private static final int HAS_MIN_TIMESTAMP = 1 << 6;
-    private static final int PARTITION_DATA_FLAGS = (1 << 4) - 1;
+    private static final int PARTITION_DATA_FLAGS = (1 << 4) - 1 | TrieTablePartitionData.PARTITION_FLAG_HAS_COLUMN_DELETIONS;
 
     private TrieTableSerDe()
     {
@@ -266,6 +269,8 @@ public final class TrieTableSerDe
         /// row without a liveness is written, they are empty until a cell is written.
         @Nullable
         private LivenessInfo rowTimes;
+        @Nullable
+        private PackedCellsBuilder reencodedCells;
 
         public ContentSerDe(SerializationHeader header)
         {
@@ -348,6 +353,27 @@ public final class TrieTableSerDe
                 out.writeByte(TYPE_COMPLEX_MARKER);
                 return;
             }
+            if (content instanceof PackedCells)
+            {
+                PackedCells cells = (PackedCells) content;
+                ByteBuffer payload = cells.payloadFor(rowTimes);
+                if (payload != null)
+                {
+                    out.write(payload);
+                    return;
+                }
+                if (reencodedCells == null)
+                    reencodedCells = new PackedCellsBuilder();
+                reencodedCells.clear();
+                reencodedCells.addAll(cells);
+                serializePackedCells(reencodedCells, out);
+                return;
+            }
+            if (content instanceof PackedCellsBuilder)
+            {
+                serializePackedCells((PackedCellsBuilder) content, out);
+                return;
+            }
             if (content instanceof TrieTablePartitionData || content instanceof TrieMemtable.PartitionData)
             {
                 serializePartitionData(TrieTablePartitionData.of(content),
@@ -363,6 +389,24 @@ public final class TrieTableSerDe
                 return;
             }
             throw new IllegalArgumentException("Unknown content type in TrieTable: " + content.getClass().getName());
+        }
+
+        private void serializePackedCells(PackedCellsBuilder cells, DataOutputPlus out) throws IOException
+        {
+            if (rowTimes != null && rowTimes.isEmpty())
+            {
+                LivenessInfo times = cells.firstTimes(header.stats());
+                // The deletion is encoded against the times of the row, so they cannot be decided later.
+                if (times == null && !cells.deletion().isLive())
+                {
+                    // The times that the rest of the row most likely has, unless there is no later timestamp.
+                    long deletedAt = cells.deletion().markedForDeleteAt();
+                    times = cells.count() > 0 ? cells.times(0) : LivenessInfo.create(Math.max(deletedAt, deletedAt + 1), 0);
+                }
+                if (times != null)
+                    rowTimes = times;
+            }
+            TrieCellCodec.serializePackedCells(cells, rowTimes, header, out);
         }
 
         @Override
@@ -439,6 +483,8 @@ public final class TrieTableSerDe
                     return partitionData;
                 case TrieCellCodec.TYPE_CELL:
                     return TrieCellCodec.deserializeCell(first, in, end, header.stats(), rowTimes, desHelper, isCounterTable, zeroCopyValueSlices);
+                case TrieCellCodec.TYPE_PACKED_CELLS:
+                    return TrieCellCodec.deserializePackedCells(first, in, end, header.stats(), rowTimes, desHelper);
                 case TrieCellCodec.TYPE_LIVENESS:
                 case TrieCellCodec.TYPE_EMPTY_LIVENESS:
                     LivenessInfo times = TrieCellCodec.deserializeRowTimes(first, in, header.stats(), desHelper);

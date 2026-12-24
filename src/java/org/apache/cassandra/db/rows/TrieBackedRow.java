@@ -1419,7 +1419,8 @@ public class TrieBackedRow extends AbstractRow
     /// does not copy.
     ///
     /// The deletion branches are walked separately from the live data rather than merged with it. A complex column
-    /// deletion must be in a deletion branch at or above the column's root, as it is in memtable and standalone rows.
+    /// deletion must be in a deletion branch at or above the column's root, as it is in memtable and standalone rows, or in
+    /// the [PackedCells] at the column's root, as it is in sstables.
     public static BTreeRow toBTreeRow(TableMetadata metadata,
                                       Clustering<?> clustering,
                                       DeletionAwareTrie<Object, TrieTombstoneMarker> data,
@@ -1523,6 +1524,11 @@ public class TrieBackedRow extends AbstractRow
                     livenessInfo = (LivenessInfo) content;
                 return;
             }
+            if (content instanceof PackedCells)
+            {
+                addPackedCells((PackedCells) content, bytes, byteLength);
+                return;
+            }
             if (!(content instanceof CellData))
                 return;
 
@@ -1546,6 +1552,22 @@ public class TrieBackedRow extends AbstractRow
                                            cellData.localDeletionTimeAsUnsignedInt(),
                                            cloner != null ? copyValue(cellData, cloner) : cellData.buffer(),
                                            column.isComplex() ? cellPath(column, pathBytes) : null));
+        }
+
+        /// Adds the deletion and the cells of the complex column at the given path, neither of which the deletion branch has.
+        private void addPackedCells(PackedCells cells, byte[] bytes, int byteLength)
+        {
+            int columnIndex = columnIndexFromPath(bytes, byteLength);
+            ColumnMetadata column = columns.getSimple(columnIndex);
+            addCellTombstonesBefore(bytes, byteLength);
+            addComplexDeletionsUpTo(columnIndex);
+            if (!cells.deletion().isLive())
+                builder.addComplexDeletion(column, cells.deletion());
+            for (PackedCells.Reader reader = cells.reader(); reader.next(); )
+            {
+                Cell<?> cell = reader.toCell(column);
+                builder.addCell(cloner != null ? cell.clone(cloner) : cell);
+            }
         }
 
         private static ByteBuffer copyValue(CellData<?, ?> cellData, HeapCloner cloner)

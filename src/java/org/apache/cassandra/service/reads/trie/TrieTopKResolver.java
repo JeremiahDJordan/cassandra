@@ -584,7 +584,7 @@ public final class TrieTopKResolver
                             row.live = tag == TrieCellCodec.TYPE_LIVENESS;
                         }
                     }
-                    else if (tag == TrieCellCodec.TYPE_CELL && rowDepth >= 0)
+                    else if ((tag == TrieCellCodec.TYPE_CELL || tag == TrieCellCodec.TYPE_PACKED_CELLS) && rowDepth >= 0)
                     {
                         if (rowIsStatic)
                         {

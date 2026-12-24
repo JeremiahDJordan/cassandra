@@ -329,6 +329,12 @@ public class DynamicCompositeType extends AbstractCompositeType
     }
 
     @Override
+    public boolean hasExactByteComparableOrder()
+    {
+        return false; // the components can be of any type
+    }
+
+    @Override
     public <V> V fromComparableBytes(ValueAccessor<V> accessor, ByteSource.Peekable comparableBytes, Version version)
     {
         // For ByteComparable.Version.LEGACY the terminator byte is ByteSource.END_OF_STREAM. Just like with

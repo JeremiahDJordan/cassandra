@@ -18,11 +18,17 @@ package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
@@ -43,26 +49,38 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
 
     private static final Object CELL = new Object();
     private static final Object OTHER_CELL = new Object();
+    private static final Object PACKED_CELLS = new Object();
 
     private OnDiskCursor<Object> source;
     private TrieTableSerDe.ContentSerDe rowSerDe;
     /// Where the data to copy starts and ends.
     private long start;
     private long end;
+    private LivenessInfo liveness;
     private int maxValueLength;
     private int valueLength;
+    private PackedCells packedCells;
     /// The depth of the complex column whose cells are walked, or 0 if none.
     private int complexColumnDepth;
+    /// Whether a cell of that column has been walked.
+    private boolean hasElement;
+
+    /// The deletions of complex columns.
+    private final List<DeletionTime> columnDeletions = new ArrayList<>();
+    private Predicate<DeletionTime> isPurgeable;
 
     private int cellCount;
     private int columnCount;
     private long cellDataSize;
 
     /// Moves `cursor`, which must be at a row with the given liveness, after it if the cells of the row can be copied, and
-    /// otherwise leaves it where it is and returns false. That includes cells that are not valid, for the caller to read them.
+    /// otherwise leaves it where it is and returns false. That includes cells that are not valid, for the caller to read them,
+    /// and deletions that `isPurgeable` accepts.
     @SuppressWarnings("unchecked")
-    public boolean moveOverRow(DeletionAwareCursor<Object, ?> cursor, LivenessInfo liveness)
+    public boolean moveOverRow(DeletionAwareCursor<Object, ?> cursor, LivenessInfo liveness, Predicate<DeletionTime> isPurgeable)
     {
+        this.isPurgeable = isPurgeable;
+        columnDeletions.clear();
         if (!LiveSummary.isLiveOrExpiring(liveness))
             return false;
         DeletionAwareCursor<Object, ?> branchSource = cursor.branchSource();
@@ -80,6 +98,7 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
 
         rowSerDe = (TrieTableSerDe.ContentSerDe) source.contentDeserializer();
         start = end;
+        this.liveness = liveness;
         maxValueLength = DatabaseDescriptor.getMaxValueSize();
         complexColumnDepth = 0;
         cellCount = 0;
@@ -125,6 +144,10 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
             case TrieCellCodec.TYPE_COMPLEX_MARKER:
                 start = Math.min(start, position);
                 return length == 1 ? TrieBackedRow.COMPLEX_COLUMN_MARKER : OTHER_CELL;
+            case TrieCellCodec.TYPE_PACKED_CELLS:
+                start = Math.min(start, position);
+                packedCells = TrieCellCodec.deserializePackedCells(first, in, position + length, EncodingStats.NO_STATS, liveness, null);
+                return packedCells.onlyRowTimes() != null ? PACKED_CELLS : OTHER_CELL;
             default:
                 // the position after the row
                 return rowSerDe.partition().deserialize(first, in, position, length);
@@ -142,7 +165,29 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
         if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
         {
             complexColumnDepth = depth;
+            hasElement = false;
+            return true;
+        }
+        if (content == PACKED_CELLS)
+        {
+            DeletionTime deletion = packedCells.deletion();
+            if (!deletion.isLive())
+            {
+                if (!deletion.validate() || isPurgeable.test(deletion))
+                    return false;
+                columnDeletions.add(deletion);
+            }
+            if (packedCells.count() == 0)
+            {
+                // the cells can be below
+                complexColumnDepth = depth;
+                hasElement = false;
+                return true;
+            }
             ++columnCount;
+            cellCount += packedCells.count();
+            for (PackedCells.Reader cell = packedCells.reader(); cell.next(); )
+                cellDataSize += cell.dataSize();
             return true;
         }
         if (content != CELL)
@@ -152,9 +197,15 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
         cellDataSize += CELL_TIMES_SIZE + valueLength;
         if (complexColumnDepth > 0)
             cellDataSize += depth - complexColumnDepth;
-        else
+        if (complexColumnDepth == 0 || !hasElement)
             ++columnCount;
+        hasElement = true;
         return true;
+    }
+
+    public List<DeletionTime> columnDeletions()
+    {
+        return columnDeletions;
     }
 
     int cellCount()

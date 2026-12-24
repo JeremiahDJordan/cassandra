@@ -38,10 +38,12 @@ import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.ColumnsByIndex;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.UnpackedCellsTrie;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
@@ -155,7 +157,7 @@ final class TrieSourceCollector
                     TrieTableReader.OpenedPartition opened = ttr.openPartitionForRead(key, currentMeta, zeroCopySlices, READ_COUNTER);
                     try
                     {
-                        ps = opened == null ? null : wrapTrieTablePartition(ttr, opened);
+                        ps = opened == null ? null : wrapTrieTablePartition(ttr, opened, currentMeta);
                     }
                     catch (Throwable t)
                     {
@@ -375,15 +377,16 @@ final class TrieSourceCollector
         return new PartitionSource(normalized, pd, true, Long.MAX_VALUE, hasDel, maxDelTs, estMarkers, flags, null);
     }
 
-    static PartitionSource wrapTrieTablePartition(TrieTableReader ttr, TrieTableReader.OpenedPartition opened)
+    static PartitionSource wrapTrieTablePartition(TrieTableReader ttr, TrieTableReader.OpenedPartition opened, TableMetadata currentMeta)
     {
-        return wrapTrieTablePartition(ttr, opened.trie, opened.rootContent, opened);
+        return wrapTrieTablePartition(ttr, opened.trie, opened.rootContent, opened, currentMeta);
     }
 
     private static PartitionSource wrapTrieTablePartition(TrieTableReader ttr,
                                                           DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedTail,
                                                           @Nullable Object rootObj,
-                                                          @Nullable TrieTableReader.OpenedPartition opened)
+                                                          @Nullable TrieTableReader.OpenedPartition opened,
+                                                          TableMetadata currentMeta)
     {
         TrieTablePartitionData tpd = rootObj instanceof TrieTablePartitionData ? (TrieTablePartitionData) rootObj : null;
 
@@ -399,9 +402,15 @@ final class TrieSourceCollector
                           | TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION)
                        : 0);
 
+        // Reads find them in the deletion branch of the trie without packed cells.
+        if (tpd != null && tpd.hasColumnDeletions())
+            flags |= TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH;
+
         EncodingStats stats = tpd != null && OnDiskDeletionAwareTrie.rootOfTail(normalizedTail) >= 0 ? tpd.encodingStats : null;
-        PartitionSource ps = new PartitionSource(normalizedTail, null, false, ttr.getMaxTimestamp(), hasDel, maxDelTs, estMarkers, flags, stats);
+        PartitionSource ps = new PartitionSource(ttr.unpack(normalizedTail, currentMeta), null, false, ttr.getMaxTimestamp(), hasDel, maxDelTs, estMarkers, flags, stats);
         ps.openedPartition = opened;
+        ps.hasColumnDeletions = tpd != null && tpd.hasColumnDeletions();
+        ps.columns = ttr.remapping(currentMeta).targetColumns();
         ps.sstable = ttr;
         ps.liveSummary = tpd != null ? tpd.liveSummary : null;
         return ps;
@@ -463,6 +472,7 @@ final class TrieSourceCollector
 
     static final class PartitionSource
     {
+        /// The partition without [org.apache.cassandra.db.rows.PackedCells].
         final DeletionAwareTrie<Object, TrieTombstoneMarker> trie;
         @Nullable
         final TrieMemtable.PartitionData memtablePartitionData;
@@ -482,6 +492,10 @@ final class TrieSourceCollector
         TrieTableReader.OpenedPartition openedPartition;
         @Nullable
         TrieTableReader sstable;
+        /// The columns of the partition if it is from an sstable.
+        @Nullable
+        ColumnsByIndex columns;
+        private boolean hasColumnDeletions;
         private boolean deletionsDropped;
         /// Set if this source is a partition of [#sstable] that has a summary.
         @Nullable
@@ -564,20 +578,41 @@ final class TrieSourceCollector
                 return null;
             if (slices != null)
                 return trie.deletionBranchAtRoot().intersect(slices).cursor(Direction.FORWARD);
-            return openedPartition != null ? openedPartition.deletions() : trie.deletionBranchAtRoot().cursor(Direction.FORWARD);
+            return openedPartition != null && !hasColumnDeletions ? openedPartition.deletions() : trie.deletionBranchAtRoot().cursor(Direction.FORWARD);
         }
 
         @Nullable
         DeletionAwareCursor<Object, TrieTombstoneMarker> claimForwardCursor()
         {
+            DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = claimPackedForwardCursor();
+            return cursor != null ? UnpackedCellsTrie.cursor(cursor, columns) : null;
+        }
+
+        /// Like [#claimForwardCursor], for a cursor that gives the [org.apache.cassandra.db.rows.PackedCells] of the partition.
+        @Nullable
+        private DeletionAwareCursor<Object, TrieTombstoneMarker> claimPackedForwardCursor()
+        {
             return openedPartition != null ? openedPartition.claimForwardCursor() : null;
+        }
+
+        /// Opens a forward cursor over the partition, which can have [org.apache.cassandra.db.rows.PackedCells].
+        DeletionAwareCursor<Object, TrieTombstoneMarker> openPackedForwardCursor()
+        {
+            DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = claimPackedForwardCursor();
+            return cursor != null ? cursor : packedTrie().cursor(Direction.FORWARD);
+        }
+
+        /// The partition as it is on disk.
+        DeletionAwareTrie<Object, TrieTombstoneMarker> packedTrie()
+        {
+            return UnpackedCellsTrie.packed(trie);
         }
 
         @Nullable
         OnDiskCursor<ByteBuffer> claimRawForwardCursor()
         {
             OnDiskCursor<ByteBuffer> claimed = openedPartition != null ? openedPartition.claimRawForwardCursor() : null;
-            return claimed != null ? claimed : OnDiskDeletionAwareTrie.rawCursorOfTail(trie, TrieCellCodec.maxPayloadLength());
+            return claimed != null ? claimed : OnDiskDeletionAwareTrie.rawCursorOfTail(packedTrie(), TrieCellCodec.maxPayloadLength());
         }
 
         void close()
@@ -710,7 +745,7 @@ final class TrieSourceCollector
                 DeletionAwareTrie<Object, TrieTombstoneMarker> trie = partitions.trie();
                 DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = reader.normalizePartitionTrie(trie, targetMeta);
                 Object rootContent = normalized == trie ? partitions.partitionData() : normalized.get(ByteComparable.EMPTY);
-                return wrapTrieTablePartition(reader, normalized, rootContent, null);
+                return wrapTrieTablePartition(reader, normalized, rootContent, null, targetMeta);
             }
             catch (CorruptSSTableException e)
             {

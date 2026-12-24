@@ -39,6 +39,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.shared.AssertUtils;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
@@ -49,6 +50,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.metrics.ReadCoordinationMetrics;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.awaitility.Awaitility;
 
@@ -356,6 +358,27 @@ public class TrieReadPathDistributedTest extends TestBaseImpl
         @Override
         public void handleFSError(FSError e)
         {
+        }
+    }
+
+    @Test
+    public void testCollectionThatTheCoordinatorDropped() throws Throwable
+    {
+        try (Cluster cluster = buildTrieCluster(3, true, 64))
+        {
+            // Reads can have data of two replicas, the first of which is the coordinator.
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (pk int PRIMARY KEY, a map<int, int>, b int, m map<int, int>) WITH speculative_retry = 'ALWAYS'"));
+            cluster.coordinator(1).execute(withKeyspace("UPDATE %s.t SET a[1] = 1, b = 2 WHERE pk = 1"), ConsistencyLevel.ALL);
+            cluster.forEach(node -> node.flush(KEYSPACE));
+
+            cluster.filters().verbs(Verb.SCHEMA_PUSH_REQ.id, Verb.SCHEMA_PULL_REQ.id, Verb.SCHEMA_PULL_RSP.id).drop();
+            cluster.get(1).schemaChangeInternal(withKeyspace("ALTER TABLE %s.t DROP a"));
+            for (int silent = 2; silent <= 3; silent++)
+            {
+                IMessageFilters.Filter filter = cluster.filters().verbs(Verb.TRIE_READ_REQ.id).to(silent).drop();
+                assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT * FROM %s.t WHERE pk = 1"), ConsistencyLevel.QUORUM), row(1, 2, null));
+                filter.off();
+            }
         }
     }
 

@@ -107,7 +107,14 @@ public class TrieBackedPartition implements Partition
 
     /// Interface implemented by partition markers, both the singleton below used for standalone [TrieBackedPartition],
     /// and the marker used in tail tries in `TrieMemtable`s.
-    public interface PartitionMarker {}
+    public interface PartitionMarker
+    {
+        /// Whether complex columns have deletions at their nodes, see [org.apache.cassandra.db.rows.PackedCells].
+        default boolean hasColumnDeletions()
+        {
+            return false;
+        }
+    }
 
     /// Singleton partition marker used for standalone [TrieBackedPartition] and [TriePartitionUpdate] objects.
     public static final PartitionMarker PARTITION_MARKER = new PartitionMarker()
@@ -426,7 +433,7 @@ public class TrieBackedPartition implements Partition
         return false;
     }
 
-    /// Whether iterators can build the rows in one walk of the trie, which has no deletions then.
+    /// Whether iterators can build the rows in one walk of the trie, which has no deletion branch then.
     boolean buildsRowsInOneWalk()
     {
         return false;

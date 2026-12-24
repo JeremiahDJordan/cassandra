@@ -27,6 +27,7 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
+import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.tries.BasicCursor;
 import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.Direction;
@@ -207,6 +208,8 @@ final class TrieReplicaCursor implements AutoCloseable
                     return true;
                 if (content instanceof CellData)
                     addCell(length, rowLength, (CellData<?, ?>) content);
+                else if (content instanceof PackedCells)
+                    addPackedCells(length, rowLength, (PackedCells) content);
             }
             else if (length > 0 && content instanceof LivenessInfo)
             {
@@ -250,6 +253,28 @@ final class TrieReplicaCursor implements AutoCloseable
                 return false;
         }
         return true;
+    }
+
+    /// Adds the cells of the column whose path has the given length. Only responses in forward order have them.
+    private void addPackedCells(int length, int rowLength, PackedCells cells)
+    {
+        int srcColIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(rowPath.keyBytes, rowLength, length, columnEnd);
+        Int2IntHashMap map = isStatic ? chunk.staticMap : chunk.regularMap;
+        int dstColIdx = map == null ? srcColIdx : map.get(srcColIdx);
+        ColumnMetadata[] byIdx = isStatic ? columns.staticByIdx : columns.regularByIdx;
+        if (dstColIdx < 0 || dstColIdx >= byIdx.length)
+            return;
+        if (!direction.isForward())
+            throw new IllegalStateException("Packed cells in a trie read response in reverse order");
+        for (PackedCells.Reader cell = cells.reader(); cell.next(); )
+        {
+            byte[] suffix = PackedCells.triePath(byIdx[dstColIdx], cell.pathSlice());
+            rowPath.resetPathLength(length);
+            for (byte b : suffix)
+                rowPath.addPathByte(b & 0xFF);
+            addCell(length + suffix.length, rowLength, cell.cell());
+        }
+        rowPath.resetPathLength(length);
     }
 
     private void addCell(int length, int rowLength, CellData<?, ?> cell)

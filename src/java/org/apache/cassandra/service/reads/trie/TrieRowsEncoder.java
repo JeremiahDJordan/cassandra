@@ -17,6 +17,7 @@
 package org.apache.cassandra.service.reads.trie;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -34,6 +35,7 @@ import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
+import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.tries.BasicCursor;
@@ -269,11 +271,13 @@ final class TrieRowsEncoder
         Content next = cursor.advanceToContent(path);
         while (next != null && path.commonLength >= rowEnd)
         {
-            if (content.type == TrieCellCodec.TYPE_CELL)
+            if (content.type == TrieCellCodec.TYPE_CELL || content.type == TrieCellCodec.TYPE_PACKED_CELLS)
             {
                 if (cells == statics)
                     hasStaticCells = true;
-                if (cells != null)
+                if (cells != null && content.type == TrieCellCodec.TYPE_PACKED_CELLS)
+                    cells.addPacked(path.keyBytes, rowEnd, path.keyPos, content.value, trie);
+                else if (cells != null)
                     cells.add(path.keyBytes, rowEnd, path.keyPos, content.value, trie);
             }
             next = cursor.advanceToContent(path);
@@ -356,7 +360,8 @@ final class TrieRowsEncoder
             buffers.add(ByteBuffer.wrap(buffer, 0, position));
     }
 
-    /// What the cursor is at: a type of [TrieCellCodec], and the position and the length of its value if it is a cell.
+    /// What the cursor is at: a type of [TrieCellCodec], and the position and the length of its value if it is a cell, or of the
+    /// payload if it is packed cells.
     private static final class Content implements OnDiskCursor.DataDeserializer<Content>
     {
         int type;
@@ -390,6 +395,11 @@ final class TrieRowsEncoder
                 long start = OnDiskCursor.position(in);
                 if (start > end)
                     throw new IOException("Cell read " + (start - end) + " bytes past the end of its payload");
+                value = start << 32 | (end - start);
+            }
+            else if (type == TrieCellCodec.TYPE_PACKED_CELLS)
+            {
+                long start = OnDiskCursor.position(in) - 1;
                 value = start << 32 | (end - start);
             }
             return this;
@@ -467,6 +477,27 @@ final class TrieRowsEncoder
             if (complex[index] == null)
                 complex[index] = new ArrayList<>();
             complex[index].add(BufferCell.live(column, 0, slice, cellPath));
+        }
+
+        /// Adds the cells in a payload whose path in the row is the part of `path` from `start` to `end`.
+        void addPacked(byte[] path, int start, int end, long payload, ByteBuffer trie)
+        {
+            int index = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path, start, end, columnEnd);
+            if (index >= byIndex.length || byIndex[index] == null)
+                return;
+            ByteBuffer slice = trie.duplicate();
+            slice.position((int) (payload >>> 32)).limit((int) (payload >>> 32) + (int) payload);
+            if (complex[index] == null)
+                complex[index] = new ArrayList<>();
+            try
+            {
+                for (PackedCells.Reader cell = PackedCells.valueReader(slice); cell.next(); )
+                    complex[index].add(BufferCell.live(byIndex[index], 0, cell.valueSlice(), CellPath.create(cell.pathSlice())));
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
         }
 
         /// Puts the cells of each complex column in their order after they were added in reverse.

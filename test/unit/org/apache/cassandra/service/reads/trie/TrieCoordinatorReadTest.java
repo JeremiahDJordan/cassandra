@@ -16,14 +16,23 @@
 
 package org.apache.cassandra.service.reads.trie;
 
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import com.datastax.driver.core.PreparedStatement;
+import com.datastax.driver.core.Row;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.junit.After;
 import org.junit.AfterClass;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -32,10 +41,12 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.CacheService;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
@@ -61,9 +72,26 @@ public class TrieCoordinatorReadTest extends CQLTester
         requireNetwork();
     }
 
+    /// The sizes of the collections here are on both sides of this limit.
+    private static final int PACKED_SIZE = 4096;
+    private WithProperties packedSize;
+
+    @Before
+    public void setPackedSize()
+    {
+        packedSize = new WithProperties().set(CassandraRelevantProperties.TRIE_SSTABLE_MAX_PACKED_CELLS_SIZE, PACKED_SIZE);
+    }
+
+    @After
+    public void restorePackedSize()
+    {
+        packedSize.close();
+    }
+
     @After
     public void resetFlags()
     {
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
         DatabaseDescriptor.setTrieReadPathEnabled(savedTrieReadEnabled);
         DatabaseDescriptor.setTrieReadExactTombstoneBudget(savedBudget);
     }
@@ -363,6 +391,35 @@ public class TrieCoordinatorReadTest extends CQLTester
                       row(2, 1, null));
     }
 
+    /// The first cell of a row that was only updated tells that the row exists, also if it is in packed cells.
+    @Test
+    public void testCountOfUpdatedRowWithCollectionInLargePartition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, m map<int, text>, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        for (int ck = 1; ck <= 2; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", ck, ByteBuffer.allocate(600 << 10));
+        execute("UPDATE %s SET m[1] = 'x' WHERE pk = 1 AND ck = 3");
+        flush();
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        int maxValueSize = DatabaseDescriptor.getMaxValueSize();
+        boolean readThresholdsEnabled = DatabaseDescriptor.getReadThresholdsEnabled();
+        // Reads that track their size do not skip anything.
+        DatabaseDescriptor.setReadThresholdsEnabled(false);
+        // Partitions with more data than this are not counted as a whole.
+        DatabaseDescriptor.setMaxValueSize(1 << 20);
+        try
+        {
+            assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE pk = 1"), row(3L));
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaxValueSize(maxValueSize);
+            DatabaseDescriptor.setReadThresholdsEnabled(readThresholdsEnabled);
+        }
+    }
+
     @Test
     public void testRowDeletionAfterReplacedCell() throws Throwable
     {
@@ -381,5 +438,212 @@ public class TrieCoordinatorReadTest extends CQLTester
 
         DatabaseDescriptor.setTrieReadPathEnabled(true);
         beforeAndAfterFlush(() -> assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 3), row(2, 1), row(4, 1)));
+    }
+
+    /// Memtables have the deletions of collections in their deletion branches, unlike sstables. Reads rebuild these if a column was
+    /// dropped and added again after the timestamps in the memtable, or while a memtable from before a change is flushed.
+    @Test
+    public void testCollectionsDeletedInMemtableAroundSchemaChange() throws Throwable
+    {
+        for (String alteration : List.of("ADD a int", "DROP b", "DROP b;ADD b int", "ADD z int"))
+        {
+            for (boolean isDeletedFirst : new boolean[]{ true, false })
+            {
+                createTable("CREATE TABLE %s (pk int, ck int, b int, m map<text, int>, sm map<text, int> static, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+                disableCompaction();
+                execute("INSERT INTO %s (pk, ck, m, sm) VALUES (1, 1, {'a': 1}, {'s': 1}) USING TIMESTAMP 1000");
+                execute("INSERT INTO %s (pk, ck, m) VALUES (1, 2, {'b': 2}) USING TIMESTAMP 1000");
+                flush();
+                if (isDeletedFirst)
+                    deleteCollections();
+                for (String change : alteration.split(";"))
+                    execute("ALTER TABLE %s " + change);
+                if (!isDeletedFirst)
+                    deleteCollections();
+                beforeAndAfterFlush(() -> {
+                    for (boolean enabled : new boolean[]{ false, true })
+                    {
+                        DatabaseDescriptor.setTrieReadPathEnabled(enabled);
+                        assertRowsNet(executeNet("SELECT ck, m, sm FROM %s WHERE pk = 1"), row(1, null, null), row(2, map("c", 3), null));
+                        assertRowsNet(executeNet("SELECT ck, m, sm FROM %s WHERE pk = 1 ORDER BY ck DESC"), row(2, map("c", 3), null), row(1, null, null));
+                    }
+                });
+            }
+        }
+    }
+
+    private void deleteCollections() throws Throwable
+    {
+        execute("DELETE m, sm FROM %s USING TIMESTAMP 2000 WHERE pk = 1 AND ck = 1");
+        execute("UPDATE %s USING TIMESTAMP 2000 SET m = {'c': 3} WHERE pk = 1 AND ck = 2");
+    }
+
+    /// Collections on both sides of the size up to which trie sstables pack them, merged across sstables, in rows that are live,
+    /// expire or have no liveness, with elements that do and don't. The deletions are read from the memtable, also after a column was
+    /// added before the others, from an sstable that was flushed after that, and from a compacted one.
+    @Test
+    public void testCollectionsMergedAcrossSSTablesParity() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int, b text, c blob)");
+        List<List<List<Object>>> expected = new ArrayList<>();
+        for (SSTableFormat<?, ?> format : List.of(BtiFormat.getInstance(), TrieTableFormat.getInstance()))
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(format);
+            createTable("CREATE TABLE %s (pk int, ck int, gone map<text, text>, m map<text, text>, s set<text>, l list<text>, u " + type
+                        + ", v text, sm map<text, text> static, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+            disableCompaction();
+            writeCollections(0, false);
+            flush();
+            execute("ALTER TABLE %s DROP gone");
+            execute("ALTER TABLE %s ADD gone map<text, text>");
+            writeCollections(1, true);
+            execute("UPDATE %s SET gone = gone + {'back' : 'again'} WHERE pk = 1 AND ck IN (3, 47)");
+            flush();
+            deleteFromCollections();
+            for (int stage = 0; stage < 4; stage++)
+            {
+                if (stage == 1)
+                    execute("ALTER TABLE %s ADD a int");
+                else if (stage == 2)
+                    flush();
+                else if (stage == 3)
+                    compact();
+                for (boolean enabled : new boolean[]{ false, true })
+                {
+                    DatabaseDescriptor.setTrieReadPathEnabled(enabled);
+                    List<List<Object>> actual = readCollections();
+                    if (stage == expected.size())
+                        expected.add(actual);
+                    for (int i = 0; i < actual.size(); i++)
+                        assertEquals(format.name() + " stage=" + stage + " trie reads=" + enabled, expected.get(stage).get(i), actual.get(i));
+                }
+            }
+        }
+    }
+
+    /// NaNs with the sign bit are before all numbers in a trie, and after them for the type of the keys.
+    @Test
+    public void testMergedCollectionsWithNaNs() throws Throwable
+    {
+        createTableWithNaNs();
+        flush();
+        execute("UPDATE %s SET m = m + {0.5: 'half', 2.0: 'two'}, t = t + {(0.5, 1): 'half', (2.0, 1): 'two'} WHERE pk = 1");
+        flush();
+        compact();
+        // with cells of the last merge
+        execute("UPDATE %s SET m = m + {0.5: 'half', 1.0: 'new'}, t = t + {(0.5, 1): 'half', (1.0, 1): 'new'} WHERE pk = 1");
+        flush();
+        for (int compaction = 0; compaction < 2; compaction++)
+        {
+            for (boolean enabled : new boolean[]{ false, true })
+            {
+                DatabaseDescriptor.setTrieReadPathEnabled(enabled);
+                Row row = executeNet("SELECT m, t FROM %s WHERE pk = 1").one();
+                assertEquals(map(Float.NaN, "nan", 0.5f, "half", 1.0f, "new", 2.0f, "two"), row.getMap("m", Float.class, String.class));
+                List<String> values = new ArrayList<>(((Map<?, String>) row.getObject("t")).values());
+                Collections.sort(values);
+                assertEquals(List.of("half", "nan", "new", "two"), values);
+            }
+            compact();
+        }
+    }
+
+    private void createTableWithNaNs() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, m map<float, text>, t map<frozen<tuple<double, int>>, text>) WITH memtable = 'trie'");
+        disableCompaction();
+        execute("INSERT INTO %s (pk, m, t) VALUES (1, {1.0: 'one'}, {(1.0, 1): 'one'})");
+        // as a literal these are the other NaN
+        execute("UPDATE %s SET m[?] = 'nan', t[?] = 'nan' WHERE pk = 1",
+                ByteBufferUtil.hexToBytes("ffc00000"), ByteBufferUtil.hexToBytes("00000008fff80000000000000000000400000001"));
+    }
+
+    /// Writes 48 rows with every combination of one of three kinds of liveness and four sizes in two sstables.
+    private void writeCollections(int sstable, boolean isAdded) throws Throwable
+    {
+        int[] sizes = { 0, 2, 36, 400 };
+        long timestamp = 1000 * (sstable + 1);
+        for (int ck = 0; ck < 48; ck++)
+        {
+            int size = sizes[(sstable == 0 ? ck / 3 : ck / 12) % 4];
+            Map<String, String> m = new HashMap<>();
+            Set<String> s = new HashSet<>();
+            List<String> l = new ArrayList<>();
+            for (int i = 0; i < size; i++)
+            {
+                // empty keys and values, and keys of both sstables
+                int key = sstable * size / 2 + i;
+                m.put(key == 0 ? "" : "key" + key, key % 7 == 1 ? "" : "value " + key + " of " + sstable);
+                s.add(key == 1 ? "" : "element " + key);
+                l.add(i == 1 ? "" : sstable + " item " + i);
+            }
+            // expiring elements in live rows, and the other way round
+            boolean isExpiring = ck % 3 == (sstable == 0 ? 1 : 0);
+            String using = " USING TIMESTAMP " + timestamp + (isExpiring ? " AND TTL " + (100000 + ck) : "") + " ";
+            if (isAdded && ck % 2 == 0)
+                execute("UPDATE %s" + using + "SET m = m + ?, s = s + ?, l = l + ?, u.a = ?, u.b = ? WHERE pk = 1 AND ck = ?", m, s, l, ck, null, ck);
+            else if (ck % 3 == 2)
+                execute("UPDATE %s" + using + "SET m = ?, s = ?, l = ?, u = {a: ?, b: '', c: null}, v = ? WHERE pk = 1 AND ck = ?", m, s, l, ck, size == 2 ? null : "v", ck);
+            else
+                execute("INSERT INTO %s (pk, ck, m, s, l, u, v) VALUES (1, ?, ?, ?, ?, {a: null, b: ?, c: 0x01}, ?)" + using, ck, m, s, l, "b" + ck, null);
+            if (sstable == 0)
+                execute("UPDATE %s USING TIMESTAMP ? SET gone = ? WHERE pk = 1 AND ck = ?", timestamp, m, ck);
+            if (ck < 16)
+                execute("UPDATE %s USING TIMESTAMP ? SET sm = sm + ? WHERE pk = ?", timestamp, m, ck % 4);
+        }
+    }
+
+    private void deleteFromCollections() throws Throwable
+    {
+        for (int ck = 0; ck < 48; ck++)
+        {
+            switch (ck % 5)
+            {
+                case 0:
+                    execute("DELETE m['key1'], m[''], s['element 3'], s[''], u.b FROM %s USING TIMESTAMP 3000 WHERE pk = 1 AND ck = ?", ck);
+                    break;
+                case 1:
+                    // older than the second sstable
+                    execute("DELETE m['key1'], m['key300'], s FROM %s USING TIMESTAMP 1500 WHERE pk = 1 AND ck = ?", ck);
+                    break;
+                case 2:
+                    execute("UPDATE %s USING TIMESTAMP 3000 SET m = {}, s = null, l = [], u = null WHERE pk = 1 AND ck = ?", ck);
+                    break;
+                case 3:
+                    execute("DELETE FROM %s USING TIMESTAMP 1500 WHERE pk = 1 AND ck = ?", ck);
+                    break;
+                default:
+                    break;
+            }
+        }
+        execute("DELETE FROM %s USING TIMESTAMP 1999 WHERE pk = 1 AND ck > 20 AND ck < 24");
+        execute("DELETE sm['key1'] FROM %s USING TIMESTAMP 3000 WHERE pk = 0");
+        execute("DELETE sm FROM %s USING TIMESTAMP 3000 WHERE pk = 1");
+        execute("DELETE m, l FROM %s USING TIMESTAMP 3000 WHERE pk = 1 AND ck = 100");
+    }
+
+    private List<List<Object>> readCollections() throws Throwable
+    {
+        List<List<Object>> read = new ArrayList<>();
+        for (String selection : List.of("*", "ck, m", "ck, gone, v", "ck, m['key1'], m[''], m['key250']", "ck, m['key1'..'key2']", "ck, s['element 1'], s['']",
+                                        "ck, l, u", "ck, u.b, u.c", "ck, sm['key1']", "sm"))
+        {
+            for (String restriction : List.of("pk = 1", "pk = 1 AND ck = 47", "pk = 1 AND ck >= 13 AND ck < 40 ORDER BY ck DESC", "pk IN (0, 2, 3)",
+                                              "pk = 1 ORDER BY ck DESC LIMIT 7", "pk = 1 AND ck IN (0, 9, 36, 45, 100)"))
+            {
+                List<Object> rows = new ArrayList<>();
+                rows.add(selection + " WHERE " + restriction);
+                for (Row row : executeNet("SELECT " + selection + " FROM %s WHERE " + restriction))
+                {
+                    List<Object> values = new ArrayList<>();
+                    for (int i = 0; i < row.getColumnDefinitions().size(); i++)
+                        values.add(row.getColumnDefinitions().getName(i) + '=' + row.getObject(i));
+                    Collections.sort(values, Comparator.comparing(Object::toString));
+                    rows.add(values);
+                }
+                read.add(rows);
+            }
+        }
+        return read;
     }
 }

@@ -152,6 +152,52 @@ public class TrieTableSaiTest extends SAITester
         assertRows(execute("SELECT val FROM %s ORDER BY val DESC LIMIT 2"), row(79), row(78));
     }
 
+    /// Rows of which only collections or elements are deleted are in the deletion branch, and the index counts them like others.
+    @Test
+    public void testRowsOfDeletedCollectionsAmongIndexedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, val int, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        createIndex("CREATE INDEX ON %s(val) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(m) USING 'sai'");
+        for (int round = 0; round < 2; round++)
+        {
+            for (int ck = 0; ck < 60; ck++)
+            {
+                switch ((ck + round) % 4)
+                {
+                    case 0:
+                        execute("DELETE m FROM %s WHERE pk = 0 AND ck = ?", ck);
+                        break;
+                    case 1:
+                        execute("DELETE m[1], m[2] FROM %s WHERE pk = 0 AND ck = ?", ck);
+                        break;
+                    case 2:
+                        execute("UPDATE %s SET m[1] = null, val = ? WHERE pk = 0 AND ck = ?", ck, ck);
+                        break;
+                    default:
+                        execute("UPDATE %s SET m[2] = ? WHERE pk = 0 AND ck = ?", ck, ck);
+                }
+            }
+            boolean hasBothRounds = round == 1;
+            beforeAndAfterFlush(() -> checkRowsOfDeletedCollections(hasBothRounds));
+        }
+        compact();
+        checkRowsOfDeletedCollections(true);
+    }
+
+    private void checkRowsOfDeletedCollections(boolean hasBothRounds) throws Throwable
+    {
+        for (int ck = 0; ck < 60; ck++)
+        {
+            boolean hasValue = ck % 4 == 2 || hasBothRounds && ck % 4 == 1;
+            // the second round deletes the elements of the first one
+            boolean hasElement = hasBothRounds ? ck % 4 == 2 : ck % 4 == 3;
+            assertRows(execute("SELECT ck FROM %s WHERE val = ?", ck), hasValue ? new Object[][]{ row(ck) } : new Object[0][]);
+            assertRows(execute("SELECT ck FROM %s WHERE m CONTAINS ?", ck), hasElement ? new Object[][]{ row(ck) } : new Object[0][]);
+        }
+    }
+
     @Test
     public void testIndexBuildOnFlushedSSTableAfterDeletionsAndDrop() throws Throwable
     {

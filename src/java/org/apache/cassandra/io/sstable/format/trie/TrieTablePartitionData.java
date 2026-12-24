@@ -30,6 +30,10 @@ import org.apache.cassandra.db.rows.EncodingStats;
 /// partition for them.
 public final class TrieTablePartitionData implements TrieBackedPartition.PartitionMarker
 {
+    /// Set besides the flags of [TrieMemtable.PartitionData] if complex columns have deletions at their nodes, and not in the
+    /// deletion branch.
+    public static final int PARTITION_FLAG_HAS_COLUMN_DELETIONS = 1 << 7;
+
     /// The partition key, if this was read from an sstable.
     @Nullable
     public final ByteBuffer key;
@@ -87,6 +91,28 @@ public final class TrieTablePartitionData implements TrieBackedPartition.Partiti
                                           encodingStats);
     }
 
+    /// This with what the writer of the content has found.
+    ///
+    /// @param hasColumnDeletions whether complex columns have deletions at their nodes
+    /// @param hasDeletionBranch  whether the partition has a deletion branch
+    /// @param addedMarkers       the number of markers of deletions that this has not counted
+    TrieTablePartitionData withContent(int rowCountIncludingStatic, boolean hasColumnDeletions, boolean hasDeletionBranch, int addedMarkers)
+    {
+        int contentFlags = flags & ~(PARTITION_FLAG_HAS_COLUMN_DELETIONS | TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH);
+        if (hasColumnDeletions)
+            contentFlags |= PARTITION_FLAG_HAS_COLUMN_DELETIONS;
+        if (hasDeletionBranch)
+            contentFlags |= TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH;
+        return new TrieTablePartitionData(key,
+                                          contentFlags,
+                                          rowCountIncludingStatic,
+                                          tombstoneCount,
+                                          totalDeletionBranchMarkers + addedMarkers,
+                                          maxDeletionOrExpiringTimestamp,
+                                          liveSummary,
+                                          encodingStats);
+    }
+
     public static TrieTablePartitionData fromMemtable(TrieMemtable.PartitionData pd)
     {
         int flags = pd.deletionFlags();
@@ -113,6 +139,12 @@ public final class TrieTablePartitionData implements TrieBackedPartition.Partiti
     public boolean hasDeletionBranch()
     {
         return (flags & TrieMemtable.PARTITION_FLAG_HAS_DELETION_BRANCH) != 0;
+    }
+
+    @Override
+    public boolean hasColumnDeletions()
+    {
+        return (flags & PARTITION_FLAG_HAS_COLUMN_DELETIONS) != 0;
     }
 
     public boolean hasCellOrExpiring()

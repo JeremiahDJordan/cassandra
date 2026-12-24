@@ -325,6 +325,17 @@ abstract class MergeCursor<T, C extends Cursor<T>, U, D extends Cursor<U>, R> im
             return maybeAddDeletionsBranch(super.advanceMultiple(receiver));
         }
 
+        @Override
+        public long advanceUnderDeletion(RangeState<?> deletion, TransitionsReceiver receiver)
+        {
+            if (!atC1 || !atC2)
+                return advanceMultiple(receiver);
+
+            long end = Cursor.positionForSkippingBranch(encodedPosition());
+            return maybeAddDeletionsBranch(checkOrder(c1.isDeletedBy(deletion) ? c1.skipTo(end) : c1.advance(),
+                                                      c2.isDeletedBy(deletion) ? c2.skipTo(end) : c2.advance()));
+        }
+
         long maybeAddDeletionsBranch(long encodedPosition)
         {
             if (Cursor.depth(encodedPosition) <= deletionBranchDepth)   // ascending above common deletions root

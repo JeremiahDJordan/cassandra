@@ -53,6 +53,8 @@ import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.PackedCells;
+import org.apache.cassandra.db.rows.PackedCellsBuilder;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
@@ -149,7 +151,8 @@ public final class TrieLocalReadExecutor
                                                     .liveTrie(copy, pooled.liveTrieRootPos)
                                                     .deletionSummary(pooled.deletionSummary)
                                                     .rowScores(pooled.rowScores, pooled.rowScoreTimestamps)
-                                                    .build();
+                                                    .build()
+                                                    .withMetadata(cfs.metadata());
         }
         finally
         {
@@ -438,6 +441,8 @@ public final class TrieLocalReadExecutor
         /// Whether columns are only selected whole.
         final boolean onlyWholeColumns;
         final boolean allFetchedQueriedAndWholeColumns;
+        /// Whether the cells of a complex column are returned without their values.
+        private final boolean skipsValuesOfComplexColumns;
         /// Whether a row is returned without the columns that are only fetched if something else of it is returned. Those
         /// matter if the response is merged, and to the size of the read.
         private final boolean omitsUnqueriedColumns;
@@ -463,6 +468,7 @@ public final class TrieLocalReadExecutor
         @Nullable
         private PartitionDeletions deletions;
         private int pkPrefixLength;
+        private final PackedCellsBuilder selectedCells = new PackedCellsBuilder();
 
         final int[] colEndScratch = new int[1];
         byte[] curRowCkBuf = new byte[128];
@@ -508,6 +514,7 @@ public final class TrieLocalReadExecutor
             this.fetchedStaticIdx = new boolean[allStatics.size()];
             this.queriedStaticIdx = new boolean[allStatics.size()];
             boolean allQueried = true;
+            boolean allComplexQueried = true;
             boolean allWhole = true;
             int sIdx = 0;
             for (ColumnMetadata col : allStatics)
@@ -516,6 +523,7 @@ public final class TrieLocalReadExecutor
                 fetchedStaticIdx[sIdx] = columnFilter.fetches(col);
                 queriedStaticIdx[sIdx] = columnFilter.fetchedColumnIsQueried(col);
                 allQueried &= queriedStaticIdx[sIdx] || !fetchedStaticIdx[sIdx];
+                allComplexQueried &= queriedStaticIdx[sIdx] || !fetchedStaticIdx[sIdx] || !col.isComplex();
                 allWhole &= !fetchedStaticIdx[sIdx] || !col.isComplex() || columnFilter.newTester(col) == null;
                 sIdx++;
             }
@@ -531,11 +539,13 @@ public final class TrieLocalReadExecutor
                 fetchedRegularIdx[rIdx] = columnFilter.fetches(col);
                 queriedRegularIdx[rIdx] = columnFilter.fetchedColumnIsQueried(col);
                 allQueried &= queriedRegularIdx[rIdx] || !fetchedRegularIdx[rIdx];
+                allComplexQueried &= queriedRegularIdx[rIdx] || !fetchedRegularIdx[rIdx] || !col.isComplex();
                 allWhole &= !fetchedRegularIdx[rIdx] || !col.isComplex() || columnFilter.newTester(col) == null;
                 rIdx++;
             }
             this.onlyWholeColumns = allWhole;
             this.allFetchedQueriedAndWholeColumns = allQueried && allWhole;
+            this.skipsValuesOfComplexColumns = !allComplexQueried;
 
             this.staticColNames = new ByteBuffer[countFetched(fetchedStaticIdx)];
             this.staticColIndexes = new int[staticColNames.length];
@@ -861,7 +871,7 @@ public final class TrieLocalReadExecutor
                                                                           rowsInPartition, hasRowInPartition, truncatedByLimit);
                     Cursor<Object> cursor = mergeByPath
                                             ? mergeByPath(liveTries, liveCandidates, sliceSet, rows, deletions != null ? deletions.walk() : PartitionDeletions.walk(openDeletions(sources, sliceSet)))
-                                            : openForward(mergeTries(liveTries, resolver), liveCandidates.get(0), sliceSet, rows);
+                                            : openForward(liveTries.get(0), liveCandidates.get(0), sliceSet, rows, true);
                     scanForwardPartition(dk, pkPrefix, cursor, hasMemtableSource, readStaticInline, perPartitionAllowed, fwd);
                     emittedPartitionMarker = fwd.emittedPartitionMarker;
                     hasLiveStaticRow = fwd.hasLiveStaticRow;
@@ -1003,15 +1013,18 @@ public final class TrieLocalReadExecutor
         }
 
         /// Opens a forward cursor over the given slices of a trie, or if those are single rows, over the rows with the given
-        /// paths. If it is the trie of `source`, this uses the cursor that is already positioned there.
+        /// paths. If it is the trie of `source`, this uses the cursor that is already positioned there, which gives
+        /// [PackedCells] if `isPacked` is set.
         private static Cursor<Object> openForward(DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
                                                   TrieSourceCollector.PartitionSource source,
                                                   @Nullable TrieSet slices,
-                                                  @Nullable byte[][] rows)
+                                                  @Nullable byte[][] rows,
+                                                  boolean isPacked)
         {
+            boolean isSource = trie == source.trie;
             if (slices != null && rows == null)
-                return trie.intersect(slices).cursor(Direction.FORWARD);
-            Cursor<Object> partition = trie == source.trie ? source.claimForwardCursor() : null;
+                return (isPacked && isSource ? source.packedTrie() : trie).intersect(slices).cursor(Direction.FORWARD);
+            Cursor<Object> partition = !isSource ? null : isPacked ? source.openPackedForwardCursor() : source.claimForwardCursor();
             if (partition == null)
                 partition = trie.cursor(Direction.FORWARD);
             return rows != null ? new BranchCursor<>(partition, rows) : partition;
@@ -1029,7 +1042,7 @@ public final class TrieLocalReadExecutor
             {
                 for (int i = 0; i < tries.size(); i++)
                 {
-                    cursors.add(openForward(tries.get(i), sources.get(i), slices, rows));
+                    cursors.add(openForward(tries.get(i), sources.get(i), slices, rows, false));
                     maxTimestamps[i] = sources.get(i).maxTimestamp;
                 }
                 return new PartitionMergeCursor(cursors, maxTimestamps, deletions);
@@ -1147,7 +1160,7 @@ public final class TrieLocalReadExecutor
         {
             if (sources.size() != 1 || clusteringFilter.isReversed())
                 return false;
-            if (!sink.supportsRawPassThrough() || !onlyWholeColumns || currentMeta.isCounter())
+            if (!sink.supportsRawPassThrough() || !onlyWholeColumns || skipsValuesOfComplexColumns || currentMeta.isCounter())
                 return false;
             TrieSourceCollector.PartitionSource sole = sources.get(0);
             if (sole.sstableEncodingStats == null)
@@ -1243,7 +1256,7 @@ public final class TrieLocalReadExecutor
                             else
                             {
                                 ByteBuffer raw = BasicCursor.content(cursor, pos);
-                                if (raw != null && raw.hasRemaining() && TrieCellCodec.type(raw) == TrieCellCodec.TYPE_CELL)
+                                if (raw != null && raw.hasRemaining() && isCellOrCells(TrieCellCodec.type(raw)))
                                 {
                                     int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, 1, path.keyPos, colEndScratch);
                                     if (colIdx >= 0 && colIdx < staticByIdx.length && fetchedStaticIdx[colIdx])
@@ -1265,7 +1278,7 @@ public final class TrieLocalReadExecutor
                                                 sink.putRaw(prefix, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length, staticRowPayload, false);
                                                 emittedStaticHeader = true;
                                             }
-                                            if (col.isComplex() && colIdx != staticLastComplexColIdx)
+                                            if (colEndScratch[0] < path.keyPos && colIdx != staticLastComplexColIdx)
                                             {
                                                 sink.putRaw(prefix, path.keyBytes, colEndScratch[0], RAW_COMPLEX_MARKER, false);
                                                 staticLastComplexColIdx = colIdx;
@@ -1358,7 +1371,7 @@ public final class TrieLocalReadExecutor
                                 curRowPayload = ByteBufferUtil.clone(raw);
                             }
                         }
-                        else if (curRowDepth >= 0 && depth > curRowDepth && tag == TrieCellCodec.TYPE_CELL)
+                        else if (curRowDepth >= 0 && depth > curRowDepth && isCellOrCells(tag))
                         {
                             int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, curRowDepth, path.keyPos, colEndScratch);
                             if (colIdx >= 0 && colIdx < regularByIdx.length && fetchedRegularIdx[colIdx]
@@ -1380,10 +1393,10 @@ public final class TrieLocalReadExecutor
                                     curRowStreaming = true;
                                 }
                                 ColumnMetadata col = regularByIdx[colIdx];
-                                if (!queriedRegularIdx[colIdx])
+                                if (!queriedRegularIdx[colIdx] && tag != TrieCellCodec.TYPE_PACKED_CELLS)
                                     dropValue(raw);
                                 curRowCellBytes += rawCellLogicalBytes(raw, col, path.keyBytes, colEndScratch[0], path.keyPos);
-                                if (col.isComplex() && colIdx != lastComplexColIdx)
+                                if (colEndScratch[0] < path.keyPos && colIdx != lastComplexColIdx)
                                 {
                                     sink.putRaw(prefix, path.keyBytes, colEndScratch[0], RAW_COMPLEX_MARKER, false);
                                     lastComplexColIdx = colIdx;
@@ -1451,6 +1464,11 @@ public final class TrieLocalReadExecutor
             return trie.intersect(TrieSet.ranges(TrieBackedPartition.BYTE_COMPARABLE_VERSION, bounds)).cursor(Direction.FORWARD);
         }
 
+        private static boolean isCellOrCells(int type)
+        {
+            return type == TrieCellCodec.TYPE_CELL || type == TrieCellCodec.TYPE_PACKED_CELLS;
+        }
+
         private static void dropValue(ByteBuffer rawCell)
         {
             rawCell.limit(rawCell.position() + rawCellHeaderLength(rawCell));
@@ -1471,6 +1489,17 @@ public final class TrieLocalReadExecutor
 
         private long rawCellLogicalBytes(ByteBuffer raw, ColumnMetadata col, byte[] keyBytes, int colEnd, int keyPos)
         {
+            if (TrieCellCodec.type(raw) == TrieCellCodec.TYPE_PACKED_CELLS)
+            {
+                try
+                {
+                    return PackedCells.dataSize(raw);
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+            }
             int valLen = raw.remaining() - rawCellHeaderLength(raw);
             int maxValueSize = DatabaseDescriptor.getMaxValueSize();
             if (valLen > maxValueSize)
@@ -1579,14 +1608,14 @@ public final class TrieLocalReadExecutor
                             if (path.keyPos > 1)
                             {
                                 Object staticContent = BasicCursor.content(cursor, pos);
-                                if (staticContent instanceof CellData)
+                                if (staticContent instanceof CellData || staticContent instanceof PackedCells)
                                 {
-                                    CellData<?, ?> toEmit = evaluateCell(true, (CellData<?, ?>) staticContent, path.keyBytes, 1, path.keyPos,
-                                                                         pkPrefix, hasMemtableSource, sink.retainsLiveObjects(), st.hasLiveStaticRow, cellFilter);
+                                    Object toEmit = evaluateContent(true, staticContent, path.keyBytes, 1, path.keyPos,
+                                                                    pkPrefix, hasMemtableSource, sink.retainsLiveObjects(), st.hasLiveStaticRow, cellFilter);
                                     if (toEmit != null)
                                     {
                                         st.hasLiveStaticRow = true;
-                                        st.staticRowLogicalBytes += toEmit.dataSizeWithoutPath() + cellFilter.lastPathBytes;
+                                        st.staticRowLogicalBytes += cellFilter.lastDataSize;
                                         if (emitStaticLive)
                                         {
                                             if (!emittedStaticHeader)
@@ -1599,12 +1628,12 @@ public final class TrieLocalReadExecutor
                                                 sink.put(prefix, STATIC_CLUSTERING_BYTES, STATIC_CLUSTERING_BYTES.length, LivenessInfo.EMPTY, false);
                                                 emittedStaticHeader = true;
                                             }
-                                            if (cellFilter.lastCol.isComplex() && cellFilter.lastColIdx != staticLastComplexColIdx)
+                                            if (toEmit instanceof CellData && cellFilter.lastCol.isComplex() && cellFilter.lastColIdx != staticLastComplexColIdx)
                                             {
                                                 sink.put(prefix, path.keyBytes, colEndScratch[0], TrieBackedRow.COMPLEX_COLUMN_MARKER, false);
                                                 staticLastComplexColIdx = cellFilter.lastColIdx;
                                             }
-                                            sink.put(prefix, path.keyBytes, path.keyPos, toEmit, true);
+                                            putCellOrCells(prefix, path.keyBytes, path.keyPos, toEmit, cellFilter.lastCol);
                                         }
                                     }
                                 }
@@ -1686,10 +1715,10 @@ public final class TrieLocalReadExecutor
                             curRowStreaming = false;
                         }
                     }
-                    else if (curRowDepth >= 0 && depth > curRowDepth && content instanceof CellData)
+                    else if (curRowDepth >= 0 && depth > curRowDepth && (content instanceof CellData || content instanceof PackedCells))
                     {
-                        CellData<?, ?> toEmit = evaluateCell(false, (CellData<?, ?>) content, path.keyBytes, curRowDepth, path.keyPos,
-                                                             pkPrefix, hasMemtableSource, sink.retainsLiveObjects(), curRowStreaming, cellFilter);
+                        Object toEmit = evaluateContent(false, content, path.keyBytes, curRowDepth, path.keyPos,
+                                                        pkPrefix, hasMemtableSource, sink.retainsLiveObjects(), curRowStreaming, cellFilter);
                         if (toEmit != null)
                         {
                             if (!curRowStreaming)
@@ -1707,13 +1736,13 @@ public final class TrieLocalReadExecutor
                                 sink.put(prefix, curRowCkBuf, curRowCkLen, LivenessInfo.EMPTY, false);
                                 curRowStreaming = true;
                             }
-                            curRowCellBytes += toEmit.dataSizeWithoutPath() + cellFilter.lastPathBytes;
-                            if (cellFilter.lastCol.isComplex() && cellFilter.lastColIdx != lastComplexColIdx)
+                            curRowCellBytes += cellFilter.lastDataSize;
+                            if (toEmit instanceof CellData && cellFilter.lastCol.isComplex() && cellFilter.lastColIdx != lastComplexColIdx)
                             {
                                 sink.put(prefix, path.keyBytes, colEndScratch[0], TrieBackedRow.COMPLEX_COLUMN_MARKER, false);
                                 lastComplexColIdx = cellFilter.lastColIdx;
                             }
-                            sink.put(prefix, path.keyBytes, path.keyPos, toEmit, true);
+                            putCellOrCells(prefix, path.keyBytes, path.keyPos, toEmit, cellFilter.lastCol);
                         }
                     }
 
@@ -1788,12 +1817,144 @@ public final class TrieLocalReadExecutor
             int lastColIdx;
             ColumnMetadata lastCol;
             long lastPathBytes;
+            /// The size of the last content of [#evaluateContent].
+            long lastDataSize;
 
             void reset()
             {
                 activeTesterColIdx = -1;
                 activeTester = null;
             }
+        }
+
+        private void putCellOrCells(@Nullable byte[] prefix, byte[] path, int length, Object content, ColumnMetadata column)
+        {
+            if (content instanceof CellData || sink.acceptsPackedCells())
+            {
+                sink.put(prefix, path, length, content, true);
+                return;
+            }
+            sink.put(prefix, path, length, TrieBackedRow.COMPLEX_COLUMN_MARKER, false);
+            for (PackedCells.Reader cell = ((PackedCells) content).reader(); cell.next(); )
+            {
+                byte[] cellPath = TrieReadMergeResolver.concat(path, length, PackedCells.triePath(column, cell.pathSlice()));
+                sink.put(prefix, cellPath, cellPath.length, cell.cell(), true);
+            }
+        }
+
+        /// [#evaluateCell] for a cell, or for each of the cells of a column if they are packed.
+        @Nullable
+        private Object evaluateContent(boolean isStatic,
+                                       Object content,
+                                       byte[] keyBytes,
+                                       int colStart,
+                                       int keyLen,
+                                       byte[] omittedPrefix,
+                                       boolean hasMemtableSource,
+                                       boolean mustCloneIfBorrowed,
+                                       boolean isRowReturned,
+                                       CellFilterState state)
+        {
+            if (content instanceof PackedCells)
+                return evaluatePackedCells(isStatic, (PackedCells) content, keyBytes, colStart, keyLen, omittedPrefix, isRowReturned, state);
+            CellData<?, ?> toEmit = evaluateCell(isStatic, (CellData<?, ?>) content, keyBytes, colStart, keyLen, omittedPrefix,
+                                                 hasMemtableSource, mustCloneIfBorrowed, isRowReturned, state);
+            if (toEmit != null)
+                state.lastDataSize = toEmit.dataSizeWithoutPath() + state.lastPathBytes;
+            return toEmit;
+        }
+
+        /// Returns the cells to emit, which are the given ones if all of them are, or null if there are none.
+        @Nullable
+        private PackedCells evaluatePackedCells(boolean isStatic,
+                                                PackedCells cells,
+                                                byte[] keyBytes,
+                                                int colStart,
+                                                int keyLen,
+                                                byte[] omittedPrefix,
+                                                boolean isRowReturned,
+                                                CellFilterState state)
+        {
+            int colIdx = TrieSchemaNormalizer.decodeColumnIndexAndEnd(keyBytes, colStart, keyLen, colEndScratch);
+            ColumnMetadata[] byIdx = isStatic ? staticByIdx : regularByIdx;
+            if (colIdx < 0 || colIdx >= byIdx.length || !(isStatic ? fetchedStaticIdx : fetchedRegularIdx)[colIdx])
+                return null;
+
+            ColumnMetadata col = byIdx[colIdx];
+            boolean isColumnQueried = (isStatic ? queriedStaticIdx : queriedRegularIdx)[colIdx];
+            boolean omitsUnqueried = isRowReturned && omitsUnqueriedColumns;
+            if (!isColumnQueried && omitsUnqueried)
+                return null;
+            state.lastColIdx = colIdx;
+            state.lastCol = col;
+            state.lastDataSize = 0;
+            ColumnFilter.Tester tester = onlyWholeColumns ? null : columnFilter.newTester(col);
+            boolean hasCellDeletions = deletions != null && deletions.hasCellDeletions();
+
+            boolean isWhole = tester == null && isColumnQueried;
+            PackedCellsBuilder selected = null;
+            int read = 0;
+            for (PackedCells.Reader cell = cells.reader(); cell.next(); read++)
+            {
+                boolean isFetched = true;
+                boolean isQueried = isColumnQueried;
+                if (tester != null)
+                {
+                    CellPath cellPath = CellPath.create(cell.path());
+                    isFetched = tester.fetches(cellPath);
+                    isQueried = isFetched && tester.fetchedCellIsQueried(cellPath);
+                }
+                if (!isFetched || !isQueried && omitsUnqueried)
+                    continue;
+
+                boolean isLive = cell.localDeletionTime == CellData.NO_DELETION_TIME || !cell.isTombstone && nowInSec < cell.localDeletionTime;
+                if (hasCellDeletions || !isLive)
+                {
+                    byte[] cellPath = TrieReadMergeResolver.concat(keyBytes, keyLen, PackedCells.triePath(col, cell.pathSlice()));
+                    if (omittedPrefix.length > 0)
+                        cellPath = TrieReadMergeResolver.concat(omittedPrefix, cellPath);
+                    if (hasCellDeletions)
+                        deletions.dropCellDeletion(cellPath, pkPrefixLength);
+                    if (!isLive)
+                    {
+                        deletionSummaryBuilder.recordOmittedCell(cellPath, cell.cell());
+                        if (isWhole)
+                        {
+                            isWhole = false;
+                            selected = firstCells(cells, read);
+                        }
+                        continue;
+                    }
+                }
+                state.lastDataSize += isQueried ? cell.dataSize() : cell.dataSize() - cell.valueLength;
+                if (isWhole)
+                    continue;
+                if (selected == null)
+                    selected = clearedCells();
+                if (isQueried)
+                    selected.add(cell);
+                else
+                    selected.add(cell.path(), cell.cell().withSkippedValue());
+            }
+            // the deletion of the column is recorded with the others of the partition
+            if (isWhole)
+                return read > 0 ? cells.withoutDeletion() : null;
+            return selected == null || selected.isEmpty() ? null : PackedCells.of(selected);
+        }
+
+        private PackedCellsBuilder clearedCells()
+        {
+            selectedCells.clear();
+            return selectedCells;
+        }
+
+        private PackedCellsBuilder firstCells(PackedCells cells, int count)
+        {
+            PackedCellsBuilder first = clearedCells();
+            PackedCells.Reader cell = cells.reader();
+            for (int i = 0; i < count && cell.next(); i++)
+                first.add(cell);
+            return first;
         }
 
         /// Unified cell filter, liveness check, cloning, and omitted-entry recording used by all read paths.
@@ -1995,7 +2156,8 @@ public final class TrieLocalReadExecutor
                                                         .liveTrie(finished.buffer, finished.rootPos)
                                                         .deletionSummary(summary)
                                                         .rowScores(rowScores, rowScoreTimestamps)
-                                                        .build();
+                                                        .build()
+                                                        .withMetadata(currentMeta);
             }
             catch (Throwable t)
             {

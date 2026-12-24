@@ -21,6 +21,7 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.BasicCursor;
@@ -94,7 +95,11 @@ final class TrieSchemaRemappingCursor implements DeletionAwareCursor<Object, Tri
     @Override
     public Object content()
     {
-        return source.content();
+        Object content = source.content();
+        if (!(content instanceof PackedCells))
+            return content;
+        PackedCells remaining = ((PackedCells) content).deletedUpTo(columnDroppedTime);
+        return remaining.count() == 0 && remaining.deletion().isLive() ? TrieBackedRow.COMPLEX_COLUMN_MARKER : remaining;
     }
 
     @Override
@@ -183,7 +188,7 @@ final class TrieSchemaRemappingCursor implements DeletionAwareCursor<Object, Tri
                 if (columnDroppedTime != Long.MIN_VALUE)
                 {
                     Object content = BasicCursor.content(source, pos);
-                    if (isDroppedCell(content) || content == TrieBackedRow.COMPLEX_COLUMN_MARKER && !columnHasContent())
+                    if (isDroppedCell(content) || isEmptyColumn(content, columnDroppedTime) && !columnHasContent())
                     {
                         pos = skipBranch(pos);
                         continue;
@@ -212,7 +217,14 @@ final class TrieSchemaRemappingCursor implements DeletionAwareCursor<Object, Tri
                && ((CellData<?, ?>) content).timestamp() <= columnDroppedTime;
     }
 
-    /// Whether the row the source is at has a cell this cursor presents.
+    /// Whether the node of a column with the given content has nothing itself that is newer than `droppedTime`.
+    private static boolean isEmptyColumn(Object content, long droppedTime)
+    {
+        return content == TrieBackedRow.COMPLEX_COLUMN_MARKER
+               || content instanceof PackedCells && ((PackedCells) content).deletedUpTo(droppedTime).isEmpty();
+    }
+
+    /// Whether the row the source is at has a cell or deletion of a column this cursor presents.
     private boolean rowHasContent(TrieSchemaNormalizer.ColumnBytes columns)
     {
         try (DeletionAwareCursor<Object, TrieTombstoneMarker> row = source.tailCursor(Direction.FORWARD))
@@ -233,6 +245,8 @@ final class TrieSchemaRemappingCursor implements DeletionAwareCursor<Object, Tri
                 }
                 Object content = BasicCursor.content(row, pos);
                 if (content instanceof CellData && ((CellData<?, ?>) content).timestamp() > droppedTime)
+                    return true;
+                if (content instanceof PackedCells && !isEmptyColumn(content, droppedTime))
                     return true;
                 pos = row.advance();
             }

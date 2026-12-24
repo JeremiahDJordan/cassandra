@@ -19,10 +19,12 @@ package org.apache.cassandra.io.sstable.format.trie;
 import java.util.Objects;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 
 /// What a read needs to know about the live trie of a partition to return it whole without walking it. A partition has
@@ -35,7 +37,8 @@ public final class LiveSummary
     public final long cellCount;
     /// The number of columns set in each row, over all rows. A complex column with cells counts as one.
     public final long columnCount;
-    /// The size of the rows as reads account for it: the paths of the clusterings and cells, and the data.
+    /// The size of the rows as reads account for it: the paths of the clusterings and cells, and the data. The path of an
+    /// element of a complex column counts as it is written, which is serialized in packed cells.
     public final long dataSize;
     public final long staticDataSize;
     public final long maxTimestamp;
@@ -139,6 +142,8 @@ public final class LiveSummary
         private long rowDataSize;
         /// The length of the path of the last complex column marker of the row, below which its cells are.
         private int complexPathLength;
+        /// Whether the column started with [#startColumn] has any.
+        private boolean hasElement;
 
         void start()
         {
@@ -161,6 +166,7 @@ public final class LiveSummary
             summarizable = false;
         }
 
+        /// Adds content without the size of the paths of the elements of complex columns, for which [#addPathSize] is called.
         void add(byte[] path, int length, Object content)
         {
             if (content instanceof LivenessInfo)
@@ -186,21 +192,86 @@ public final class LiveSummary
             }
             else if (content instanceof CellData)
             {
-                CellData<?, ?> cell = (CellData<?, ?>) content;
-                encodingStats.update(cell);
-                maxTimestamp = Math.max(maxTimestamp, cell.timestamp());
-                ++cellCount;
-                if (!inRow || cell.isTombstone() || cell.isCounterCell() || cell.hasInvalidDeletions())
-                    summarizable = false;
-                rowHasLiveContent = true;
-                rowDataSize += cell.dataSizeWithoutPath();
-                if (complexPathLength >= 0 && length > complexPathLength)
-                    rowDataSize += length - complexPathLength;
-                else
+                addCell((CellData<?, ?>) content);
+                if (complexPathLength < 0 || length <= complexPathLength)
                     ++columnCount;
-                if (cell.isExpiring())
-                    minLocalExpirationTime = Math.min(minLocalExpirationTime, cell.localDeletionTime());
             }
+        }
+
+        /// Adds the size of paths of elements in a row, which can be one before the current row.
+        void addPathSize(long size, boolean isStaticRow)
+        {
+            if (isStaticRow)
+                staticDataSize += size;
+            else
+                dataSize += size;
+        }
+
+        /// Adds the content of the node of a complex column of the current row, with the size of the serialized paths of its cells.
+        void addPackedCells(PackedCells cells)
+        {
+            startColumn(cells.deletion());
+            LivenessInfo times = cells.onlyRowTimes();
+            if (times != null && cells.count() > 0)
+            {
+                hasElement = true;
+                ++columnCount;
+                cellCount += cells.count();
+                rowHasLiveContent = true;
+                addTimes(times);
+            }
+            for (PackedCells.Reader cell = cells.reader(); cell.next(); )
+            {
+                if (times == null)
+                {
+                    addElement(cell.cell());
+                    rowDataSize += cell.pathLength;
+                }
+                else
+                {
+                    rowDataSize += cell.dataSize();
+                }
+            }
+        }
+
+        private void addTimes(LivenessInfo times)
+        {
+            encodingStats.update(times);
+            maxTimestamp = Math.max(maxTimestamp, times.timestamp());
+            if (!isLiveOrExpiring(times))
+                summarizable = false;
+            if (times.isExpiring())
+                minLocalExpirationTime = Math.min(minLocalExpirationTime, times.localExpirationTime());
+        }
+
+        /// Starts a complex column of the current row, whose elements are given to [#addElement].
+        void startColumn(DeletionTime deletion)
+        {
+            hasElement = false;
+            if (!deletion.isLive())
+                summarizable = false;
+        }
+
+        /// Adds an element without the size of its path, for which [#addPathSize] is called.
+        void addElement(CellData<?, ?> cell)
+        {
+            if (!hasElement)
+                ++columnCount;
+            hasElement = true;
+            addCell(cell);
+        }
+
+        private void addCell(CellData<?, ?> cell)
+        {
+            encodingStats.update(cell);
+            maxTimestamp = Math.max(maxTimestamp, cell.timestamp());
+            ++cellCount;
+            if (!inRow || cell.isTombstone() || cell.isCounterCell() || cell.hasInvalidDeletions())
+                summarizable = false;
+            rowHasLiveContent = true;
+            rowDataSize += cell.dataSizeWithoutPath();
+            if (cell.isExpiring())
+                minLocalExpirationTime = Math.min(minLocalExpirationTime, cell.localDeletionTime());
         }
 
         /// Adds a regular row with cells that have its times.
@@ -210,6 +281,8 @@ public final class LiveSummary
             cellCount += cells.cellCount();
             columnCount += cells.columnCount();
             rowDataSize += cells.cellDataSize();
+            if (!cells.columnDeletions().isEmpty())
+                summarizable = false;
         }
 
         private void finishRow()
@@ -222,7 +295,7 @@ public final class LiveSummary
             if (inStaticRow)
             {
                 hasStaticRow = true;
-                staticDataSize = rowDataSize;
+                staticDataSize += rowDataSize;
             }
             else
             {

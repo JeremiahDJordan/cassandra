@@ -35,7 +35,9 @@ import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.ColumnsByIndex;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.BasicCursor;
@@ -197,6 +199,7 @@ public final class TrieSchemaNormalizer
     public static final class Remapping
     {
         final TableMetadata target;
+        private final ColumnsByIndex targetColumns;
         @Nullable
         private final ColumnMapping staticMap;
         @Nullable
@@ -213,6 +216,7 @@ public final class TrieSchemaNormalizer
                           @Nullable ColumnBytes regularBytes)
         {
             this.target = target;
+            this.targetColumns = ColumnsByIndex.of(target.regularAndStaticColumns());
             this.staticMap = staticMap;
             this.regularMap = regularMap;
             this.staticBytes = staticBytes;
@@ -222,6 +226,12 @@ public final class TrieSchemaNormalizer
         public TableMetadata target()
         {
             return target;
+        }
+
+        /// The columns by the index they have in the partitions that [#apply] gives.
+        public ColumnsByIndex targetColumns()
+        {
+            return targetColumns;
         }
 
         /// Whether the partitions are given as they are.
@@ -236,6 +246,8 @@ public final class TrieSchemaNormalizer
             return staticBytes != null;
         }
 
+        /// The partition with the numbering of the target. It can have [org.apache.cassandra.db.rows.PackedCells] if the given one
+        /// has.
         public DeletionAwareTrie<Object, TrieTombstoneMarker> apply(DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie)
         {
             if (isIdentity())
@@ -473,6 +485,44 @@ public final class TrieSchemaNormalizer
                             pendingRemappedComplexCol = remappedPath;
                             pendingComplexColEmitted = false;
                         }
+                        else if (content instanceof PackedCells)
+                        {
+                            assert currentRowEnd >= 0;
+                            ColumnMapping map = currentRowIsStatic ? staticMap : regularMap;
+                            byte[] remappedPath = remapColumnPath(path.keyBytes, currentRowEnd, path.keyPos, map);
+                            pendingSourceComplexCol = remappedPath != null ? Arrays.copyOf(path.keyBytes, path.keyPos) : null;
+                            pendingRemappedComplexCol = remappedPath;
+                            pendingComplexColEmitted = false;
+                            PackedCells cells = ((PackedCells) content).deletedUpTo(dropTimeForPath(path.keyBytes, currentRowEnd, path.keyPos, map));
+                            if (remappedPath != null && !cells.isEmpty())
+                            {
+                                if (!currentRowEmitted)
+                                {
+                                    out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, currentRowPath),
+                                                     currentRowLiveness,
+                                                     (a, b) -> b);
+                                    currentRowEmitted = true;
+                                    ++liveRows;
+                                }
+                                out.putSingleton(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, remappedPath), cells, (a, b) -> b);
+                                pendingComplexColEmitted = true;
+                                long maxTimestamp = cells.maxDeletionOrExpiringTimestamp();
+                                if (!cells.deletion().isLive())
+                                    flags |= TrieTablePartitionData.PARTITION_FLAG_HAS_COLUMN_DELETIONS;
+                                if (maxTimestamp != Long.MIN_VALUE)
+                                {
+                                    flags |= TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING;
+                                    if (currentRowIsStatic)
+                                        flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
+                                    if (!hasMaxDelTs || maxTimestamp > maxDelTs)
+                                    {
+                                        maxDelTs = maxTimestamp;
+                                        hasMaxDelTs = true;
+                                        flags |= TrieMemtable.PARTITION_FLAG_HAS_MAX_DELETION_TS;
+                                    }
+                                }
+                            }
+                        }
                         else if (content instanceof CellData)
                         {
                             assert currentRowEnd >= 0;
@@ -640,7 +690,7 @@ public final class TrieSchemaNormalizer
     }
 
     @Nullable
-    private static TrieTombstoneMarker stripBareLevelMarker(TrieTombstoneMarker marker)
+    static TrieTombstoneMarker stripBareLevelMarker(TrieTombstoneMarker marker)
     {
         if (marker instanceof TrieTombstoneMarker.LevelMarker)
             return null;
@@ -879,7 +929,7 @@ public final class TrieSchemaNormalizer
         return pathLen - remaining;
     }
 
-    private static boolean isColumnOrCellMarker(TrieTombstoneMarker marker)
+    static boolean isColumnOrCellMarker(TrieTombstoneMarker marker)
     {
         return marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN)
                || isColOrCell(marker.leftDeletion())

@@ -212,14 +212,20 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         return cmp < 0 ? right : left;
     }
 
-    /// Returns `value` if it survives (i.e. supersedes) `deletion`.
+    /// Whether `value` is left if `deletion` covers it. The deletion of a cell goes like the cell does, by the timestamp alone.
+    private static boolean survives(Covering value, Covering deletion)
+    {
+        return value.deletionKind == Kind.CELL ? !deletion.deletes(value.markedForDeleteAt()) : value.supersedes(deletion);
+    }
+
+    /// Returns `value` if it survives `deletion`.
     static Covering applyDeletion(Covering value, Covering deletion)
     {
         if (value == null)
             return null;
         if (deletion == null)
             return value;
-        if (value.supersedes(deletion))
+        if (survives(value, deletion))
             return value;
         else
             return null;
@@ -784,7 +790,7 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         {
             if (point == null)
                 return null;
-            return (left == null || right == null || point.supersedes(left) || point.supersedes(right))
+            return (left == null || right == null || survives(point, left) || survives(point, right))
                    ? point
                    : null;
         }

@@ -33,6 +33,7 @@ import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskCursor;
@@ -117,6 +118,12 @@ abstract class TrieLiveSink implements AutoCloseable
         return false;
     }
 
+    /// True if this sink accepts [PackedCells] at the path of a column. The others are to be given a marker and each cell.
+    boolean acceptsPackedCells()
+    {
+        return false;
+    }
+
     /// Tells the sink the liveness of a row whose cells are put before it.
     void startRow(LivenessInfo liveness)
     {
@@ -174,6 +181,12 @@ abstract class TrieLiveSink implements AutoCloseable
 
         @Override
         boolean supportsRawPassThrough()
+        {
+            return true;
+        }
+
+        @Override
+        boolean acceptsPackedCells()
         {
             return true;
         }
@@ -332,6 +345,12 @@ abstract class TrieLiveSink implements AutoCloseable
         }
 
         @Override
+        boolean acceptsPackedCells()
+        {
+            return true;
+        }
+
+        @Override
         boolean isReverseStreaming()
         {
             return direction == Direction.REVERSE;
@@ -458,6 +477,18 @@ abstract class TrieLiveSink implements AutoCloseable
                     return fitsDeletionTime(cell.localDeletionTime());
                 return true;
             }
+            if (value instanceof PackedCells)
+            {
+                PackedCells cells = (PackedCells) value;
+                if (cells.onlyRowTimes() != null)
+                    return fitsStreamingStats(cells.onlyRowTimes());
+                for (PackedCells.Reader cell = cells.reader(); cell.next(); )
+                {
+                    if (!fitsStreamingStats(cell.cell()))
+                        return false;
+                }
+                return true;
+            }
             if (value instanceof LivenessInfo)
             {
                 LivenessInfo info = (LivenessInfo) value;
@@ -499,7 +530,7 @@ abstract class TrieLiveSink implements AutoCloseable
                         // The content below is encoded against the stats of the batch.
                         if (TrieBackedPartition.isPartitionBoundary(v))
                             v = TrieBackedPartition.PARTITION_MARKER;
-                        batch.put(null, key, key.length, v, v instanceof CellData);
+                        batch.put(null, key, key.length, v, v instanceof CellData || v instanceof PackedCells);
                     }
                 }
             }
@@ -648,6 +679,8 @@ abstract class TrieLiveSink implements AutoCloseable
                 Object v = sorted.get(i).value;
                 if (v instanceof CellData)
                     collector.update((CellData<?, ?>) v);
+                else if (v instanceof PackedCells)
+                    ((PackedCells) v).collectStats(collector);
                 else if (v instanceof LivenessInfo && !((LivenessInfo) v).isEmpty())
                     collector.update((LivenessInfo) v);
             }

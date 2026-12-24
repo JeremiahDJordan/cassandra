@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import com.dynatrace.hash4j.hashing.ByteAccess;
@@ -38,7 +39,9 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.ColumnsByIndex;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieCellCodec;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
@@ -484,6 +487,9 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         @Nullable
         public final long[] rowScoreTimestamps;
         private volatile ByteBuffer cachedDigest;
+        /// The table, which is not sent with the response.
+        @Nullable
+        private volatile TableMetadata metadata;
 
         private TrieDataResponse(Builder b)
         {
@@ -515,6 +521,20 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         public static Builder builder()
         {
             return new Builder();
+        }
+
+        /// Sets the table that the response is of, which must be known to use the live trie if that has [PackedCells].
+        public TrieDataResponse withMetadata(TableMetadata metadata)
+        {
+            this.metadata = metadata;
+            return this;
+        }
+
+        private ColumnsByIndex columnsByIndex()
+        {
+            if (metadata == null)
+                throw new IllegalStateException("The table of a trie read response with packed cells is not known");
+            return ColumnsByIndex.of(metadata, staticColumnNames, staticColumnIndexes, regularColumnNames, regularColumnIndexes);
         }
 
         public static final class Builder
@@ -785,7 +805,7 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             ByteBuffer buf = liveTrieBuffer();
             LiveDigestAccumulator acc = new LiveDigestAccumulator();
             if (buf.remaining() > 0 && liveTrieRootPos > 0)
-                acc.addAll(buf.duplicate(), liveTrieRootPos, liveEncodingStats);
+                acc.addAll(buf.duplicate(), liveTrieRootPos, liveEncodingStats, this::columnsByIndex);
             return acc.finish(tableSchemaVersion,
                               hasMoreData(),
                               rowCount,
@@ -861,8 +881,12 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         }
 
         /// Adds the entries of the serialized live trie `trieBuffer`, whose content is encoded against `stats`.
-        void addAll(ByteBuffer trieBuffer, long rootPos, EncodingStats stats)
+        /// `columns` gives its columns if they are needed.
+        void addAll(ByteBuffer trieBuffer, long rootPos, EncodingStats stats, Supplier<ColumnsByIndex> columns)
         {
+            ColumnsByIndex columnsByIndex = null;
+            int partitionLength = 0;
+            int rowLength = 0;
             TrieCellCodec.ReusableDecoder decoder = new TrieCellCodec.ReusableDecoder(stats);
             OnDiskTrie<TrieCellCodec.ReusableDecoder> trie = OnDiskTrie.open(trieBuffer,
                                                                              decoder,
@@ -877,10 +901,32 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                 {
                     if (BasicCursor.content(cursor, pos) != null)
                     {
-                        h.putInt(path.keyPos);
-                        if (path.keyPos > 0)
-                            h.putBytes(path.keyBytes, 0, path.keyPos);
-                        updateDecoded(decoder);
+                        switch (decoder.type)
+                        {
+                            case TrieCellCodec.TYPE_PARTITION_MARKER:
+                            case TrieCellCodec.TYPE_PARTITION_DATA:
+                                partitionLength = path.keyPos;
+                                break;
+                            case TrieCellCodec.TYPE_LIVENESS:
+                            case TrieCellCodec.TYPE_EMPTY_LIVENESS:
+                                rowLength = path.keyPos;
+                                break;
+                        }
+                        if (decoder.type == TrieCellCodec.TYPE_PACKED_CELLS)
+                        {
+                            if (columnsByIndex == null)
+                                columnsByIndex = columns.get();
+                            boolean isStatic = TrieBackedPartition.isExactStaticClusteringPath(path.keyBytes, partitionLength, rowLength - partitionLength);
+                            int index = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, rowLength, path.keyPos, new int[1]);
+                            addPackedCells(path.keyBytes, path.keyPos, decoder.packedCells, columnsByIndex.complex(isStatic, index));
+                        }
+                        else
+                        {
+                            h.putInt(path.keyPos);
+                            if (path.keyPos > 0)
+                                h.putBytes(path.keyBytes, 0, path.keyPos);
+                            updateDecoded(decoder);
+                        }
                     }
                     long next = cursor.advanceMultiple(path);
                     if (Cursor.isExhausted(next))
@@ -888,6 +934,19 @@ public abstract class TrieReadResponse implements SharedMessagePayload
                     TrieReadMergeResolver.advancePath(path, pos, next);
                     pos = next;
                 }
+            }
+        }
+
+        /// Adds what a column with `cells` has as a branch.
+        private void addPackedCells(byte[] path, int length, PackedCells cells, @Nullable ColumnMetadata column)
+        {
+            if (column == null)
+                throw new IllegalStateException("Packed cells in an unknown column of a trie read response");
+            add(null, path, length, TrieBackedRow.COMPLEX_COLUMN_MARKER);
+            for (PackedCells.Reader cell = cells.reader(); cell.next(); )
+            {
+                byte[] cellPath = TrieReadMergeResolver.concat(path, length, PackedCells.triePath(column, cell.pathSlice()));
+                add(null, cellPath, cellPath.length, cell.cell());
             }
         }
 

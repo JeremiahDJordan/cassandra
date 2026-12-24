@@ -98,6 +98,14 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
         return false;
     }
 
+    /// Like [#advanceMultiple], for a position where `deletion` applies to the whole branch below it, but is not in a deletion
+    /// branch of this trie. A merge skips the branch in the sources that are [known to be deleted][#isDeletedBy] by it. What
+    /// others have in the branch is presented even if it is deleted.
+    default long advanceUnderDeletion(RangeState<?> deletion, TransitionsReceiver receiver)
+    {
+        return advanceMultiple(receiver);
+    }
+
     /// The cursor that alone gives the branch below the current position: this one, or for a merge the only source that is
     /// in the branch if no deletion applies to any of it. Null if there is none, or it's not known.
     ///

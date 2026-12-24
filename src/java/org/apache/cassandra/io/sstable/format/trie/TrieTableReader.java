@@ -55,6 +55,7 @@ import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
+import org.apache.cassandra.db.rows.UnpackedCellsTrie;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
@@ -517,6 +518,12 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return tail == null ? null : remapping(targetMetadata).apply(tail);
     }
 
+    /// The partition with a branch for each of its [org.apache.cassandra.db.rows.PackedCells].
+    public DeletionAwareTrie<Object, TrieTombstoneMarker> unpack(DeletionAwareTrie<Object, TrieTombstoneMarker> normalized, TableMetadata targetMetadata)
+    {
+        return UnpackedCellsTrie.of(normalized, remapping(targetMetadata).targetColumns());
+    }
+
     /// The metadata to read all data of this sstable with, to write it to another or to compare it with a replica's: it has
     /// the dropped columns of the sstable, whose data is kept if it is newer than the drop.
     public TableMetadata storedMetadata()
@@ -526,7 +533,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
 
     /// The remapping of the partitions of this sstable to `targetMetadata`. The minimum timestamp is the one of the
     /// sstable's statistics, which bounds its data; the one of its serialization header is only an encoding base.
-    TrieSchemaNormalizer.Remapping remapping(TableMetadata targetMetadata)
+    public TrieSchemaNormalizer.Remapping remapping(TableMetadata targetMetadata)
     {
         TrieSchemaNormalizer.Remapping last = lastRemapping;
         if (last != null && last.target() == targetMetadata)
@@ -540,15 +547,15 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return last;
     }
 
-    /// Returns the partition's deletion-aware trie normalized to `targetMetadata` (or the raw on-disk tail trie on the
-    /// fast path when column numbering matches and no dropped column data can be present).
+    /// Returns the partition's deletion-aware trie, without packed cells, normalized to `targetMetadata` (or the raw on-disk
+    /// tail trie on the fast path when column numbering matches and no dropped column data can be present).
     /// Callers must hold a [Ref] to this [TrieTableReader] for as long as the returned trie is walked.
     @Nullable
     public DeletionAwareTrie<Object, TrieTombstoneMarker> normalizedPartitionTrie(DecoratedKey key, TableMetadata targetMetadata)
     {
         try (OnDiskDeletionAwareTrie.PositionedTail<Object, TrieTombstoneMarker> partition = openPartition(key, null, false))
         {
-            return partition == null ? null : normalizePartitionTrie(partition.tailTrie, targetMetadata);
+            return partition == null ? null : unpack(normalizePartitionTrie(partition.tailTrie, targetMetadata), targetMetadata);
         }
     }
 
@@ -637,7 +644,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             consumer.accept(new LivePartitionCopy(this, rootCursor));
             return;
         }
-        try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = partition.cursor(Direction.FORWARD))
+        try (DeletionAwareCursor<Object, TrieTombstoneMarker> cursor = UnpackedCellsTrie.packed(partition).cursor(Direction.FORWARD))
         {
             consumer.accept(new LivePartitionCopy(this, (OnDiskCursor<?>) cursor));
         }
@@ -1266,13 +1273,17 @@ public class TrieTableReader extends SSTableReaderWithFilter
             long length = uncompressedLength();
             long estimatedKeys = estimatedKeys();
             long partitionsGiven = 0;
+            boolean needsNormalization = needsSchemaNormalization(targetMetadata);
             while (partitions.advance())
             {
-                DeletionAwareTrie<Object, TrieTombstoneMarker> partition = partitions.trie();
+                DeletionAwareTrie<Object, TrieTombstoneMarker> packed = partitions.trie();
+                DeletionAwareTrie<Object, TrieTombstoneMarker> partition = needsNormalization ? packed : unpack(packed, targetMetadata);
                 long position = (long) ((double) length * partitionsGiven / Math.max(estimatedKeys, partitionsGiven + 1));
                 consumer.startPartition(partitions.key(), position);
                 ++partitionsGiven;
-                DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = normalizePartitionTrie(partition, targetMetadata);
+                DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = needsNormalization
+                                                                            ? unpack(normalizePartitionTrie(packed, targetMetadata), targetMetadata)
+                                                                            : partition;
                 new TrieBackedPartition.RowWalker()
                 {
                     @Override

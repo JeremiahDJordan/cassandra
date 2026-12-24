@@ -341,6 +341,13 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
         return out;
     }
 
+    public static byte[] concat(byte[] prefix, int prefixLen, byte[] suffix)
+    {
+        byte[] out = Arrays.copyOf(prefix, prefixLen + suffix.length);
+        System.arraycopy(suffix, 0, out, prefixLen, suffix.length);
+        return out;
+    }
+
     public static byte[] concat(byte[] a, byte[] b)
     {
         return concat(a, b, b.length);

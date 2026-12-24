@@ -737,6 +737,18 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> implements Cursor<T
                                                                                            : super.advanceMultiple(receiver));
         }
 
+        @Override
+        public long advanceUnderDeletion(RangeState<?> deletion, TransitionsReceiver receiver)
+        {
+            if (!branchHasMultipleSources())
+                return advanceMultiple(receiver);
+
+            contentCollected = false;
+            long end = Cursor.positionForSkippingBranch(encodedPosition());
+            advanceSelectedAndRestoreHeap(source -> source.isDeletedBy(deletion) ? source.skipTo(end) : source.advance());
+            return processRelevantDeletions(maybeSwapHead(head.isDeletedBy(deletion) ? head.skipTo(end) : head.advance()));
+        }
+
         /// Returns the mask of flag bits to collect from sources. When we are already under a deletion, we
         /// do not need to collect the deletion branch bit because we are not going to expose it to our callers
         /// (as we report it as part of the deletion branch we are under).

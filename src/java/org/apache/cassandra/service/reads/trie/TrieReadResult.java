@@ -39,6 +39,7 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.DeserializationHelper;
+import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.Rows;
@@ -444,9 +445,29 @@ public final class TrieReadResult implements AutoCloseable
                 Object content = walk.content();
                 if (content instanceof CellData)
                     hasData |= addCell((CellData<?, ?>) content, walk.path.keyBytes, rowEnd, walk.path.keyPos);
+                else if (content instanceof PackedCells)
+                    hasData |= addPackedCells((PackedCells) content, walk.path.keyBytes, rowEnd, walk.path.keyPos);
             }
             Row row = builder.build();
             return hasData ? row : null;
+        }
+
+        private boolean addPackedCells(PackedCells cells, byte[] path, int start, int end)
+        {
+            int index = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path, start, end, columnEnd);
+            if (columnMap != null)
+                index = columnMap.get(index);
+            if (index < 0 || index >= columns.length)
+                return false;
+            if (droppedTimes != null)
+                cells = cells.deletedUpTo(droppedTimes[index]);
+            boolean hasCell = false;
+            for (PackedCells.Reader cell = cells.reader(); cell.next(); )
+            {
+                builder.addCell(cell.toCell(columns[index]));
+                hasCell = true;
+            }
+            return hasCell;
         }
 
         private boolean addCell(CellData<?, ?> cell, byte[] path, int start, int end)
