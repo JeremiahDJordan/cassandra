@@ -64,6 +64,7 @@ public class SortedStringTableCursor implements SSTableCursor
     private int rowFlags;
     private int currentColumnIndex;
     private int columnsToRead;
+    private long rowEndPosition;
     private ColumnMetadata[] columns;
     private final ColumnMetadata[] columnsReusableArray;
     private final ColumnMetadata[] regularColumns;
@@ -271,7 +272,7 @@ public class SortedStringTableCursor implements SSTableCursor
 
         if (header.isForSSTable())
         {
-            dataFile.readUnsignedVInt(); // Skip row size
+            rowEndPosition = dataFile.readUnsignedVInt() + dataFile.getFilePointer();
             dataFile.readUnsignedVInt(); // previous unfiltered size
         }
 
@@ -321,11 +322,23 @@ public class SortedStringTableCursor implements SSTableCursor
         }
 
         if (!hasTimestamp && !hasDeletion && columnsToRead == 0)
+        {
+            checkRowEnd();
             return false;
+        }
 
         this.cellsLeftInColumn = 0;
         this.currentColumnIndex = 0;
         return true;
+    }
+
+    private void checkRowEnd() throws IOException
+    {
+        if (header.isForSSTable() && dataFile.getFilePointer() != rowEndPosition)
+            throw new IOException(String.format("Row in partition %s ends at %s, expected %s",
+                                                partitionKey.toString(),
+                                                dataFile.getFilePointer(),
+                                                rowEndPosition));
     }
 
     public boolean consumeColumn() throws IOException
@@ -335,7 +348,10 @@ public class SortedStringTableCursor implements SSTableCursor
             if (cellsLeftInColumn == 0)
             {
                 if (currentColumnIndex == columnsToRead)
+                {
+                    checkRowEnd();
                     return false;
+                }
 
                 columnMetadata = columns[currentColumnIndex++];
                 assert helper.includes(columnMetadata);  // we are fetching all columns
