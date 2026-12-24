@@ -27,6 +27,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.ChecksummedSequentialWriter;
+import org.apache.cassandra.io.util.DiskOptimizationStrategy;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.CompressionParams;
@@ -36,6 +37,9 @@ public class DataComponent
 {
     private static final ChecksumType checksumType = CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE.getEnum(ChecksumType.CRC32);
     static final Component digestComponent = getDigestComponent();
+
+    /** The smallest size of the chunks that uncompressed data is read in, which all others are a multiple of. */
+    private static final int CRC_CHUNK_SIZE = DiskOptimizationStrategy.MIN_BUFFER_SIZE;
 
     private static Component getDigestComponent()
     {
@@ -95,6 +99,7 @@ public class DataComponent
         {
             return new ChecksummedSequentialWriter(descriptor.fileFor(Components.DATA),
                                                    descriptor.fileFor(Components.CRC),
+                                                   CRC_CHUNK_SIZE,
                                                    descriptor.fileFor(digestComponent),
                                                    checksumType,
                                                    options);

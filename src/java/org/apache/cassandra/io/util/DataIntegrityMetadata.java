@@ -80,17 +80,22 @@ public class DataIntegrityMetadata
         }
 
         /**
-         * validates the checksum with the bytes from the specified buffer.
+         * validates the checksums of the chunks in the specified buffer, all of which but the last are complete.
          *
          * Upon return, the buffer's position will
          * be updated to its limit; its limit will not have been changed.
          */
         public void validate(ByteBuffer buffer) throws IOException
         {
-            int calculatedValue = (int) checksumType.of(buffer);
-            int storedValue = reader.readInt();
-            if (calculatedValue != storedValue)
-                throw new IOException(String.format("Corrupted file: integrity check (%s) failed for %s: %d != %d", checksumType.name(), dataFile, storedValue, calculatedValue));
+            int limit = buffer.limit();
+            while (buffer.position() < limit)
+            {
+                buffer.limit(Math.min(limit, buffer.position() + chunkSize));
+                int calculatedValue = (int) checksumType.of(buffer);
+                int storedValue = reader.readInt();
+                if (calculatedValue != storedValue)
+                    throw new IOException(String.format("Corrupted file: integrity check (%s) failed for %s: %d != %d", checksumType.name(), dataFile, storedValue, calculatedValue));
+            }
         }
 
         public void close()

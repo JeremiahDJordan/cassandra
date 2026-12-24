@@ -21,12 +21,18 @@ package org.apache.cassandra.io.util;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.BeforeClass;
+import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.utils.ChecksumType;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 
 public class ChecksummedSequentialWriterTest extends SequentialWriterTest
 {
@@ -52,6 +58,51 @@ public class ChecksummedSequentialWriterTest extends SequentialWriterTest
         TestableCSW sw = new TestableCSW();
         writers.add(sw);
         return sw;
+    }
+
+    @Test
+    public void testChecksumsAfterTruncationAndSync() throws IOException
+    {
+        testChecksumsAfterTruncationAndSync(PageAware.PAGE_SIZE);
+        testChecksumsAfterTruncationAndSync(SequentialWriterOption.DEFAULT.bufferSize());
+    }
+
+    private static void testChecksumsAfterTruncationAndSync(int crcChunkSize) throws IOException
+    {
+        File file = FileUtils.createDeletableTempFile("checksummedsequentialwriter", ".data");
+        File crcFile = FileUtils.createDeletableTempFile("checksummedsequentialwriter", ".checksum");
+        File digestFile = FileUtils.createDeletableTempFile("checksummedsequentialwriter", ".digest");
+        byte[] kept = new byte[200_000];
+        byte[] dropped = new byte[300_000];
+        new Random(1).nextBytes(kept);
+        new Random(2).nextBytes(dropped);
+
+        try (SequentialWriter writer = new ChecksummedSequentialWriter(file, crcFile, crcChunkSize, digestFile, ChecksumType.CRC32, SequentialWriterOption.DEFAULT))
+        {
+            int written = 0;
+            for (int length : new int[]{ 70_001, 10, 65_536 })
+            {
+                writer.write(kept, written, length);
+                written += length;
+                DataPosition mark = writer.mark();
+                writer.write(dropped);
+                writer.resetAndTruncate(mark);
+                assertEquals(written, writer.position());
+            }
+            writer.write(kept, written, 1000);
+            writer.sync();
+            writer.write(kept, written + 1000, kept.length - written - 1000);
+            writer.finish();
+        }
+
+        try (RandomAccessReader reader = ChecksummedRandomAccessReader.open(file, crcFile))
+        {
+            byte[] read = new byte[kept.length];
+            reader.readFully(read);
+            assertArrayEquals(kept, read);
+        }
+        assertEquals(Integer.BYTES * (1 + (kept.length + crcChunkSize - 1) / crcChunkSize), crcFile.length());
+        new DataIntegrityMetadata.FileDigestValidator(file, digestFile, ChecksumType.CRC32).validate();
     }
 
     private static class TestableCSW extends TestableSW

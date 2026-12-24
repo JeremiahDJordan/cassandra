@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.io.util;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -33,28 +34,29 @@ public class ChecksummedSequentialWriter extends SequentialWriter
                                                                                           .build();
 
     private final SequentialWriter crcWriter;
-    private final DataPosition firstChecksum;
-    private final ChecksumType checksumType;
-    private ChecksumWriter crcMetadata;
+    private final ChecksumWriter crcMetadata;
+    private final int crcChunkSize;
     private final Optional<File> digestFile;
+    private final ChecksumType checksumType;
+    private boolean recomputeDigest;
 
-    // whether flushed data that has checksums was truncated
-    private boolean recomputeChecksums = false;
-
-    public ChecksummedSequentialWriter(File file, File crcPath, File digestFile, ChecksumType checksumType, SequentialWriterOption option)
+    /**
+     * @param crcChunkSize the size of the parts of the file that {@code crcPath} has a checksum for each
+     */
+    public ChecksummedSequentialWriter(File file, File crcPath, int crcChunkSize, File digestFile, ChecksumType checksumType, SequentialWriterOption option)
     {
         super(file, option);
         crcWriter = new SequentialWriter(crcPath, CRC_WRITER_OPTION);
-        this.checksumType = checksumType;
         crcMetadata = new ChecksumWriter(crcWriter, checksumType);
-        crcMetadata.writeChunkSize(buffer.capacity());
-        firstChecksum = crcWriter.mark();
+        crcMetadata.writeChunkSize(crcChunkSize);
+        this.crcChunkSize = crcChunkSize;
         this.digestFile = Optional.ofNullable(digestFile);
+        this.checksumType = checksumType;
     }
 
     public ChecksummedSequentialWriter(File file, File crcPath, SequentialWriterOption option)
     {
-        this(file, crcPath, null, ChecksumType.CRC32, option);
+        this(file, crcPath, option.bufferSize(), null, ChecksumType.CRC32, option);
     }
 
     @Override
@@ -64,46 +66,33 @@ public class ChecksummedSequentialWriter extends SequentialWriter
         ByteBuffer toAppend = buffer.duplicate();
         toAppend.position(0);
         toAppend.limit(buffer.position());
-        crcMetadata.appendDirect(toAppend, false);
+        crcMetadata.appendChunked(toAppend, crcChunkSize);
     }
 
     @Override
-    public void resetAndTruncate(DataPosition mark)
+    public void truncate(long toSize)
     {
-        long flushed = getLastFlushOffset();
-        super.resetAndTruncate(mark);
-        if (current() < flushed)
-            recomputeChecksums = true;
-    }
+        super.truncate(toSize);
 
-    /**
-     * Writes the checksums of all chunks again. After a truncation, the data isn't flushed at the chunk boundaries that
-     * {@link DataIntegrityMetadata.ChecksumValidator} expects.
-     */
-    private void recomputeChecksums()
-    {
-        crcWriter.resetAndTruncate(firstChecksum);
-        crcMetadata = new ChecksumWriter(crcWriter, checksumType);
-        ByteBuffer chunk = ByteBuffer.allocate(buffer.capacity());
-        try (FileChannel channel = StorageProvider.instance.writeTimeReadFileChannelFor(getFile()))
+        ByteBuffer incompleteChunk = ByteBuffer.allocate((int) (toSize % crcChunkSize));
+        long chunkStart = toSize - incompleteChunk.capacity();
+        if (incompleteChunk.hasRemaining())
         {
-            int read;
-            do
+            try (FileChannel readChannel = StorageProvider.instance.writeTimeReadFileChannelFor(file))
             {
-                read = channel.read(chunk);
-                if (chunk.position() > 0 && (read < 0 || !chunk.hasRemaining()))
-                {
-                    chunk.flip();
-                    crcMetadata.appendDirect(chunk, false);
-                    chunk.clear();
-                }
+                while (incompleteChunk.hasRemaining() && readChannel.read(incompleteChunk, chunkStart + incompleteChunk.position()) >= 0) {}
+                if (incompleteChunk.hasRemaining())
+                    throw new EOFException("EOF at " + (chunkStart + incompleteChunk.position()) + " after truncation to " + toSize);
             }
-            while (read >= 0);
+            catch (IOException e)
+            {
+                throw new FSReadError(e, file);
+            }
         }
-        catch (IOException e)
-        {
-            throw new FSReadError(e, getFile());
-        }
+        incompleteChunk.flip();
+        crcWriter.resetAndTruncate(new BufferedFileWriterMark(Integer.BYTES + chunkStart / crcChunkSize * Integer.BYTES));
+        crcMetadata.restartChunk(incompleteChunk);
+        recomputeDigest = true;
     }
 
     protected class TransactionalProxy extends SequentialWriter.TransactionalProxy
@@ -124,9 +113,11 @@ public class ChecksummedSequentialWriter extends SequentialWriter
         protected void doPrepare()
         {
             syncInternal();
-            if (recomputeChecksums)
-                recomputeChecksums();
-            digestFile.ifPresent(crcMetadata::writeFullChecksum);
+            crcMetadata.finishChunks();
+            if (recomputeDigest)
+                digestFile.ifPresent(digest -> ChecksumWriter.recomputeFullChecksum(file, checksumType, digest));
+            else
+                digestFile.ifPresent(crcMetadata::writeFullChecksum);
             crcWriter.prepareToCommit();
         }
     }
