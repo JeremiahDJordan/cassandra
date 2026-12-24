@@ -70,7 +70,7 @@ import static org.apache.cassandra.distributed.impl.AbstractCluster.SHARED_PREDI
  */
 public abstract class DataStaxUpgradeTestBase extends UpgradeTestBase
 {
-    /** The classes the nodes share: the JNA wrapper of the earlier builds has other method signatures than this build's. */
+    /** The classes the nodes of the earlier builds share: their JNA wrapper has other method signatures than this build's. */
     static final Predicate<String> SHARED_CLASSES = name -> !name.startsWith("org.apache.cassandra.utils.NativeLibrary") && SHARED_PREDICATE.test(name);
 
     protected static Version dataStax50Version() throws IOException
