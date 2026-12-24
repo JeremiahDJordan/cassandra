@@ -42,16 +42,20 @@ import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
@@ -66,9 +70,12 @@ import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 import static org.apache.cassandra.cql3.QueryProcessor.executeOnceInternal;
+import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(BMUnitRunner.class)
@@ -408,6 +415,48 @@ public class SchemaKeyspaceTest
         String query = String.format("DELETE FROM %s.%s WHERE keyspace_name=? and table_name=?", SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.COLUMNS);
         executeOnceInternal(query, testKS, testTable);
         SchemaKeyspace.fetchNonSystemKeyspaces();
+    }
+
+    @Test
+    public void testSystemDistributedTableOfMissingType()
+    {
+        String keyspace = SchemaConstants.DISTRIBUTED_KEYSPACE_NAME;
+        assertNull(Schema.instance.getKeyspaceMetadata(keyspace));
+        try
+        {
+            createTableOfMissingType(keyspace, "nodesync_status");
+            KeyspaceMetadata loaded = fetchKeyspace(keyspace);
+            assertNull(loaded.getTableOrViewNullable("nodesync_status"));
+            assertNotNull(loaded.getTableOrViewNullable("without_type"));
+
+            createTableOfMissingType(keyspace, SystemDistributedKeyspace.REPAIR_HISTORY);
+            assertThatThrownBy(() -> fetchKeyspace(keyspace)).isInstanceOf(InvalidRequestException.class)
+                                                             .hasMessage("Unknown type system_distributed.a_type");
+        }
+        finally
+        {
+            SchemaTestUtil.dropKeyspaceIfExist(keyspace, true);
+        }
+    }
+
+    private static void createTableOfMissingType(String keyspace, String table)
+    {
+        Types types = Types.of(new UserType(keyspace,
+                                            bytes("a_type"),
+                                            Collections.singletonList(FieldIdentifier.forUnquoted("a")),
+                                            Collections.singletonList(Int32Type.instance),
+                                            true));
+        Tables tables = Tables.of(CreateTableStatement.parse("CREATE TABLE " + table + " (k int PRIMARY KEY, v frozen<a_type>)", keyspace, types).build(),
+                                  CreateTableStatement.parse("CREATE TABLE without_type (k int PRIMARY KEY, v int)", keyspace).build());
+        SchemaTestUtil.addOrUpdateKeyspace(KeyspaceMetadata.create(keyspace, KeyspaceParams.simple(1), tables, Views.none(), types, UserFunctions.none()), true);
+
+        String query = String.format("DELETE FROM %s.%s WHERE keyspace_name=?", SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.TYPES);
+        executeOnceInternal(query, keyspace);
+    }
+
+    private static KeyspaceMetadata fetchKeyspace(String keyspace)
+    {
+        return SchemaKeyspace.fetchKeyspaces(Collections.singleton(keyspace)).getNullable(keyspace);
     }
 
     @Test

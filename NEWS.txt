@@ -96,6 +96,16 @@ Behaviour that differs from HCD 1.2:
       for a new column, ALTER TYPE rejects adding a field with a duration to a user type where a column sorts its
       values, even a column that already has such a duration, and slice restrictions and CREATE INDEX on such a column
       are still rejected.
+Nodes upgraded from DSE 6.8 or 6.9 to HCD 1.2 before 1.2.6:
+    - HCD 1.2 deleted the user-defined types of four tables of DSE's NodeSync and backup service in `system_distributed`
+      and kept the tables. HCD 1.2, 1.2.6 included, then fails to restart with "Unknown type system_distributed.[...]".
+      Upgrade such nodes straight to this version, without a restart on HCD 1.2 first. It doesn't load these tables and
+      logs a warning for each, which needs no action.
+    - A rollback from HCD_1 to HCD 1.2 fails for the same reason, unless the rows of `backup_task_state`,
+      `nodesync_status`, `nodesync_user_validations` and `restore_task_state` of `system_distributed` are deleted from
+      `system_schema.tables` and `system_schema.columns` first, on each node, followed by `nodetool drain`.
+    - Once no node runs DSE or HCD 1.2, the files of the tables that a node warns about can be removed from its
+      `data/system_distributed/<table>-*` directories.
 
 5.0.9
 =====
