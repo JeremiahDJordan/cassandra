@@ -221,8 +221,7 @@ public class GuardrailSaiTermSizeLegacyPropertiesTest extends ValueThresholdTest
     /**
      * An oversized term of a primary key column warns when a row with live data enters the memtable, but not for a
      * deletion of the row, nor for an update of the row in the memtable. A write onto a deletion of the row in the
-     * memtable warns only with the trie memtable, which gives the index the row as inserted; the skiplist memtable
-     * gives it as an update.
+     * memtable is such an update.
      */
     @Test
     public void testOversizedPrimaryKeyTerms() throws Throwable
@@ -231,14 +230,14 @@ public class GuardrailSaiTermSizeLegacyPropertiesTest extends ValueThresholdTest
         {
             createTable("CREATE TABLE %s (k int, c text, x int, PRIMARY KEY (k, c)) WITH memtable = '" + memtable + "'");
             String index = createIndex("CREATE INDEX ON %s (c) USING 'sai'");
-            checkPrimaryKeyTerm(IndexContext.TERM_NOT_INDEXED_WARNING, index, allocate(FAIL_THRESHOLD + 1), memtable.equals("trie"));
+            checkPrimaryKeyTerm(IndexContext.TERM_NOT_INDEXED_WARNING, index, allocate(FAIL_THRESHOLD + 1));
 
             try
             {
                 createTable("CREATE TABLE %s (k int, c vector<float, 4>, x int, PRIMARY KEY (k, c)) WITH memtable = '" + memtable + "'");
                 index = createIndex("CREATE INDEX ON %s (c) USING 'sai' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
                 guardrails().setSaiVectorTermSizeThreshold(null, "8B");
-                checkPrimaryKeyTerm(IndexContext.VECTOR_NOT_INDEXED_WARNING, index, vectorBytes(1, 2, 3, 4), memtable.equals("trie"));
+                checkPrimaryKeyTerm(IndexContext.VECTOR_NOT_INDEXED_WARNING, index, vectorBytes(1, 2, 3, 4));
             }
             finally
             {
@@ -247,7 +246,7 @@ public class GuardrailSaiTermSizeLegacyPropertiesTest extends ValueThresholdTest
         }
     }
 
-    private void checkPrimaryKeyTerm(String format, String index, ByteBuffer c, boolean warnsOnDeletion) throws Throwable
+    private void checkPrimaryKeyTerm(String format, String index, ByteBuffer c) throws Throwable
     {
         List<ByteBuffer> values = Collections.singletonList(c);
         assertWarnsNotIndexed(format, "c", index, () -> execute(superClientState, "INSERT INTO %s (k, c, x) VALUES (0, ?, 0)", values));
@@ -256,11 +255,7 @@ public class GuardrailSaiTermSizeLegacyPropertiesTest extends ValueThresholdTest
         // the deletion of an absent row in a fresh memtable, then a write of the row onto that deletion
         flush();
         assertValid(() -> execute(superClientState, "DELETE FROM %s WHERE k = 1 AND c = ?", values));
-        CheckedFunction insert = () -> execute(superClientState, "INSERT INTO %s (k, c, x) VALUES (1, ?, 0)", values);
-        if (warnsOnDeletion)
-            assertWarnsNotIndexed(format, "c", index, insert);
-        else
-            assertValid(insert);
+        assertValid(() -> execute(superClientState, "INSERT INTO %s (k, c, x) VALUES (1, ?, 0)", values));
     }
 
     /**
