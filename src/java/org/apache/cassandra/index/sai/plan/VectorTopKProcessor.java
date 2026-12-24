@@ -143,7 +143,7 @@ public class VectorTopKProcessor
     {
         ColumnMetadata column = indexTermType.columnMetadata();
 
-        if (column.isPrimaryKeyColumn() && key == null)
+        if (column.isPartitionKey() && key == null)
             return 0;
 
         if (column.isStatic() && !row.isStatic())

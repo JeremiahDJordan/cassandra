@@ -51,6 +51,8 @@ import org.apache.cassandra.index.sai.utils.Glove;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -231,6 +233,22 @@ public class VectorDistributedTest extends TestBaseImpl
             float[] queryVector = randomVector();
             searchByKeyWithLimit(key, queryVector, vectors);
         }
+    }
+
+    @Test
+    public void testVectorSearchOnClusteringColumn()
+    {
+        cluster.schemaChange(formatQuery("CREATE TABLE %s (pk int, ck vector<float, 2>, PRIMARY KEY (pk, ck))"));
+        cluster.schemaChange(formatQuery(String.format(CREATE_INDEX, "ck")));
+        SAIUtil.waitForIndexQueryable(cluster, KEYSPACE);
+
+        for (int pk = 0; pk < 20; pk++)
+            cluster.coordinator(1).execute(formatQuery("INSERT INTO %s (pk, ck) VALUES (" + pk + ", [" + pk + ", 10])"), ConsistencyLevel.ALL);
+
+        // each replica returns its own nearest row, and the coordinator picks the nearest of them
+        for (int node = 1; node <= NUM_REPLICAS; node++)
+            for (int pk = 0; pk < 20; pk++)
+                assertRows(cluster.coordinator(node).execute(formatQuery("SELECT pk FROM %s ORDER BY ck ANN OF [" + pk + ", 10] LIMIT 1"), ConsistencyLevel.ONE), row(pk));
     }
 
     @Test
