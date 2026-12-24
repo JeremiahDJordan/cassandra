@@ -7,6 +7,8 @@
  * Make HCD_1 and CASSANDRA_4 storage compatibility modes compatible with DataStax 4.0 nodes during upgrades and rollbacks: gossip state ordinals, message param ids, GROUP BY functions, allow_auto_snapshot, incremental_backups and memtable configurations (CNDB-20625)
  * Check ANN options, index hints and SAI optimizer options against the nodes a query can contact, and add new_feature_peer_version_check to turn the check off (CNDB-20625)
  * Remove stale cassandra-driver-internal-only-3.29.0.zip, which was shipped alongside 3.29.3 (CNDB-20787)
+ * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
+ * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
  * Journal compaction did not get a reference to segments, segfault due to use-after-free (CASSANDRA-21412)
  * Only deserialize the required MetadataType in SSTableReader when loading an SSTable component (CASSANDRA-21962)
  * Skip the page cache at the right offsets past 2 GiB, and once per interval in offline SSTable rewrites (CASSANDRA-21460)
