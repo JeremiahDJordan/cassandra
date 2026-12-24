@@ -98,7 +98,8 @@ public abstract class LocalLog implements Closeable
 {
     private static final Logger logger = LoggerFactory.getLogger(LocalLog.class);
 
-    private static final FastThreadLocal<Boolean> executingCommitted = new FastThreadLocal<>();
+    // the metadata that a committed transformation is being applied to
+    private static final FastThreadLocal<ClusterMetadata> executingCommitted = new FastThreadLocal<>();
 
     protected final AtomicReference<ClusterMetadata> committed;
     // Indicates that, during process startup, the intial replay of persisted log entries has been performed
@@ -498,7 +499,7 @@ public abstract class LocalLog implements Closeable
     {
         if (isExecutingCommitted())
             return transform.execute(prev);
-        executingCommitted.set(true);
+        executingCommitted.set(prev);
         try
         {
             return transform.execute(prev);
@@ -515,7 +516,17 @@ public abstract class LocalLog implements Closeable
      */
     public static boolean isExecutingCommitted()
     {
-        return Boolean.TRUE.equals(executingCommitted.get());
+        return executingCommitted.get() != null;
+    }
+
+    /**
+     * @return the metadata that the current thread is applying a committed transformation to, which is ahead of
+     * {@link ClusterMetadata#current()} while the log is replayed, or else the current metadata
+     */
+    public static ClusterMetadata executingOrCurrentMetadata()
+    {
+        ClusterMetadata executing = executingCommitted.get();
+        return executing != null ? executing : ClusterMetadata.current();
     }
 
     private Entry peek()

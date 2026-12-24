@@ -46,6 +46,7 @@ import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.compatibility.TokenRingUtils;
+import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -340,8 +341,12 @@ public class NetworkTopologyStrategy extends AbstractReplicationStrategy
 
         if (replication != null) {
             ReplicationFactor defaultReplicas = ReplicationFactor.fromString(replication);
-            Datacenters.getValidDatacenters(ClusterMetadata.current())
-                       .forEach(dc -> options.putIfAbsent(dc, defaultReplicas.toParseableString()));
+            // every node must expand a committed change into the same datacenters, those known when it was committed
+            Set<String> dcs = LocalLog.isExecutingCommitted()
+                              ? LocalLog.executingOrCurrentMetadata().directory.knownDatacenters()
+                              : Datacenters.getValidDatacenters(ClusterMetadata.current());
+            for (String dc : dcs)
+                options.putIfAbsent(dc, defaultReplicas.toParseableString());
         }
 
         options.values().removeAll(Collections.singleton("0"));
