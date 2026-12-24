@@ -59,6 +59,7 @@ import accord.impl.progresslog.DefaultProgressLogs;
 import accord.local.BootstrapReason;
 import accord.local.Catchup;
 import accord.local.Catchup.Unsuccessful;
+import accord.local.CommandStore;
 import accord.local.CommandStores;
 import accord.local.Node;
 import accord.local.Node.Id;
@@ -165,6 +166,7 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
@@ -181,6 +183,7 @@ import static accord.api.ProtocolModifiers.FastExecution.MAY_BYPASS_SAFESTORE;
 import static accord.coordinate.Coordination.CoordinationKind.Client;
 import static accord.impl.progresslog.DefaultProgressLog.ModeFlag.CATCH_UP;
 import static accord.local.BootstrapReason.CATCHUP;
+import static accord.local.BootstrapReason.GAIN_OWNERSHIP;
 import static accord.local.BootstrapReason.LOG_CORRUPTED;
 import static accord.local.BootstrapReason.LOG_INCOMPLETE;
 import static accord.local.durability.DurabilityService.SyncLocal.NoLocal;
@@ -729,6 +732,8 @@ public class AccordService implements IAccordService, Shutdownable
 
     private void distributedStartupInternal()
     {
+        // stores that are added from here on bootstrap the ranges they gain with their topology change
+        CommandStore[] restored = node.commandStores().all();
         finishTopologyInitialization();
         WatermarkCollector.fetchAndReportWatermarksAsync(topology())
                           .addCallback((success, failure) -> {
@@ -790,9 +795,22 @@ public class AccordService implements IAccordService, Shutdownable
         }
 
         nodeStatusCoordinator.declareStarted(UNREADABLE);
+        // finish bootstraps of ranges gained from other nodes; a node that is not a member yet resumes its own in BootstrapAndJoin
+        if (rebootstrap == null && isMember())
+        {
+            for (CommandStore commandStore : restored)
+                commandStore.resumeBootstrap(node, GAIN_OWNERSHIP).invoke(node.agent());
+        }
         // trigger catchup only after our progress mechanisms are initialised
         catchup();
         nodeStatusCoordinator.declareStarted(READY);
+    }
+
+    // the bootstrap state is no substitute, as it is COMPLETED before a node that is joining becomes a member
+    private static boolean isMember()
+    {
+        NodeState state = ClusterMetadata.current().myNodeState();
+        return state == NodeState.JOINED || state == NodeState.LEAVING || state == NodeState.MOVING;
     }
 
     void catchup()
@@ -1496,7 +1514,7 @@ public class AccordService implements IAccordService, Shutdownable
         // a reason that refuses requests is not finished until it stops refusing them, which is what
         // EpochReady.coordinate reports; CATCHUP refuses nothing, and its readyToCoordinate polls for durability
         // on a much longer schedule, so waiting for it here would hold up startup long after the catchup is done
-        AsyncResult<Void> done = reason == CATCHUP || reason == BootstrapReason.GAIN_OWNERSHIP ? ready.reads() : ready.coordinateAndReads();
+        AsyncResult<Void> done = reason == CATCHUP || reason == GAIN_OWNERSHIP ? ready.reads() : ready.coordinateAndReads();
         if (declareUnreadable)
             done.invokeIfSuccess(() -> nodeStatusCoordinator.declareStarted(READY));
         return done;
