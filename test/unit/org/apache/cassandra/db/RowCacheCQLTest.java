@@ -225,6 +225,46 @@ public class RowCacheCQLTest extends CQLTester
     }
 
     @Test
+    @BMRule(name = "Run onRule after a read found that the table has a row cache",
+            targetClass = "org.apache.cassandra.db.SinglePartitionReadCommand",
+            targetMethod = "getThroughCache",
+            targetLocation = "AT ENTRY",
+            action = "org.apache.cassandra.db.RowCacheCQLTest.runOnRule()")
+    public void testDisablingCachingWhenReadStarts() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+
+        onRule = () -> alterTable("ALTER TABLE %s WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'NONE' }");
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1));
+        assertNull(onRule);
+    }
+
+    @Test
+    @BMRule(name = "Run onRule after a read found that the table has a row cache",
+            targetClass = "org.apache.cassandra.db.SinglePartitionReadCommand",
+            targetMethod = "getThroughCache",
+            targetLocation = "AT ENTRY",
+            action = "org.apache.cassandra.db.RowCacheCQLTest.runOnRule()")
+    public void testSettingCapacityToZeroWhenReadStarts() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+
+        onRule = () -> CacheService.instance.setRowCacheCapacityInMB(0);
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1));
+        assertNull(onRule);
+
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 2)");
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 2));
+    }
+
+    @Test
     public void testWriteWhileCapacityIsZero() throws Throwable
     {
         CacheService.instance.setRowCacheCapacityInMB(1);
