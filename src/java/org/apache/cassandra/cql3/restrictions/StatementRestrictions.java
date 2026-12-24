@@ -330,7 +330,7 @@ public final class StatementRestrictions
 
                 if (!annType.isVector() || !(((VectorType<?>) annType).elementType instanceof FloatType))
                     throw invalidRequest(ANN_ONLY_SUPPORTED_ON_VECTOR_MESSAGE);
-                if (indexRegistry == null || indexRegistry.listIndexes().stream().noneMatch(i -> i.dependsOn(annColumn)))
+                if (indexRegistry == null || !annRestriction.get().hasSupportingIndex(indexRegistry, indexHints))
                     throw invalidRequest(ANN_REQUIRES_INDEX_MESSAGE);
                 // We do not allow ANN queries using partition key restrictions that need filtering
                 if (partitionKeyRestrictions.needFiltering())

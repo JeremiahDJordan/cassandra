@@ -154,6 +154,35 @@ public class VectorInvalidQueryTest extends SAITester
     }
 
     @Test
+    public void testVectorOrderingIsNotAllowedWithLegacyIndex()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val vector<float, 3>)");
+        createIndex("CREATE INDEX ON %s(val) USING 'legacy_local_table'");
+
+        execute("INSERT INTO %s (pk, val) VALUES (1, [1.0, 2.0, 3.0])");
+
+        assertInvalidThrowMessage(StatementRestrictions.ANN_REQUIRES_INDEX_MESSAGE, InvalidRequestException.class,
+                                  "SELECT * FROM %s ORDER BY val ann of [2.5, 3.5, 4.5] LIMIT 5");
+        assertInvalidThrowMessage(StatementRestrictions.ANN_REQUIRES_INDEX_MESSAGE, InvalidRequestException.class,
+                                  "SELECT * FROM %s ORDER BY val ann of [2.5, 3.5, 4.5] LIMIT 5 ALLOW FILTERING");
+    }
+
+    @Test
+    public void testVectorOrderingIsNotAllowedWithExcludedIndex()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, c int, val vector<float, 3>)");
+        String index = createIndex("CREATE INDEX ON %s(val) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(c) USING 'sai'");
+
+        execute("INSERT INTO %s (pk, c, val) VALUES (1, 1, [1.0, 2.0, 3.0])");
+
+        assertInvalidThrowMessage(StatementRestrictions.ANN_REQUIRES_INDEX_MESSAGE, InvalidRequestException.class,
+                                  "SELECT * FROM %s ORDER BY val ann of [2.5, 3.5, 4.5] LIMIT 5 ALLOW FILTERING WITH excluded_indexes = {" + index + '}');
+        assertInvalidThrowMessage(StatementRestrictions.ANN_REQUIRES_INDEX_MESSAGE, InvalidRequestException.class,
+                                  "SELECT * FROM %s WHERE c = 1 ORDER BY val ann of [2.5, 3.5, 4.5] LIMIT 5 ALLOW FILTERING WITH excluded_indexes = {" + index + '}');
+    }
+
+    @Test
     public void testInvalidColumnNameWithAnn()
     {
         String table = createTable(KEYSPACE, "CREATE TABLE %s (k int, c int, v int, primary key (k, c))");
