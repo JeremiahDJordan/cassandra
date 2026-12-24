@@ -121,7 +121,7 @@ public class NewGossiperTest
         VersionedValue.VersionedValueFactory vvf = new VersionedValue.VersionedValueFactory(Murmur3Partitioner.instance, () -> r.nextInt(500));
         for (InetAddressAndPort endpoint : fakePeers)
         {
-            if (r.nextDouble() < 0.001)
+            if (fakePeers.size() > 1 && r.nextDouble() < 0.001)
                 continue;
             EndpointState epstate = new EndpointState(new HeartBeatState(r.nextInt(50), r.nextInt(100)));
             epstate.addApplicationState(TOKENS, vvf.tokens(Collections.singleton(new Murmur3Partitioner.LongToken(r.nextInt(5000)))));
@@ -209,10 +209,11 @@ public class NewGossiperTest
             EndpointState epstate = new EndpointState(entry.getValue().getHeartBeatState());
             for (Map.Entry<ApplicationState, VersionedValue> vals : entry.getValue().states())
             {
-                if (vals.getKey() != TOKENS)
+                if (vals.getKey() != HOST_ID)
                     epstate.addApplicationState(vals.getKey(), vals.getValue());
             }
+            brokenEpstates.put(entry.getKey(), epstate);
         }
-        assertFalse(GossipHelper.isValidForClusterMetadata(brokenEpstates)); // does not contain TOKEN anymore
+        assertFalse(GossipHelper.isValidForClusterMetadata(brokenEpstates)); // does not contain HOST_ID anymore
     }
 }
