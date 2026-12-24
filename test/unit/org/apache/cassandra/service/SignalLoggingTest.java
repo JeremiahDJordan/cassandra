@@ -18,6 +18,8 @@
 package org.apache.cassandra.service;
 
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -114,7 +116,7 @@ public class SignalLoggingTest extends CQLTester
                 Thread.sleep(500);
 
                 // Verify the log message was written by the actual inner handle() method
-                boolean foundLogMessage = listAppender.list.stream()
+                boolean foundLogMessage = events(listAppender).stream()
                     .anyMatch(event -> event.getFormattedMessage().contains("Received signal: SIGUSR2"));
 
                 assertTrue("Signal logging should occur in actual inner handle() method", foundLogMessage);
@@ -297,7 +299,7 @@ public class SignalLoggingTest extends CQLTester
                 Thread.sleep(500);
 
                 // Verify the log message was written by the actual inner handle() method
-                boolean foundLogMessage = listAppender.list.stream()
+                boolean foundLogMessage = events(listAppender).stream()
                     .anyMatch(event -> event.getFormattedMessage().contains("Received signal: SIGUSR2"));
 
                 assertTrue("Signal logging should occur in actual inner handle()", foundLogMessage);
@@ -317,6 +319,15 @@ public class SignalLoggingTest extends CQLTester
         catch (IllegalArgumentException e)
         {
             System.out.println("Signal USR2 not available on this platform, skipping test: " + e.getMessage());
+        }
+    }
+
+    private static List<ILoggingEvent> events(ListAppender<ILoggingEvent> appender)
+    {
+        // the signal handler logs on another thread: read the events under the appender's lock
+        synchronized (appender)
+        {
+            return new ArrayList<>(appender.list);
         }
     }
 }

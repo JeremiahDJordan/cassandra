@@ -18,6 +18,8 @@ package org.apache.cassandra.service;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -107,8 +109,14 @@ public class StorageServiceDrainStateTest
         assertFalse(Gossiper.instance.isEnabled());
         assertTrue(Stage.areMutationExecutorsTerminated());
         assertEquals(0, (long) cfs.metric.memtableLiveDataSize.getValue());
-        assertTrue(logAppender.list.stream()
-                                   .filter(event -> Level.INFO == event.getLevel())
-                                   .anyMatch(event -> event.getFormattedMessage().contains("DRAINED")));
+        // other threads may log meanwhile: read the events under the appender's lock
+        List<ILoggingEvent> events;
+        synchronized (logAppender)
+        {
+            events = new ArrayList<>(logAppender.list);
+        }
+        assertTrue(events.stream()
+                         .filter(event -> Level.INFO == event.getLevel())
+                         .anyMatch(event -> event.getFormattedMessage().contains("DRAINED")));
     }
 }

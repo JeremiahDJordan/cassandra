@@ -202,7 +202,13 @@ public class StorageServiceDrainTest
         drain.get(2, TimeUnit.MINUTES);
         assertTrue(StorageService.instance.isDrained());
 
-        List<String> errorMessages = logAppender.list.stream()
+        // other threads may log meanwhile: read the events under the appender's lock
+        List<ILoggingEvent> events;
+        synchronized (logAppender)
+        {
+            events = new ArrayList<>(logAppender.list);
+        }
+        List<String> errorMessages = events.stream()
                 .filter(event -> Level.ERROR == event.getLevel())
                 .map(ILoggingEvent::getFormattedMessage)
                 .collect(Collectors.toList());
