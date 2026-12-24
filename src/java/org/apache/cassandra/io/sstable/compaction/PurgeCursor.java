@@ -202,6 +202,11 @@ public class PurgeCursor implements SSTableCursor, DeletionPurger
         return rowLevelDeletion;
     }
 
+    public boolean rowLevelDeletionIsShadowable()
+    {
+        return wrapped.rowLevelDeletionIsShadowable();
+    }
+
     public DeletionTime activeRangeDeletion()
     {
         return activeRangeDeletion;
