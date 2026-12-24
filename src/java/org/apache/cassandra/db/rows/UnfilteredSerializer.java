@@ -794,6 +794,11 @@ public class UnfilteredSerializer
         return (extendedFlags & IS_STATIC) != 0;
     }
 
+    public static boolean deletionIsShadowable(int extendedFlags)
+    {
+        return (extendedFlags & HAS_SHADOWABLE_DELETION) != 0;
+    }
+
     private static boolean isExtended(int flags)
     {
         return (flags & EXTENSION_FLAG) != 0;
