@@ -749,7 +749,9 @@ public class ReadResponseTest
                 }
             }
         }
-        return description.append("\ndigest=").append(ByteBufferUtil.bytesToHex(response.digest(command))).toString();
+        // the deletions read from a trie print their kind too, which is neither serialized nor part of their equality
+        String content = description.toString().replaceAll("(localDeletion=\\d+)\\[(PARTITION|RANGE|ROW|COLUMN)]", "$1");
+        return content + "\ndigest=" + ByteBufferUtil.bytesToHex(response.digest(command));
     }
 
     @Test(expected = UnsupportedOperationException.class)
