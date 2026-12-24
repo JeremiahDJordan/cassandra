@@ -316,6 +316,12 @@ public final class AbstractTypeGenerators
             typeFilter = other.typeFilter;
         }
 
+        public TypeGenBuilder withMultiCell(boolean multiCell)
+        {
+            this.multiCellGen = i -> multiCell;
+            return this;
+        }
+
         public TypeGenBuilder withTypeFilter(Predicate<AbstractType<?>> fn)
         {
             typeFilter = fn;
