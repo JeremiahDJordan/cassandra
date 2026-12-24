@@ -96,6 +96,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.StorageHandler;
+import org.apache.cassandra.io.sstable.format.DataComponent;
 import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.IndexComponent;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -2016,6 +2017,8 @@ public class TrieTableWriter extends SSTableWriter
                                                   .withLengthOverride(lengthOverride);
             if (compressionMetadata != null)
                 b.withCompressionMetadata(compressionMetadata);
+            else
+                b.withCrcFile(DataComponent.completeCrcFile(dataWriter));
             dataFile = b.complete();
         }
         finally

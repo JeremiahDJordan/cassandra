@@ -58,7 +58,7 @@ public abstract class AbstractReaderFileProxy implements ReaderFileProxy
     @Override
     public double getCrcCheckChance()
     {
-        return 0; // Only valid for compressed files.
+        return 0; // Only valid for files with checksums.
     }
 
     static boolean shouldCheckCrc(double checkChance)

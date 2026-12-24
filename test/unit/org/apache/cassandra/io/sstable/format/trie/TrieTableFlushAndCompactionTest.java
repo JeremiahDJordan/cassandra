@@ -89,9 +89,13 @@ import org.apache.cassandra.io.sstable.SSTableTxnWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.io.util.SequentialWriter;
+import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.streaming.StreamOperation;
+import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Ref;
@@ -1223,6 +1227,12 @@ public class TrieTableFlushAndCompactionTest extends CQLTester
         try (RandomAccessFile file = new RandomAccessFile(sstable.getFilename(), "rw"))
         {
             file.write(data);
+        }
+        try (SequentialWriter writer = new SequentialWriter(sstable.descriptor.fileFor(TrieTableFormat.Components.CRC), SequentialWriterOption.newBuilder().finishOnClose(true).build()))
+        {
+            writer.writeInt(PageAware.PAGE_SIZE);
+            for (int start = 0; start < data.length; start += PageAware.PAGE_SIZE)
+                writer.writeInt((int) ChecksumType.CRC32.of(data, start, Math.min(data.length - start, PageAware.PAGE_SIZE)));
         }
         if (ChunkCache.instance != null)
             ChunkCache.instance.invalidateFileNow(sstable.getDataFile());

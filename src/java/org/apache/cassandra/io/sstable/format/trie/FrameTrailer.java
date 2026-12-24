@@ -21,11 +21,13 @@ import java.nio.ByteBuffer;
 import java.util.zip.CRC32C;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.io.util.ChunkWindow;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.io.util.RebuffererFactory;
 
 /// The trailer of the partition frames of a `Data.db`, whose layout is described in [TrieTablePartitionIndex].
 ///
@@ -82,6 +84,14 @@ final class FrameTrailer
     {
         long root = end - checksumSize - END_SIZE;
         return root - start <= MAX_SHORT_LENGTH ? root : end - checksumSize - MAX_SIZE_WITHOUT_CHECKSUM;
+    }
+
+    /// Opens the frames of `dataFile` to check them. Uncompressed ones are read without the checksums of
+    /// the chunks, as one that is damaged can have undamaged frames in it, which the checksums of the frames tell.
+    static ChunkWindow open(FileHandle dataFile)
+    {
+        RebuffererFactory data = dataFile.rebuffererFactory();
+        return new ChunkWindow(of(dataFile).hasChecksum ? data.withoutChecksums() : data.verifying());
     }
 
     /// @param length the distance from the start of the frame to the root, which is before the trailer

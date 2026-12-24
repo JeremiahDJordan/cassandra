@@ -2205,7 +2205,8 @@ public class TrieLocalReadExecutorTest extends CQLTester
     @Test
     public void testReadOfDamagedPartitionFails() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND compression = {'enabled': false}");
+        // The chunk with both partitions reads without an error, so that the checksum of the damaged one has to tell.
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND compression = {'enabled': false} AND crc_check_chance = 0");
         disableCompaction();
         for (int pk = 0; pk < 2; pk++)
             for (int ck = 0; ck < 10; ck++)

@@ -327,16 +327,21 @@ New features
       compression would make less than 12.5% smaller, such as those of most vectors, are not compressed, whatever
       uncompressed_tables_enabled is. A flush measures the first 64 KiB it writes, in token order.
       The offsets of the chunks are kept off-heap: chunks of 4 KiB take 2 GiB per TiB of uncompressed data, chunks of
-      16 KiB 0.5 GiB. The checksums of SSTables that are not compressed are not checked by reads, nor by compactions of
-      bti and big SSTables. A compaction checks those of trie SSTables only for the partitions that it copies unchanged.
-      nodetool verify checks the digest of the whole data file and, with -e or if there is no digest, the checksum of
-      every partition of trie SSTables. nodetool scrub checks the checksum of every partition of trie SSTables.
-      The setting does not apply to tables with compression disabled, with NoopCompressor or with a compressor that
+      16 KiB 0.5 GiB. The checksums of SSTables that are not compressed are checked as described for crc_check_chance
+      below. The setting does not apply to tables with compression disabled, with NoopCompressor or with a compressor that
       encrypts, nor to the SSTables written by streaming or by CQLSSTableWriter. Existing SSTables change when they are
       compacted, or with nodetool recompress_sstables. sstablemetadata prints the chunk length.
       A table overrides the setting with extensions = {'adaptive_sstable_chunk_length_enabled': 0x01}, or 0x00 to be
       written with its own compression options. ALTER TABLE ... WITH extensions replaces all the extensions of the table,
       so repeat the others it has, such as DSE_RLACA, which holds the row-level access control of DSE.
+    - crc_check_chance also applies to tables without compression. Reads check uncompressed data with the checksums in
+      CRC.db by that chance, which is 1.0 by default, and fail with a CorruptSSTableException if it is damaged, as they do
+      for compressed data. Compactions, which used to copy damaged values, do the same. ALTER TABLE ... WITH
+      crc_check_chance = 0 turns it off. nodetool scrub still reads uncompressed data without these checksums, to keep
+      all that it can read of a damaged SSTable. SSTables written from now on have a checksum for every 4KiB instead of
+      every 64KiB. Of older SSTables only those read in 64KiB chunks, which have large partitions, are checked, until they
+      are rewritten by a compaction or nodetool upgradesstables -a. Data that is memory-mapped (disk_access_mode: mmap)
+      and SSTables without CRC.db are not checked.
     - Compaction threads run at a lower priority than the threads serving requests again, as they did before Apache
       Cassandra 4.1, so that requests take precedence when the CPUs are busy. This covers compactions, repair
       validations, materialized view builds, cache cleanups and secondary index builds. The new cassandra.yaml setting

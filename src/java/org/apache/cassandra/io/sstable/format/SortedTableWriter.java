@@ -472,6 +472,8 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
             
             if (compressionMetadata != null)
                 builder.withCompressionMetadata(compressionMetadata);
+            else
+                builder.withCrcFile(DataComponent.completeCrcFile(dataWriter));
 
             builder.withLengthOverride(lengthOverride);
             dataFile = builder.complete();

@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.Optional;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.storage.StorageProvider;
@@ -39,6 +40,7 @@ public class ChecksummedSequentialWriter extends SequentialWriter
     private final Optional<File> digestFile;
     private final ChecksumType checksumType;
     private boolean recomputeDigest;
+    private boolean crcFileComplete;
 
     /**
      * @param crcChunkSize the size of the parts of the file that {@code crcPath} has a checksum for each
@@ -95,6 +97,15 @@ public class ChecksummedSequentialWriter extends SequentialWriter
         recomputeDigest = true;
     }
 
+    /**
+     * @return the file with the checksums once it is written, or null before that
+     */
+    @Nullable
+    public File completeCrcFile()
+    {
+        return crcFileComplete ? crcWriter.getFile() : null;
+    }
+
     protected class TransactionalProxy extends SequentialWriter.TransactionalProxy
     {
         @Override
@@ -119,6 +130,7 @@ public class ChecksummedSequentialWriter extends SequentialWriter
             else
                 digestFile.ifPresent(crcMetadata::writeFullChecksum);
             crcWriter.prepareToCommit();
+            crcFileComplete = true;
         }
     }
 

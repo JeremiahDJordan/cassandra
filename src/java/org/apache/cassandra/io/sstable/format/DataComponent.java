@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.io.sstable.format;
 
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -28,6 +30,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.ChecksummedSequentialWriter;
 import org.apache.cassandra.io.util.DiskOptimizationStrategy;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.CompressionParams;
@@ -104,6 +107,15 @@ public class DataComponent
                                                    checksumType,
                                                    options);
         }
+    }
+
+    /**
+     * @return the CRC file written by {@code dataWriter}, or null if it has none or did not finish it yet
+     */
+    @Nullable
+    public static File completeCrcFile(SequentialWriter dataWriter)
+    {
+        return dataWriter instanceof ChecksummedSequentialWriter ? ((ChecksummedSequentialWriter) dataWriter).completeCrcFile() : null;
     }
 
     /**

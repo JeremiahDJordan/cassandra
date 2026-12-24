@@ -784,6 +784,12 @@ public class ChunkCache
         }
 
         @Override
+        public RebuffererFactory withoutChecksums()
+        {
+            return source.withoutChecksums();
+        }
+
+        @Override
         public boolean supportsConcurrentHolders()
         {
             return true;

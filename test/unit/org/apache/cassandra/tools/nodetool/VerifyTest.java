@@ -162,7 +162,7 @@ public class VerifyTest extends CQLTester
 
         ToolRunner.ToolResult tool = ToolRunner.invokeNodetool("verify", "--force", "--dfp", keyspace(), currentTable());
         assertThat(tool.getExitCode()).isNotZero();
-        assertThat(tool.getStderr()).contains("error: Corrupted file: integrity check (digest) failed for " + sstable.getFilename());
+        assertThat(tool.getStderr()).contains("error: (" + sstable.getFilename() + "): corruption detected");
     }
 
     @Test

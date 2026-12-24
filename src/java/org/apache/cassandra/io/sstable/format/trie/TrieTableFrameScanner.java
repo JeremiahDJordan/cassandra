@@ -124,7 +124,7 @@ final class TrieTableFrameScanner implements AutoCloseable
     @VisibleForTesting
     TrieTableFrameScanner(FileHandle dataFile, int batchSize)
     {
-        this.data = new ChunkWindow(dataFile.rebuffererFactory().verifying());
+        this.data = FrameTrailer.open(dataFile);
         this.trailer = FrameTrailer.of(dataFile);
         this.batchSize = batchSize;
         this.frames = data.createReader();

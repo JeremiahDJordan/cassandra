@@ -1566,6 +1566,8 @@ public class TrieTableLayoutTest extends CQLTester
         // With 50 rows, a partition takes several chunks.
         for (int rows : new int[]{ 1, 50 })
         {
+            testCompactionRefusesToCopyDamagedFrame("compression = {'enabled': false}", rows, "CorruptBlockException");
+            // without the checksums of the chunks
             testCompactionRefusesToCopyDamagedFrame("compression = {'enabled': false}", rows, "has checksum");
             testCompactionRefusesToCopyDamagedFrame("compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4}", rows, "CorruptBlockException");
             testCompactionRefusesToCopyDamagedFrame("compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4} AND crc_check_chance = 0", rows, "CorruptBlockException");
@@ -1585,6 +1587,13 @@ public class TrieTableLayoutTest extends CQLTester
 
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+        if (expected.equals("has checksum"))
+        {
+            assertTrue(reader.descriptor.fileFor(TrieTableFormat.Components.CRC).tryDelete());
+            cfs.clearUnsafe();
+            reader = (TrieTableReader) SSTableReader.open(cfs, reader.descriptor, reader.descriptor.discoverComponents(), cfs.metadata);
+            cfs.getTracker().addInitialSSTables(Collections.singleton(reader));
+        }
         damageValue(reader, "value-7-" + rows / 2 + "-xxxxxxxxxx");
 
         Throwable failure = assertThrows(Throwable.class, cfs::forceMajorCompaction);

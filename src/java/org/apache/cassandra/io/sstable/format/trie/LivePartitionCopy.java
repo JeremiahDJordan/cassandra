@@ -92,7 +92,7 @@ public final class LivePartitionCopy implements ForwardOnDiskTrieWriter.BranchWr
     }
 
     /// Writes the branch. If the frame has a checksum, that is checked once it is read, so nothing written can be used if
-    /// this throws. The checksums of the chunks of compressed data are checked as in other reads, by `crc_check_chance`.
+    /// this throws. The checksums of the chunks are checked as in other reads, by `crc_check_chance`.
     @Override
     public void writeTo(DataOutputPlus out) throws IOException
     {

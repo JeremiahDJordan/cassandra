@@ -188,8 +188,9 @@ public class SSTableCorruptionDetectionTest extends SSTableWriterTestBase
             }
             finally
             {
+                // Not only the chunks of the file, which has a new id in the cache once a chunk of it was found to be corrupted.
                 if (ChunkCache.instance != null)
-                    ChunkCache.instance.invalidateFileNow(ssTableReader.getDataFile());
+                    ChunkCache.instance.clear();
 
                 restore(fc, corruptionPosition, backup);
             }

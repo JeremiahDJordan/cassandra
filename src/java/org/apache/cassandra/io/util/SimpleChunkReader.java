@@ -19,14 +19,22 @@
 package org.apache.cassandra.io.util;
 
 import java.nio.ByteBuffer;
+import java.util.function.Supplier;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.io.compress.BufferType;
+import org.apache.cassandra.io.compress.CorruptBlockException;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.storage.StorageProvider;
 
 public class SimpleChunkReader extends AbstractReaderFileProxy implements ChunkReader
 {
     private final int bufferSize;
     private final BufferType bufferType;
     private final long startOffset;
+    @Nullable
+    private final ChunkChecksums checksums;
+    private final Supplier<Double> crcCheckChanceSupplier;
 
     public SimpleChunkReader(ChannelProxy channel, long fileLength, BufferType bufferType, int bufferSize)
     {
@@ -35,10 +43,49 @@ public class SimpleChunkReader extends AbstractReaderFileProxy implements ChunkR
 
     SimpleChunkReader(ChannelProxy channel, long fileLength, BufferType bufferType, int bufferSize, long startOffset)
     {
+        this(channel, fileLength, bufferType, bufferSize, startOffset, null, () -> 0.0);
+    }
+
+    /**
+     * @param checksums what to check the data with by the given chance, or null. They are closed with this reader.
+     */
+    SimpleChunkReader(ChannelProxy channel,
+                      long fileLength,
+                      BufferType bufferType,
+                      int bufferSize,
+                      long startOffset,
+                      @Nullable ChunkChecksums checksums,
+                      Supplier<Double> crcCheckChanceSupplier)
+    {
         super(channel, fileLength);
         this.bufferSize = bufferSize;
         this.bufferType = bufferType;
         this.startOffset = startOffset;
+        this.checksums = checksums;
+        this.crcCheckChanceSupplier = crcCheckChanceSupplier;
+    }
+
+    @Override
+    public double getCrcCheckChance()
+    {
+        return checksums != null ? crcCheckChanceSupplier.get() : 0;
+    }
+
+    @Override
+    public RebuffererFactory verifying()
+    {
+        return withChecksums(checksums);
+    }
+
+    @Override
+    public RebuffererFactory withoutChecksums()
+    {
+        return withChecksums(null);
+    }
+
+    private SimpleChunkReader withChecksums(@Nullable ChunkChecksums checksums)
+    {
+        return new SimpleChunkReader(channel, fileLength, bufferType, bufferSize, startOffset, checksums, () -> 1.0);
     }
 
     @Override
@@ -51,7 +98,22 @@ public class SimpleChunkReader extends AbstractReaderFileProxy implements ChunkR
         buffer.clear();
         channel.read(buffer, readPosition);
         buffer.flip();
-        return false;
+
+        if (!shouldCheckCrc(getCrcCheckChance()))
+            return false;
+        try
+        {
+            checksums.check(channel.getFile(), position, buffer);
+            return true;
+        }
+        catch (CorruptBlockException e)
+        {
+            StorageProvider.instance.invalidateFileSystemCache(channel.getFile());
+
+            // Make sure reader does not see stale data.
+            buffer.position(0).limit(0);
+            throw new CorruptSSTableException(e, channel.filePath());
+        }
     }
 
     @Override
@@ -81,6 +143,14 @@ public class SimpleChunkReader extends AbstractReaderFileProxy implements ChunkR
     @Override
     public void invalidateIfCached(long position)
     {
+    }
+
+    @Override
+    public void close()
+    {
+        if (checksums != null)
+            checksums.close();
+        super.close();
     }
 
     public ReaderType type()

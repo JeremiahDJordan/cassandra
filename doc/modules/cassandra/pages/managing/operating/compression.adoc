@@ -143,7 +143,7 @@ rebuild the SSTables on disk, re-compressing the data in the process.
 == Other options
 
 * `crc_check_chance` (default: `1.0`): determines how likely Cassandra
-is to verify the checksum on each compression chunk during reads to
+is to verify the checksum on each chunk during reads to
 protect against data corruption. Unless you have profiles indicating
 this is a performance problem it is highly encouraged not to turn this
 off as it is Cassandra's only protection against bitrot. In earlier versions of Cassandra a
@@ -179,12 +179,11 @@ compressor and then rely on normal compaction to re-compress the data
 into the desired compression strategy.
 See https://issues.apache.org/jira/browse/CASSANDRA-15379[CASSANDRA-15379] for more
 details.
-* The compression path checksums data to ensure correctness - while the
-traditional Cassandra read path does not have a way to ensure
-correctness of data on disk, compressed tables allow the user to set
-`crc_check_chance` (a float from 0.0 to 1.0) to allow Cassandra to
-probabilistically validate chunks on read to verify bits on disk are not
-corrupt.
+* The data of tables has checksums, with which `crc_check_chance` (a float
+from 0.0 to 1.0) allows Cassandra to probabilistically validate chunks on
+read to verify bits on disk are not corrupt. Compressed data has them in
+its chunks, uncompressed data in `CRC.db`. Uncompressed data that is
+memory-mapped (`disk_access_mode: mmap`) is not validated on read.
 
 == Advanced Use
 

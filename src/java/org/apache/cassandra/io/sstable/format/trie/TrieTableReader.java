@@ -177,7 +177,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
     /// If what this sstable has for the partition `key` is damaged, marks it as suspect and returns the exception to
     /// report for a read of the partition that ended with `failure`, otherwise returns null.
     ///
-    /// Data without compression is not verified when it is read. A read can fail with any exception on what it makes of
+    /// Data is not always verified when it is read, by `crc_check_chance`. A read can fail with any exception on what it makes of
     /// damaged data, and one of several sstables does not learn from that which of them is damaged.
     @Nullable
     public CorruptSSTableException findDamage(DecoratedKey key, Throwable failure)
@@ -510,7 +510,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         return new Scan(false);
     }
 
-    /// A scan that checks the checksums of all chunks of compressed data it reads, whatever `crc_check_chance` is, as
+    /// A scan that checks the checksums of all chunks it reads that have one, whatever `crc_check_chance` is, as
     /// [TrieTableWriter#copyPartition] needs.
     public Scan openVerifyingScan()
     {
