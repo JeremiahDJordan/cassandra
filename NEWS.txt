@@ -891,6 +891,11 @@ Upgrading
       the bound that the table doesn't set, with a warning. It also starts if such a table has a tab or
       line break next to 'every' in scaling_parameters. Before, it didn't start. The adaptive controller still ignores
       the time buckets of scaling_parameters, and logs a warning.
+    - Compaction no longer loses values of materialized views that Cassandra 3.0 before 3.0.15, Cassandra 3.11.0, DSE
+      5.0 before 5.0.10 or DSE 5.1 before 5.1.3 wrote. Earlier releases with compaction by cursors, which HCD 1.1 and
+      1.2 use by default, could drop values of such views that the base table still has. Compaction can't restore
+      them, so drop and create a view again if one of these releases compacted it and it lacks values. Views with a
+      regular column of the base table in their primary key are not affected.
     - Storage-attached indexes (SAI) on DESC clustering columns of type inet, varint or decimal index their values in
       ascending order, as Apache Cassandra 5.0 does (CASSANDRA-20100). Before, range queries on inet and varint ones
       missed rows and flushing them failed. Flushing a decimal one wrote wrong terms, or failed when the encoded term of
