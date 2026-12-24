@@ -351,7 +351,13 @@ public class ApacheModeStreamingTest extends SAITester
             logger.detachAppender(logs);
         }
         StringJoiner traces = new StringJoiner("\n");
-        for (ILoggingEvent event : logs.list)
+        // streaming threads can still be logging: read the events under the appender's lock
+        List<ILoggingEvent> events;
+        synchronized (logs)
+        {
+            events = new ArrayList<>(logs.list);
+        }
+        for (ILoggingEvent event : events)
         {
             if (event.getThrowableProxy() != null)
                 traces.add(ThrowableProxyUtil.asString(event.getThrowableProxy()));

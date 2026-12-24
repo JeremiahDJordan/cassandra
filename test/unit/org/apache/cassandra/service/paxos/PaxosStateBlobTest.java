@@ -19,6 +19,7 @@ package org.apache.cassandra.service.paxos;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.List;
 
 import org.junit.After;
 import org.junit.Assert;
@@ -96,7 +97,13 @@ public class PaxosStateBlobTest extends CQLTester
 
     private boolean loggedAtWarnOrAbove()
     {
-        for (ILoggingEvent event : new ArrayList<>(appender.list))
+        // every thread logs to the root logger: read the events under the appender's lock
+        List<ILoggingEvent> events;
+        synchronized (appender)
+        {
+            events = new ArrayList<>(appender.list);
+        }
+        for (ILoggingEvent event : events)
             if (event.getLevel().isGreaterOrEqual(Level.WARN))
                 return true;
         return false;

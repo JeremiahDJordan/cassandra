@@ -107,10 +107,19 @@ public class PaxosPartitionUpdateBlobTest extends CQLTester
         Assert.assertEquals(PartitionUpdate.toBytes(expected, version), PartitionUpdate.toBytes(actual, version));
     }
 
+    // every thread logs to the root logger: read the events under the appender's lock
+    private List<ILoggingEvent> loggedEvents()
+    {
+        synchronized (appender)
+        {
+            return new ArrayList<>(appender.list);
+        }
+    }
+
     private List<ILoggingEvent> eventsAtOrAbove(Level level)
     {
         List<ILoggingEvent> result = new ArrayList<>();
-        for (ILoggingEvent event : new ArrayList<>(appender.list))
+        for (ILoggingEvent event : loggedEvents())
             if (event.getLevel().isGreaterOrEqual(level))
                 result.add(event);
         return result;
@@ -127,7 +136,7 @@ public class PaxosPartitionUpdateBlobTest extends CQLTester
 
     private void assertNoKeyInLogs(int... keys)
     {
-        for (ILoggingEvent event : new ArrayList<>(appender.list))
+        for (ILoggingEvent event : loggedEvents())
             assertNoKey(event.getFormattedMessage(), keys);
     }
 
@@ -156,7 +165,7 @@ public class PaxosPartitionUpdateBlobTest extends CQLTester
     private void assertNoneInLogsOrChain(Throwable thrown, String... patterns)
     {
         StringBuilder text = new StringBuilder();
-        for (ILoggingEvent event : new ArrayList<>(appender.list))
+        for (ILoggingEvent event : loggedEvents())
             if (event.getLoggerName().equals(PaxosPartitionUpdateBlob.class.getName()))
                 text.append(event.getFormattedMessage()).append('\n');
         if (thrown != null)
