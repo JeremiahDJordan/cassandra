@@ -40,7 +40,6 @@ import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.transformations.CancelInProgressSequence;
 import org.apache.cassandra.tcm.transformations.PrepareLeave;
 import org.apache.cassandra.tcm.transformations.PrepareMove;
-import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.service.StorageService.Mode.DECOMMISSION_FAILED;
 import static org.apache.cassandra.service.StorageService.Mode.LEAVING;
@@ -99,9 +98,13 @@ public interface SingleNodeSequences
 
         StorageService.instance.clearTransientMode();
         InProgressSequences.finishInProgressSequences(self);
-        Gossiper.instance.unsafeBroadcastLeftStatus(FBUtilities.getBroadcastAddressAndPort(),
-                                                    tokens,
-                                                    ClusterMetadata.current().directory.allJoinedEndpoints());
+        metadata = ClusterMetadata.current();
+        if (!hasLeft(metadata, self))
+        {
+            throw notFinished(metadata, self, MultiStepOperation.Kind.LEAVE, StorageService.instance::markDecommissionFailed,
+                              "Resume with nodetool decommission or abort with nodetool abortdecommission.");
+        }
+        broadcastLeft(metadata, self, getBroadcastAddressAndPort(), tokens);
         if (shutdownNetworking)
             StorageService.instance.shutdownNetworking();
     }
@@ -140,7 +143,13 @@ public interface SingleNodeSequences
                                                                   ClusterMetadataService.instance().placementProvider(),
                                                                   LeaveStreams.Kind.REMOVENODE));
         InProgressSequences.finishInProgressSequences(toRemove);
-        Gossiper.instance.unsafeBroadcastLeftStatus(endpoint, tokens, ClusterMetadata.current().directory.allJoinedEndpoints());
+        metadata = ClusterMetadata.current();
+        if (!hasLeft(metadata, toRemove))
+        {
+            throw notFinished(metadata, toRemove, MultiStepOperation.Kind.REMOVE, () -> {},
+                              String.format("Abort with nodetool abortremovenode --node %s, then remove the node again.", toRemove.id()));
+        }
+        broadcastLeft(metadata, toRemove, endpoint, tokens);
     }
 
     static void abortRemoveNode(String nodeId)
@@ -203,7 +212,7 @@ public interface SingleNodeSequences
                                                                  true),
                                                  m -> m,
                                                  failureHandler("PrepareMove", StorageService.instance::markMoveFailed));
-        InProgressSequences.finishInProgressSequences(self);
+        finishMove(self, Collections.singleton(newToken));
 
         if (logger.isDebugEnabled())
             logger.debug("Successfully moved to new token {}", StorageService.instance.getLocalTokens().iterator().next());
@@ -244,7 +253,51 @@ public interface SingleNodeSequences
             throw new IllegalStateException(msg);
         }
         StorageService.instance.clearTransientMode();
+        finishMove(self, ((Move) sequence).tokens);
+    }
+
+    private static void finishMove(NodeId self, Collection<Token> newTokens)
+    {
         InProgressSequences.finishInProgressSequences(self);
+        ClusterMetadata metadata = ClusterMetadata.current();
+        if (!metadata.tokenMap.tokens(self).containsAll(newTokens))
+        {
+            throw notFinished(metadata, self, MultiStepOperation.Kind.MOVE, StorageService.instance::markMoveFailed,
+                              "Resume with nodetool move --resume or abort with nodetool abortmove.");
+        }
+    }
+
+    private static boolean hasLeft(ClusterMetadata metadata, NodeId id)
+    {
+        // null if it has been unregistered meanwhile
+        NodeState state = metadata.directory.peerState(id);
+        return state == null || state == NodeState.LEFT;
+    }
+
+    private static void broadcastLeft(ClusterMetadata metadata, NodeId id, InetAddressAndPort endpoint, Collection<Token> tokens)
+    {
+        // gossip can't look up the state of a node that has been unregistered
+        if (metadata.directory.peerState(id) == NodeState.LEFT)
+            Gossiper.instance.unsafeBroadcastLeftStatus(endpoint, tokens, metadata.directory.allJoinedEndpoints());
+    }
+
+    /**
+     * {@link InProgressSequences#finishInProgressSequences} also returns if a step is blocked, or if the sequence was cancelled
+     */
+    private static IllegalStateException notFinished(ClusterMetadata metadata, NodeId id, MultiStepOperation.Kind kind, Runnable markFailed, String advice)
+    {
+        if (!isInProgress(metadata, id, kind))
+            return new IllegalStateException(String.format("The %s operation for node %s was cancelled.", kind, id.id()));
+
+        markFailed.run();
+        return new IllegalStateException(String.format("Timed out waiting for replicas to acknowledge the previous step of the %s operation for node %s. %s",
+                                                       kind, id.id(), advice));
+    }
+
+    private static boolean isInProgress(ClusterMetadata metadata, NodeId id, MultiStepOperation.Kind kind)
+    {
+        MultiStepOperation<?> sequence = metadata.inProgressSequences.get(id);
+        return sequence != null && sequence.kind() == kind;
     }
 
     static void abortMove(String nodeId)
@@ -290,7 +343,6 @@ public interface SingleNodeSequences
                 logger.info(msg);
                 throw new IllegalStateException(msg);
             }
-            StorageService.instance.clearTransientMode();
         }
         else if (Gossiper.instance.isAlive(metadata.directory.endpoint(toAbort)))
         {
@@ -299,6 +351,19 @@ public interface SingleNodeSequences
             logger.info(msg);
             throw new IllegalStateException(msg);
         }
-        ClusterMetadataService.instance().commit(new CancelInProgressSequence(toAbort));
+        try
+        {
+            ClusterMetadataService.instance().commit(new CancelInProgressSequence(toAbort));
+        }
+        finally
+        {
+            // a node that is started while it is being removed is DECOMMISSION_FAILED too
+            StorageService.Mode failedMode = kind == MultiStepOperation.Kind.REMOVE ? DECOMMISSION_FAILED : ssMode;
+            // the abort may have been committed even if this throws, as the response can be lost
+            if (toAbort.equals(metadata.myNodeId())
+                && StorageService.instance.operationMode() == failedMode
+                && !isInProgress(ClusterMetadata.current(), toAbort, kind))
+                StorageService.instance.clearTransientMode();
+        }
     }
 }
