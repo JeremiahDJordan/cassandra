@@ -22,6 +22,8 @@ import java.io.IOException;
 import java.util.Objects;
 import java.util.Set;
 
+import javax.annotation.Nullable;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -31,6 +33,7 @@ import accord.utils.SortedArrays.SortedArrayList;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.service.accord.AccordOperations;
 import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.MultiStepOperation;
@@ -71,34 +74,52 @@ public class AccordMarkHardRemoved implements Transformation
         return Transformation.super.eligibleToCommit(metadata) && supportsExtendedNodeInfo(metadata.directory);
     }
 
+    /**
+     * The marks are ordered by the log, so another node can have been marked since the node that sends this has checked
+     */
     @Override
-    public Result execute(ClusterMetadata prev)
+    public String checkCommit(ClusterMetadata metadata)
+    {
+        return force ? null : AccordOperations.checkReplicasRemain(metadata, ids, false);
+    }
+
+    /**
+     * @return why one of the given nodes can't be marked, if it is a member that is not being replaced or removed, or null
+     */
+    @Nullable
+    public static String checkRemoving(ClusterMetadata metadata, Set<NodeId> ids)
     {
         for (NodeId id : ids)
         {
-            if (!prev.directory.peerIds().contains(id))
+            if (!metadata.directory.peerIds().contains(id))
                 continue;
 
-            if (!force)
+            boolean removing = false;
+            for (MultiStepOperation<?> operation : metadata.inProgressSequences)
             {
-                boolean removing = false;
-                for (MultiStepOperation<?> operation : prev.inProgressSequences)
+                switch (operation.kind())
                 {
-                    switch (operation.kind())
-                    {
-                        case REPLACE:
-                            removing |= id.equals(((BootstrapAndReplace) operation).finishReplace.replaced);
-                            continue;
-                        case REMOVE:
-                        case LEAVE:
-                            removing |= id.equals(((UnbootstrapAndLeave) operation).finishLeave.nodeId);
-                    }
+                    case REPLACE:
+                        removing |= id.equals(((BootstrapAndReplace) operation).finishReplace.replaced);
+                        continue;
+                    case REMOVE:
+                    case LEAVE:
+                        removing |= id.equals(((UnbootstrapAndLeave) operation).finishLeave.nodeId);
                 }
-
-                if (!removing)
-                    return new Rejected(INVALID, String.format("Cannot mark node %s hard removed as it is still present in the directory.", id));
             }
+
+            if (!removing)
+                return String.format("Cannot mark node %s hard removed as it is not being replaced or removed.", id.id());
         }
+        return null;
+    }
+
+    @Override
+    public Result execute(ClusterMetadata prev)
+    {
+        String notRemoving = force ? null : checkRemoving(prev, ids);
+        if (notRemoving != null)
+            return new Rejected(INVALID, notRemoving);
 
         SortedArrayList<Node.Id> hardRemoveIds = SortedArrayList.ofUnsorted(ids.stream().map(AccordTopology::tcmIdToAccord).toArray(Node.Id[]::new));
 
@@ -106,7 +127,7 @@ public class AccordMarkHardRemoved implements Transformation
             if (prev.accordNodeInfos.hardRemoved().contains(id))
                 return new Rejected(INVALID, String.format("Cannot mark node %s hard removed as it already is.", id));
 
-        logger.info("Marking " + ids + " hard removed. These nodes should be permanently offline and unable to respond to any messages at any future point.");
+        logger.info("Marking " + hardRemoveIds + " hard removed. These nodes should be permanently offline and unable to respond to any messages at any future point.");
         ClusterMetadata.Transformer next = prev.transformer().markHardRemovedReplicas(hardRemoveIds);
         return Transformation.success(next, LockedRanges.AffectedRanges.EMPTY);
     }

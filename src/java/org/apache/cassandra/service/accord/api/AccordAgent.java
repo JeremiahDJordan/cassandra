@@ -78,15 +78,22 @@ import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.debug.AccordTracing;
 import org.apache.cassandra.service.accord.execution.InconsistentEntryException;
 import org.apache.cassandra.service.accord.serializers.TableMetadatasAndKeys;
+import org.apache.cassandra.service.accord.topology.AccordDecommission;
+import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.service.accord.txn.TxnQuery;
 import org.apache.cassandra.service.accord.txn.TxnRead;
 import org.apache.cassandra.service.accord.txn.TxnResult;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.MultiStepOperation;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.sequences.BootstrapAndReplace;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.NoSpamLogger.NoDuplicateSpamLogStatement;
 
 import static accord.primitives.Routable.Domain.Key;
+import static accord.primitives.Routables.Slice.Minimal;
 import static accord.utils.SortedArrays.SortedArrayList.ofSorted;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -192,7 +199,7 @@ public class AccordAgent implements Agent, OwnershipEventListener
         {
             if (strategy == retryJoinBootstrap)
             {
-                logger.error(message, phase, ranges, ". Retry strategy giving up. Not yet joined, so failing bootstrap.", failure);
+                logger.error(message, phase, ranges, ". Retry strategy giving up. Not yet joined, so failing bootstrap." + describeReplacedNode(ranges, "Then restart this node"), failure);
                 fail.run();
             }
             else
@@ -204,12 +211,43 @@ public class AccordAgent implements Agent, OwnershipEventListener
         }
         else
         {
-            logger.error(message, phase, ranges, ". Retrying in " + retryDelayMicros + "us.", failure);
+            logger.error(message, phase, ranges, ". Retrying in " + retryDelayMicros + "us." + describeReplacedNode(ranges, "The bootstrap then continues by itself"), failure);
             AccordService.unsafeInstance().scheduler().once(() -> {
                 logger.info("Retrying bootstrap of {}", ranges);
                 retry.run();
             }, retryDelayMicros, MICROSECONDS);
         }
+    }
+
+    /**
+     * The bootstrap needs a quorum of the replicas from before the replacement, which can include the replaced node
+     */
+    private static String describeReplacedNode(Ranges ranges, String next)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        MultiStepOperation<?> inProgress = metadata.inProgressSequences.get(metadata.myNodeId());
+        if (inProgress == null || inProgress.kind() != MultiStepOperation.Kind.REPLACE)
+            return "";
+
+        NodeId replaced = ((BootstrapAndReplace) inProgress).startReplace.replaced();
+        Node.Id replacedId = AccordTopology.tcmIdToAccord(replaced);
+        if (metadata.accordNodeInfos.hardRemoved().contains(replacedId))
+            return "";
+
+        SortedArrayList<Node.Id> gone = metadata.accordNodeInfos.hardRemoved().with(ofSorted(replacedId));
+        Ranges blocked = Ranges.EMPTY;
+        for (Shard shard : AccordDecommission.openShards(AccordTopology.createAccordTopology(metadata)))
+        {
+            if (shard.nodes.contains(replacedId) && shard.nodes.without(gone).size() < shard.slowQuorumSize)
+                blocked = blocked.with(Ranges.of(shard.range));
+        }
+        blocked = blocked.slice(ranges, Minimal);
+        if (blocked.isEmpty())
+            return "";
+
+        return String.format(" Ranges %s have no quorum without the replaced node %s (%s). If it will never start again, run " +
+                             "nodetool accord mark_hard_removed %s on any node. %s.",
+                             blocked, replaced.id(), metadata.directory.endpoint(replaced), replaced.id(), next);
     }
 
     @Override

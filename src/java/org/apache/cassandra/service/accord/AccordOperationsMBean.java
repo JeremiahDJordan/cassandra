@@ -29,6 +29,11 @@ public interface AccordOperationsMBean
 
     void accordMarkHardRemoved(List<String> nodeIds);
 
+    /**
+     * @param acceptDataLoss mark the nodes even if too few replicas of a range remain to know of all acknowledged transactions
+     */
+    void accordMarkHardRemoved(List<String> nodeIds, boolean acceptDataLoss);
+
     void accordForceMarkHardRemoved(List<String> nodeIds);
 
     void accordMarkRejoining(List<String> nodeIds);
