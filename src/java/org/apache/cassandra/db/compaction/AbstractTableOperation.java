@@ -51,9 +51,10 @@ public abstract class AbstractTableOperation implements TableOperation
     @Override
     public void stop(StopTrigger trigger)
     {
-        this.stopRequested = true;
+        // before the request, as the operation looks for the trigger once it sees the request
         if (!this.trigger.isFinal())
             this.trigger = trigger;
+        this.stopRequested = true;
     }
 
     /**
