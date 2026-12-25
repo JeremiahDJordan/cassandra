@@ -37,6 +37,7 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.v1.vector.OnHeapGraph;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.service.ClientWarn;
 
@@ -1098,5 +1099,22 @@ public class VectorTypeTest extends VectorTester
         {
             QueryController.MAX_MATERIALIZED_KEYS = originalValue;
         }
+    }
+
+    @Test
+    public void testOneDimensionWithCompressedVectors()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val vector<float, 1>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        for (int i = 0; i < OnHeapGraph.MIN_PQ_ROWS; i++)
+            execute("INSERT INTO %s (pk, val) VALUES (?, ?)", i, vector((float) i));
+        flush();
+        // compressed vectors are approximate, so a small limit can miss the nearest row
+        assertThat(getRows(execute("SELECT pk FROM %s ORDER BY val ANN OF [0.1] LIMIT 50"))[0]).containsExactly(0);
+
+        execute("INSERT INTO %s (pk, val) VALUES (-1, [-5.0])");
+        flush();
+        compact();
+        assertThat(getRows(execute("SELECT pk FROM %s ORDER BY val ANN OF [-4.0] LIMIT 50"))[0]).containsExactly(-1);
     }
 }

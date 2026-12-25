@@ -158,6 +158,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix the flush of indexes on vectors with one dimension (CASSANDRA-XXXXX)
  * Make an SAI index non-queryable if an SSTable is added without it, and fail a build of the index that is running then (CASSANDRA-XXXXX)
  * Do not split a compressed chunk between mapped regions of an SSTable (CASSANDRA-XXXXX)
  * Build all SSTables in the initial build of an SAI index, and fail an index build that would miss the rows of one (CASSANDRA-XXXXX)

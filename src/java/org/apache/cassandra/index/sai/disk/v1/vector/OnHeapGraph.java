@@ -408,7 +408,7 @@ public class OnHeapGraph<T>
     private long writePQ(SequentialWriter writer) throws IOException
     {
         // don't bother with PQ if there are fewer than 1K vectors
-        int M = vectorValues.dimension() / 2;
+        int M = Math.max(1, vectorValues.dimension() / 2);
         writer.writeBoolean(vectorValues.size() >= MIN_PQ_ROWS);
         if (vectorValues.size() < MIN_PQ_ROWS)
         {
