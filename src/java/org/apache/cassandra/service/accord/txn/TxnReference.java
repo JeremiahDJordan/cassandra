@@ -375,7 +375,11 @@ public abstract class TxnReference
                     CollectionType<?> collectionType = (CollectionType<?>) column.type;
 
                     if (collectionType.kind == CollectionType.Kind.LIST)
-                        return row.getComplexColumnData(column).getCellByIndex(ByteBufferUtil.toInt(path.get(0)));
+                    {
+                        ComplexColumnData list = row.getComplexColumnData(column);
+                        int index = ByteBufferUtil.toInt(path.get(0));
+                        return list != null && index >= 0 && index < list.cellsCount() ? list.getCellByIndex(index) : null;
+                    }
                 }
 
                 return row.getCell(column, path);
@@ -393,6 +397,12 @@ public abstract class TxnReference
         public ByteBuffer getFrozenCollectionElement(Cell<?> collection)
         {
             CollectionType<?> collectionType = (CollectionType<?>) column.type.unwrap();
+            if (collectionType.kind == CollectionType.Kind.LIST)
+            {
+                List<ByteBuffer> elements = collectionType.unpack(collection.buffer());
+                int index = ByteBufferUtil.toInt(path.get(0));
+                return index >= 0 && index < elements.size() ? elements.get(index) : null;
+            }
             return collectionType.getSerializer().getSerializedValue(collection.buffer(), path.get(0), collectionType.nameComparator());
         }
 
