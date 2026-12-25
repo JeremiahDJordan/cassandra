@@ -128,7 +128,7 @@ public abstract class AbstractReplicationStrategy
             {
                 //Construct a delegate response handler to use to track the ideal consistency level
                 AbstractWriteResponseHandler<T> idealHandler = getWriteResponseHandler(replicaPlan.withConsistencyLevel(idealConsistencyLevel),
-                                                                                       callback,
+                                                                                       null,
                                                                                        writeType,
                                                                                        hintOnFailure,
                                                                                        requestTime,
