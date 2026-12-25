@@ -24,7 +24,7 @@ import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.tracing.Tracing;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
-import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
+import static org.apache.cassandra.utils.MonotonicClock.Global.preciseTime;
 
 class ResponseVerbHandler implements IVerbHandler
 {
@@ -44,7 +44,7 @@ class ResponseVerbHandler implements IVerbHandler
             return;
         }
 
-        long latencyNanos = approxTime.now() - callbackInfo.createdAtNanos;
+        long latencyNanos = preciseTime.now() - callbackInfo.sentAtNanos;
         Tracing.trace("Processing response from {}", message.from());
 
         RequestCallback cb = callbackInfo.callback;
