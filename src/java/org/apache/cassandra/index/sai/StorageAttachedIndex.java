@@ -932,18 +932,27 @@ public class StorageAttachedIndex implements Index
      *
      * @param existing the sstables of the table when the initial build selected those it builds. Sstables added since
      * have the index, or get a build of their own.
-     * @throws IllegalStateException if some sstables are still without this index after several attempts
+     * @throws IllegalStateException if some sstables are still without this index after several attempts, or if the index
+     * has lost some of those added since, and no other build adds them
      */
     private void buildSSTablesMissedByInitialBuild(Set<Descriptor> existing) throws Exception
     {
         int builds = 0;
+        boolean invalidated = false;
+        boolean lostAdded = false;
         while (true)
         {
+            // The index can have lost SSTables since the build started, for example if their components failed to load, or if
+            // their own build failed. They are looked for below, and what the index loses from now on fails the build when it
+            // completes.
+            invalidated |= baseCfs.indexManager.forgetRunningBuildInvalidations(this);
+            invalidated |= baseCfs.indexManager.needsFullRebuild(config.name);
+
             // Usually, every sstable is in the view, so don't reload the index on all of them to find that out.
             View view = indexContext.getView();
             boolean anyMissing = false;
             for (SSTableReader sstable : baseCfs.getSSTables(SSTableSet.CANONICAL))
-                anyMissing |= existing.contains(sstable.descriptor) && !view.containsSSTableIndex(sstable.descriptor);
+                anyMissing |= (invalidated || existing.contains(sstable.descriptor)) && !view.containsSSTableIndex(sstable.descriptor);
             if (!anyMissing)
                 return;
 
@@ -960,7 +969,12 @@ public class StorageAttachedIndex implements Index
                 return;
 
             List<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, group, false);
-            nonIndexed.removeIf(sstable -> !existing.contains(sstable.descriptor));
+            boolean addedSince = nonIndexed.removeIf(sstable -> !existing.contains(sstable.descriptor));
+            // Looked at twice, as the build of an SSTable that was just added may not have started yet, or have just ended
+            boolean lostBefore = lostAdded;
+            lostAdded = invalidated && addedSince && !baseCfs.indexManager.hasSeveralBuildsInProgress(config.name);
+            if (lostAdded && lostBefore)
+                throw new IllegalStateException(indexContext.logMessage("SSTables that were added during the initial build are without this index"));
             if (nonIndexed.isEmpty())
                 continue;
 
@@ -1728,6 +1742,8 @@ public class StorageAttachedIndex implements Index
      */
     public void makeIndexNonQueryable()
     {
+        // a build of the index that is running may have built data the index no longer serves
+        baseCfs.indexManager.invalidateRunningBuilds(this);
         baseCfs.indexManager.makeIndexNonQueryable(this, Status.BUILD_FAILED);
         logger.warn(indexContext.logMessage("Storage-attached index is no longer queryable. Please restart this node to repair it."));
     }
