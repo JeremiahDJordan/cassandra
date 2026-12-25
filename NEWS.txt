@@ -60,6 +60,12 @@ Upgrading
       communicate with AWS IMDS of version 2. This change is transparent, there does not need 
       to be done anything upon upgrade. Furthermore, IMDS of version 2 can be configured to be required in AWS EC2 console.
       Consult cassandra-rackdc.properties for more details. (CASSANDRA-16555)
+    - A node that bootstraps, also to replace another node, fails to start if it still has no schema after waiting for
+      one, whatever -Dcassandra.skip_schema_check, -Dcassandra.skip_schema_check_for_endpoints and
+      -Dcassandra.skip_schema_check_for_versions are set to. Before, these let it join without streaming any table, and
+      its tables stayed empty until a repair. A 4.0 node doesn't get the schema from nodes of another major version, so
+      during an upgrade to 5.0 or a rollback a new 4.0 node needs another 4.0 node that is up, and can need one of these
+      properties to skip the 5.0 nodes. If no 4.0 node is up, bootstrap or replace with a 5.0 node.
 
 Deprecation
 ---------
