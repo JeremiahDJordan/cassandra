@@ -258,6 +258,16 @@ public abstract class TxnReference
 
     public enum Kind { ROW, COLUMN }
 
+    /**
+     * Whether a referenced value of {@code type} can be written to {@code receiver}. The types have to be the same,
+     * except for frozen collections and reversed clustering keys.
+     */
+    public static boolean isAssignable(AbstractType<?> type, AbstractType<?> receiver)
+    {
+        AbstractType<?> receiverType = type.isFrozenCollection() ? receiver.freeze().unwrap() : receiver.unwrap();
+        return receiverType.equals(type.unwrap());
+    }
+
     public static class RowReference extends TxnReference
     {
         public RowReference(int tuple)
@@ -446,10 +456,8 @@ public abstract class TxnReference
                     type = getFieldSelectionType();
             }
 
-            // Account for frozen collection and reversed clustering key references:
-            AbstractType<?> receiveType = type.isFrozenCollection() ? receiver.freeze().unwrap() : receiver.unwrap();
-            if (!(receiveType == type.unwrap()))
-                throw new IllegalArgumentException("Receiving type " + receiveType + " does not match " + type.unwrap());
+            if (!isAssignable(type, receiver))
+                throw new IllegalArgumentException("Receiving type " + receiver + " does not match " + type);
 
             if (column().isPartitionKey())
                 return getPartitionKey(data);
