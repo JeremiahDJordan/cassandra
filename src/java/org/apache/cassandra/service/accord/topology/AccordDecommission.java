@@ -399,7 +399,9 @@ public class AccordDecommission
         {
             if (!tolerates(shard, ineligible))
                 remedy = "Restart those that are down. They can't be marked stale, as too few replicas would be left for range " + shard.range +
-                         ". If a node has just restarted, try again after a minute";
+                         ". Mark those that have left and will never start again with nodetool accord mark_hard_removed, " +
+                         "and try again once the newest epochs are ready in system_views.accord_epochs on every node. " +
+                         "If a node has just restarted, try again after a minute";
         }
         return String.format("Accord needs a response from nodes %s, which are down, have left or are marked stale. %s. %s.", nodes, remedy, SKIP);
     }
