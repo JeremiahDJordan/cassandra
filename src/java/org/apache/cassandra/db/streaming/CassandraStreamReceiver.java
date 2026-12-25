@@ -247,12 +247,16 @@ public class CassandraStreamReceiver implements StreamReceiver
             }
             else
             {
-                // Validate SSTable-attached indexes that should have streamed in an already complete state. When we
-                // don't stream the entire SSTable, validation is unnecessary, as the indexes have just been written
-                // via the SSTable flush observer, and an error there would have aborted the streaming transaction.
-                if (receivedEntireSSTable)
-                    // If we do validate, any exception thrown doing so will also abort the streaming transaction:
-                    cfs.indexManager.validateSSTableAttachedIndexes(readers, true, true);
+                // Validate SSTable-attached indexes that streamed in with entire SSTables, and build the missing ones, as
+                // sstableloader doesn't send any. When we don't stream the entire SSTable, validation is unnecessary,
+                // as the indexes have just been written via the SSTable flush observer, and an error there would have
+                // aborted the streaming transaction. Any exception thrown here will also abort it.
+                if (receivedEntireSSTable && !cfs.indexManager.validateSSTableAttachedIndexes(readers, false, true))
+                {
+                    cfs.indexManager.buildSSTableAttachedIndexesBlocking(readers);
+                    // an index created during the build isn't built
+                    cfs.indexManager.validateSSTableAttachedIndexes(readers, true, false);
+                }
 
                 finishTransaction();
 
