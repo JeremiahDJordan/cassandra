@@ -276,7 +276,7 @@ public final class ReplicationParams
     {
         public void serialize(ReplicationParams t, DataOutputPlus out, Version version) throws IOException
         {
-            out.writeUTF(t.klass.getCanonicalName());
+            out.writeUTF(t.klass.getName());
             out.writeUnsignedVInt32(t.options.size());
             for (Map.Entry<String, String> option : t.options.entrySet())
             {
@@ -297,7 +297,7 @@ public final class ReplicationParams
 
         public long serializedSize(ReplicationParams t, Version version)
         {
-            long size = sizeof(t.klass.getCanonicalName());
+            long size = sizeof(t.klass.getName());
             size += TypeSizes.sizeofUnsignedVInt(t.options.size());
             for (Map.Entry<String, String> option : t.options.entrySet())
             {
@@ -312,7 +312,7 @@ public final class ReplicationParams
     {
         public void serialize(ReplicationParams t, DataOutputPlus out, int version) throws IOException
         {
-            out.writeUTF(t.klass.getCanonicalName());
+            out.writeUTF(t.klass.getName());
             out.writeUnsignedVInt32(t.options.size());
             for (Map.Entry<String, String> option : t.options.entrySet())
             {
@@ -333,7 +333,7 @@ public final class ReplicationParams
 
         public long serializedSize(ReplicationParams t, int version)
         {
-            long size = sizeof(t.klass.getCanonicalName());
+            long size = sizeof(t.klass.getName());
             size += TypeSizes.sizeofUnsignedVInt(t.options.size());
             for (Map.Entry<String, String> option : t.options.entrySet())
             {
