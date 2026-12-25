@@ -67,6 +67,7 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
     private final Stopwatch stopwatch = Stopwatch.createUnstarted();
     private final RowMapping rowMapping;
     private final OperationType opType;
+    private final boolean isLive;
     private final TableMetrics tableMetrics;
 
     private DecoratedKey currentKey;
@@ -83,15 +84,20 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
                                       long keyCount,
                                       TableMetrics tableMetrics) throws IOException
     {
-        this(indexDescriptor, tableMetadata, indices, lifecycleNewTracker, keyCount, false, tableMetrics);
+        this(indexDescriptor, tableMetadata, indices, lifecycleNewTracker, keyCount, false, true, tableMetrics);
     }
 
+    /**
+     * @param isLive false if an index build indexes an SSTable that isn't in the table yet, so that its failure doesn't
+     * make the indexes non-queryable
+     */
     public StorageAttachedIndexWriter(IndexDescriptor indexDescriptor,
                                       TableMetadata tableMetadata,
                                       Collection<StorageAttachedIndex> indices,
                                       LifecycleNewTracker lifecycleNewTracker,
                                       long keyCount,
                                       boolean perIndexComponentsOnly,
+                                      boolean isLive,
                                       TableMetrics tableMetrics) throws IOException
     {
         // We always use the version of the existing per-sstable components, if any, or the configured current version
@@ -101,6 +107,7 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         this.primaryKeyFactory = onDiskFormat.newPrimaryKeyFactory(tableMetadata.comparator);
         this.indices = indices;
         this.opType = lifecycleNewTracker.opType();
+        this.isLive = isLive;
         this.rowMapping = RowMapping.create(opType, primaryKeyFactory);
         this.perIndexWriters = indices.stream().map(i -> onDiskFormat.newPerIndexWriter(i,
                                                                                         indexDescriptor,
@@ -331,7 +338,7 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         // the index status would be propagated to the other nodes and that would make querying the index impossible
         // also on the other nodes. If the problem with compaction or flush repeats, then it is better to fail
         // on this node only and let the rest of the cluster operate normally.
-        if (fromIndex && opType != OperationType.COMPACTION && opType != OperationType.FLUSH)
+        if (fromIndex && isLive && opType != OperationType.COMPACTION && opType != OperationType.FLUSH)
             indices.forEach(StorageAttachedIndex::makeIndexNonQueryable);
 
         for (PerIndexWriter perIndexWriter : perIndexWriters)
