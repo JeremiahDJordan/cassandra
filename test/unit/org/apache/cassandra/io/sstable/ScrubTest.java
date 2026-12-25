@@ -315,6 +315,47 @@ public class ScrubTest
     }
 
     @Test
+    public void testScrubOneBrokenPartitionInTheMiddleOfUncompressedFile() throws IOException
+    {
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
+        int partitions = 5;
+        int rowsPerPartition = 10000;
+        fillCF(cfs, partitions, rowsPerPartition);
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+
+        // cannot test this with compression
+        assumeFalse(sstable.metadata().params.compression.isEnabled());
+
+        // corrupt the end of the third partition, so that scrub fails after it wrote a part of it to disk
+        long end;
+        try (ISSTableScanner scanner = sstable.getScanner())
+        {
+            for (int i = 0; i < 3; i++)
+                scanner.next().close();
+            end = sstable.getPosition(scanner.next().partitionKey(), SSTableReader.Operator.EQ);
+        }
+        overrideWithGarbage(sstable, end - 1000, end);
+
+        performScrub(cfs, true, true, false, 1);
+
+        assertThat(assertRowsOrdered(Util.cmd(cfs).build())).isEqualTo((partitions - 1) * rowsPerPartition);
+        SSTableReader scrubbed = cfs.getLiveSSTables().iterator().next();
+        assertNotNull(scrubbed.maybeGetDigestValidator());
+        try (IVerifier verifier = scrubbed.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().invokeDiskFailurePolicy(false).build()))
+        {
+            verifier.verify();
+        }
+        // as streaming does for the chunks it reads
+        try (DataIntegrityMetadata.ChecksumValidator validator = scrubbed.maybeGetChecksumValidator())
+        {
+            byte[] data = Files.readAllBytes(scrubbed.getDataFile().toPath());
+            for (int start = 0; start < data.length; start += validator.chunkSize)
+                validator.validate(ByteBuffer.wrap(data, start, Math.min(validator.chunkSize, data.length - start)));
+        }
+    }
+
+    @Test
     public void testScrubCorruptedCounterPartition() throws IOException, WriteTimeoutException
     {
         // When compression is enabled, for testing corrupted chunks we need enough partitions to cover
