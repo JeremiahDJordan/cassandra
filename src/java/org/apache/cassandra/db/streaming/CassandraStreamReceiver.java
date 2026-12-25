@@ -20,8 +20,10 @@ package org.apache.cassandra.db.streaming;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.locks.Lock;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
@@ -43,6 +45,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
@@ -75,6 +78,9 @@ public class CassandraStreamReceiver implements StreamReceiver
 
     private final boolean requiresWritePath;
 
+    // The SSTable-attached indexes when this receiver is created, before its SSTable writers. The flush observers of
+    // those writers write the components of these indexes, but not those of an index created later.
+    private final Set<Index> sstableAttachedIndexesAtStart;
 
     public CassandraStreamReceiver(ColumnFamilyStore cfs, StreamSession session, int totalFiles)
     {
@@ -85,6 +91,7 @@ public class CassandraStreamReceiver implements StreamReceiver
         this.txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
         this.sstables = new ArrayList<>(totalFiles);
         this.requiresWritePath = requiresWritePath(cfs);
+        this.sstableAttachedIndexesAtStart = cfs.indexManager.listSSTableAttachedIndexes();
     }
 
     public static CassandraStreamReceiver fromReceiver(StreamReceiver receiver)
@@ -252,22 +259,25 @@ public class CassandraStreamReceiver implements StreamReceiver
             }
             else
             {
-                // Validate SSTable-attached indexes that streamed in with entire SSTables, and build the missing ones, as
-                // DataStax 4.0 nodes don't send any. When we don't stream the entire SSTable, validation is unnecessary,
-                // as the indexes have just been written via the SSTable flush observer, and an error there would have
-                // aborted the streaming transaction. Any exception thrown here will also abort it.
-                if (receivedEntireSSTable && !cfs.indexManager.validateSSTableAttachedIndexes(readers, false, true))
+                // Validate the SSTable-attached indexes that streamed in with entire SSTables, and build the missing ones,
+                // as DataStax 4.0 nodes don't send any. Otherwise, the flush observers have written the indexes in
+                // sstableAttachedIndexesAtStart, so only those created since are built. Any exception thrown here fails
+                // the stream.
+                Lock addLock = cfs.indexManager.buildSSTableAttachedIndexesBeforeAdding(readers,
+                                                                                        receivedEntireSSTable ? Collections.emptySet() : sstableAttachedIndexesAtStart,
+                                                                                        receivedEntireSSTable);
+                try
                 {
-                    cfs.indexManager.buildSSTableAttachedIndexesBlocking(readers);
-                    // an index created during the build isn't built
-                    cfs.indexManager.validateSSTableAttachedIndexes(readers, true, false);
+                    finishTransaction();
+
+                    // add sstables (this will build non-SSTable-attached secondary indexes too, see CASSANDRA-10130)
+                    logger.debug("[Stream #{}] Received {} sstables from {} ({})", session.planId(), readers.size(), session.peer, readers);
+                    cfs.addSSTables(readers, OperationType.STREAM);
                 }
-
-                finishTransaction();
-
-                // add sstables (this will build non-SSTable-attached secondary indexes too, see CASSANDRA-10130)
-                logger.debug("[Stream #{}] Received {} sstables from {} ({})", session.planId(), readers.size(), session.peer, readers);
-                cfs.addSSTables(readers, OperationType.STREAM);
+                finally
+                {
+                    addLock.unlock();
+                }
 
                 //invalidate row and counter cache
                 if (cfs.isRowCacheEnabled() || cfs.metadata().isCounter())

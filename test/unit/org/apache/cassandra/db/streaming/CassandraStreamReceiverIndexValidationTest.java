@@ -84,7 +84,7 @@ public class CassandraStreamReceiverIndexValidationTest extends CQLTester
         receiver.received(incomingFile(false, Collections.emptyList()));
         receiver.finished();
 
-        assertRows(execute("SELECT * FROM %s WHERE v = 1"), row(1, 1, null));
+        assertRows(execute("SELECT * FROM %s WHERE v = 1"), row(1, 1, 1));
         assertEquals(Iterables.getOnlyElement(cfs.getLiveSSTables()).bytesOnDisk(), cfs.metric.liveDiskSpaceUsed.getCount());
     }
 
@@ -104,7 +104,7 @@ public class CassandraStreamReceiverIndexValidationTest extends CQLTester
     }
 
     @Test
-    public void testIndexCreatedDuringIndexBuildFailsStream() throws Throwable
+    public void testIndexCreatedDuringIndexBuildIsBuilt() throws Throwable
     {
         ColumnFamilyStore cfs = createIndexedTable();
         CassandraStreamReceiver receiver = new CassandraStreamReceiver(cfs, session, 1);
@@ -112,9 +112,9 @@ public class CassandraStreamReceiverIndexValidationTest extends CQLTester
 
         CompletableFuture<Void> finished = finishDuring(receiver, () -> createIndex("CREATE INDEX ON %s(w) USING 'sai'"));
 
-        assertThatThrownBy(finished::join).hasMessageContaining("Incomplete per-column index build");
-        assertTrue(cfs.getLiveSSTables().isEmpty());
-        receiver.abort();
+        finished.join();
+        assertRows(execute("SELECT * FROM %s WHERE v = 1"), row(1, 1, 1));
+        assertRows(execute("SELECT * FROM %s WHERE w = 1"), row(1, 1, 1));
     }
 
     @Test
@@ -210,10 +210,10 @@ public class CassandraStreamReceiverIndexValidationTest extends CQLTester
         try (CQLSSTableWriter writer = CQLSSTableWriter.builder()
                                                        .inDirectory(directory)
                                                        .forTable("CREATE TABLE " + table + " (pk int PRIMARY KEY, v int, w int)")
-                                                       .using("INSERT INTO " + table + " (pk, v) VALUES (?, ?)")
+                                                       .using("INSERT INTO " + table + " (pk, v, w) VALUES (?, ?, ?)")
                                                        .build())
         {
-            writer.addRow(1, 1);
+            writer.addRow(1, 1, 1);
         }
         return open(cfs, directory);
     }

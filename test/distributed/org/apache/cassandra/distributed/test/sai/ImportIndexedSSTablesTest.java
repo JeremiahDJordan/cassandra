@@ -20,10 +20,13 @@ package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.FieldValue;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -32,6 +35,7 @@ import org.junit.Test;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
@@ -42,8 +46,10 @@ import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.IndexInput;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
+import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -229,10 +235,69 @@ public class ImportIndexedSSTablesTest extends TestBaseImpl
         assertThat(rs[0][0]).isEqualTo(1);
     }
 
+    @Test
+    public void testIndexCreatedBeforeAddingImportedSSTables()
+    {
+        String table = "index_created_before_adding_test";
+        cluster.schemaChange(String.format("CREATE TABLE %s.%s (pk int PRIMARY KEY, v text)", KEYSPACE, table));
+
+        IInvokableInstance first = cluster.get(1);
+        first.runOnInstance(()-> ByteBuddyHelper.failValidation = false);
+        first.runOnInstance(()-> ByteBuddyHelper.interruptBuild = false);
+
+        first.executeInternal(String.format("INSERT INTO %s.%s(pk, v) VALUES (?, ?)", KEYSPACE, table), 1, "v1");
+        first.flush(KEYSPACE);
+
+        first.runOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(table).clearUnsafe());
+
+        // Hold the import once it has checked the indexes of the imported SSTables, before it adds them, and create an
+        // index meanwhile
+        CompletableFuture<Void> load = startHeldImport(first, table);
+        String indexName = table + "_v_index";
+        try
+        {
+            cluster.schemaChange(String.format("CREATE INDEX %s ON %s.%s(v) USING 'sai'", indexName, KEYSPACE, table));
+
+            // The initial build of the new index must not complete without the imported SSTables
+            SAIUtil.awaitIndexQueryableQuietly(first, KEYSPACE, table, indexName);
+        }
+        finally
+        {
+            first.runOnInstance(() -> ByteBuddyHelper.BEFORE_ADDING.release());
+        }
+
+        load.join();
+        SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE, indexName);
+
+        Object[][] rs = first.executeInternal(String.format("SELECT pk FROM %s.%s WHERE v = ?", KEYSPACE, table), "v1");
+        assertThat(rs.length).isEqualTo(1);
+        assertThat(rs[0][0]).isEqualTo(1);
+    }
+
+    /** Starts importing the SSTables of the table, and waits until the import is held before it adds them. */
+    private static CompletableFuture<Void> startHeldImport(IInvokableInstance node, String table)
+    {
+        node.runOnInstance(() -> ByteBuddyHelper.holdBeforeAdding(table));
+        CompletableFuture<Void> load = CompletableFuture.runAsync(() -> node.runOnInstance(() -> ColumnFamilyStore.loadNewSSTables(KEYSPACE, table)));
+        try
+        {
+            await().atMost(1, TimeUnit.MINUTES).until(() -> load.isDone() || node.callOnInstance(() -> ByteBuddyHelper.BEFORE_ADDING.isHeld()));
+            assertThat(node.callOnInstance(() -> ByteBuddyHelper.BEFORE_ADDING.isHeld())).describedAs("The import should be held").isTrue();
+        }
+        catch (Throwable t)
+        {
+            node.runOnInstance(() -> ByteBuddyHelper.BEFORE_ADDING.release());
+            throw t;
+        }
+        return load;
+    }
+
     public static class ByteBuddyHelper
     {
         static volatile boolean interruptBuild = false;
         static volatile boolean failValidation = false;
+
+        static final TableHold BEFORE_ADDING = new TableHold();
 
         static void installErrors(ClassLoader loader, int node)
         {
@@ -247,6 +312,17 @@ public class ImportIndexedSSTablesTest extends TestBaseImpl
                            .intercept(MethodDelegation.to(ByteBuddyHelper.class))
                            .make()
                            .load(loader, ClassLoadingStrategy.Default.INJECTION);
+
+            new ByteBuddy().rebase(Tracker.class)
+                           .method(named("addSSTables").and(takesArguments(2)))
+                           .intercept(MethodDelegation.to(AddInterceptor.class))
+                           .make()
+                           .load(loader, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        static void holdBeforeAdding(String table)
+        {
+            BEFORE_ADDING.hold(table);
         }
 
         @SuppressWarnings("unused")
@@ -278,6 +354,16 @@ public class ImportIndexedSSTablesTest extends TestBaseImpl
             catch (Exception e)
             {
                 throw Throwables.unchecked(e);
+            }
+        }
+
+        public static class AddInterceptor
+        {
+            @SuppressWarnings("unused")
+            public static void addSSTables(@FieldValue("cfstore") ColumnFamilyStore cfs, @SuperCall Callable<Void> zuper) throws Exception
+            {
+                BEFORE_ADDING.reach(cfs.name);
+                zuper.call();
             }
         }
     }
