@@ -73,7 +73,6 @@ import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tools.JsonTransformer;
@@ -794,8 +793,8 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
 
     /**
      * Asserts one single-row slice, in one direction, returns exactly one row and that it is
-     * {@code expected}. Range tombstone markers are skipped.  One exception: a BIG reverse slice
-     * returns no row when the row holds only dropped-column content.
+     * {@code expected}. Range tombstone markers are skipped.  One exception: a slice returns no
+     * row when the row holds only dropped-column content.
      */
     private static void assertSliceReturnsExactly(SSTableReader sstable,
                                                   TableMetadata metadata,
@@ -822,12 +821,10 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
 
             if (rows == 1 && (cellsComparable ? expected.equals(found) : sameRowIdentity(expected, found)))
                 return;
-            // A row whose only content is in a dropped column has nothing the schema can read.  The BIG
-            // reverse reader (SSTableReversedIterator) buffers the block and returns it through
-            // ImmutableBTreePartition.unfilteredIterator(columns, ...), which filters the rows through the
-            // schema columns and so drops such a row; the forward reader and the BTI reverse reader return it.  Only a header with columns that the
-            // schema does not have can hold such a row.
-            if (rows == 0 && reversed && !cellsComparable && BigFormat.is(sstable.descriptor.getFormat()))
+            // A row whose only content is in a dropped column has nothing the schema can read, and a read that fetches
+            // all columns skips the cells of a dropped column (see DeserializationHelper.includes), so it returns no
+            // row.  Only a header with columns that the schema does not have can hold such a row.
+            if (rows == 0 && !cellsComparable)
             {
                 Row readable = expected.filter(fetchAll, metadata);
                 if (readable == null || readable.isEmpty())

@@ -158,6 +158,31 @@ public class DroppedColumnDifferentialCompactionTest extends DifferentialCompact
         assertCursorMatchesIterator(cfs);
     }
 
+    /**
+     * Rows whose only content is cells of the dropped column above the drop time. Compaction keeps them, and a read that
+     * fetches the columns of the table leaves them out.
+     */
+    @Test
+    public void rowsWithOnlyCellsNewerThanDropRetained() throws Exception
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v1 bigint, v2 text, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        for (long ck = 0; ck < 10; ck++)
+            execute("UPDATE %s USING TIMESTAMP " + FUTURE_TS + " SET v2 = ? WHERE pk = 0 AND ck = ?", "survives-" + ck, ck);
+        flush();
+
+        alterTable("ALTER TABLE %s DROP v2");
+
+        for (long ck = 5; ck < 15; ck++)
+            execute("INSERT INTO %s (pk, ck, v1) VALUES (0, ?, ?)", ck, ck);
+        flush();
+
+        assertCursorMatchesIterator(cfs);
+        assertEquals(10, execute("SELECT ck FROM %s WHERE pk = 0").size());
+    }
+
     /** DROP then ADD: pre-drop cells are filtered, post-re-add cells survive — the resurrection shape. */
     @Test
     public void droppedColumnReAdded() throws Exception
