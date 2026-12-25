@@ -37,6 +37,7 @@ import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.io.sstable.ApacheReadability;
+import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
@@ -206,8 +207,11 @@ public class CassandraOutgoingFile implements OutgoingStream
             // Acquire lock to avoid concurrent sstable component mutation because of stats update or index summary
             // redistribution, otherwise file sizes recorded in component manifest will be different from actual
             // file sizes.
-            // Recreate the latest manifest and hard links for mutatable components in case they are modified.
-            try (ComponentContext context = sstable.runWithLock(ignored -> ComponentContext.create(sstable)))
+            // Recreate the latest manifest and hard links for mutatable components in case they are modified. Send the
+            // components that were announced (see getNumFiles), as the receiver completes once it has got as many files.
+            // An index built since can have added others.
+            List<Component> announced = header.componentManifest.components();
+            try (ComponentContext context = sstable.runWithLock(ignored -> ComponentContext.create(sstable, announced)))
             {
                 CassandraStreamHeader current = makeHeader(sstable, operation, sections, estimatedKeys, true, context.manifest());
                 CassandraStreamHeader.serializer.serialize(current, out, version);
