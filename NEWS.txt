@@ -381,6 +381,9 @@ Upgrading
     - A node that starts with a new address waits until it finds a majority of the CMS members. Before, the start
       failed after five rounds of discovery_timeout. The log says once a minute at most which members it knows
       and has found. (CASSANDRA-XXXXX)
+    - A materialized view no longer has a transactional_mode. It doesn't take accord.default_transactional_mode, and
+      CREATE and ALTER MATERIALIZED VIEW refuse a transactional_mode or transactional_migration_from other than off
+      and none. Views that have a mode in the schema work as with off.
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first

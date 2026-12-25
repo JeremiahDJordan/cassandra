@@ -85,6 +85,21 @@ public final class TableAttributes extends PropertyDefinitions
         build(TableParams.builder()).validate();
     }
 
+    /**
+     * Refuses a transactional mode for a view. This is only for new statements, as the metadata log can have older ones.
+     */
+    void validateForView()
+    {
+        if (hasOption(TRANSACTIONAL_MODE) && TransactionalMode.fromString(getString(TRANSACTIONAL_MODE)) != TransactionalMode.off
+            || hasOption(Option.TRANSACTIONAL_MIGRATION_FROM) && TransactionalMigrationFromMode.fromString(getString(Option.TRANSACTIONAL_MIGRATION_FROM)) != TransactionalMigrationFromMode.none)
+            throw new ConfigurationException("Cannot set transactional_mode or transactional_migration_from for a materialized view");
+    }
+
+    boolean setsTransactionalMode()
+    {
+        return hasOption(TRANSACTIONAL_MODE) || hasOption(Option.TRANSACTIONAL_MIGRATION_FROM);
+    }
+
     TableParams asNewTableParams(String keyspaceName)
     {
         TableParams.Builder builder = TableParams.builder();
