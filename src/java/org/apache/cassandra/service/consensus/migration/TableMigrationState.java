@@ -121,7 +121,6 @@ public class TableMigrationState
      */
     @Nonnull
     public final NormalizedRanges<Token> repairPendingRanges;
-    public final NormalizedRanges<Token> repairedRanges;
 
     /**
      * Ranges that are migrating could be in either phase when migrating to Accord. Paxos only has one phase.
@@ -157,7 +156,6 @@ public class TableMigrationState
                               .map(entry -> new AbstractMap.SimpleEntry<>(entry.getKey(), normalizedRanges(entry.getValue())))
                               .collect(Collectors.toList()));
         this.migratingRanges = normalizedRanges(migratingRangesByEpoch.values().stream().flatMap(Collection::stream).collect(Collectors.toList()));
-        this.repairedRanges = migratingRanges.subtract(this.repairPendingRanges);
         this.migratingAndMigratedRanges = normalizedRanges(ImmutableList.<Range<Token>>builder().addAll(migratedRanges).addAll(migratingRanges).build());
         this.accordSafeToReadRanges = !repairPendingRanges.isEmpty() ? migratingAndMigratedRanges.subtract(this.repairPendingRanges) : migratingAndMigratedRanges;
     }
