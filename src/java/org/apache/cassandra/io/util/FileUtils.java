@@ -840,6 +840,9 @@ public final class FileUtils
         if (source.isDirectory())
         {
             target.tryCreateDirectories();
+            SyncUtil.trySyncDir(target.parent());
+            // the keyspace directory can be new too
+            SyncUtil.trySyncDir(target.parent().parent());
 
             for (File f : source.tryList())
             {
@@ -857,7 +860,15 @@ public final class FileUtils
             }
             else
             {
-                source.copy(target, StandardCopyOption.COPY_ATTRIBUTES);
+                // The target must only exist once all of it is on disk, as an existing target is never copied again
+                File copy = target.resolveSibling(target.name() + ".copy");
+                Files.copy(source.toPath(), copy.toPath(), StandardCopyOption.COPY_ATTRIBUTES, StandardCopyOption.REPLACE_EXISTING);
+                try (FileChannel channel = FileChannel.open(copy.toPath(), StandardOpenOption.READ))
+                {
+                    SyncUtil.force(channel, true);
+                }
+                Files.move(copy.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                SyncUtil.trySyncDir(target.parent());
                 source.delete();
             }
         }
