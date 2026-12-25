@@ -35,7 +35,6 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.utils.TimeUUID;
 
-import static com.google.common.base.Preconditions.checkState;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
 
 public class AccordUpdateParameters
@@ -108,8 +107,10 @@ public class AccordUpdateParameters
                 switch (TxnData.txnDataNameKind(name))
                 {
                     case CAS_READ:
-                        checkState(data.entrySet().size() == 1, "CAS read should only have one entry");
-                        return ImmutableMap.of(dk, value);
+                        // the other reads of a CAS are only for its conditions
+                        if (name == TxnData.txnDataName(TxnData.TxnDataNameKind.CAS_READ))
+                            return ImmutableMap.of(dk, value);
+                        break;
                     case AUTO_READ:
                         if (TxnData.txnDataNameIndex(name) == index)
                             return ImmutableMap.of(dk, value);

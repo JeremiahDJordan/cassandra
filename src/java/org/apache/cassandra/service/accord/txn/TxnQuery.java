@@ -55,6 +55,7 @@ import static accord.api.Data.NOOP_DATA;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static org.apache.cassandra.service.accord.txn.TxnData.TxnDataNameKind.CAS_READ;
+import static org.apache.cassandra.service.accord.txn.TxnData.casStaticReadName;
 import static org.apache.cassandra.service.accord.txn.TxnData.txnDataName;
 
 public abstract class TxnQuery implements Query
@@ -129,7 +130,13 @@ public abstract class TxnQuery implements Query
 
             if (!conditionCheck)
             {
-                if (txnData.isEmpty())
+                // The result has the rows with conditions, or only the static row if none of them exists. The other reads
+                // are only for the conditions.
+                TxnDataValue partition = txnData.get(txnDataName(CAS_READ));
+                if (partition == null)
+                    partition = txnData.get(casStaticReadName());
+
+                if (partition == null)
                 {
                     TxnRead txnKeyRead = (TxnRead) read;
                     SinglePartitionReadCommand command = (SinglePartitionReadCommand) txnKeyRead.deserialize(0);
@@ -139,7 +146,7 @@ public abstract class TxnQuery implements Query
                 else
                 {
                     // If it failed to apply the partition contents are returned and it indicates failure
-                    result.putAll(((TxnData) data));
+                    result.put(txnDataName(CAS_READ), partition);
                 }
             }
             // (else): If the condition applied, an empty result indicates success
