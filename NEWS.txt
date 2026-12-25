@@ -587,11 +587,17 @@ Upgrading
       with float elements"). An existing such index, created by an earlier DataStax version, is kept and doesn't block
       other schema changes (Apache Cassandra 5.0 checks it on every change of the table), but SAI reads the bytes of
       its vectors as floats (and fails on variable-length elements), so its results are meaningless: drop it.
-    - Creating a storage-attached index (CREATE INDEX) now also stops a running major compaction of the table, on
-      every node, as it already did for other compactions: nodetool compact fails with a
-      CompactionInterruptedException, and its work is discarded. The initial build of the index waits for the
-      compaction to stop; if it can't stop within 2 minutes, the build fails on that node, and the index needs
-      nodetool rebuild_index there.
+    - The initial build of a storage-attached index (CREATE INDEX) now also asks a running major compaction or cleanup of
+      the table to stop, on every node, and waits for it. nodetool compact or nodetool cleanup can then fail with a
+      CompactionInterruptedException, and the unfinished work is discarded. nodetool cleanup doesn't go on to the remaining
+      tables either, so run it again. If the operation doesn't stop within 2 minutes, the initial build fails on that
+      node. Run nodetool rebuild_index there once the operation has ended.
+    - A running nodetool cleanup counts as an active operation of its table, as in Apache Cassandra:
+      nodetool compactionstats lists it, nodetool stop CLEANUP stops it, and so do TRUNCATE and DROP TABLE. While it runs,
+      nodetool compact of the table fails (UnifiedCompactionStrategy leaves out the sstable being cleaned up instead, and
+      only fails if there is no other), nodetool scrub, upgradesstables, garbagecollect or another cleanup of the same
+      sstables doesn't start, and the prepare phase of an incremental repair fails. Earlier releases waited up to a
+      minute for the cleanup in these cases first.
     - Storage-attached indexes (SAI) on the entries of a map with decimal keys or values now find the entries whose
       decimal equals the queried one whatever its scale (2.5 and 2.50), for indexes written at the on-disk versions
       before "db" (e.g. "aa"). Before, they only found the entries written with the queried bytes, and after a
