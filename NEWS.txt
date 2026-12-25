@@ -1922,6 +1922,9 @@ Upgrading
       parallelism to parallel. The node that coordinates a repair decides whether it counts, so don't run these
       repairs, including scheduled previews, on tables that are migrating to Accord until all nodes are upgraded.
       nodetool repair -full and nodetool consensus_admin finish-migration advance the migration as before.
+    - A repair that streams data to a table with Accord transactions waits until the node that gets the data has
+      applied the earlier transactions of its ranges. The repair fails if that takes longer than
+      accord.range_syncpoint_timeout, 3 minutes by default. Before, the data was visible at once.
     - A full repair with --sequential or --dc-parallel that is limited with -local, -dc or -hosts could leave out part
       of the data and still report success. Run such repairs again once all nodes are upgraded, if possible within
       gc_grace_seconds, as deleted data can come back otherwise. Until then, use the default parallel repair of
