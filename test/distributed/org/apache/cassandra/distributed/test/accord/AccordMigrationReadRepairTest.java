@@ -43,7 +43,7 @@ public class AccordMigrationReadRepairTest extends TestBaseImpl
     @Test
     public void testReadRepairBeforeDataRepair() throws Throwable
     {
-        try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.with(NETWORK, GOSSIP)).start()))
+        try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.with(NETWORK, GOSSIP).set("paxos_variant", "v2")).start()))
         {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
             cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 1)"));

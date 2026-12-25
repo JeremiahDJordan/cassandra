@@ -22,9 +22,11 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -32,6 +34,7 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.view.ViewManager;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
+import org.apache.cassandra.service.paxos.Paxos;
 
 import static org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts.ALLOW;
 import static org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts.DISALLOW;
@@ -40,6 +43,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class CommitLogReplayConsensusMigrationTest extends CQLTester
 {
+    @BeforeClass
+    public static void setPaxosVariant()
+    {
+        Paxos.setPaxosVariant(Config.PaxosVariant.v2);
+    }
+
     @Test
     public void testReplayWritesToTableMigratingToAccord() throws Throwable
     {

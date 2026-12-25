@@ -47,6 +47,7 @@ public class AccordStreamBarrierTest extends TestBaseImpl
     {
         try (Cluster cluster = init(Cluster.build(3)
                                            .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                             .set("paxos_variant", "v2")
                                                              .set("accord.range_syncpoint_timeout", "10s"))
                                            .start()))
         {
@@ -57,13 +58,13 @@ public class AccordStreamBarrierTest extends TestBaseImpl
 
             IMessageFilters.Filter to = dropAccord(cluster).to(3).drop();
             IMessageFilters.Filter from = dropAccord(cluster).from(3).drop();
-            cluster.get(1).nodetoolResult("repair", "-full", "-skip-accord", KEYSPACE, "tbl").asserts().failure();
+            cluster.get(1).nodetoolResult("repair", "-full", "-skip-accord", "-skip-paxos", KEYSPACE, "tbl").asserts().failure();
             assertRows(cluster.get(3).executeInternal(SELECT));
             Util.spinAssertEquals(0, () -> cluster.get(3).callOnInstance(AccordStreamBarrierTest::filesOnDisk), 30);
 
             to.off();
             from.off();
-            cluster.get(1).nodetoolResult("repair", "-full", "-skip-accord", KEYSPACE, "tbl").asserts().success();
+            cluster.get(1).nodetoolResult("repair", "-full", "-skip-accord", "-skip-paxos", KEYSPACE, "tbl").asserts().success();
             assertRows(cluster.get(3).executeInternal(SELECT), row(1, 1));
         }
     }

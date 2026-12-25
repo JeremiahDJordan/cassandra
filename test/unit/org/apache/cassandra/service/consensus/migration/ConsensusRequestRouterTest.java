@@ -24,6 +24,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.MultiRangeReadCommand;
@@ -40,6 +41,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
+import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -56,6 +58,7 @@ public class ConsensusRequestRouterTest
     public static void setUpClass()
     {
         ServerTestUtils.prepareServer();
+        Paxos.setPaxosVariant(Config.PaxosVariant.v2);
         SchemaTestUtil.addOrUpdateKeyspace(KeyspaceMetadata.create(KEYSPACE, KeyspaceParams.simple(1), Tables.of()));
         QueryProcessor.process(String.format("CREATE TABLE %s.%s (k int PRIMARY KEY, v int)", KEYSPACE, TABLE), ConsistencyLevel.ANY);
         QueryProcessor.process(String.format("ALTER TABLE %s.%s WITH transactional_mode = 'full'", KEYSPACE, TABLE), ConsistencyLevel.ANY);

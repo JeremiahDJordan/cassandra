@@ -22,8 +22,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DataRange;
@@ -45,6 +47,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.RangeReadWithTarget;
+import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -58,6 +61,12 @@ import static org.junit.Assert.assertTrue;
 public class ConsensusMigrationSplitRangeReadTest extends CQLTester
 {
     private static final Token MIN = Murmur3Partitioner.instance.getMinimumToken();
+
+    @BeforeClass
+    public static void usePaxosV2()
+    {
+        Paxos.setPaxosVariant(Config.PaxosVariant.v2);
+    }
 
     @Test
     public void testSeveralMigratedRanges()

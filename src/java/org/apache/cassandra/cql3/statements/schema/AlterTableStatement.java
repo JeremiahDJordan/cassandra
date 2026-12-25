@@ -66,6 +66,7 @@ import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.MemtableParams;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableParams;
@@ -76,8 +77,10 @@ import org.apache.cassandra.schema.Views;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
+import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.serialization.Version;
@@ -696,6 +699,30 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
             validateDefaultTimeToLive(paramsForValidation);
             validateZstdCompressionLevel(paramsForValidation);
             validateMinimumTrainingFrequencyForDictionaryCompressor(paramsForValidation);
+            validatePaxosVariantForTransactionalMigration();
+        }
+
+        /**
+         * Conditional writes and serial reads of a migrating table fail with Paxos v1, so a migration isn't started. A
+         * table that is migrating already can go back, and an explicit migration mode is left to the user.
+         */
+        private void validatePaxosVariantForTransactionalMigration()
+        {
+            if (!attrs.hasOption(Option.TRANSACTIONAL_MODE) || attrs.hasOption(Option.TRANSACTIONAL_MIGRATION_FROM) || Paxos.useV2())
+                return;
+
+            // the mode can't be set at all before the metadata service is initialized, which is refused later
+            if (ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
+                return;
+
+            TableMetadata table = Schema.instance.getTableMetadata(keyspaceName, tableName);
+            if (table == null || table.params.transactionalMigrationFrom.isMigrating())
+                return;
+
+            TransactionalMode mode = TransactionalMode.fromString(attrs.getString(Option.TRANSACTIONAL_MODE.toString()));
+            if (TransactionalMigrationFromMode.fromMode(table.params.transactionalMode, mode).isMigrating())
+                throw ire("Cannot change transactional mode from %s to %s for %s.%s with paxos_variant: v1, set it to v2 on all nodes first",
+                          table.params.transactionalMode, mode, keyspaceName, tableName);
         }
 
         private TableParams validateAndUpdateTransactionalMigration(boolean isCounter, TableParams prev, TableParams next)

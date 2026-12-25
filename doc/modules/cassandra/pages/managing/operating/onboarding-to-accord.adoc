@@ -47,6 +47,8 @@ by altering an existing table
 system for the table and for a newly created table this will be the
 transaction system that is used, but for existing tables that are being
 altered the table will still need to be migrated to the target system.
+Altering it is refused with `paxos++_++variant: v1`, as the migration needs
+Paxos v2.
 
 `transactional++_++mode` can be set to `full`, `mixed++_++reads`, and
 `off`. `off` means that Paxos will be used and transaction statements

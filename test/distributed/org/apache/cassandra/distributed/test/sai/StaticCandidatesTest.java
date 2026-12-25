@@ -67,7 +67,7 @@ public class StaticCandidatesTest extends TestBaseImpl
     {
         CLUSTER = Cluster.build(3)
                          .withNodeIdTopology(networkTopology(3, node -> dcAndRack(node == 1 ? "dc1" : "dc2", "rack1")))
-                         .withConfig(config -> config.set("hinted_handoff_enabled", false).with(GOSSIP).with(NETWORK))
+                         .withConfig(config -> config.set("hinted_handoff_enabled", false).set("paxos_variant", "v2").with(GOSSIP).with(NETWORK))
                          .start();
         CLUSTER.schemaChange("CREATE KEYSPACE " + ALL_NODES + " WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1, 'dc2': 2}");
     }

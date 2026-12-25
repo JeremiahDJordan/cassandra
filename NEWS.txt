@@ -1071,6 +1071,9 @@ Upgrading
           prepared. Nothing of the batch is applied.
       Before `nodetool cms initialize`, schema changes keep the tables' epoch, so only statements on dropped tables
       are refused this way.
+    - ALTER TABLE ... WITH transactional_mode is refused if it starts a migration and the node that gets the statement
+      has paxos_variant: v1, the default. Set v2 on all nodes first, which HCD_1 doesn't allow yet. Before, the migration
+      started, and conditional writes and SERIAL reads of the table failed until all nodes had been restarted with v2.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
       while a rollback to 4.0 is possible. (CASSANDRA-21956)

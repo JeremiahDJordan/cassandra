@@ -83,7 +83,7 @@ public class SchemaChangeReplayTest extends TestBaseImpl
     @Test
     public void testAccordDisabledLater() throws Exception
     {
-        try (Cluster cluster = init(Cluster.build(1).withConfig(c -> c.set("accord.enabled", true)).start()))
+        try (Cluster cluster = init(Cluster.build(1).withConfig(c -> c.set("accord.enabled", true).set("paxos_variant", "v2")).start()))
         {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'"));
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.t2 (k int PRIMARY KEY, v int)"));
