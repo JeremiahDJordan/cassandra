@@ -326,7 +326,7 @@ public class StorageAttachedIndex implements Index
 
             for (List<SSTableReader> group : groups)
             {
-                SortedMap<SSTableReader, Set<StorageAttachedIndex>> current = new TreeMap<>(Comparator.comparing(sstable -> sstable.descriptor.id));
+                SortedMap<SSTableReader, Set<StorageAttachedIndex>> current = new TreeMap<>(SSTableReader.idComparator);
                 group.forEach(sstable -> current.put(sstable, sstables.get(sstable)));
 
                 // each builder owns (and releases) the stream rebuild status reserved by prepareSSTablesToBuild for
