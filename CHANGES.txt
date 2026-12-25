@@ -1,4 +1,5 @@
 5.0.10
+ * Build all SSTables in the initial build of an SAI index, and fail an index build that would miss the rows of one (CASSANDRA-XXXXX)
  * Build the SAI indexes that a streamed entire SSTable lacks, so that sstableloader can load tables with SAI indexes (CASSANDRA-XXXXX)
  * Check the attached indexes of all entire SSTables that a stream receives (CASSANDRA-XXXXX)
  * Republish local index status map when gossip is re-enabled (CASSANDRA-21950)
