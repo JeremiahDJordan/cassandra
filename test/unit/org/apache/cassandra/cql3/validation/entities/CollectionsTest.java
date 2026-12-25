@@ -429,6 +429,11 @@ public class CollectionsTest extends CQLTester
         assertRows(execute("SELECT l FROM %s WHERE k = 10"),
                    row(l)
         );
+        // append
+        execute("UPDATE %s SET l = l + ? WHERE k = 10", unset());
+        assertRows(execute("SELECT l FROM %s WHERE k = 10"),
+                   row(l)
+        );
 
         // select with in clause
         assertInvalidMessage("Invalid unset value for column k", "SELECT * FROM %s WHERE k IN ?", unset());
