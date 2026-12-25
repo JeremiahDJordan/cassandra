@@ -112,12 +112,14 @@ public class SSTableComponentsWriter implements PerSSTableIndexWriter
         try
         {
             partitionSizeWriter.add(partitionRowCount);
-            indexDescriptor.createComponentOnDisk(IndexComponent.GROUP_COMPLETION_MARKER);
         }
         finally
         {
             FileUtils.close(tokenWriter, partitionSizeWriter, partitionRowsWriter, partitionKeysWriter, clusteringKeysWriter, metadataWriter);
         }
+
+        // the files only have their footers once they are closed
+        indexDescriptor.createComponentOnDisk(IndexComponent.GROUP_COMPLETION_MARKER);
     }
 
     @Override
