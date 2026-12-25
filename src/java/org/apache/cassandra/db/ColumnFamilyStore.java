@@ -1648,7 +1648,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      *                      memtable pool's room-wait gate ({@link org.apache.cassandra.utils.memory.MemtableAllocator#awaitRoomToStart})
      *                      and goes straight to {@link Memtable#putNested} instead of {@link Memtable#put}.
      *                      Callers that pass {@code false} are already executing inside an enclosing mutation
-     *                      (e.g. a legacy 2i index write initiated from {@code indexer.onInserted()} under the
+     *                      (e.g. a legacy 2i index write initiated from {@code indexer.commit()} under the
      *                      base table's memtable-internal locks) and <strong>must not</strong> block for room,
      *                      because doing so would deadlock the flush write-barrier (CASSANDRA-21019).
      *                      As a consequence, a nested write may allocate slightly beyond the gated limit.

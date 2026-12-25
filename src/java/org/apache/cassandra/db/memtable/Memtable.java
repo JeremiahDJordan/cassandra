@@ -206,7 +206,7 @@ public interface Memtable extends Comparable<Memtable>
     /**
      * Put variant for writes performed inside an already-started mutation on the same
      * thread, e.g. legacy 2i applying to its index table's memtable from
-     * indexer.onInserted(), which runs under the base table's memtable-internal locks
+     * indexer.commit(), which runs under the base table's memtable-internal locks
      * (CassandraIndex.insert -> CassandraTableWriteHandler.write, updateIndexes=false).
      *
      * Such writes must not wait for memtable pool room: parking there would hold the

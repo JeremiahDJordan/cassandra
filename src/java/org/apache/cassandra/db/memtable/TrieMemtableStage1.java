@@ -559,6 +559,7 @@ public class TrieMemtableStage1 extends AbstractAllocatorMemtable
             {
                 try
                 {
+                    indexer.start();
                     // Add the initial trie size on the first operation. This technically isn't correct (other shards
                     // do take their memory share even if they are empty) but doing it during construction may cause
                     // the allocator to block while we are trying to flush a memtable and become a deadlock.
@@ -589,6 +590,9 @@ public class TrieMemtableStage1 extends AbstractAllocatorMemtable
 
                     columns = columns.mergeTo(update.columns());
                     stats = stats.mergeWith(update.stats());
+
+                    // The indexes write their entries on commit, when the update can be read
+                    indexer.commit();
                 }
             }
             finally

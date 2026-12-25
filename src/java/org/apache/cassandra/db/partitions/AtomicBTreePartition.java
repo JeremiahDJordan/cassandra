@@ -157,8 +157,8 @@ public final class AtomicBTreePartition extends AbstractBTreePartition
             }
             finally
             {
-                indexer.commit();
                 reportAllocatedMemory();
+                indexer.commit();
             }
         }
 
