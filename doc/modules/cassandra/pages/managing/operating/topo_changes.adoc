@@ -126,12 +126,23 @@ can't respond any more, but the epochs from before still need it.
 A node that doesn't return can be marked stale with `nodetool accord
 mark_stale`, and is then not waited for. This is not possible if fewer
 than a quorum of the replicas would be left in one of these epochs,
-which is always the case with a replication factor of 2. Then the epochs
-can't be completed any more, and further nodes can only leave with
-`--skip-accord-wait`. This stays so if the node is unregistered. If a
-node has just restarted, it can take a minute until it knows which
-epochs are still needed. The error of the decommission names the nodes
-and says whether they can be marked.
+which is always the case with a replication factor of 2. If a node has
+just restarted, it can take a minute until it knows which epochs are
+still needed. The error of the decommission names the nodes and says
+whether they can be marked.
+
+With a replication factor of 2, transactions on the ranges of a node that
+has left in this way time out, as they need both replicas, and the next
+decommission is refused, also if the node is unregistered. If the node
+never starts again, run `nodetool accord mark_hard_removed` with its id.
+"Replacing a dead node" below says what this means and when it is refused.
+Transactions work again after the mark, and the other nodes take over the
+ranges. Before the next node is decommissioned, wait until the newest
+epochs are `ready` in `system_views.accord_epochs` on every node. A
+decommission that is started earlier can wait without an end. Restart the
+node that leaves then, and abort the decommission instead of resuming it.
+If the node that has left can't be marked, further nodes can only leave
+with `--skip-accord-wait`.
 
 If all replicas are up but don't catch up, the wait goes on. To stop it,
 restart the node that leaves, then resume or abort the decommission. With
@@ -184,10 +195,10 @@ This is a promise that the dead node never starts again, and it can't be
 undone. Make sure that the node is really gone, and not only cut off from
 the others. No acknowledged transaction is lost, as with a replication
 factor of 2 each of them is known to both replicas. The command is refused
-if the node is up, or if it is not being replaced or removed. The node
-refuses to start once it has learned that it is marked. The mark only
-concerns Accord. If the node is running, reads and writes that don't use
-Accord can still include it.
+if the node is up, or if it is a member that is not being replaced or
+removed. The node refuses to start once it has learned that it is marked.
+The mark only concerns Accord. If the node is running, reads and writes
+that don't use Accord can still include it.
 
 Until the replacement has finished, the other replica acknowledges
 transactions alone. If it is lost in that time, so are they. The dead node
