@@ -33,6 +33,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterables;
@@ -93,7 +94,8 @@ public class BatchlogManager implements BatchlogManagerMBean
     public static final long BATCHLOG_REPLAY_TIMEOUT = Long.getLong("cassandra.batchlog.replay_timeout_in_ms", DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS) * 2);
 
     private volatile long totalBatchesReplayed = 0; // no concurrency protection necessary as only written by replay thread.
-    private volatile UUID lastReplayedUuid = UUIDGen.minTimeUUID(0);
+    // the next replay looks at the batches with an id from this time on
+    private final AtomicLong replayFrom = new AtomicLong();
 
     // Single-thread executor service for scheduling and serializing log replay.
     private final ScheduledExecutorService batchlogTasks;
@@ -162,6 +164,17 @@ public class BatchlogManager implements BatchlogManagerMBean
                .appendAll("mutations", mutations);
 
         builder.buildAsMutation().apply(durableWrites);
+        instance.replayFrom(UUIDGen.unixTimestamp(batch.id));
+    }
+
+    /**
+     * The id of a batch has the time of the coordinator's clock, which can be behind the time up to which this node has
+     * replayed.
+     */
+    private void replayFrom(long timestamp)
+    {
+        if (timestamp < replayFrom.get())
+            replayFrom.accumulateAndGet(timestamp, Math::min);
     }
 
     @VisibleForTesting
@@ -211,7 +224,7 @@ public class BatchlogManager implements BatchlogManagerMBean
         }
         setRate(DatabaseDescriptor.getBatchlogReplayThrottleInKB());
 
-        UUID limitUuid = UUIDGen.maxTimeUUID(System.currentTimeMillis() - getBatchlogTimeout());
+        long limit = System.currentTimeMillis() - getBatchlogTimeout();
         ColumnFamilyStore store = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.BATCHES);
         int pageSize = calculatePageSize(store);
         // There cannot be any live content where token(id) <= token(lastReplayedUuid) as every processed batch is
@@ -220,9 +233,19 @@ public class BatchlogManager implements BatchlogManagerMBean
         String query = String.format("SELECT id, mutations, version FROM %s.%s WHERE token(id) > token(?) AND token(id) <= token(?)",
                                      SchemaConstants.SYSTEM_KEYSPACE_NAME,
                                      SystemKeyspace.BATCHES);
-        UntypedResultSet batches = executeInternalWithPaging(query, pageSize, lastReplayedUuid, limitUuid);
-        processBatchlogEntries(batches, pageSize, rateLimiter);
-        lastReplayedUuid = limitUuid;
+        // set before the query, so that a batch stored during the replay can still move it back
+        long previous = replayFrom.getAndSet(limit);
+        try
+        {
+            UUID lastReplayedUuid = UUIDGen.minTimeUUID(previous);
+            UntypedResultSet batches = executeInternalWithPaging(query, pageSize, lastReplayedUuid, UUIDGen.maxTimeUUID(limit));
+            processBatchlogEntries(batches, pageSize, rateLimiter);
+        }
+        catch (Throwable t)
+        {
+            replayFrom(previous);
+            throw t;
+        }
         logger.trace("Finished replayFailedBatches");
     }
 
