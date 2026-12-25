@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.Iterables;
@@ -176,6 +177,9 @@ public class AccordNodeInfoCoordinatorTest
         private ClusterMetadata currentMetadata = EMPTY;
         private List<CapturedUpdate> capturedUpdates = new ArrayList<>();
         private boolean applyUpdates = true;
+        private Runnable duringUpdate = () -> {};
+        private Executor executor = Runnable::run;
+        private long updateDelayMillis = TimeUnit.SECONDS.toMillis(5);
         private boolean isMember = true;
         private boolean unsafeTCMMode = false;
 
@@ -222,13 +226,14 @@ public class AccordNodeInfoCoordinatorTest
         @Override
         void updateDownStatusAsync(Node.Id node, Status status, long updateTimeMillis, long updateDelayMillis)
         {
-            updateDownStatus(node, status, updateTimeMillis, updateDelayMillis, Long.MAX_VALUE);
+            executor.execute(() -> updateDownStatusIfObserved(node, status, updateTimeMillis, updateDelayMillis));
         }
 
         @Override
         void updateDownStatus(Node.Id node, Status status, long updateTimeMillis, long updateDelayMillis, long deadlineLimitNanos)
         {
             capturedUpdates.add(new CapturedUpdate(node, status));
+            duringUpdate.run();
             if (applyUpdates)
                 currentMetadata = currentMetadata.transformer().withAccordDownStatusSince(node, status, updateTimeMillis, updateDelayMillis).build().metadata;
         }
@@ -252,13 +257,18 @@ public class AccordNodeInfoCoordinatorTest
         @Override
         long getAccordFastPathUpdateDelayMillis()
         {
-            return TimeUnit.SECONDS.toMillis(5);
+            return updateDelayMillis;
         }
 
         @Override
         Boolean isAlive(Node.Id node)
         {
             return observed.getOrDefault(node, Status.NORMAL) == Status.NORMAL;
+        }
+
+        Status status(Node.Id node)
+        {
+            return currentMetadata.accordNodeInfos.status(node);
         }
 
         private final Map<Node.Id, Status> observed = new HashMap<>();
@@ -313,12 +323,87 @@ public class AccordNodeInfoCoordinatorTest
         Assert.assertTrue(coordinator.capturedUpdates.isEmpty());
 
         // not a peer, shouldn't update
+        coordinator.observe(id(3), Status.MAYBE_DOWN);
         coordinator.onDead(id(3));
         Assert.assertTrue(coordinator.capturedUpdates.isEmpty());
 
         // is a peer, should update
+        coordinator.observe(id(1), Status.MAYBE_DOWN);
         coordinator.onDead(id(1));
         Assert.assertEquals(update(id(1), Status.MAYBE_DOWN), Iterables.getOnlyElement(coordinator.capturedUpdates));
+    }
+
+    /**
+     * The CMS can't be reached for a while, so the update is only committed once the node is up again
+     */
+    @Test
+    public void aliveAgainBeforeCommit()
+    {
+        InstrumentedNodeInfoCoordinator coordinator = withoutUpdateDelay(Status.NORMAL);
+        coordinator.duringUpdate = () -> {
+            coordinator.duringUpdate = () -> {};
+            coordinator.observe(id(1), Status.NORMAL);
+            coordinator.onAlive(id(1));
+        };
+
+        coordinator.observe(id(1), Status.MAYBE_DOWN);
+        coordinator.onDead(id(1));
+        Assert.assertEquals(Status.NORMAL, coordinator.status(id(1)));
+    }
+
+    @Test
+    public void deadAgainBeforeCommit()
+    {
+        InstrumentedNodeInfoCoordinator coordinator = withoutUpdateDelay(Status.MAYBE_DOWN);
+        coordinator.duringUpdate = () -> {
+            coordinator.duringUpdate = () -> {};
+            coordinator.observe(id(1), Status.MAYBE_DOWN);
+            coordinator.onDead(id(1));
+        };
+
+        coordinator.onAlive(id(1));
+        Assert.assertEquals(Status.MAYBE_DOWN, coordinator.status(id(1)));
+    }
+
+    /**
+     * The update still waits for another one when the node comes up again
+     */
+    @Test
+    public void aliveAgainBeforeUpdate()
+    {
+        InstrumentedNodeInfoCoordinator coordinator = withoutUpdateDelay(Status.NORMAL);
+        List<Runnable> updates = new ArrayList<>();
+        coordinator.executor = updates::add;
+        ClusterMetadata metadata = coordinator.currentMetadata();
+
+        coordinator.observe(id(1), Status.MAYBE_DOWN);
+        coordinator.onDead(id(1));
+        coordinator.observe(id(1), Status.NORMAL);
+        coordinator.onAlive(id(1));
+        updates.forEach(Runnable::run);
+        Assert.assertSame(metadata, coordinator.currentMetadata());
+    }
+
+    @Test
+    public void shutdownBeforeUpdate()
+    {
+        InstrumentedNodeInfoCoordinator coordinator = withoutUpdateDelay(Status.MAYBE_DOWN);
+        List<Runnable> updates = new ArrayList<>();
+        coordinator.executor = updates::add;
+
+        coordinator.onAlive(id(1));
+        coordinator.currentMetadata(coordinator.currentMetadata().transformer().withAccordNodeInfo(id(1), AccordNodeInfo.Delta.status(Status.SHUTDOWN), 3).build().metadata);
+        updates.forEach(Runnable::run);
+        Assert.assertEquals(Status.SHUTDOWN, coordinator.status(id(1)));
+    }
+
+    private static InstrumentedNodeInfoCoordinator withoutUpdateDelay(Status status)
+    {
+        InstrumentedNodeInfoCoordinator coordinator = new InstrumentedNodeInfoCoordinator(id(0));
+        coordinator.currentMetadata(metadataSupportingDeltas().transformer().withAccordDownStatusSince(id(1), status, 2, 1).build().metadata);
+        coordinator.updateDelayMillis = -1;
+        coordinator.updatePeers(new Topology(1, Shard.create(AccordTopology.fullRange(TABLE_1, partitioner), idList(0, 1, 2), idSet(0, 1, 2))));
+        return coordinator;
     }
 
     /**
@@ -335,6 +420,7 @@ public class AccordNodeInfoCoordinatorTest
         Assert.assertTrue(coordinator.capturedUpdates.isEmpty());
         coordinator.capturedDeclarations.clear();
 
+        coordinator.observe(id(1), Status.MAYBE_DOWN);
         coordinator.onDead(id(1));
         Assert.assertTrue(coordinator.capturedUpdates.isEmpty());
     }
