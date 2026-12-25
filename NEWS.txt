@@ -257,6 +257,9 @@ Upgrading
     - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
       the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
       bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - A materialized view no longer has a transactional_mode. It doesn't take accord.default_transactional_mode, and
+      CREATE and ALTER MATERIALIZED VIEW refuse a transactional_mode or transactional_migration_from other than off
+      and none. Views that have a mode in the schema work as with off.
 
 Deprecation
 -----------
