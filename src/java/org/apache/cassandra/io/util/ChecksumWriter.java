@@ -22,11 +22,13 @@ import java.io.DataOutput;
 import java.io.IOError;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.zip.CRC32;
 
 import javax.annotation.Nonnull;
 
+import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.FSWriteError;
 
 public class ChecksumWriter
@@ -85,6 +87,29 @@ public class ChecksumWriter
         catch (IOException e)
         {
             throw new IOError(e);
+        }
+    }
+
+    /**
+     * Computes the full checksum from the content of the file. This is needed after the file was truncated, because
+     * the checksum can't be set back.
+     */
+    public void recomputeFullChecksum(File file)
+    {
+        fullChecksum.reset();
+        ByteBuffer chunk = ByteBuffer.allocate(64 * 1024);
+        try (FileChannel channel = file.newReadChannel())
+        {
+            while (channel.read(chunk) >= 0)
+            {
+                chunk.flip();
+                fullChecksum.update(chunk);
+                chunk.clear();
+            }
+        }
+        catch (IOException e)
+        {
+            throw new FSReadError(e, file);
         }
     }
 
