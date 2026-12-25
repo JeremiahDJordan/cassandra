@@ -40,8 +40,13 @@ abstract class ColumnFilterFactory
 
     public static ColumnFilterFactory wildcard(TableMetadata table, Set<ColumnMetadata> orderingColumns)
     {
+        // the wildcard already fetches the ordering columns that are columns of the table
+        boolean hasSynthetic = false;
+        for (ColumnMetadata column : orderingColumns)
+            hasSynthetic |= column.isSynthetic();
+
         ColumnFilter cf;
-        if (orderingColumns.isEmpty())
+        if (!hasSynthetic)
         {
             cf = ColumnFilter.all(table);
         }
