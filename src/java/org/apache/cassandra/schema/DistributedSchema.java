@@ -35,6 +35,9 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.functions.UserFunction;
@@ -42,6 +45,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.marshal.UserType;
+import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.tcm.Epoch;
@@ -50,6 +54,7 @@ import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tracing.TraceKeyspace;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.db.TypeSizes.sizeof;
@@ -59,6 +64,8 @@ import static org.apache.cassandra.db.TypeSizes.sizeof;
  */
 public class DistributedSchema implements MetadataValue<DistributedSchema>
 {
+    private static final Logger logger = LoggerFactory.getLogger(DistributedSchema.class);
+
     public static final Serializer serializer = new Serializer();
 
     public static DistributedSchema empty()
@@ -311,6 +318,23 @@ public class DistributedSchema implements MetadataValue<DistributedSchema>
                 });
 
                 delta.views.created.forEach(v -> SchemaDiagnostics.tableCreated(Schema.instance, v.metadata));
+
+                // an index on a column that was added in the same step can only be created with the new metadata
+                delta.tables.altered.forEach(diff -> {
+                    if (diff.before.columns().equals(diff.after.columns()) || diff.before.indexes.equals(diff.after.indexes))
+                        return;
+
+                    try
+                    {
+                        SecondaryIndexManager indexManager = keyspace.getColumnFamilyStore(diff.after.name).indexManager;
+                        indexManager.createUnavailableIndexes(indexManager.getUnavailableIndexes());
+                    }
+                    catch (Throwable t)
+                    {
+                        JVMStabilityInspector.inspectThrowable(t);
+                        logger.error("Couldn't create the indexes of {} that aren't available", diff.after, t);
+                    }
+                });
 
                 // update tables and views
                 delta.tables.altered.forEach(diff -> SchemaDiagnostics.tableAltered(Schema.instance, diff.after));
