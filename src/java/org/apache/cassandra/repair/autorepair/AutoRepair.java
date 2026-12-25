@@ -300,6 +300,10 @@ public class AutoRepair
         // evaluate over each keyspace's repair assignments.
         repairState.setRepairKeyspaceCount(repairState.getRepairKeyspaceCount() + 1);
 
+        // a repair has one list of tables for all of its ranges, so only assignments of the same tables can share one
+        if (config.getRepairThreads(repairType) > 1)
+            repairAssignments = groupByTables(repairAssignments);
+
         int totalRepairAssignments = repairAssignments.size();
         long keyspaceStartTime = timeFunc.get();
         RepairAssignment previousAssignment = null;
@@ -335,16 +339,26 @@ public class AutoRepair
                 }
                 if (AutoRepairUtils.keyspaceMaxRepairTimeExceeded(repairType, keyspaceStartTime, repairAssignments.size()))
                 {
-                    collectedRepairStats.skippedTokenRanges += totalRepairAssignments - totalProcessedAssignments;
+                    collectedRepairStats.skippedTokenRanges += 1 + ranges.size() + totalRepairAssignments - totalProcessedAssignments;
                     logger.info("Keyspace took too much time to repair hence skipping it {}",
                                 keyspaceName);
                     break;
                 }
                 if (repairOneTableAtATime && AutoRepairUtils.tableMaxRepairTimeExceeded(repairType, tableStartTime))
                 {
-                    collectedRepairStats.skippedTokenRanges += 1;
+                    collectedRepairStats.skippedTokenRanges += 1 + ranges.size();
+                    ranges.clear();
                     logger.info("Table took too much time to repair hence skipping it table name {}.{}, token range {}",
                                 keyspaceName, curRepairAssignment.tableNames, curRepairAssignment.tokenRange);
+                    continue;
+                }
+
+                if (repairState.leavesOutAll(keyspaceName, curRepairAssignment.getTableNames()))
+                {
+                    collectedRepairStats.skippedTokenRanges += 1 + ranges.size();
+                    ranges.clear();
+                    logger.info("Skipping {} repair of {} tables {}, token range {}", repairType, keyspaceName,
+                                curRepairAssignment.tableNames, curRepairAssignment.tokenRange);
                     continue;
                 }
 
@@ -354,8 +368,9 @@ public class AutoRepair
                              tokenRange.right.toString());
 
                 ranges.add(curRepairAssignment.getTokenRange());
-                if ((totalProcessedAssignments % config.getRepairThreads(repairType) == 0) ||
-                    (totalProcessedAssignments == totalRepairAssignments))
+                if (ranges.size() >= config.getRepairThreads(repairType) ||
+                    totalProcessedAssignments == totalRepairAssignments ||
+                    !curRepairAssignment.getTableNames().equals(repairAssignments.get(totalProcessedAssignments).getTableNames()))
                 {
                     boolean success = false;
                     int retryCount = 0;
@@ -432,8 +447,21 @@ public class AutoRepair
             catch (Exception e)
             {
                 logger.error("Exception while repairing keyspace {}:", keyspaceName, e);
+                collectedRepairStats.failedTokenRanges += ranges.size();
+                ranges.clear();
             }
         }
+    }
+
+    private static List<RepairAssignment> groupByTables(List<RepairAssignment> repairAssignments)
+    {
+        Map<List<String>, List<RepairAssignment>> assignmentsByTables = new LinkedHashMap<>();
+        for (RepairAssignment repairAssignment : repairAssignments)
+            assignmentsByTables.computeIfAbsent(repairAssignment.getTableNames(), tables -> new ArrayList<>()).add(repairAssignment);
+
+        List<RepairAssignment> grouped = new ArrayList<>(repairAssignments.size());
+        assignmentsByTables.values().forEach(grouped::addAll);
+        return grouped;
     }
 
     /**

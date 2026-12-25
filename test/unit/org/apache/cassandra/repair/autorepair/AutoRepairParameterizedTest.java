@@ -21,8 +21,10 @@ package org.apache.cassandra.repair.autorepair;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
@@ -52,6 +54,8 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.schema.TableAttributes;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.LocalStrategy;
@@ -532,6 +536,65 @@ public class AutoRepairParameterizedTest extends CQLTester
         AutoRepair.instance.repair(repairType);
         AutoRepair.instance.repair(repairType);
         AutoRepair.instance.repair(repairType);
+    }
+
+    @Test
+    public void testRepairThreadsWithTablesRepairedSeparately()
+    {
+        Map<String, Set<Range<Token>>> repairedRanges = getRepairedRangesPerTable(1);
+
+        assertTrue(repairedRanges.containsKey(KEYSPACE + '.' + TABLE));
+        assertEquals(repairedRanges, getRepairedRangesPerTable(3));
+    }
+
+    @Test
+    public void testRepairWithoutTables()
+    {
+        // incremental repairs leave out the table because it has a view
+        boolean leftOut = repairType == AutoRepairConfig.RepairType.INCREMENTAL;
+        AutoRepairState repairState = AutoRepair.instance.repairStates.get(repairType);
+        AutoRepairState spyState = spy(repairState);
+        Set<String> repairedKeyspaces = new HashSet<>();
+        doAnswer(invocation -> {
+            repairedKeyspaces.add(invocation.getArgument(0));
+            return repairRunnable;
+        }).when(spyState).getRepairRunnable(Mockito.any(), Mockito.any(), Mockito.any(), anyBoolean());
+        doAnswer(invocation -> {
+            invocation.getArgument(0, ProgressListener.class).progress("test", new ProgressEvent(ProgressEventType.COMPLETE, 0, 0));
+            return null;
+        }).when(repairRunnable).addProgressListener(Mockito.any());
+        AutoRepairService.instance.getAutoRepairConfig().setRepairMinInterval(repairType, "0s");
+        AutoRepair.instance.repairStates.put(repairType, spyState);
+
+        AutoRepair.instance.repair(repairType);
+
+        assertEquals(!leftOut, repairedKeyspaces.contains(KEYSPACE));
+        assertEquals(leftOut ? 2 : 0, spyState.getSkippedTokenRangesCount());
+    }
+
+    private Map<String, Set<Range<Token>>> getRepairedRangesPerTable(int repairThreads)
+    {
+        Map<String, Set<Range<Token>>> repairedRanges = new HashMap<>();
+        doAnswer(invocation -> {
+            List<String> tables = invocation.getArgument(1);
+            Set<Range<Token>> ranges = invocation.getArgument(2);
+            for (String table : tables)
+                repairedRanges.computeIfAbsent(invocation.getArgument(0) + "." + table, t -> new HashSet<>()).addAll(ranges);
+            return repairRunnable;
+        }).when(autoRepairState).getRepairRunnable(Mockito.any(), Mockito.any(), Mockito.any(), anyBoolean());
+        doAnswer(invocation -> {
+            invocation.getArgument(0, ProgressListener.class).progress("test", new ProgressEvent(ProgressEventType.COMPLETE, 0, 0));
+            return null;
+        }).when(repairRunnable).addProgressListener(Mockito.any());
+        AutoRepairConfig config = AutoRepairService.instance.getAutoRepairConfig();
+        config.setRepairMinInterval(repairType, "0s");
+        config.setRepairByKeyspace(repairType, false);
+        config.setRepairThreads(repairType, repairThreads);
+        AutoRepair.instance.repairStates.put(repairType, autoRepairState);
+
+        AutoRepair.instance.repair(repairType);
+
+        return repairedRanges;
     }
 
     @Test
