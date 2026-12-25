@@ -153,6 +153,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     private final Set<String> needsFullRebuild = Sets.newConcurrentHashSet();
 
     /**
+     * The indexes that an SSTable was added without since their last full build selected its SSTables. It is guarded by
+     * its own monitor, together with the changes of the queryability of an index.
+     */
+    private final Set<String> incompleteIndexes = new HashSet<>();
+
+    /**
      * The indexes that are available for querying.
      */
     private final Set<String> queryableIndexes = Sets.newConcurrentHashSet();
@@ -266,8 +272,14 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // This is because Keyspace.open("system") can transitively attempt to open Keyspace.open("system")
         initialBuildTask.addCallback(
             success -> {
-                markIndexBuilt(index, true);
-                initialization.trySuccess(null);
+                if (markIndexBuilt(index, true))
+                {
+                    initialization.trySuccess(null);
+                    return;
+                }
+                RuntimeException failure = incompleteBuildFailure(Collections.singleton(index));
+                logAndMarkIndexesFailed(Collections.singleton(index), failure, true);
+                initialization.tryFailure(failure);
             },
             failure -> {
                 logAndMarkIndexesFailed(Collections.singleton(index), failure, true);
@@ -420,12 +432,28 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         if (needsFlush)
             baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED);
 
+        // Forget the SSTables that were added without the indexes only once no other build of them can be running, and before
+        // the sstables are selected, so that each of those is either selected or remembered
+        markIndexesBuilding(toRebuild, true, false);
+        toRebuild.forEach(index -> clearIncomplete(index.getIndexMetadata().name));
+
         // Now that we are tracking new writes and we haven't left untracked contents on the memtables, we are ready to
         // index the sstables
-        try (ColumnFamilyStore.RefViewFragment viewFragment = baseCfs.selectAndReference(View.selectFunction(SSTableSet.CANONICAL));
+        ColumnFamilyStore.RefViewFragment selected;
+        try
+        {
+            selected = baseCfs.selectAndReference(View.selectFunction(SSTableSet.CANONICAL));
+        }
+        catch (Throwable t)
+        {
+            logAndMarkIndexesFailed(toRebuild, t, false);
+            throw t;
+        }
+
+        try (ColumnFamilyStore.RefViewFragment viewFragment = selected;
              Refs<SSTableReader> allSSTables = viewFragment.refs)
         {
-            buildIndexesBlocking(allSSTables, toRebuild, true);
+            buildMarkedIndexesBlocking(allSSTables, toRebuild, true);
         }
     }
 
@@ -596,7 +624,6 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * @param indexes       the indexes to be (re)built for the specifed SSTables
      * @param isFullRebuild True if this method is invoked as a full index rebuild, false otherwise
      */
-    @SuppressWarnings({"unchecked", "RedundantSuppression"})
     private void buildIndexesBlocking(Collection<SSTableReader> sstables, Set<Index> indexes, boolean isFullRebuild)
     {
         if (indexes.isEmpty())
@@ -605,7 +632,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // Mark all indexes as building: this step must happen first, because if any index can't be marked, the whole
         // process needs to abort
         markIndexesBuilding(indexes, isFullRebuild, false);
+        buildMarkedIndexesBlocking(sstables, indexes, isFullRebuild);
+    }
 
+    @SuppressWarnings({"unchecked", "RedundantSuppression"})
+    private void buildMarkedIndexesBlocking(Collection<SSTableReader> sstables, Set<Index> indexes, boolean isFullRebuild)
+    {
         // Build indexes in a try/catch, so that any index not marked as either built or failed will be marked as failed:
         final Set<Index> builtIndexes = Sets.newConcurrentHashSet();
         final Set<Index> unbuiltIndexes = Sets.newConcurrentHashSet();
@@ -650,10 +682,25 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                    @Override
                                    public void onSuccess(Object o)
                                    {
-                                       groupedIndexes.forEach(i -> markIndexBuilt(i, isFullRebuild));
-                                       logger.info("Index build of {} completed", getIndexNames(groupedIndexes));
-                                       builtIndexes.addAll(groupedIndexes);
-                                       build.trySuccess(o);
+                                       Set<Index> incomplete = new HashSet<>();
+                                       for (Index index : groupedIndexes)
+                                       {
+                                           if (markIndexBuilt(index, isFullRebuild))
+                                               builtIndexes.add(index);
+                                           else
+                                               incomplete.add(index);
+                                       }
+
+                                       if (incomplete.isEmpty())
+                                       {
+                                           logger.info("Index build of {} completed", getIndexNames(groupedIndexes));
+                                           build.trySuccess(o);
+                                           return;
+                                       }
+                                       RuntimeException failure = incompleteBuildFailure(incomplete);
+                                       logAndMarkIndexesFailed(incomplete, failure, false);
+                                       unbuiltIndexes.addAll(incomplete);
+                                       build.tryFailure(failure);
                                    }
                                });
                                futures.add(build);
@@ -787,13 +834,23 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      *
      * @param index the index to be marked as built
      * @param isFullRebuild {@code true} if this method is invoked as a full index rebuild, {@code false} otherwise
+     * @return {@code false} if an SSTable was added without the index during a full rebuild. The index isn't marked as
+     * built then, and the caller has to mark it as failed.
      */
-    private synchronized void markIndexBuilt(Index index, boolean isFullRebuild)
+    private synchronized boolean markIndexBuilt(Index index, boolean isFullRebuild)
     {
         String indexName = index.getIndexMetadata().name;
         if (isFullRebuild)
-            makeIndexQueryable(index, Index.Status.BUILD_SUCCEEDED);
-        
+        {
+            synchronized (incompleteIndexes)
+            {
+                if (incompleteIndexes.contains(indexName))
+                    return false;
+
+                makeIndexQueryable(index, Index.Status.BUILD_SUCCEEDED);
+            }
+        }
+
         AtomicInteger counter = inProgressBuilds.get(indexName);
         if (counter != null)
         {
@@ -805,6 +862,13 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                     SystemKeyspace.setIndexBuilt(baseCfs.getKeyspaceName(), indexName);
             }
         }
+        return true;
+    }
+
+    private RuntimeException incompleteBuildFailure(Set<Index> indexes)
+    {
+        return new IllegalStateException(String.format("An SSTable of %s was added without indexes %s during their build, so queries would miss its rows",
+                                                       baseCfs.metadata(), getIndexNames(indexes)));
     }
 
     /**
@@ -860,6 +924,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         writableIndexes.remove(indexName);
         needsFullRebuild.remove(indexName);
         inProgressBuilds.remove(indexName);
+        clearIncomplete(indexName);
         // remove existing indexing status
         IndexStatusManager.instance.propagateLocalIndexStatus(keyspace.getName(), indexName, Index.Status.DROPPED);
     }
@@ -1852,14 +1917,46 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         awaitTermination(timeout, units, asyncExecutor, blockingExecutor);
     }
 
+    /**
+     * Makes an index non-queryable that an SSTable was added without. A full build that is in progress doesn't include
+     * the SSTable, so it fails when it ends.
+     */
+    public void markIndexIncomplete(Index index)
+    {
+        String name = index.getIndexMetadata().name;
+        synchronized (incompleteIndexes)
+        {
+            makeIndexNonQueryable(index, Index.Status.BUILD_FAILED);
+            if (indexes.get(name) == index)
+                incompleteIndexes.add(name);
+        }
+    }
+
+    /**
+     * Forgets the SSTables that were added without the index, because a full build selects them.
+     */
+    public void clearIncomplete(String indexName)
+    {
+        synchronized (incompleteIndexes)
+        {
+            incompleteIndexes.remove(indexName);
+        }
+    }
+
     public void makeIndexNonQueryable(Index index, Index.Status status)
     {
         if (status == Index.Status.BUILD_SUCCEEDED)
             throw new IllegalStateException("Index cannot be marked non-queryable with status " + status);
 
         String name = index.getIndexMetadata().name;
-        if (indexes.get(name) == index)
+        synchronized (incompleteIndexes)
         {
+            if (indexes.get(name) != index)
+                return;
+
+            if (status == Index.Status.FULL_REBUILD_STARTED)
+                clearIncomplete(name);
+
             IndexStatusManager.instance.propagateLocalIndexStatus(keyspace.getName(), name, status);
             if (!index.isQueryable(status))
                 queryableIndexes.remove(name);
@@ -1872,8 +1969,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             throw new IllegalStateException("Index cannot be marked queryable with status " + status);
 
         String name = index.getIndexMetadata().name;
-        if (indexes.get(name) == index)
+        synchronized (incompleteIndexes)
         {
+            if (indexes.get(name) != index)
+                return;
+
+            clearIncomplete(name);
             IndexStatusManager.instance.propagateLocalIndexStatus(keyspace.getName(), name, status);
             if (index.isQueryable(status))
             {

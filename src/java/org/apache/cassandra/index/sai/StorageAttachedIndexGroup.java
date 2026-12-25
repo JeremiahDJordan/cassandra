@@ -263,14 +263,14 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
 
             // Avoid validation for index files just written following Memtable flush. Otherwise, the new SSTables have
             // come either from import, streaming, or a standalone tool, where they have also already been validated.
-            onSSTableChanged(Collections.emptySet(), notice.added, indexes, IndexValidation.NONE);
+            updateViews(Collections.emptySet(), notice.added);
         }
         else if (notification instanceof SSTableListChangedNotification)
         {
             SSTableListChangedNotification notice = (SSTableListChangedNotification) notification;
 
             // Avoid validation for index files just written during compaction.
-            onSSTableChanged(notice.removed, notice.added, indexes, IndexValidation.NONE);
+            updateViews(notice.removed, notice.added);
         }
         else if (notification instanceof MemtableRenewedNotification)
         {
@@ -283,6 +283,33 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         else if (notification instanceof MemtableDiscardedNotification)
         {
             indexes.forEach(index -> index.memtableIndexManager().discardMemtable(((MemtableDiscardedNotification) notification).memtable));
+        }
+    }
+
+    private void updateViews(Collection<SSTableReader> removed, Iterable<SSTableReader> added)
+    {
+        Set<StorageAttachedIndex> failed = onSSTableChanged(removed, added, indexes, IndexValidation.NONE);
+
+        for (StorageAttachedIndex index : indexes)
+        {
+            // An initial build that hasn't selected its SSTables yet will include the added ones
+            if (!index.isInitBuildStarted() && !baseCfs.indexManager.isIndexQueryable(index))
+                continue;
+
+            boolean incomplete = failed.contains(index);
+            for (SSTableReader sstable : added)
+            {
+                // The update skips an SSTable without completion markers. If only the reader was replaced, the SSTable can
+                // still be waiting for its index build.
+                if (!removed.contains(sstable) && index.isMissingFromView(sstable))
+                {
+                    logger.warn(index.identifier().logMessage("SSTable {} was added without this index, so the index has to be rebuilt"), sstable.descriptor);
+                    incomplete = true;
+                }
+            }
+
+            if (incomplete)
+                baseCfs.indexManager.markIndexIncomplete(index);
         }
     }
 
@@ -330,7 +357,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                     index.makeIndexNonQueryable();
                 });
             });
-            return indexes;
+            return new HashSet<>(indexes);
         }
 
         Set<StorageAttachedIndex> incomplete = new HashSet<>();
