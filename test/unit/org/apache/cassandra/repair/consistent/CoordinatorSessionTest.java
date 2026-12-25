@@ -24,20 +24,28 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
+import org.apache.cassandra.gms.IFailureDetectionEventListener;
+import org.apache.cassandra.gms.IFailureDetector;
+import org.apache.cassandra.gms.IGossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
@@ -65,11 +73,52 @@ import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 
 public class CoordinatorSessionTest extends AbstractRepairTest
 {
+    private static final List<IFailureDetectionEventListener> failureListeners = new CopyOnWriteArrayList<>();
+    private static final List<IEndpointStateChangeSubscriber> gossipSubscribers = new CopyOnWriteArrayList<>();
+    private static final Set<InetAddressAndPort> deadEndpoints = new HashSet<>();
+
     @BeforeClass
     public static void beforeClass()
     {
         ClusterMetadataTestHelper.setInstanceForTest();
     }
+
+    private static IFailureDetector createFailureDetector()
+    {
+        IFailureDetector failureDetector = Mockito.mock(IFailureDetector.class);
+        Mockito.doAnswer(invocation -> failureListeners.add(invocation.getArgument(0)))
+               .when(failureDetector).registerFailureDetectionEventListener(Mockito.any());
+        Mockito.doAnswer(invocation -> failureListeners.remove(invocation.getArgument(0)))
+               .when(failureDetector).unregisterFailureDetectionEventListener(Mockito.any());
+        Mockito.when(failureDetector.isAlive(Mockito.any())).thenAnswer(invocation -> !deadEndpoints.contains(invocation.getArgument(0)));
+        return failureDetector;
+    }
+
+    private static IGossiper createGossiper()
+    {
+        IGossiper gossiper = Mockito.mock(IGossiper.class);
+        Mockito.doAnswer(invocation -> gossipSubscribers.add(invocation.getArgument(0))).when(gossiper).register(Mockito.any());
+        Mockito.doAnswer(invocation -> gossipSubscribers.remove(invocation.getArgument(0))).when(gossiper).unregister(Mockito.any());
+        return gossiper;
+    }
+
+    private static void convict(InetAddressAndPort participant)
+    {
+        deadEndpoints.add(participant);
+        for (IFailureDetectionEventListener listener : failureListeners)
+            listener.convict(participant, Double.MAX_VALUE);
+    }
+
+    @After
+    public void checkListeners()
+    {
+        int listeners = failureListeners.size() + gossipSubscribers.size();
+        failureListeners.clear();
+        gossipSubscribers.clear();
+        deadEndpoints.clear();
+        Assert.assertEquals(0, listeners);
+    }
+
     static CoordinatorSession.Builder createBuilder()
     {
         CoordinatorSession.Builder builder = CoordinatorSession.builder(SharedContext.Global.instance);
@@ -91,8 +140,23 @@ public class CoordinatorSessionTest extends AbstractRepairTest
     static InstrumentedCoordinatorSession createInstrumentedSession()
     {
         MockMessaging msg = new MockMessaging();
+        IFailureDetector failureDetector = createFailureDetector();
+        IGossiper gossiper = createGossiper();
         CoordinatorSession.Builder builder = createBuilder();
-        builder.withContext(SharedContext.Global.instance.withMessaging(msg));
+        builder.withContext(new SharedContext.ForwardingSharedContext(SharedContext.Global.instance.withMessaging(msg))
+        {
+            @Override
+            public IFailureDetector failureDetector()
+            {
+                return failureDetector;
+            }
+
+            @Override
+            public IGossiper gossiper()
+            {
+                return gossiper;
+            }
+        });
         return new InstrumentedCoordinatorSession(msg, builder);
     }
 
@@ -512,5 +576,96 @@ public class CoordinatorSessionTest extends AbstractRepairTest
 
         Assert.assertTrue(sessionResult.isDone());
         Assert.assertNotNull(sessionResult.cause());
+    }
+
+    @Test
+    public void participantDiesDuringPrepare()
+    {
+        InstrumentedCoordinatorSession coordinator = createInstrumentedSession();
+        Future<CoordinatedRepairResult> sessionResult = coordinator.execute(AsyncPromise::uncancellable);
+        prepare(coordinator, PARTICIPANT1);
+
+        // PARTICIPANT1 has answered, so only the death of the others matters
+        convict(PARTICIPANT1);
+        Assert.assertEquals(PREPARING, coordinator.getState());
+
+        convict(PARTICIPANT2);
+        Assert.assertEquals(FAILED, coordinator.getState());
+        Assert.assertTrue(sessionResult.isDone());
+        Assert.assertNotNull(sessionResult.cause());
+    }
+
+    @Test
+    public void participantRestartsDuringPrepare()
+    {
+        InstrumentedCoordinatorSession coordinator = createInstrumentedSession();
+        Future<CoordinatedRepairResult> sessionResult = coordinator.execute(AsyncPromise::uncancellable);
+        prepare(coordinator, PARTICIPANT1);
+
+        gossipSubscribers.forEach(subscriber -> subscriber.onRestart(PARTICIPANT2, null));
+        Assert.assertEquals(FAILED, coordinator.getState());
+        Assert.assertTrue(sessionResult.isDone());
+        Assert.assertNotNull(sessionResult.cause());
+    }
+
+    @Test
+    public void participantDiesDuringPropose()
+    {
+        InstrumentedCoordinatorSession coordinator = createInstrumentedSession();
+        Promise<CoordinatedRepairResult> repairFuture = AsyncPromise.uncancellable();
+        Future<CoordinatedRepairResult> sessionResult = coordinator.execute(() -> repairFuture);
+        for (InetAddressAndPort participant : PARTICIPANTS)
+            prepare(coordinator, participant);
+
+        repairFuture.trySuccess(CoordinatedRepairResult.success(Lists.newArrayList(createResult(coordinator))));
+        coordinator.handleFinalizePromise(Message.out(Verb.FINALIZE_PROMISE_MSG, new FinalizePromise(coordinator.sessionID, PARTICIPANT1, true)));
+        convict(PARTICIPANT1);
+        Assert.assertEquals(REPAIRING, coordinator.getState());
+
+        convict(PARTICIPANT2);
+        Assert.assertEquals(FAILED, coordinator.getState());
+        Assert.assertFalse(coordinator.finalizeCommitCalled);
+        Assert.assertTrue(sessionResult.isDone());
+        Assert.assertNotNull(sessionResult.cause());
+    }
+
+    /**
+     * An endpoint is only convicted once
+     */
+    @Test
+    public void participantDiesBeforePropose()
+    {
+        InstrumentedCoordinatorSession coordinator = createInstrumentedSession();
+        Promise<CoordinatedRepairResult> repairFuture = AsyncPromise.uncancellable();
+        Future<CoordinatedRepairResult> sessionResult = coordinator.execute(() -> repairFuture);
+        for (InetAddressAndPort participant : PARTICIPANTS)
+            prepare(coordinator, participant);
+
+        // the repair sessions of the tables handle the death of a participant themselves
+        convict(PARTICIPANT2);
+        Assert.assertEquals(REPAIRING, coordinator.getState());
+
+        repairFuture.trySuccess(CoordinatedRepairResult.success(Lists.newArrayList(createResult(coordinator))));
+        Assert.assertEquals(FAILED, coordinator.getState());
+        Assert.assertFalse(coordinator.finalizeCommitCalled);
+        Assert.assertTrue(sessionResult.isDone());
+        Assert.assertNotNull(sessionResult.cause());
+    }
+
+    @Test
+    public void participantDiesBeforePrepare()
+    {
+        InstrumentedCoordinatorSession coordinator = createInstrumentedSession();
+        convict(PARTICIPANT2);
+
+        Future<CoordinatedRepairResult> sessionResult = coordinator.execute(AsyncPromise::uncancellable);
+        Assert.assertEquals(FAILED, coordinator.getState());
+        Assert.assertTrue(sessionResult.isDone());
+        Assert.assertNotNull(sessionResult.cause());
+    }
+
+    private static void prepare(CoordinatorSession coordinator, InetAddressAndPort participant)
+    {
+        coordinator.handlePrepareResponse(Message.out(Verb.PREPARE_CONSISTENT_RSP, new PrepareConsistentResponse(coordinator.sessionID, participant, true)));
     }
 }

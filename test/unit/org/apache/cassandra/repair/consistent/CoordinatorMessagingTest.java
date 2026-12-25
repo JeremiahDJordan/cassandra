@@ -20,6 +20,7 @@ package org.apache.cassandra.repair.consistent;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -39,6 +40,7 @@ import org.junit.Test;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MockMessagingService;
@@ -77,6 +79,9 @@ public class CoordinatorMessagingTest extends AbstractRepairTest
     {
         SchemaLoader.prepareServer();
         LocalSessionAccessor.startup();
+        // a session fails if a participant is down
+        for (InetAddressAndPort participant : PARTICIPANTS)
+            Gossiper.instance.initializeNodeUnsafe(participant, UUID.randomUUID(), 1);
     }
 
     @Before
