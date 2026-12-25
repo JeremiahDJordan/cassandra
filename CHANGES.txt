@@ -158,6 +158,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix startup with transparent data encryption and no commit log compression (CASSANDRA-XXXXX)
  * Compute mask_hash with a digest per thread (CASSANDRA-XXXXX)
  * Fix the flush of indexes on vectors with one dimension (CASSANDRA-XXXXX)
  * Make an SAI index non-queryable if an SSTable is added without it, and fail a build of the index that is running then (CASSANDRA-XXXXX)
