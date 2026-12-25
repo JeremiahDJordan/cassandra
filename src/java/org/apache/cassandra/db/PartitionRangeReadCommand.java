@@ -18,8 +18,14 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -50,9 +56,13 @@ import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.tracing.Tracing;
@@ -65,7 +75,17 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
 {
     protected static final SelectionDeserializer selectionDeserializer = new Deserializer();
 
+    /**
+     * The key of the custom message parameter with the ranges for {@link #replicatedRanges()}. Nodes that don't know it
+     * ignore it.
+     */
+    private static final String REPLICATED_RANGES_PARAM = "sai.topk.ranges";
+
     protected final Slices requestedSlices;
+
+    /** Not serialized with the command, see {@link #createMessage(Dispatcher.RequestTime, List)}. */
+    @Nullable
+    private List<AbstractBounds<PartitionPosition>> replicatedRanges;
 
     @VisibleForTesting
     protected PartitionRangeReadCommand(boolean isDigest,
@@ -487,6 +507,62 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     public Verb verb()
     {
         return Verb.RANGE_REQ;
+    }
+
+    /**
+     * Creates a message for this command to a node that replicates only the given ranges of those it selects.
+     */
+    public Message<ReadCommand> createMessage(Dispatcher.RequestTime requestTime, List<AbstractBounds<PartitionPosition>> ranges)
+    {
+        return withCustomParam(createMessage(false, requestTime), Collections.singletonMap(REPLICATED_RANGES_PARAM, serialize(ranges)));
+    }
+
+    /**
+     * The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send any.
+     * The node gets such a query once, for all ranges, so it must leave out what it still has of the others.
+     */
+    @Nullable
+    public List<AbstractBounds<PartitionPosition>> replicatedRanges()
+    {
+        return replicatedRanges;
+    }
+
+    void setReplicatedRanges(@Nullable Map<String, byte[]> customParams)
+    {
+        byte[] ranges = customParams == null ? null : customParams.get(REPLICATED_RANGES_PARAM);
+        replicatedRanges = ranges == null ? null : deserialize(ranges);
+    }
+
+    // The sender doesn't know the receiver's version here, so the format can't depend on it
+    private static byte[] serialize(List<AbstractBounds<PartitionPosition>> ranges)
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeUnsignedVInt32(ranges.size());
+            for (AbstractBounds<PartitionPosition> range : ranges)
+                AbstractBounds.rowPositionSerializer.serialize(range, out, MessagingService.VERSION_40);
+            return out.toByteArray();
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private List<AbstractBounds<PartitionPosition>> deserialize(byte[] bytes)
+    {
+        try (DataInputBuffer in = new DataInputBuffer(bytes))
+        {
+            int size = in.readUnsignedVInt32();
+            List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>();
+            for (int i = 0; i < size; i++)
+                ranges.add(AbstractBounds.rowPositionSerializer.deserialize(in, metadata().partitioner, MessagingService.VERSION_40));
+            return ranges;
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
     }
 
     @Override
