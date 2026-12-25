@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.stream.Collectors;
 
+import com.google.common.base.Joiner;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 
@@ -372,7 +373,15 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
         // register custom index components into existing sstables
         sstable.registerComponents(StorageAttachedIndexGroup.getLiveComponents(sstable, existing), tracker);
-        Set<StorageAttachedIndex> incomplete = group.onSSTableChanged(Collections.emptyList(), Collections.singleton(sstable), existing, IndexValidation.NONE);
+        Set<StorageAttachedIndex> incomplete = new HashSet<>(group.onSSTableChanged(Collections.emptyList(), Collections.singleton(sstable), existing, IndexValidation.NONE));
+
+        for (StorageAttachedIndex index : existing)
+        {
+            // The update skips an SSTable without completion markers. Look at the view first, as an SSTable is marked
+            // compacted, and a dropped index invalid, before the view loses it.
+            if (!index.view().containsSSTable(sstable) && !sstable.isMarkedCompacted() && index.isIndexValid().getAsBoolean())
+                incomplete.add(index);
+        }
 
         if (!incomplete.isEmpty())
         {
@@ -382,8 +391,16 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             // set of indexes for a new added/streamed SSTables, we terminate pessimistically. In
             // other words, we abort the SSTable index write across all column indexes and mark
             // then non-queryable until a restart or other incremental rebuild occurs.
-            throw new RuntimeException(logMessage("Failed to update views on column indexes " + incomplete + " on indexes " + indexes + '.'));
+            existing.forEach(StorageAttachedIndex::makeIndexNonQueryable);
+            throw new RuntimeException(logMessage(String.format("Failed to add SSTable %s to the views of indexes %s, so queries would miss its rows. " +
+                                                                "Rebuild all indexes of this build with nodetool rebuild_index %s %s %s",
+                                                                sstable.descriptor, indexNames(incomplete), metadata.keyspace, metadata.name, indexNames(existing))));
         }
+    }
+
+    private static String indexNames(Set<StorageAttachedIndex> indexes)
+    {
+        return Joiner.on(' ').join(Iterables.transform(indexes, index -> index.identifier().indexName));
     }
 
     /**

@@ -24,6 +24,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -41,7 +42,9 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Predicate;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,11 +64,13 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.GuardrailViolatedException;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.guardrails.MaxThreshold;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
+import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -111,7 +116,6 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Future;
-import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
@@ -150,6 +154,8 @@ public class StorageAttachedIndex implements Index
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
     public static final String TERM_OVERSIZE_MESSAGE = "Term in column '%s' for key '%s' is too large and cannot be indexed. (term size: %s)";
+
+    private static final int MAX_INITIAL_BUILDS = 10;
 
     // Used to build indexes on newly added SSTables:
     private static final StorageAttachedIndexBuildingSupport INDEX_BUILDER_SUPPORT = new StorageAttachedIndexBuildingSupport();
@@ -396,9 +402,7 @@ public class StorageAttachedIndex implements Index
             StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
             assert indexGroup != null : "Index group does not exist for table " + baseCfs.keyspace + '.' + baseCfs.name;
 
-            Collection<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, indexGroup, validation);
-
-            if (nonIndexed.isEmpty())
+            if (isComplete(baseCfs, indexGroup, validation))
             {
                 // If the index is complete, mark it queryable and avoid an initial build:
                 baseCfs.indexManager.makeIndexQueryable(this, Status.BUILD_SUCCEEDED);
@@ -408,7 +412,10 @@ public class StorageAttachedIndex implements Index
             }
         }
 
-        return () -> startInitialBuild(baseCfs, validation).get();
+        return () -> {
+            startInitialBuild(baseCfs, validation);
+            return null;
+        };
     }
 
     @Override
@@ -948,20 +955,14 @@ public class StorageAttachedIndex implements Index
         return Objects.hash(indexTermType, indexMetadata, baseCfs.getComparator());
     }
 
-    private Future<?> startInitialBuild(ColumnFamilyStore baseCfs, IndexValidation validation)
+    private void startInitialBuild(ColumnFamilyStore baseCfs, IndexValidation validation)
     {
         if (baseCfs.indexManager.isIndexQueryable(this))
         {
             logger.debug(indexIdentifier.logMessage("Skipping validation and building in initialization task, as pre-join has already made the storage-attached index queryable..."));
             initBuildStarted = true;
-            return ImmediateFuture.success(null);
+            return;
         }
-
-        // stop in-progress compaction tasks to prevent compacted sstable not being indexed.
-        logger.debug(indexIdentifier.logMessage("Stopping active compactions to make sure all sstables are indexed after initial build."));
-        CompactionManager.instance.interruptCompactionFor(Collections.singleton(baseCfs.metadata()),
-                                                          ssTableReader -> true,
-                                                          true);
 
         // Force another flush to make sure on disk index is generated for memtable data before marking it queryable.
         // In the case of offline scrub, there are no live memtables.
@@ -974,11 +975,52 @@ public class StorageAttachedIndex implements Index
         StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
         assert indexGroup != null : "Index group does not exist for table " + baseCfs.keyspace + '.' + baseCfs.name;
 
-        List<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, indexGroup, validation);
+        // A compaction that began before this index was registered writes its result without the index. Select the SSTables
+        // once those compactions are gone, so that all later results have the index.
+        logger.debug(indexIdentifier.logMessage("Stopping active compactions to make sure all sstables are indexed after initial build."));
+        // Leave the index builds of streamed or imported SSTables alone, which aren't in the table yet.
+        Predicate<SSTableReader> isInTable = sstable -> baseCfs.getTracker().getCompacting().contains(sstable) || baseCfs.getLiveSSTables().contains(sstable);
+        List<SSTableReader> nonIndexed = null;
+        while (valid && nonIndexed == null)
+            nonIndexed = baseCfs.runWithCompactionsDisabled(() -> valid ? findNonIndexedSSTables(baseCfs, indexGroup, validation) : Collections.emptyList(),
+                                                            isInTable, OperationType.P0, true, false, false);
 
-        if (nonIndexed.isEmpty())
-            return ImmediateFuture.success(null);
+        for (int builds = 0; valid && !nonIndexed.isEmpty(); builds++)
+        {
+            if (builds == MAX_INITIAL_BUILDS)
+            {
+                makeIndexNonQueryable();
+                throw new IllegalStateException(indexIdentifier.logMessage(String.format("SSTables %s are still without this index after its initial build. " +
+                                                                                         "Rebuild it with nodetool rebuild_index %s %s %s",
+                                                                                         nonIndexed, baseCfs.getKeyspaceName(), baseCfs.name, indexIdentifier.indexName)));
+            }
+            buildSSTables(indexGroup, nonIndexed);
 
+            // The builders skip an SSTable whose reader was replaced, for example when a compaction of it was stopped
+            nonIndexed = findMissingFromView(baseCfs, new HashSet<>(nonIndexed));
+            if (!nonIndexed.isEmpty())
+            {
+                Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
+                nonIndexed = findMissingFromView(baseCfs, new HashSet<>(nonIndexed));
+            }
+        }
+    }
+
+    private List<SSTableReader> findMissingFromView(ColumnFamilyStore baseCfs, Set<SSTableReader> sstables)
+    {
+        List<SSTableReader> missing = new ArrayList<>();
+        // The canonical set has the unchanged reader of an SSTable that is being compacted
+        for (SSTableReader sstable : baseCfs.getSSTables(SSTableSet.CANONICAL))
+        {
+            // Look at the view first, as an SSTable is marked compacted before the view loses it
+            if (sstables.contains(sstable) && !view().containsSSTable(sstable) && !sstable.isMarkedCompacted())
+                missing.add(sstable);
+        }
+        return missing;
+    }
+
+    private void buildSSTables(StorageAttachedIndexGroup indexGroup, List<SSTableReader> nonIndexed)
+    {
         // split sorted sstables into groups with similar size and build each group in separate compaction thread
         List<List<SSTableReader>> groups = groupBySize(nonIndexed, DatabaseDescriptor.getConcurrentIndexBuilders());
         List<Future<?>> futures = new ArrayList<>();
@@ -992,7 +1034,8 @@ public class StorageAttachedIndex implements Index
         }
 
         logger.info(indexIdentifier.logMessage("Submitting {} parallel initial index builds over {} total sstables..."), futures.size(), nonIndexed.size());
-        return FutureCombiner.allOf(futures);
+        // waits for all of them, also if one fails, as a rebuild would write the same files
+        FBUtilities.waitOnFutures(futures);
     }
 
     @SuppressWarnings("SameReturnValue")
@@ -1010,9 +1053,7 @@ public class StorageAttachedIndex implements Index
             StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
             assert indexGroup != null : "Index group does not exist for table " + baseCfs.keyspace + '.' + baseCfs.name;
 
-            Collection<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, indexGroup, IndexValidation.HEADER_FOOTER);
-
-            if (nonIndexed.isEmpty())
+            if (isComplete(baseCfs, indexGroup, IndexValidation.HEADER_FOOTER))
             {
                 // If the index is complete, mark it queryable before the node starts accepting requests:
                 baseCfs.indexManager.makeIndexQueryable(this, Status.BUILD_SUCCEEDED);
@@ -1024,6 +1065,18 @@ public class StorageAttachedIndex implements Index
         }
 
         return null;
+    }
+
+    /**
+     * @return whether all SSTables have this index, and no compaction runs that can add one without it
+     */
+    private boolean isComplete(ColumnFamilyStore baseCfs, StorageAttachedIndexGroup group, IndexValidation validation)
+    {
+        // Look for compactions before the SSTables, as one that ends in between has added its result to them. The files of a
+        // builder can be complete before it updates the view.
+        return baseCfs.getTracker().getCompacting().isEmpty()
+               && findNonIndexedSSTables(baseCfs, group, validation).isEmpty()
+               && findMissingFromView(baseCfs, baseCfs.getLiveSSTables()).isEmpty();
     }
 
     /**
