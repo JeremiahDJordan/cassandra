@@ -96,6 +96,23 @@ public class TxnData extends Int2ObjectHashMap<TxnDataValue> implements Data
         return txnDataName(kind, 0);
     }
 
+    /**
+     * The name of the read that the static conditions of a CAS have for themselves if it also has conditions on rows. The
+     * read of these rows has no result, and no static row, if none of them exists.
+     */
+    public static int casStaticReadName()
+    {
+        return txnDataName(TxnDataNameKind.CAS_READ, 1);
+    }
+
+    /**
+     * The name of the read that the {@code index}th existence condition of a CAS has for its own row.
+     */
+    public static int casRowReadName(int index)
+    {
+        return txnDataName(TxnDataNameKind.CAS_READ, 2 + index);
+    }
+
     public static TxnDataNameKind txnDataNameKind(int txnDataName)
     {
         int kind = txnDataName >>> TXN_DATA_NAME_INDEX_BITS;
@@ -209,6 +226,16 @@ public class TxnData extends Int2ObjectHashMap<TxnDataValue> implements Data
         }
 
         return result != null ? result : this;
+    }
+
+    /**
+     * Merges the results of several reads into {@code into}, where {@link #merge(Data)} copies them for each new name.
+     */
+    public static Data mergeInto(Data into, Data data)
+    {
+        TxnData merged = (TxnData) into;
+        ((TxnData) data).forEach((name, value) -> merged.merge(name, value, TxnDataValue::merge));
+        return merged;
     }
 
     public static Data merge(Data left, Data right)

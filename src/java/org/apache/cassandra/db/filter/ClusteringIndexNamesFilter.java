@@ -105,8 +105,8 @@ public class ClusteringIndexNamesFilter extends AbstractClusteringIndexFilter
             return false;
 
         // 'partition' contains all columns, so it covers our filter if our last clusterings
-        // is smaller than the last in the cache
-        return clusterings.comparator().compare(clusterings.last(), partition.lastRow().clustering()) <= 0;
+        // is smaller than the last in the cache, or if we only select the static row
+        return clusterings.isEmpty() || clusterings.comparator().compare(clusterings.last(), partition.lastRow().clustering()) <= 0;
     }
 
     public boolean isHeadFilter()

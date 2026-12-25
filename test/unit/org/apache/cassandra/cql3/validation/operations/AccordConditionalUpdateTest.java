@@ -25,10 +25,12 @@ import com.datastax.driver.core.SimpleStatement;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.guardrails.GuardrailsConfig;
 
 /**
- * Conditional updates of tables with {@code transactional_mode = 'full'}, which Accord executes.
+ * Conditional updates of tables with a {@code transactional_mode}, which Accord executes.
  */
 public class AccordConditionalUpdateTest extends CQLTester
 {
@@ -52,11 +54,165 @@ public class AccordConditionalUpdateTest extends CQLTester
         assertRowsNet(exec("SELECT v FROM %s WHERE k = 1"), row(1));
     }
 
+    // the content of a partition of the tables of assertConditionalUpdate, with rows that all have v = 1
+    private static final String STATIC = "INSERT INTO %1$s (k, s) VALUES (%2$d, 1)";
+    private static final String ROW_1 = "INSERT INTO %1$s (k, c, v) VALUES (%2$d, 1, 1)";
+    private static final String ROW_2 = "INSERT INTO %1$s (k, c, v) VALUES (%2$d, 2, 1)";
+
+    @Test
+    public void testStaticConditionWithoutConditionalRow()
+    {
+        createTables();
+        String update = "UPDATE %1$s SET v = 9 WHERE k = %2$d AND c = 2 IF s = 1 AND v = null";
+
+        assertConditionalUpdate(contents(), update, row(false));
+        assertConditionalUpdate(contents(ROW_1), update, row(false), row(1, null, 1));
+        assertConditionalUpdate(contents(STATIC), update, row(true), row(2, 1, 9));
+        assertConditionalUpdate(contents(STATIC, ROW_1), update, row(true), row(1, 1, 1), row(2, 1, 9));
+
+        // the answer has the static column if the row doesn't exist
+        update = "UPDATE %1$s SET v = 9 WHERE k = %2$d AND c = 2 IF s = 1 AND v = 1";
+        assertConditionalUpdate(contents(STATIC, ROW_1), update, row(false, null, 1), row(1, 1, 1));
+
+        update = "UPDATE %1$s SET v = 9 WHERE k = %2$d AND c = 2 IF s = null AND v = null";
+        assertConditionalUpdate(contents(STATIC), update, row(false, null, 1), row(null, 1, null));
+        assertConditionalUpdate(contents(ROW_1), update, row(true), row(1, null, 1), row(2, null, 9));
+
+        String batch = "BEGIN BATCH UPDATE %1$s SET s = 9 WHERE k = %2$d IF s = 1; INSERT INTO %1$s (k, c, v) VALUES (%2$d, 2, 9) IF NOT EXISTS; APPLY BATCH";
+        assertConditionalUpdate(contents(STATIC, ROW_1), batch, row(true), row(1, 9, 1), row(2, 9, 9));
+    }
+
+    @Test
+    public void testStaticConditionInPartitionWithTombstones()
+    {
+        createTables();
+        GuardrailsConfig guardrails = DatabaseDescriptor.getGuardrailsConfig();
+        int warnThreshold = guardrails.getTombstoneWarnThreshold();
+        int failThreshold = guardrails.getTombstoneFailThreshold();
+        guardrails.setTombstonesThreshold(5, 5);
+        try
+        {
+            for (String table : tables)
+            {
+                exec("INSERT INTO " + table + " (k, s) VALUES (0, 1)");
+                for (int c = 0; c < 10; c++)
+                    exec("DELETE FROM " + table + " WHERE k = 0 AND c = " + c);
+                assertRowsNet(exec("UPDATE " + table + " SET v = 9 WHERE k = 0 AND c = 20 IF s = 1 AND v = null"), row(true));
+                assertRowsNet(exec("SELECT s, v FROM " + table + " WHERE k = 0 AND c = 20"), row(1, 9));
+            }
+        }
+        finally
+        {
+            guardrails.setTombstonesThreshold(warnThreshold, failThreshold);
+        }
+    }
+
+    @Test
+    public void testExistenceOfStaticRow()
+    {
+        createTables();
+
+        String update = "UPDATE %1$s SET s = 9 WHERE k = %2$d IF EXISTS";
+        assertConditionalUpdate(contents(), update, row(false));
+        assertConditionalUpdate(contents(ROW_1), update, row(false, KEY, 1, null, null), row(1, null, 1));
+        assertConditionalUpdate(contents(STATIC), update, row(true), row(null, 9, null));
+
+        String insert = "INSERT INTO %1$s (k, s) VALUES (%2$d, 9) IF NOT EXISTS";
+        assertConditionalUpdate(contents(), insert, row(true), row(null, 9, null));
+        assertConditionalUpdate(contents(ROW_1), insert, row(true), row(1, 9, 1));
+        assertConditionalUpdate(contents(STATIC), insert, row(false, KEY, null, 1, null), row(null, 1, null));
+    }
+
+    @Test
+    public void testExistenceOfSeveralStaticColumns()
+    {
+        createTables(", l list<int> static");
+        String list = "INSERT INTO %1$s (k, l) VALUES (%2$d, [1])";
+        String update = "UPDATE %1$s SET s = 9 WHERE k = %2$d IF EXISTS";
+        for (String content : new String[]{ STATIC, list })
+            assertConditionalUpdate(contents(content), update, row(true), row(null, 9, null));
+        String insert = "INSERT INTO %1$s (k, s) VALUES (%2$d, 9) IF NOT EXISTS";
+        assertConditionalUpdate(contents(STATIC), insert, row(false, KEY, null, null, 1, null), row(null, 1, null));
+        assertConditionalUpdate(contents(list), insert, row(false, KEY, null, list(1), null, null), row(null, null, null));
+    }
+
+    @Test
+    public void testExistenceOfSeveralRows()
+    {
+        createTables();
+
+        String update1 = "UPDATE %1$s SET v = 9 WHERE k = %2$d AND c = 1 IF EXISTS; ";
+        String update2 = "UPDATE %1$s SET v = 9 WHERE k = %2$d AND c = 2 IF EXISTS; ";
+        String batch = "BEGIN BATCH " + update1 + update2 + "APPLY BATCH";
+        assertConditionalUpdate(contents(ROW_1), batch, row(false, KEY, 1, null, 1), row(1, null, 1));
+        assertConditionalUpdate(contents(ROW_2), batch, row(false, KEY, 2, null, 1), row(2, null, 1));
+        assertConditionalUpdate(contents(ROW_1, ROW_2), batch, row(true), row(1, null, 9), row(2, null, 9));
+
+        batch = "BEGIN BATCH " + update1 + "INSERT INTO %1$s (k, c, v) VALUES (%2$d, 2, 9) IF NOT EXISTS; APPLY BATCH";
+        assertConditionalUpdate(contents(ROW_1), batch, row(true), row(1, null, 9), row(2, null, 9));
+
+        // neither condition holds
+        assertConditionalUpdate(contents(ROW_2), batch, row(false, KEY, 2, null, 1), row(2, null, 1));
+        batch = "BEGIN BATCH INSERT INTO %1$s (k, c, v) VALUES (%2$d, 1, 9) IF NOT EXISTS; " + update2 + "APPLY BATCH";
+        assertConditionalUpdate(contents(ROW_1), batch, row(false, KEY, 1, null, 1), row(1, null, 1));
+
+        batch = "BEGIN BATCH INSERT INTO %1$s (k, s) VALUES (%2$d, 9) IF NOT EXISTS; " + update2 + "APPLY BATCH";
+        assertConditionalUpdate(contents(ROW_1), batch, row(false), row(1, null, 1));
+        assertConditionalUpdate(contents(ROW_2), batch, row(true), row(2, 9, 9));
+        assertConditionalUpdate(contents(STATIC, ROW_1), batch, row(false, KEY, null, 1, null), row(1, 1, 1));
+    }
+
+    private static final Object KEY = new Object();
+    private String[] tables;
+    private int key;
+
+    private void createTables()
+    {
+        createTables("");
+    }
+
+    private void createTables(String columns)
+    {
+        String table = "CREATE TABLE %s (k int, c int, s int static, v int" + columns + ", PRIMARY KEY (k, c))";
+        // with test_interop_read Accord reads with the consistency level of the statement, as it does for a table that is migrating
+        tables = new String[]{ KEYSPACE + '.' + createTable(table),
+                               KEYSPACE + '.' + createTable(table + " WITH transactional_mode = 'full'"),
+                               KEYSPACE + '.' + createTable(table + " WITH transactional_mode = 'test_interop_read'") };
+    }
+
+    private static String[] contents(String... inserts)
+    {
+        return inserts;
+    }
+
+    /**
+     * Paxos and Accord have the same result for the update of a new partition with the given contents.
+     *
+     * @param answer the row that the update returns, with {@code KEY} for the partition key
+     * @param rows the clustering, static and regular column of the rows after the update
+     */
+    private void assertConditionalUpdate(String[] contents, String update, Object[] answer, Object[]... rows)
+    {
+        key++;
+        for (int i = 0; i < answer.length; i++)
+            answer[i] = answer[i] == KEY ? key : answer[i];
+
+        for (String table : tables)
+        {
+            for (String insert : contents)
+                exec(String.format(insert, table, key));
+            assertRowsNet(exec(String.format(update, table, key)), answer);
+            assertRowsNet(exec("SELECT c, s, v FROM " + table + " WHERE k = " + key), rows);
+        }
+    }
+
     private ResultSet exec(String query)
     {
         SimpleStatement statement = new SimpleStatement(formatQuery(query));
         statement.setConsistencyLevel(ConsistencyLevel.QUORUM);
         statement.setSerialConsistencyLevel(ConsistencyLevel.SERIAL);
+        // the driver's timestamps can be newer than Paxos ballots, which have milliseconds
+        statement.setDefaultTimestamp(1);
         return sessionNet().execute(statement);
     }
 }

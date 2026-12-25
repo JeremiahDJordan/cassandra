@@ -37,6 +37,8 @@ import org.apache.cassandra.service.consensus.TransactionalMode;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
 @RequiresClusterMetadataService
 public class AccordInteropReadTest extends TestBaseImpl
@@ -87,6 +89,33 @@ public class AccordInteropReadTest extends TestBaseImpl
             QueryResultUtil.assertThat(result).isEqualTo(obj(obj(1, 1, 2)));
             cluster.get(1).runOnInstance(() -> QueryResultUtil.assertThat(localRead("SELECT * FROM ks.tbl WHERE k=1")).isEqualTo(obj(obj(1, 1, 2))));
             cluster.get(2).runOnInstance(() -> QueryResultUtil.assertThat(localRead("SELECT * FROM ks.tbl WHERE k=1")).isEqualTo(obj(obj(1, 1, 2))));
+        }
+    }
+
+    /**
+     * The replicas that are read have different values of the static column.
+     */
+    @Test
+    public void staticConditionTest() throws Throwable
+    {
+        try (Cluster cluster = builder().withNodes(3)
+                                        .withConfig(config -> config.with(GOSSIP).with(NETWORK)).start())
+        {
+            cluster.schemaChange("CREATE KEYSPACE ks WITH REPLICATION={'class':'SimpleStrategy', 'replication_factor':3}");
+            cluster.schemaChange("CREATE TABLE ks.tbl (k int, c int, s int static, v int, PRIMARY KEY (k, c)) WITH " + TransactionalMode.test_interop_read.asCqlParam());
+
+            cluster.get(1).runOnInstance(() -> localWrite("INSERT INTO ks.tbl (k, s) VALUES (1, 1) USING TIMESTAMP 1"));
+            cluster.get(2).runOnInstance(() -> localWrite("INSERT INTO ks.tbl (k, s) VALUES (1, 2) USING TIMESTAMP 2"));
+            cluster.get(1).runOnInstance(() -> localWrite("INSERT INTO ks.tbl (k, s) VALUES (2, 1) USING TIMESTAMP 1"));
+            cluster.get(2).runOnInstance(() -> localWrite("DELETE s FROM ks.tbl USING TIMESTAMP 2 WHERE k = 2"));
+            cluster.get(3).shutdown();
+
+            for (int i = 1; i <= 2; i++)
+            {
+                String update = "UPDATE ks.tbl SET v = 1 WHERE k = %d AND c = " + i + " IF s = %s AND v = null";
+                assertRows(cluster.coordinator(i).execute(String.format(update, 1, 2), ConsistencyLevel.QUORUM), row(true));
+                assertRows(cluster.coordinator(i).execute(String.format(update, 2, "null"), ConsistencyLevel.QUORUM), row(true));
+            }
         }
     }
 }

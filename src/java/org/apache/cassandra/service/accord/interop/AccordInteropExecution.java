@@ -351,7 +351,7 @@ public class AccordInteropExecution implements ReadCoordinator
         if (results.size() == 1)
             return results.get(0);
 
-        return AsyncChains.reduce(results, Data::merge);
+        return AsyncChains.reduce(results, TxnData::mergeInto, new TxnData());
     }
 
     /*
