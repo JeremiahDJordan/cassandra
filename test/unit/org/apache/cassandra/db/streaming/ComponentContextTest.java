@@ -20,6 +20,8 @@ package org.apache.cassandra.db.streaming;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.util.Collections;
+import java.util.List;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -31,10 +33,12 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.io.sstable.Component;
+import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -111,6 +115,24 @@ public class ComponentContextTest
                 assertTrue("exception message should include the actual on-disk size",
                            e.getMessage().contains(String.valueOf(advertised)));
             }
+        }
+    }
+
+    @Test
+    public void unregisteredComponentIsNotStreamed()
+    {
+        List<Component> announced = ComponentManifest.create(sstable).components();
+        // unregistering leaves the file
+        sstable.unregisterComponents(Collections.singleton(Components.DIGEST), Keyspace.open(KEYSPACE).getColumnFamilyStore(CF_STANDARD).getTracker());
+        try
+        {
+            assertTrue(sstable.descriptor.fileFor(Components.DIGEST).exists());
+            assertThatThrownBy(() -> ComponentContext.create(sstable, announced)).isInstanceOf(IllegalStateException.class)
+                                                                                 .hasMessageContaining("no longer has it");
+        }
+        finally
+        {
+            sstable.registerComponents(Collections.singleton(Components.DIGEST), Keyspace.open(KEYSPACE).getColumnFamilyStore(CF_STANDARD).getTracker());
         }
     }
 
