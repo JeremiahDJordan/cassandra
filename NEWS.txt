@@ -257,6 +257,14 @@ Upgrading
     - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
       the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
       bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - A logged BATCH on tables with Accord transactions gets the timestamp of its transaction, unless it
+      uses USING TIMESTAMP or some of its partitions are not on Accord. In that last case it keeps the
+      timestamp of the request, which drivers take from the clock of the client. If the BATCH deletes a
+      partition or a range of rows and also writes to it, these writes are now kept, also if the DELETE
+      comes last, as in an unlogged BATCH. A logged BATCH with a partition on Accord that mixes statements
+      with and without USING TIMESTAMP is rejected by default, as an unlogged one is, see
+      accord.mixed_time_source_handling. All of this also applies to single statements and unlogged batches
+      on tables with materialized views or triggers.
 
 Deprecation
 -----------
