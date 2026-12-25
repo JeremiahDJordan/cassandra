@@ -726,7 +726,19 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         List<ListenableFuture<?>> futures = new ArrayList<>(byType.size());
         byType.forEach((buildingSupport, groupedIndexes) ->
                        {
-                           List<SecondaryIndexBuilder> builders = buildingSupport.getParallelIndexBuildTasks(baseCfs, groupedIndexes, sstables, isFullRebuild);
+                           List<SecondaryIndexBuilder> builders;
+                           try
+                           {
+                               builders = buildingSupport.getParallelIndexBuildTasks(baseCfs, groupedIndexes, sstables, isFullRebuild);
+                           }
+                           catch (Throwable t)
+                           {
+                               // Nothing was submitted, but the indexes are marked as building already
+                               unbuiltIndexes.addAll(groupedIndexes);
+                               logAndMarkIndexesFailed(groupedIndexes, t, false);
+                               futures.add(Futures.immediateFailedFuture(t));
+                               return;
+                           }
                            List<ListenableFuture<?>> builderFutures = builders.stream().map(CompactionManager.instance::submitIndexBuild).collect(Collectors.toList());
                            final SettableFuture<Object> build = SettableFuture.create();
                            Futures.addCallback(Futures.allAsList(builderFutures), new FutureCallback<Object>()
@@ -734,18 +746,34 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                @Override
                                public void onFailure(Throwable t)
                                {
-                                   logAndMarkIndexesFailed(groupedIndexes, t, false);
-                                   unbuiltIndexes.addAll(groupedIndexes);
-                                   build.setException(t);
+                                   try
+                                   {
+                                       unbuiltIndexes.addAll(groupedIndexes);
+                                       logAndMarkIndexesFailed(groupedIndexes, t, false);
+                                   }
+                                   finally
+                                   {
+                                       build.setException(t);
+                                   }
                                }
 
                                @Override
                                public void onSuccess(Object o)
                                {
-                                   groupedIndexes.forEach(i -> markIndexBuilt(i, isFullRebuild));
-                                   logger.info("Index build of {} completed", Index.joinNames(groupedIndexes));
-                                   builtIndexes.addAll(groupedIndexes);
-                                   build.set(o);
+                                   try
+                                   {
+                                       for (Index index : groupedIndexes)
+                                       {
+                                           markIndexBuilt(index, isFullRebuild);
+                                           builtIndexes.add(index);
+                                       }
+                                       logger.info("Index build of {} completed", Index.joinNames(groupedIndexes));
+                                       build.set(o);
+                                   }
+                                   catch (Throwable t)
+                                   {
+                                       build.setException(t);
+                                   }
                                }
                            }, ImmediateExecutor.INSTANCE);
                            futures.add(build);
@@ -753,15 +781,16 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
         ListenableFuture<List<Object>> allIndexBuilds = Futures.allAsList(futures);
         SettableFuture finalResult = SettableFuture.create();
-        allIndexBuilds.addListener(() -> {
+        // Wait for all groups, as the others can still be building when one fails
+        Futures.whenAllComplete(futures).run(() -> {
             try
             {
                 finalizeIndexBuild(indexes, builtIndexes, unbuiltIndexes);
                 finalResult.setFuture(allIndexBuilds);
             }
-            catch (Exception ex)
+            catch (Throwable t)
             {
-                finalResult.setException(ex);
+                finalResult.setException(t);
             }
         }, ImmediateExecutor.INSTANCE);
         return finalResult;
