@@ -123,8 +123,8 @@ public class V1SearchableIndex implements SearchableIndex
         }
         catch (Throwable t)
         {
+            // Don't close the SSTableContext, because the other indexes of the group share it.
             FileUtils.closeQuietly(indexFiles);
-            FileUtils.closeQuietly(sstableContext);
             throw Throwables.unchecked(t);
         }
     }
