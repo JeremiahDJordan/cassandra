@@ -713,7 +713,15 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (isGossipActive())
         {
             logger.error("Stopping gossiper");
-            stopGossiping();
+            try
+            {
+                stopGossiping();
+            }
+            catch (IllegalStateException e)
+            {
+                // thrown if the node isn't in the normal state, and the caller still has to finish handling a failure
+                logger.error("Failed to stop gossip", e);
+            }
         }
     }
 
