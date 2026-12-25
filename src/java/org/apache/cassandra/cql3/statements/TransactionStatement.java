@@ -892,6 +892,8 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
                 returningReferences = returning.stream().peek(raw -> checkTrue(raw.column() != null, SELECT_REFS_NEED_COLUMN_MESSAGE))
                                                         .map(RowDataReference.Raw::prepareAsReceiver)
                                                         .collect(Collectors.toList());
+                for (RowDataReference reference : returningReferences)
+                    reference.collectMarkerSpecification(bindVariables, null);
             }
 
             List<List<ModificationStatement>> preparedUpdates = new ArrayList<>(groupedUpdates.size());
