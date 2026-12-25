@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Sync the commit log also if the table of a legacy secondary index is flushed alone (CASSANDRA-XXXXX)
  * Go on with the commit failure policy if gossip can't be stopped (CASSANDRA-XXXXX)
  * Keep searching for the CMS members when a node starts with a new address (CASSANDRA-XXXXX)
  * Refuse to change the transactional mode of a table with Paxos v1 (CASSANDRA-XXXXX)
