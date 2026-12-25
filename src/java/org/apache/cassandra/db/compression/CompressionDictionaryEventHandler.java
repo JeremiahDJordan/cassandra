@@ -108,8 +108,7 @@ public class CompressionDictionaryEventHandler implements ICompressionDictionary
             }
             catch (Error e)
             {
-                // A drain of a node interrupts this task. A local read can run on this thread, then it fails e.g. with
-                // FSReadError, caused by ClosedByInterruptException, which is not a failure of the disk.
+                // A drain of a node interrupts this task, and an error caused by that is not a failure of the node.
                 if (!(ScheduledExecutors.nonPeriodicTasks.isShutdown() && Throwables.isCausedByInterrupt(e)))
                     throw e;
 
