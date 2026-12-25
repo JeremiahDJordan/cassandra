@@ -38,7 +38,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -63,6 +62,7 @@ import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;  //checkstyle: permit this import
 import com.google.common.util.concurrent.ListenableFuture;  //checkstyle: permit this import
 import com.google.common.util.concurrent.SettableFuture;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
@@ -279,7 +279,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * Read: held by {@link #buildSSTableAttachedIndexesBeforeAdding} until the SSTables are added. Write: held while
      * the initial build of an SSTable-attached index selects the live SSTables.
      */
-    private final ReadWriteLock sstableAttachedIndexesAddLock = new ReentrantReadWriteLock();
+    private final ReentrantReadWriteLock sstableAttachedIndexesAddLock = new ReentrantReadWriteLock();
 
     private final Set<SSTableBuild> sstableBuildsInProgress = Sets.newConcurrentHashSet();
 
@@ -1146,9 +1146,10 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
     /**
      * As {@link #selectSSTablesForInitialBuild}, but doesn't wait for SSTables prepared by
-     * {@link #buildSSTableAttachedIndexesBeforeAdding} to be added to the table: if any are, this selects nothing and
-     * returns {@code null}. This is for callers that shouldn't wait for an add, such as the pre-join task, which then
-     * leaves the index to its initial build, which selects the SSTables once they are added.
+     * {@link #buildSSTableAttachedIndexesBeforeAdding} to be added to the table. If any are, this selects nothing and
+     * returns {@code null}, but it waits for the selection of another index. This is for callers that shouldn't wait for
+     * an add, such as the pre-join task, which then leaves the index to its initial build, which selects the SSTables
+     * once they are added.
      *
      * @param select selects the live SSTables to build
      *
@@ -1157,8 +1158,11 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     public <T> T trySelectSSTablesForInitialBuild(Supplier<T> select)
     {
         Lock lock = sstableAttachedIndexesAddLock.writeLock();
-        if (!lock.tryLock())
-            return null;
+        while (!Uninterruptibles.tryLockUninterruptibly(lock, 100, TimeUnit.MILLISECONDS))
+        {
+            if (sstableAttachedIndexesAddLock.getReadLockCount() > 0)
+                return null;
+        }
 
         try
         {
@@ -1355,8 +1359,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                // failed, as a failed build would, so they don't stay counted as building forever.
                                if (sstableBuild != null)
                                    sstableBuild.removeIndexes(groupedIndexes);
-                               logAndMarkIndexesFailed(groupedIndexes, t, false);
                                unbuiltIndexes.addAll(groupedIndexes);
+                               logAndMarkIndexesFailed(groupedIndexes, t, false);
                                SettableFuture<Object> failed = SettableFuture.create();
                                failed.setException(t);
                                futures.add(failed);
@@ -1387,8 +1391,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                        t.addSuppressed(t2);
                                    }
                                }
-                               logAndMarkIndexesFailed(groupedIndexes, t, false);
                                unbuiltIndexes.addAll(groupedIndexes);
+                               logAndMarkIndexesFailed(groupedIndexes, t, false);
                                SettableFuture<Object> failed = SettableFuture.create();
                                Futures.whenAllComplete(builderFutures).run(() -> failed.setException(t), ImmediateExecutor.INSTANCE);
                                futures.add(failed);
@@ -1411,11 +1415,11 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                        // SSTables to it while they are being marked failed.
                                        if (sstableBuild != null)
                                            sstableBuild.removeIndexes(groupedIndexes);
+                                       unbuiltIndexes.addAll(groupedIndexes);
                                        logAndMarkIndexesFailed(groupedIndexes, t, false);
                                    }
                                    finally
                                    {
-                                       unbuiltIndexes.addAll(groupedIndexes);
                                        build.setException(t);
                                    }
                                }
@@ -1445,11 +1449,11 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                        IllegalStateException failure = failedDuringBuild(failed);
                                        try
                                        {
+                                           unbuiltIndexes.addAll(failed);
                                            logAndMarkIndexesFailed(failed, failure, false);
                                        }
                                        finally
                                        {
-                                           unbuiltIndexes.addAll(failed);
                                            build.setException(failure);
                                        }
                                    }

@@ -21,16 +21,19 @@ package org.apache.cassandra.metrics;
 import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.memory.MemoryUtil;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SUN_NIO_PAGE_ALIGN_DIRECT_MEMORY;
+import static org.hamcrest.Matchers.lessThan;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 
@@ -56,6 +59,13 @@ public class NativeMemoryMetricsTest
         nativeMemoryMetrics.totalNioDirectMemory();
         nativeMemoryMetrics.usedNioDirectMemory();
         nativeMemoryMetrics.nioDirectBufferCount();
+
+        // Netty's static init leaves a direct buffer to the garbage collector. Collect it here, and not during a test,
+        // together with one of our own in case it is gone already
+        ByteBuffer.allocateDirect(1);
+        long nioDirectBufferCount = nativeMemoryMetrics.nioDirectBufferCount();
+        System.gc();
+        Util.spinAssert(null, lessThan(nioDirectBufferCount), nativeMemoryMetrics::nioDirectBufferCount, 10, TimeUnit.SECONDS);
     }
 
     @Test

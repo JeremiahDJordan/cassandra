@@ -1691,20 +1691,18 @@ public class IndexContext
 
             var perSSTableComponents = context.usedPerSSTableComponents();
             var perIndexComponents = perSSTableComponents.indexDescriptor().perIndexComponents(this);
-            if (!perSSTableComponents.isComplete() && perIndexComponents.isComplete())
+            // A full rebuild of another index can delete the per-SSTable components at any time
+            boolean perSSTableComplete = perSSTableComponents.isComplete();
+            boolean perIndexComplete = perIndexComponents.isComplete();
+            if (!perSSTableComplete && perIndexComplete)
             {
-                // Our components are complete, but the per-SSTable components they go with are gone since the context
-                // was created (without immutable components, a full rebuild of another index deletes them before it
-                // writes them again): we can't serve the SSTable, and must not stay queryable without it (see
-                // SSTableContextManager#update for the same when the context is created).
-                logger.warn(logMessage("The per-SSTable index components of SSTable {} are gone (a full rebuild of another index " +
-                                       "deletes them, without immutable components), so the index can't serve it: it is " +
-                                       "non-queryable until it is rebuilt (nodetool rebuild_index {} {} {})"),
-                            context.descriptor(), keyspace, table, getIndexName());
+                logger.warn(logMessage("The per-SSTable index components of {} are gone, so the index can't serve this SSTable. " +
+                                       "It is non-queryable until it is rebuilt or the node is restarted."), context.descriptor());
                 invalid.add(context);
                 return;
             }
-            if (!perSSTableComponents.isComplete() || !perIndexComponents.isComplete())
+
+            if (!perSSTableComplete || !perIndexComplete)
             {
                 logger.debug(logMessage("An on-disk index build for SSTable {} has not completed (per-index components={})."), context.descriptor(), perIndexComponents.all());
                 return;
@@ -1745,9 +1743,9 @@ public class IndexContext
             catch (Throwable e)
             {
                 // Components that pass validation but turn out to be corrupt when loaded are invalidated, so the
-                // index is rebuilt for this SSTable: Apache Cassandra's too, and segments whose row IDs aren't in
-                // the per-SSTable components (see SegmentMetadata). Other failures say nothing about the components:
-                // the SSTable is left out of the view, and the initial build fails (see
+                // index is rebuilt for this SSTable. That includes Apache Cassandra's components, and segments whose row
+                // IDs aren't in the per-SSTable components (see SegmentMetadata). Other failures say nothing about the
+                // components, so they only leave the SSTable out of the view, and the initial build fails (see
                 // StorageAttachedIndex#findNonIndexedSSTables).
                 if (!(e instanceof Error) && isCorruption(e))
                 {

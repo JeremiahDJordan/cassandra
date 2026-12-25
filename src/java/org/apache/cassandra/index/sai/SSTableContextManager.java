@@ -19,7 +19,6 @@ package org.apache.cassandra.index.sai;
 
 import java.lang.invoke.MethodHandles;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
@@ -73,24 +72,13 @@ public class SSTableContextManager
      * @param removed SSTables being removed
      * @param added SSTables being added
      * @param validate if true, header and footer will be validated.
+     * @param unloadable to add the indexes that have complete components on an added SSTable whose per-SSTable
+     *                   components are incomplete, with those SSTables, as the indexes can't load them
      *
      * @return if all the added (and still "live" at the time of this call) sstable with complete index build have
      * valid per-sstable components, then an optional with the context for all those sstables. Otherwise, if any sstable
      * has invalid/missing components, then an empty optional is returned (and all invalid sstable will have had their
      * context removed, after a call to onInvalid).
-     */
-    @VisibleForTesting
-    public Optional<Set<SSTableContext>> update(Collection<SSTableReader> removed, Iterable<SSTableReader> added, boolean validate, Set<StorageAttachedIndex> indices)
-    {
-        return update(removed, added, validate, indices, new HashMap<>());
-    }
-
-    /**
-     * As {@link #update(Collection, Iterable, boolean, Set)}, also reporting the indexes that can't serve an added
-     * SSTable.
-     *
-     * @param unloadable to add the indexes that have complete components on an added SSTable whose per-SSTable
-     *                   components are incomplete, with those SSTables: they can't load them (see below)
      */
     @SuppressWarnings("resource")
     public Optional<Set<SSTableContext>> update(Collection<SSTableReader> removed,
@@ -114,9 +102,9 @@ public class SSTableContextManager
 
             if (sstable.openReason == SSTableReader.OpenReason.EARLY)
             {
-                // A compaction result opened early may still be writing its index components, and the
-                // compaction adds the final reader, equal to this one: a descriptor loaded now would be cached,
-                // incomplete, for it.
+                // The index components of a compaction result opened early may still be being written, and the
+                // final reader that the compaction adds is equal to this one. A descriptor loaded now would be
+                // cached, incomplete, for it.
                 logger.debug("Skipped tracking sstable {} because it's opened early", sstable);
                 continue;
             }
@@ -290,7 +278,7 @@ public class SSTableContextManager
     {
         Set<IndexContext> requested = contexts(indices);
         // A compaction result opened early may not have all its index components yet, and the final reader that the
-        // compaction adds is equal to it: whoever asks for its descriptor, it must not be cached (see update).
+        // compaction adds is equal to it, so its descriptor must not be cached, whoever asks for it (see update).
         if (sstable.openReason == SSTableReader.OpenReason.EARLY)
             return IndexDescriptor.load(sstable, requested);
         return sstableDescriptors.compute(sstable, (k, existing) -> {
@@ -308,26 +296,6 @@ public class SSTableContextManager
             existing = existing.loadIfAbsent(sstable, requested);
             return existing;
         });
-    }
-
-    /**
-     * Reloads, from the disk, the descriptor cached for the given sstable if it isn't the provided one, which a build
-     * wrote through: the sstable was removed and added again meanwhile (e.g. by an aborted compaction that had opened
-     * its result early), and the cache loaded another descriptor, without the build's components. It is reloaded in
-     * place, as the contexts of the sstable may refer to it. The caller holds the sstable's build lock exclusively and
-     * the group's monitor; the one load outside them, {@link StorageAttachedIndexGroup#descriptorFor}, only adds absent
-     * entries ({@link IndexDescriptor#loadIfAbsent}), so it can't undo the reload.
-     *
-     * @return whether the cached descriptor was reloaded
-     */
-    boolean reloadDescriptorIfReplaced(SSTableReader sstable, IndexDescriptor built, Set<StorageAttachedIndex> indices)
-    {
-        IndexDescriptor cached = sstableDescriptors.get(sstable);
-        // (if none is cached, the next load reads the disk as it is now)
-        if (cached == null || cached == built)
-            return false;
-        cached.reload(sstable, contexts(indices));
-        return true;
     }
 
     void forgetPerIndexComponentsOfName(String indexName)

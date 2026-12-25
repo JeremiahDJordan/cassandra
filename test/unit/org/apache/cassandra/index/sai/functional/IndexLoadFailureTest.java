@@ -18,13 +18,21 @@ package org.apache.cassandra.index.sai.functional;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SSTableContext;
@@ -56,9 +64,14 @@ import static org.junit.Assert.assertTrue;
  */
 public class IndexLoadFailureTest extends SAITester
 {
-    // The SSTable for which loading the index fails, and how many more times it fails
+    // The SSTable for which loading the index fails (every SSTable if null), and how many more times it fails
     private static volatile String failingSSTable;
     private static final AtomicInteger failuresLeft = new AtomicInteger();
+
+    // The build that completes the components of an SSTable during the initial build
+    private static final AtomicReference<Thread> otherBuild = new AtomicReference<>();
+    private static volatile CountDownLatch componentsCompleted;
+    private static volatile CountDownLatch addToView;
 
     // Counts the SSTables the index builder builds
     private static final Injections.Counter SSTABLE_BUILDS =
@@ -71,7 +84,7 @@ public class IndexLoadFailureTest extends SAITester
     @BeforeClass
     public static void setNormalMode()
     {
-        // No startup fast path: these tests are about the initial build
+        // No startup fast path, as these tests are about the initial build
         StorageService.instance.unsafeSetInitialized();
     }
 
@@ -82,23 +95,40 @@ public class IndexLoadFailureTest extends SAITester
         failuresLeft.set(0);
     }
 
-    /** Called by the injection: whether creating the per-SSTable context of the given SSTable should fail. */
+    /** Called by the injection to decide whether creating the per-SSTable context of the given SSTable fails. */
     public static boolean shouldFailContext(SSTableReader sstable)
     {
         return sstable.descriptor.id.toString().equals(failingSSTable)
                && failuresLeft.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0;
     }
 
-    /** Called by the injection: whether loading the index of the SSTable of the given context should fail. */
+    /** Called by the injection to decide whether loading the index of the SSTable of the given context fails. */
     public static boolean shouldFailLoad(SSTableContext context)
     {
         return context != null
-               && context.sstable.descriptor.id.toString().equals(failingSSTable)
+               && (failingSSTable == null || context.sstable.descriptor.id.toString().equals(failingSSTable))
                && failuresLeft.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0;
     }
 
+    /** Called by the injection to run the other build until its components are complete. */
+    public static void startOtherBuild()
+    {
+        Thread thread = otherBuild.getAndSet(null);
+        if (thread == null)
+            return;
+        thread.start();
+        assertTrue(Uninterruptibles.awaitUninterruptibly(componentsCompleted, 1, TimeUnit.MINUTES));
+    }
+
+    /** Called by the injection to pause the other build before it adds the SSTable to the view. */
+    public static void pauseOtherBuild()
+    {
+        componentsCompleted.countDown();
+        assertTrue(Uninterruptibles.awaitUninterruptibly(addToView, 1, TimeUnit.MINUTES));
+    }
+
     @Test
-    public void transientLoadFailureOnFlushKeepsComponents() throws Throwable
+    public void testTransientLoadFailureOnFlushKeepsComponents() throws Throwable
     {
         createTable(CREATE_TABLE_TEMPLATE);
         disableCompaction(KEYSPACE);
@@ -109,9 +139,10 @@ public class IndexLoadFailureTest extends SAITester
         execute("INSERT INTO %s (id1, v1, v2) VALUES ('1', 1, '1')");
         flush();
 
-        // Fail loading the index of every new SSTable once
+        // Fail loading the index of every new SSTable
         failingSSTable = null;
-        Injections.inject(loadFailure(true));
+        failuresLeft.set(Integer.MAX_VALUE);
+        Injections.inject(loadFailure());
         execute("INSERT INTO %s (id1, v1, v2) VALUES ('2', 2, '2')");
         flush();
 
@@ -127,7 +158,7 @@ public class IndexLoadFailureTest extends SAITester
     }
 
     @Test
-    public void loadFailureOnStartupFailsBuildAndKeepsComponents() throws Throwable
+    public void testLoadFailureOnStartupFailsBuildAndKeepsComponents() throws Throwable
     {
         createTable(CREATE_TABLE_TEMPLATE);
         disableCompaction(KEYSPACE);
@@ -141,25 +172,25 @@ public class IndexLoadFailureTest extends SAITester
             flush();
         }
 
-        // Loading the index of one of the SSTables fails twice, so on both loads of the initial build
+        // Loading the index of one of the SSTables fails during the first restart
         List<SSTableReader> sstables = new ArrayList<>(cfs.getLiveSSTables());
         assertEquals(2, sstables.size());
         SSTableReader failing = sstables.get(0);
         failingSSTable = failing.descriptor.id.toString();
-        failuresLeft.set(2);
-        Injections.inject(loadFailure(false), SSTABLE_BUILDS);
+        failuresLeft.set(Integer.MAX_VALUE);
+        Injections.inject(loadFailure(), SSTABLE_BUILDS);
         SSTABLE_BUILDS.reset();
 
         // The SSTable's components are complete, and the failure isn't corruption, so the build must fail rather
         // than rebuild the SSTable (and replace its components), and the index must not be queryable
         assertThatThrownBy(() -> restart(cfs, index))
                 .hasMessageContaining("Failed to load the index of 1 SSTable(s) whose index components are complete");
-        assertEquals(0, failuresLeft.get());
         assertFalse(cfs.indexManager.isIndexQueryable(index));
         assertTrue(IndexDescriptor.isIndexBuildCompleteOnDisk(failing, context));
         assertEquals(0, SSTABLE_BUILDS.get());
 
         // Once the cause is gone, a restart loads the components without rebuilding anything
+        failuresLeft.set(0);
         restart(cfs, index);
         assertTrue(cfs.indexManager.isIndexQueryable(index));
         assertEquals(2, context.getView().getIndexes().size());
@@ -168,7 +199,7 @@ public class IndexLoadFailureTest extends SAITester
     }
 
     @Test
-    public void perSSTableLoadFailureOnStartupRebuildsOnlyThatSSTable() throws Throwable
+    public void testPerSSTableLoadFailureOnStartupRebuildsOnlyThatSSTable() throws Throwable
     {
         createTable(CREATE_TABLE_TEMPLATE);
         disableCompaction(KEYSPACE);
@@ -183,7 +214,7 @@ public class IndexLoadFailureTest extends SAITester
         }
 
         // Creating the per-SSTable context of one SSTable fails once. That invalidates its per-SSTable components,
-        // and fails the whole batch, so none of the SSTables is added to the view by the first load
+        // and fails the whole load, so none of the SSTables is added to the view by the first load
         List<SSTableReader> sstables = new ArrayList<>(cfs.getLiveSSTables());
         assertEquals(3, sstables.size());
         failingSSTable = sstables.get(1).descriptor.id.toString();
@@ -193,7 +224,7 @@ public class IndexLoadFailureTest extends SAITester
 
         restart(cfs, index);
 
-        // Only the SSTable whose components were invalidated must be rebuilt: the others are loaded by the second load
+        // Only the SSTable whose components were invalidated must be rebuilt, as the second load adds the others
         assertEquals(0, failuresLeft.get());
         assertEquals(1, SSTABLE_BUILDS.get());
         assertTrue(cfs.indexManager.isIndexQueryable(index));
@@ -201,16 +232,66 @@ public class IndexLoadFailureTest extends SAITester
         assertEquals(3, execute("SELECT id1 FROM %s WHERE v1 >= 0").size());
     }
 
+    /**
+     * Another build of an SSTable completes its components after the initial build has loaded the SSTables, and adds
+     * the SSTable to the view after the initial build.
+     */
+    @Test
+    public void testComponentsCompletedDuringInitialBuildAreLoaded() throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+        StorageAttachedIndex index = index(createIndex(String.format(CREATE_INDEX_TEMPLATE, "v1")));
+        IndexContext context = index.getIndexContext();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        for (int i = 0; i < 2; i++)
+        {
+            execute("INSERT INTO %s (id1, v1, v2) VALUES (?, ?, '0')", Integer.toString(i), i);
+            flush();
+        }
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        IndexDescriptor.load(sstable, Set.of(context)).perIndexComponents(context).invalidate(sstable, cfs.getTracker());
+
+        FutureTask<?> build = new FutureTask<>(() -> index.getBuildTaskSupport().getIndexBuildTask(cfs, Set.of(index), List.of(sstable), false).build(), null);
+        componentsCompleted = new CountDownLatch(1);
+        addToView = new CountDownLatch(1);
+        otherBuild.set(new Thread(build));
+        Injections.inject(call("startOtherBuild", InvokePointBuilder.newInvokePoint().onClass(IndexDescriptor.class).onMethod("isIndexBuildCompleteOnDisk")),
+                          call("pauseOtherBuild", InvokePointBuilder.newInvokePoint().onClass(LifecycleTransaction.class).onMethod("trackNewAttachedIndexFiles")));
+        try
+        {
+            restart(cfs, index);
+            assertEquals(1, addToView.getCount());
+            assertTrue(cfs.indexManager.isIndexQueryable(index));
+            assertEquals(2, execute("SELECT id1 FROM %s WHERE v1 >= 0").size());
+        }
+        finally
+        {
+            addToView.countDown();
+        }
+        build.get(1, TimeUnit.MINUTES);
+        assertEquals(2, execute("SELECT id1 FROM %s WHERE v1 >= 0").size());
+    }
+
     private StorageAttachedIndex index(String name)
     {
         return (StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(name);
     }
 
-    /** Like a restart: forget everything the index group has loaded, and run the initial build. */
+    /** Like a restart, forgets everything the index group has loaded, and runs the initial build. */
     private static void restart(ColumnFamilyStore cfs, StorageAttachedIndex index) throws Exception
     {
         StorageAttachedIndexGroup.getIndexGroup(cfs).reset();
         cfs.indexManager.buildIndex(index).get();
+    }
+
+    private static Injection call(String method, InvokePointBuilder invokePoint)
+    {
+        ActionBuilder action = ActionBuilder.newActionBuilder();
+        action.actions().doAction(expr(IndexLoadFailureTest.class.getName()).method(method).args());
+        return Injections.newCustom(method).add(invokePoint).add(action).build();
     }
 
     /**
@@ -230,16 +311,14 @@ public class IndexLoadFailureTest extends SAITester
     }
 
     /**
-     * @param always whether loading fails for every SSTable, every time, or only for {@link #failingSSTable}, while
-     * {@link #failuresLeft} is positive
+     * Fails loading the index of {@link #failingSSTable}, while {@link #failuresLeft} is positive.
      */
-    private static Injection loadFailure(boolean always)
+    private static Injection loadFailure()
     {
         ActionBuilder action = ActionBuilder.newActionBuilder();
-        if (!always)
-            action.conditions().when(expr(IndexLoadFailureTest.class.getName()).method("shouldFailLoad").args("$3"));
+        action.conditions().when(expr(IndexLoadFailureTest.class.getName()).method("shouldFailLoad").args("$3"));
         action.actions().doThrow(RuntimeException.class, quote("Injected load failure"));
-        return Injections.newCustom("index_load_failure_" + always)
+        return Injections.newCustom("index_load_failure")
                          .add(InvokePointBuilder.newInvokePoint()
                                                 .onClass(SegmentMetadata.class)
                                                 .onMethod("load", MetadataSource.class, IndexContext.class, SSTableContext.class))

@@ -41,7 +41,7 @@ import java.util.SortedMap;
 import java.util.StringJoiner;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
@@ -141,6 +141,7 @@ import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Ref;
+import org.apache.cassandra.utils.concurrent.Refs;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 
@@ -262,10 +263,10 @@ public class StorageAttachedIndex implements Index
                         reserved.forEach(s -> s.streamRebuildState().endRebuild());
 
                         // For debugging, list the SSTables that are blocking this rebuild because they are not in a
-                        // NORMAL state: a zero-copy stream is in flight, or another build holds them (e.g. the other
-                        // builders of a rebuild that has just failed, which go on after it has returned). Their states
-                        // are read once, after the failed reservation: whatever held the SSTable may have let go of it
-                        // since. Cap the list so the message stays bounded.
+                        // NORMAL state. Either a zero-copy stream is in flight, or another build holds them, such as
+                        // the other builders of a rebuild that has just failed, which go on after it has returned.
+                        // Whatever held the SSTable may have let go of it since, so the states are read once, after
+                        // the failed reservation. Cap the list so the message stays bounded.
                         Map<SSTableReader, SSTableStreamRebuildState.State> blocked = new LinkedHashMap<>();
                         Set<SSTableReader> seen = new HashSet<>();
                         for (Collection<SSTableReader> targetSSTables : targets.values())
@@ -285,10 +286,10 @@ public class StorageAttachedIndex implements Index
                         else if (!blocked.isEmpty())
                             reason = "Cannot build SAI index while another index build holds some of its SSTables (e.g. the " +
                                      "builders of a rebuild that has just failed, which go on for a while after it has " +
-                                     "returned): retry once it is done. ";
+                                     "returned). Retry once it is done. ";
                         else
                             reason = "Cannot build SAI index: an entire SSTable stream or another index build held one of its " +
-                                     "SSTables until just now: retry. ";
+                                     "SSTables until just now. Retry. ";
                         StringJoiner blockedSSTables = new StringJoiner(", ");
                         int listed = 0;
                         for (Map.Entry<SSTableReader, SSTableStreamRebuildState.State> e : blocked.entrySet())
@@ -309,6 +310,9 @@ public class StorageAttachedIndex implements Index
             {
                 targets.forEach((sai, ss) ->
                                 {
+                                    // A truncation can have made the index queryable since the rebuild started
+                                    if (isFullRebuild && group.table().indexManager.isIndexQueryable(sai))
+                                        group.table().indexManager.makeIndexNonQueryable(sai, Status.FULL_REBUILD_STARTED);
                                     group.prepareIndexSSTablesForRebuild(ss, sai);
 
                                     ss.forEach((sstable) ->
@@ -348,7 +352,7 @@ public class StorageAttachedIndex implements Index
 
             for (List<SSTableReader> group : groups)
             {
-                SortedMap<SSTableReader, Set<StorageAttachedIndex>> current = new TreeMap<>(Comparator.comparing(sstable -> sstable.descriptor.id));
+                SortedMap<SSTableReader, Set<StorageAttachedIndex>> current = new TreeMap<>(SSTableReader.idComparator);
                 group.forEach(sstable -> current.put(sstable, sstables.get(sstable)));
 
                 // each builder owns (and releases) the stream rebuild status reserved by prepareSSTablesToBuild for
@@ -388,8 +392,7 @@ public class StorageAttachedIndex implements Index
     public static final Object SAME_NAME_FILES_LOCK = new Object();
 
     /** How many times the initial build of an index builds the sstables it missed, see buildSSTablesMissedByInitialBuild. */
-    @VisibleForTesting
-    static final int MAX_BUILDS_OF_MISSED_SSTABLES = 10;
+    private static final int MAX_BUILDS_OF_MISSED_SSTABLES = 10;
 
     /**
      * The compactions that the initial build of an index stops, and waits for, before it selects the sstables to build:
@@ -455,9 +458,6 @@ public class StorageAttachedIndex implements Index
 
     // set for an index added to an existing table until its initial build is over (see onAddedToExistingTable)
     private volatile boolean addedToExistingTable = false;
-    // SSTables added without this index while it was being built, which its initial build must build before it
-    // completes (see StorageAttachedIndexGroup#checkSSTableAttachedIndexesAfterAdding).
-    private final Set<SSTableReader> toBuildBeforeQueryable = ConcurrentHashMap.newKeySet();
 
     /**
      * Called via reflection from SecondaryIndexManager
@@ -1117,10 +1117,7 @@ public class StorageAttachedIndex implements Index
                 checkCanBuild();
                 Object result = startInitialBuild(baseCfs, isStarting, decision.skipped()).get();
                 if (!decision.skipped())
-                {
-                    buildSSTablesAddedDuringInitialBuild();
                     buildSSTablesMissedByInitialBuild();
-                }
                 return result;
             }
             finally
@@ -1225,96 +1222,52 @@ public class StorageAttachedIndex implements Index
 
     /**
      * Builds this index on the sstables that are still without it once its initial build is over, until there are
-     * none. The builders skip an sstable they can't reference any more: that's right when a compaction has replaced it
+     * none. The builders skip an sstable they can't reference any more. That's right when a compaction has replaced it
      * (its result has the index, as its writers were created after the initial build stopped the compactions of the
-     * table), but not when that compaction was then stopped, which restores its sources as other readers.
+     * table), but not when that compaction was then stopped, which restores its sources as other readers. A compaction
+     * that is being committed has marked its sources compacted, but not added its result to the index yet.
      *
      * @throws IllegalStateException if some sstables are still without this index after several attempts
      */
     private void buildSSTablesMissedByInitialBuild() throws Exception
     {
-        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
-        if (group == null || !group.containsIndex(this))
-            return;
-
-        for (int builds = 0; ; builds++)
+        int builds = 0;
+        while (true)
         {
             // What the index lost so far (e.g. components found invalid as the build loaded them) is missing from its
-            // view, and built below: only what it loses from now on fails the initial build.
+            // view, and built below. Only what it loses from now on fails the initial build.
             baseCfs.indexManager.forgetRunningBuildInvalidations(this);
-            // Usually, every sstable is in the view: don't reload the index on all of them to find that out.
+            // Usually, every sstable is in the view, so don't reload the index on all of them to find that out.
             View view = indexContext.getView();
             boolean anyMissing = false;
             for (SSTableReader sstable : baseCfs.getSSTables(SSTableSet.CANONICAL))
-                anyMissing |= !view.containsSSTableIndex(sstable.descriptor) && !sstable.isMarkedCompacted();
+                anyMissing |= !view.containsSSTableIndex(sstable.descriptor);
             if (!anyMissing)
                 return;
-            if (builds == MAX_BUILDS_OF_MISSED_SSTABLES)
-                throw new IllegalStateException(indexContext.logMessage("SSTables are still without this index after its initial build"));
+
+            // A compaction can take a moment to add its result, or to restore its sources if it's being stopped. A truncate
+            // that is still running can remove the sstables.
+            do
+            {
+                TimeUnit.SECONDS.sleep(1);
+            } while (baseCfs.isRunningWithCompactionsDisabled());
+
+            // the view of an index that was dropped or unloaded meanwhile is empty
+            StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+            if (dropped || unloaded || group == null || !group.containsIndex(this))
+                return;
 
             List<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, group, false);
-            if (nonIndexed.isEmpty() || !group.containsIndex(this))
-                return;
+            if (nonIndexed.isEmpty())
+                continue;
+
+            if (++builds > MAX_BUILDS_OF_MISSED_SSTABLES)
+                throw new IllegalStateException(indexContext.logMessage("SSTables are still without this index after its initial build"));
 
             logger.info(indexContext.logMessage("Building {} SSTables that are still without this index after its initial build: {}"),
                         nonIndexed.size(), StorageAttachedIndexGroup.descriptors(nonIndexed));
             buildSSTables(group, nonIndexed);
         }
-    }
-
-    /**
-     * Hands the specified live SSTables, which have been added without this index while it is being built, to its
-     * initial build, which builds them before it completes, as it may have selected the SSTables to build before they
-     * were added.
-     */
-    void buildBeforeQueryable(Collection<SSTableReader> sstables)
-    {
-        toBuildBeforeQueryable.addAll(sstables);
-    }
-
-    void forgetBuildBeforeQueryable(Collection<SSTableReader> sstables)
-    {
-        toBuildBeforeQueryable.removeAll(sstables);
-    }
-
-    /**
-     * Builds this index on the SSTables that have been handed to its initial build by {@link #buildBeforeQueryable},
-     * if it hasn't built them yet, so that it doesn't become queryable without them.
-     *
-     * @throws IllegalStateException if some of those SSTables are still live without this index once built
-     */
-    private void buildSSTablesAddedDuringInitialBuild() throws Exception
-    {
-        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
-        if (group == null || !group.containsIndex(this))
-            return;
-
-        Set<SSTableReader> handled = new HashSet<>();
-        while (!toBuildBeforeQueryable.isEmpty())
-        {
-            List<SSTableReader> sstables = new ArrayList<>(toBuildBeforeQueryable);
-            toBuildBeforeQueryable.removeAll(sstables);
-            handled.addAll(sstables);
-
-            List<SSTableReader> unindexed = new ArrayList<>();
-            for (SSTableReader sstable : group.unindexedLiveSSTables(this, sstables))
-            {
-                if (!IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
-                    unindexed.add(sstable);
-            }
-            if (unindexed.isEmpty())
-                continue;
-
-            logger.info(indexContext.logMessage("Building {} SSTables added without this index during its initial build: {}"),
-                        unindexed.size(), StorageAttachedIndexGroup.descriptors(unindexed));
-            buildSSTables(group, unindexed);
-        }
-
-        List<SSTableReader> missing = group.unindexedLiveSSTables(this, handled);
-        if (!missing.isEmpty() && group.containsIndex(this))
-            throw new IllegalStateException(indexContext.logMessage(
-                "SSTables added during the initial build are still missing from the index after building them: " +
-                StorageAttachedIndexGroup.descriptors(missing)));
     }
 
     private void buildSSTables(StorageAttachedIndexGroup group, List<SSTableReader> sstables) throws Exception
@@ -1504,10 +1457,12 @@ public class StorageAttachedIndex implements Index
             dropped = true;
 
             // in case of dropping table, SSTable indexes should already been removed by SSTableListChangedNotification.
+            Map<Descriptor, SSTableReader> canonical = StorageAttachedIndexGroup.canonicalSSTables(baseCfs);
             for (SSTableIndex sstableIndex : indexContext.getView().getIndexes())
             {
                 var components = sstableIndex.usedPerIndexComponents();
-                sstableIndex.getSSTable().unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
+                SSTableReader sstable = sstableIndex.getSSTable();
+                canonical.getOrDefault(sstable.descriptor, sstable).unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
             }
             // The SSTables not in the view may still have this index's Apache Cassandra components (e.g. while it is
             // rebuilt, or after a failed build): they must not be left for an index created later with the same name.
@@ -1596,14 +1551,14 @@ public class StorageAttachedIndex implements Index
     {
         /*
          * index files will be removed as part of base sstable lifecycle in {@link LogTransaction#delete(java.io.File)}
-         * asynchronously, but we need to mark the index queryable because if the truncation is during the initial
-         * build of the index it won't get marked queryable by the build. An SSTable kept by the truncation that the
-         * index doesn't cover leaves the index as it is.
+         * asynchronously, but we need to mark the index queryable, as its build can have failed on the SSTables that the
+         * truncation has removed. If the truncation has kept an SSTable that the index doesn't have, the index stays as
+         * it is.
          */
         return () -> {
-            // The index may be dropped while the table is truncated
+            // The index can be dropped or unloaded while the table is truncated
             StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
-            if (group == null || !group.containsIndex(this))
+            if (dropped || unloaded || group == null || !group.containsIndex(this) || baseCfs.indexManager.isIndexQueryable(this))
                 return null;
 
             // Until the initialization task flushes them, the memtables can have rows written before the index was
@@ -1623,11 +1578,15 @@ public class StorageAttachedIndex implements Index
             try
             {
                 nonIndexed = baseCfs.indexManager.selectSSTablesForInitialBuild(() -> {
-                    // Checked again once the selection can start: the SSTables mustn't be loaded for an index that was
-                    // dropped, or found unbuildable, while this waited for it
-                    if (dropped || !group.containsIndex(this) || cannotBuildReason != null)
-                        return null;
-                    return findNonIndexedSSTables(baseCfs, group, false);
+                    synchronized (this)
+                    {
+                        // Checked again once the selection can start. The SSTables mustn't be loaded for an index that
+                        // was dropped, or found unbuildable, while this waited for it
+                        if (dropped || unloaded || !group.containsIndex(this) || cannotBuildReason != null)
+                            return null;
+
+                        return findNonIndexedSSTables(baseCfs, group, false);
+                    }
                 });
             }
             catch (Throwable t)
@@ -1964,60 +1923,66 @@ public class StorageAttachedIndex implements Index
      *
      * @return a list SSTables without attached indexes
      * @throws IllegalStateException if the index of some SSTables failed to load although their components are
-     * complete, and neither missing nor corrupt: they aren't rebuilt, and the index can't be made queryable
+     * complete and weren't found corrupt. They aren't rebuilt, and the index can't be made queryable.
      */
     private synchronized List<SSTableReader> findNonIndexedSSTables(ColumnFamilyStore baseCfs, StorageAttachedIndexGroup group, boolean validate)
     {
-        // The canonical set: the sources of a running compaction as they were, rather than the readers whose starts it
-        // has moved (which can't be built, as their first keys aren't readable) or its results opened early.
+        // The canonical set has the sources of a running compaction as they were, also those it has read to the end, and
+        // none of its results opened early, which it adds when it completes.
         Set<SSTableReader> sstables = Sets.newHashSet(baseCfs.getSSTables(SSTableSet.CANONICAL));
 
-        // Initialize the SSTable indexes w/ valid existing components (the startup fast path may already have loaded
-        // some of them)...
         assert group != null : "Missing index group on " + baseCfs.name;
-        if (group.onSSTableChanged(Collections.emptyList(), sstablesNotInView(sstables), Collections.singleton(this), validate).contains(this))
-        {
-            // Some components were invalid, and have been invalidated. An invalid per-SSTable component fails the
-            // whole batch, so the valid SSTables may not have been added to the view either. Load the SSTables that
-            // aren't in the view again, now that the invalid components are out of the way: the valid ones are added,
-            // and the ones whose components were invalidated are reported as not indexed below, and rebuilt.
-            group.onSSTableChanged(Collections.emptyList(), sstablesNotInView(sstables), Collections.singleton(this), validate);
-        }
-
-        // ...then identify and rebuild the SSTable indexes that are missing.
         List<SSTableReader> nonIndexed = new ArrayList<>();
-        List<SSTableReader> failedToLoad = new ArrayList<>();
-        for (SSTableReader sstable : sstablesNotInView(sstables))
+        List<Descriptor> failedToLoad = new ArrayList<>();
+        try (Refs<SSTableReader> toLoad = new Refs<>())
         {
-            if (sstable.isMarkedCompacted())
-                continue;
+            // A reader that was released (e.g. by a compaction that is being stopped) can't be loaded. Loading it anyway
+            // would invalidate its healthy per-SSTable components.
+            for (SSTableReader sstable : sstablesNotInView(sstables))
+            {
+                if (!toLoad.tryRef(sstable) && !sstable.isMarkedCompacted())
+                    nonIndexed.add(sstable);
+            }
 
-            // A compaction result opened early is still being written, with its index components, by the compaction,
-            // which adds it when it completes: it isn't missing, and can't be built.
-            if (sstable.openReason == SSTableReader.OpenReason.EARLY)
-                continue;
+            // Initialize the SSTable indexes w/ valid existing components. An invalid per-SSTable component fails the
+            // whole load, and is invalidated, so load the SSTables again without it...
+            if (group.onSSTableChanged(Collections.emptyList(), toLoad, Collections.singleton(this), validate).contains(this))
+                group.onSSTableChanged(Collections.emptyList(), sstablesNotInView(toLoad), Collections.singleton(this), validate);
 
-            // The view doesn't contain the SSTable after the load above. If its components are still complete on
-            // disk, they are neither missing nor corrupt (corrupt components are invalidated when they fail to
-            // validate or to load), so loading them failed for another reason (e.g. too many open files, out of
-            // direct memory, or the mmap limit). Rebuilding wouldn't help, and would replace healthy components.
-            if (IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
-                failedToLoad.add(sstable);
-            else
+            // ...then identify and rebuild the SSTable indexes that are missing.
+            for (SSTableReader sstable : sstablesNotInView(toLoad))
+            {
+                if (sstable.isMarkedCompacted())
+                    continue;
+
+                if (IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
+                {
+                    // Another build can have completed the components since the load above, so load the SSTable again by
+                    // itself.
+                    group.onSSTableBuilt(sstable, Collections.singleton(this), validate);
+                    if (indexContext.getView().containsSSTableIndex(sstable.descriptor) || sstable.isMarkedCompacted())
+                        continue;
+
+                    // Corrupt components are invalidated when they fail to validate or to load. If they are still
+                    // complete, loading them failed for another reason (e.g. too many open files, out of direct memory,
+                    // or the mmap limit). Rebuilding wouldn't help, and would replace healthy components.
+                    if (IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
+                    {
+                        failedToLoad.add(sstable.descriptor);
+                        continue;
+                    }
+                }
                 nonIndexed.add(sstable);
+            }
         }
 
         if (!failedToLoad.isEmpty())
         {
-            StringJoiner failedDescriptors = new StringJoiner(", ");
-            for (SSTableReader sstable : failedToLoad)
-                failedDescriptors.add(sstable.descriptor.toString());
             String message = String.format("Failed to load the index of %d SSTable(s) whose index components are " +
-                                           "complete: %s. They are not rebuilt, as the failure isn't corruption " +
-                                           "(see the errors above), and the index stays non-queryable. Once the " +
+                                           "complete: %s. They are not rebuilt, as the errors above don't show " +
+                                           "that these are corrupt, and the index stays non-queryable. Once the " +
                                            "cause is fixed, restart the node, or rebuild the index.",
-                                           failedToLoad.size(),
-                                           failedDescriptors);
+                                           failedToLoad.size(), failedToLoad);
             throw new IllegalStateException(indexContext.logMessage(message));
         }
 

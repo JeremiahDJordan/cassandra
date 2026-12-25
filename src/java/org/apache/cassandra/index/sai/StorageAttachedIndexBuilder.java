@@ -293,7 +293,6 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             this.group = group;
             this.indexes = indexes;
             this.running = new AtomicInteger(builders);
-            group.fullRebuildStarted(indexes);
         }
 
         /** the given SSTables are built by a builder of this rebuild */
@@ -308,7 +307,6 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 failed = true;
             if (running.decrementAndGet() > 0)
                 return;
-            group.fullRebuildEnded(indexes);
             // The SSTables this rebuild built are checked whatever the decider says. The others are not where the
             // builds of SSTables are left to something else (CNDB, whose decider skips them on some nodes): they can
             // then be out of the view legitimately, until their components arrive, which is why the initial build
@@ -740,6 +738,19 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         }
         catch (Throwable t)
         {
+            if (isInitialBuild && t instanceof CompactionInterruptedException && trigger() == StopTrigger.TRUNCATE)
+            {
+                // The initial build looks for the SSTables that the truncate has kept at its end
+                if (indexWriter != null)
+                    indexWriter.abort(t, false);
+                // The other indexes that this build rebuilds can have lost their files on the SSTable
+                Set<StorageAttachedIndex> others = new HashSet<>(nonQueryableOnAbort);
+                others.removeAll(requestedIndexes);
+                removeFromViews(sstable, makeNonQueryable(others, t), t);
+                logger.info(logMessage("Ending the build of indexes {}, as the table has been truncated"), indexes);
+                return true;
+            }
+
             if (indexWriter != null)
             {
                 // The index is only affected if the SSTable is live: for one that isn't yet, the failure fails the
@@ -1464,17 +1475,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             if (!tracker.getView().liveSSTables().contains(sstable))
                 return;
 
-            // The descriptor the group has cached for the SSTable may not be ours anymore: if the SSTable was removed and
-            // added again while we were writing (e.g. restored by a compaction that had opened its result early and
-            // aborted), the group loaded another one then, from the disk as it was, without the components we were
-            // writing (or, with immutable components, with those of the previous build), and would update the views
-            // from it. A full rebuild holds the build lock of the SSTable exclusively, so it can reload that one in
-            // place (see SSTableContextManager#reloadDescriptorIfReplaced); other builds can't (another build of the
-            // SSTable may be writing through it), and fail below instead.
-            if (isFullRebuild)
-                group.reloadDescriptorIfReplaced(sstable, indexDescriptor);
-
-            incomplete = new HashSet<>(group.onSSTableChanged(Collections.emptyList(), Collections.singleton(sstable), existing, false));
+            incomplete = new HashSet<>(group.onSSTableBuilt(sstable, existing, false));
             // Whatever the descriptor: an index we built must now have the SSTable in its view, or the build failed
             for (StorageAttachedIndex index : existing)
             {

@@ -126,8 +126,6 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     private final IndexGroupMetrics groupMetrics;
 
     private final Set<StorageAttachedIndex> indices = ConcurrentHashMap.newKeySet();
-    // the indexes that a full rebuild (or several) is rebuilding, with the number of those rebuilds
-    private final Map<StorageAttachedIndex, Integer> fullRebuilds = new ConcurrentHashMap<>();
     private final ColumnFamilyStore baseCfs;
 
     private final SSTableContextManager contextManager;
@@ -198,9 +196,10 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             synchronized (contextsLock)
             {
                 contexts = new ArrayList<>(contextManager.allContexts());
+                Map<Descriptor, SSTableReader> canonical = canonicalSSTables(baseCfs);
                 contexts.forEach(context -> {
                     var components = context.usedPerSSTableComponents();
-                    context.sstable.unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
+                    canonical.getOrDefault(context.descriptor(), context.sstable).unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
                 });
 
                 contextManager.clear();
@@ -210,6 +209,19 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 SSTableWatcher.instance.onIndexDropped(baseCfs.metadata(), context.usedPerSSTableComponents().forWrite());
             });
         }
+    }
+
+    /**
+     * The readers to unregister the components of dropped indexes from. The indexes can have an older reader of an SSTable,
+     * and a running compaction puts another one in the live set. The canonical reader must not keep components whose files
+     * are gone, as a compaction of the SSTable records how many files it has.
+     */
+    static Map<Descriptor, SSTableReader> canonicalSSTables(ColumnFamilyStore cfs)
+    {
+        Map<Descriptor, SSTableReader> canonical = new HashMap<>();
+        for (SSTableReader sstable : cfs.getSSTables(SSTableSet.CANONICAL))
+            canonical.put(sstable.descriptor, sstable);
+        return canonical;
     }
 
     @Override
@@ -549,7 +561,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     /**
      * Checks that every index of this group includes the specified SSTables, just added by a stream or import that
      * built the missing indexes first (see {@link #buildMissingSSTableAttachedIndexes}). An index created after that
-     * build hands them to its running initial build, which builds them before the index becomes queryable; an index
+     * build looks for them at the end of its running initial build, and builds them before it becomes queryable. An index
      * that isn't being built is made non-queryable.
      */
     @Override
@@ -565,7 +577,6 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             {
                 logger.info(index.getIndexContext().logMessage("SSTables {} were added without this index while it is being built. " +
                                                                "They will be built before it becomes queryable."), descriptors(missing));
-                index.buildBeforeQueryable(missing);
                 checkAfterBuild(index, missing);
             }
             else
@@ -580,8 +591,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
 
     /**
      * Once the build of the specified index is over, makes it non-queryable if it still doesn't include some of the
-     * specified SSTables. That covers SSTables added just after its initial build checked the SSTables it had been
-     * handed, which it would otherwise make queryable without them.
+     * specified SSTables. That covers SSTables added just after its initial build looked for SSTables without the index.
      */
     private void checkAfterBuild(StorageAttachedIndex index, List<SSTableReader> sstables)
     {
@@ -595,7 +605,6 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 return;
             }
 
-            index.forgetBuildBeforeQueryable(sstables);
             List<SSTableReader> missing = unindexedLiveSSTables(index, sstables);
             if (!missing.isEmpty())
                 makeNonQueryable(index, missing);
@@ -612,7 +621,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     /**
      * @return those of the specified SSTables that are live, but not included by the specified index
      */
-    List<SSTableReader> unindexedLiveSSTables(StorageAttachedIndex index, Collection<SSTableReader> sstables)
+    private List<SSTableReader> unindexedLiveSSTables(StorageAttachedIndex index, Collection<SSTableReader> sstables)
     {
         // Ignore the SSTables that a compaction has already replaced, as their replacements are indexed.
         Set<SSTableReader> live = baseCfs.getTracker().getView().liveSSTables();
@@ -783,7 +792,12 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
 
             for (StorageAttachedIndex index : indexes)
             {
-                Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(removed, optValid.get(), validate);
+                // An SSTable that is loaded again, for example because a compaction of it was stopped, can have lost its
+                // per-SSTable components to the rebuild of another index. An index that still has the SSTable in its view
+                // goes on serving it from the files it has open.
+                Set<SSTableReader> toRemove = new HashSet<>(removed);
+                toRemove.removeAll(unloadable.getOrDefault(index, Collections.emptySet()));
+                Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(toRemove, optValid.get(), validate);
 
                 if (!invalid.isEmpty())
                 {
@@ -794,21 +808,13 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             }
         }
 
-        // Indexes with complete components on an SSTable that can't be loaded, as its per-SSTable components are
-        // incomplete (see SSTableContextManager#update). Those that still have the SSTable in their view (now that the
-        // views are updated) go on serving it from the components they have open: that is every other index of the
-        // table while a full rebuild of one index rewrites the per-SSTable components, when something loads the
-        // SSTables of the table (e.g. the initial build of a new index). Those that don't can't serve it, so they
-        // can't stay queryable: their rebuild (rebuild_index, or the initial build at the next start) brings them back.
+        // An index that doesn't have such an SSTable in its view can't serve it, so it can't stay queryable. Its rebuild
+        // (rebuild_index, or the initial build at the next start) brings it back.
         for (Map.Entry<StorageAttachedIndex, Set<SSTableReader>> entry : unloadable.entrySet())
         {
             StorageAttachedIndex index = entry.getKey();
-            // An index under a full rebuild is out of its own view for the SSTables being rebuilt: the rebuild
-            // checks the views once it is over (see StorageAttachedIndexBuilder.FullRebuild). Only while the
-            // manager counts the index as building, as a rebuild whose builders never ran never clears its record.
-            // Lock order: the manager's monitor inside the group's; the only opposite path is createIndex at
-            // startup, which has no full rebuild record, so take no other lock of the manager here.
-            if (fullRebuilds.containsKey(index) && baseCfs.indexManager.isIndexBuilding(index.getIndexMetadata().name))
+            // The view of an index that is being built or rebuilt misses SSTables, which its build looks for at its end
+            if (!baseCfs.indexManager.isIndexQueryable(index))
                 continue;
             View view = index.getIndexContext().getView();
             List<Descriptor> missing = new ArrayList<>();
@@ -830,28 +836,34 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     }
 
     /**
-     * A build that has written the components of a live SSTable through the given descriptor is about to update the
-     * views: reloads the descriptor cached for the SSTable from the disk if it isn't that one (see
-     * {@link SSTableContextManager#reloadDescriptorIfReplaced}). The caller must hold the SSTable's build lock
-     * exclusively; the group's monitor keeps out the loads of the SSTable that update the views (see that method for
-     * the one load outside it, which is harmless).
+     * Adds an SSTable whose components for the given indexes are complete on disk to the views of these indexes. The
+     * cached descriptor of the SSTable can be older than the components, for example if a compaction that was stopped
+     * restored the SSTable while its index was built. It is replaced then, as the SSTable would be skipped with it.
+     *
+     * @return the set of column indexes that were marked as non-queryable as a result of their per-SSTable index files
+     * being corrupt or being unable to successfully update their views
      */
-    synchronized void reloadDescriptorIfReplaced(SSTableReader sstable, IndexDescriptor built)
+    synchronized Set<StorageAttachedIndex> onSSTableBuilt(SSTableReader sstable, Set<StorageAttachedIndex> indexes, boolean validate)
     {
-        if (contextManager.reloadDescriptorIfReplaced(sstable, built, indices))
-            logger.debug(logMessage("Reloaded the index descriptor of {}, which was loaded again while it was being built"), sstable.descriptor);
+        // Nothing would remove the cached descriptor of a compacted SSTable again
+        if (sstable.isMarkedCompacted())
+            return Collections.emptySet();
+
+        Collection<SSTableReader> built = Collections.singleton(sstable);
+        IndexDescriptor cached = descriptorFor(sstable);
+        IndexDescriptor onDisk = IndexDescriptor.load(sstable, contexts());
+        boolean outdated = isOutdated(cached.perSSTableComponents(), onDisk.perSSTableComponents());
+        for (StorageAttachedIndex index : indexes)
+            outdated |= isOutdated(cached.perIndexComponents(index.getIndexContext()), onDisk.perIndexComponents(index.getIndexContext()));
+
+        // The descriptor isn't replaced if another rebuild has deleted the per-SSTable components again
+        outdated &= onDisk.perSSTableComponents().isComplete();
+        return onSSTableChanged(outdated ? built : Collections.emptyList(), built, indexes, validate);
     }
 
-    /** A full rebuild of the given indexes starts (see {@link StorageAttachedIndexBuilder.FullRebuild}). */
-    void fullRebuildStarted(Set<StorageAttachedIndex> indexes)
+    private static boolean isOutdated(IndexComponents.ForRead cached, IndexComponents.ForRead onDisk)
     {
-        indexes.forEach(index -> fullRebuilds.merge(index, 1, Integer::sum));
-    }
-
-    /** A full rebuild of the given indexes is over. */
-    void fullRebuildEnded(Set<StorageAttachedIndex> indexes)
-    {
-        indexes.forEach(index -> fullRebuilds.computeIfPresent(index, (i, n) -> n == 1 ? null : n - 1));
+        return !cached.isComplete() || !cached.buildId().equals(onDisk.buildId());
     }
 
     /**

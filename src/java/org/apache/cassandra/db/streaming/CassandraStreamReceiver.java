@@ -106,7 +106,7 @@ public class CassandraStreamReceiver implements StreamReceiver
     protected volatile boolean receivedEntireSSTable;
 
     private final List<Range<Token>> ranges;
-    // The SSTable-attached indexes when this receiver is created, before its SSTable writers: the flush observers of
+    // The SSTable-attached indexes when this receiver is created, before its SSTable writers. The flush observers of
     // those writers write the components of these indexes, but not those of an index created later.
     private final Set<Index> sstableAttachedIndexesAtStart;
 

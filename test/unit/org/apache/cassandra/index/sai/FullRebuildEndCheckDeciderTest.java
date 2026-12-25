@@ -167,7 +167,7 @@ public class FullRebuildEndCheckDeciderTest extends SAITester
 
     /**
      * Where SSTables the rebuild didn't build aren't checked, those it built still are: an SSTable the rebuild built
-     * that loses its per-SSTable components and is loaded again before the rebuild ends fails the rebuild.
+     * that leaves the table and comes back without per-SSTable components before the rebuild ends fails the rebuild.
      */
     @Test
     public void testTheSSTablesTheRebuildBuiltAreCheckedWhereTheOthersAreNot() throws Throwable
@@ -196,9 +196,10 @@ public class FullRebuildEndCheckDeciderTest extends SAITester
         waitForAssert(() -> assertThat(index.getIndexContext().getView().getIndexes()).isNotEmpty(), 120, TimeUnit.SECONDS);
         SSTableReader built = index.getIndexContext().getView().getIndexes().iterator().next().getSSTable();
 
-        // that SSTable loses its per-SSTable components, and is loaded again
+        // that SSTable is removed from the table, loses its per-SSTable components, and is added again
+        group.onSSTableChanged(Collections.singleton(built), Collections.emptySet(), group.getIndexes(), false);
         group.descriptorFor(built).perSSTableComponents().invalidate(built, cfs.getTracker());
-        group.onSSTableChanged(Collections.singleton(built), Collections.singleton(built), group.getIndexes(), false);
+        group.onSSTableChanged(Collections.emptySet(), Collections.singleton(built), group.getIndexes(), false);
         assertFalse(index.getIndexContext().getView().containsSSTableIndex(built.descriptor));
 
         holdingBuilders = false;
