@@ -18,11 +18,13 @@
 
 package org.apache.cassandra.service.accord;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -30,9 +32,11 @@ import javax.annotation.Nullable;
 import com.google.common.collect.Collections2;
 
 import accord.local.Node;
+import accord.topology.EpochReady;
 import accord.topology.Shard;
 import accord.utils.SortedArrays.SortedArrayList;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -47,7 +51,10 @@ import org.apache.cassandra.tcm.transformations.AccordMarkHardRemoved;
 import org.apache.cassandra.tcm.transformations.AccordMarkStale;
 import org.apache.cassandra.tcm.transformations.AccordUnmarkStale;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
+
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 public class AccordOperations implements AccordOperationsMBean
 {
@@ -180,7 +187,7 @@ public class AccordOperations implements AccordOperationsMBean
     @Nullable
     public static String checkReplicasRemain(ClusterMetadata metadata, Set<NodeId> nodeIds, boolean acceptDataLoss)
     {
-        if (!metadata.schema.hasAccordKeyspaces() && (!AccordService.isStarted() || AccordService.instance().topology().active().isEmpty()))
+        if (!isAccordUsed(metadata))
             return null;
 
         SortedArrayList<Node.Id> marked = SortedArrayList.copyUnsorted(Collections2.transform(nodeIds, AccordTopology::tcmIdToAccord), Node.Id[]::new);
@@ -191,6 +198,7 @@ public class AccordOperations implements AccordOperationsMBean
 
         SortedArrayList<Node.Id> hardRemoved = metadata.accordNodeInfos.hardRemoved().with(marked);
         SortedArrayList<Node.Id> staleOrLeft = AccordDecommission.ineligible(metadata).without(hardRemoved);
+        String quorumLost = null;
         for (Shard shard : AccordDecommission.openShards(AccordTopology.createAccordTopology(metadata)))
         {
             if (!shard.nodes.intersects(marked))
@@ -198,10 +206,10 @@ public class AccordOperations implements AccordOperationsMBean
 
             SortedArrayList<Node.Id> removed = hardRemoved.intersecting(shard.nodes);
             Shard after = Shard.SerializerSupport.create(shard.range, shard.nodes, shard.notInFastPath, removed, shard.flags());
-            if (!acceptDataLoss && after.hasLostQuorum())
-                return String.format("Cannot mark nodes %s hard removed, as nodes %s would then be excluded for range %s, of its replicas %s. " +
+            if (quorumLost == null && !acceptDataLoss && after.hasLostQuorum())
+                quorumLost = String.format("Cannot mark nodes %s hard removed, as nodes %s would then be excluded for range %s, of its replicas %s. " +
                                      "They can have acknowledged transactions that the remaining replicas don't know. " +
-                                     "Restart one of them if possible. Use nodetool accord mark_hard_removed --accept-data-loss to give up these transactions.",
+                                     "Use nodetool accord mark_hard_removed --accept-data-loss to give up these transactions.",
                                      marked, removed, shard.range, shard.nodes);
 
             SortedArrayList<Node.Id> unavailable = staleOrLeft.intersecting(shard.nodes);
@@ -210,7 +218,59 @@ public class AccordOperations implements AccordOperationsMBean
                                      "Let them rejoin with nodetool accord mark_rejoining first, or mark all of these nodes together if they will never start again.",
                                      marked, unavailable, shard.nodes, shard.range);
         }
-        return null;
+        return quorumLost;
+    }
+
+    /**
+     * To be called once a node has been unregistered because its bootstrap was aborted. The epochs since the bootstrap
+     * has started count it as a replica, and it can't respond any more.
+     */
+    public void markAborted(NodeId aborted)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        Node.Id abortedId = AccordTopology.tcmIdToAccord(aborted);
+        if (!isAccordUsed(metadata) || metadata.accordNodeInfos.hardRemoved().contains(abortedId))
+            return;
+
+        try
+        {
+            if (!AccordService.isStarted())
+                throw new IllegalStateException("Accord is not started on this node, so use another one.");
+
+            // the epochs that count the node have to be known here
+            AccordService.instance().epochReadyFor(metadata, EpochReady::active).get(DatabaseDescriptor.getRpcTimeout(MILLISECONDS), MILLISECONDS);
+            if (isReplica(metadata, abortedId))
+                accordMarkHardRemoved(Collections.singleton(aborted), false);
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            // it can be marked although this has failed here, or by another operator
+            if (ClusterMetadata.current().accordNodeInfos.hardRemoved().contains(abortedId))
+                return;
+
+            String reason = t.getMessage() == null ? t.toString() : t.getMessage();
+            if (t instanceof TimeoutException)
+                reason = "Accord is not up to date on this node.";
+            throw new IllegalStateException(String.format("The bootstrap of node %d has been aborted, but this node could not confirm that it is marked hard removed for Accord. " +
+                                                          "The next replacement can wait for it. Run nodetool accord mark_hard_removed %d to try again. %s " +
+                                                          "See the documentation for replacing a dead node.", aborted.id(), aborted.id(), reason), t);
+        }
+    }
+
+    private static boolean isAccordUsed(ClusterMetadata metadata)
+    {
+        return metadata.schema.hasAccordKeyspaces() || (AccordService.isStarted() && !AccordService.instance().topology().active().isEmpty());
+    }
+
+    private static boolean isReplica(ClusterMetadata metadata, Node.Id id)
+    {
+        for (Shard shard : AccordDecommission.openShards(AccordTopology.createAccordTopology(metadata)))
+        {
+            if (shard.nodes.contains(id))
+                return true;
+        }
+        return false;
     }
 
     @Nullable
