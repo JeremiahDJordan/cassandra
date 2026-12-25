@@ -23,6 +23,7 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -66,6 +67,11 @@ public class InProgressSequences implements MetadataValue<InProgressSequences>, 
 
     public static ClusterMetadata finishInProgressSequences(MultiStepOperation.SequenceKey sequenceKey, boolean onlyStartupSafeSequences)
     {
+        return finishInProgressSequences(sequenceKey, onlyStartupSafeSequences, sequence -> {});
+    }
+
+    static ClusterMetadata finishInProgressSequences(MultiStepOperation.SequenceKey sequenceKey, boolean onlyStartupSafeSequences, Consumer<MultiStepOperation<?>> beforeEachStep)
+    {
         ClusterMetadata metadata = ClusterMetadata.current();
         while (true)
         {
@@ -76,6 +82,7 @@ public class InProgressSequences implements MetadataValue<InProgressSequences>, 
                 return metadata;
             if (isLeave(sequence))
                 StorageService.instance.maybeInitializeServices();
+            beforeEachStep.accept(sequence);
             if (resume(sequence))
                 metadata = ClusterMetadata.current();
             else

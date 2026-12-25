@@ -32,9 +32,11 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.topology.AccordDecommission;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.MultiStepOperation;
+import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.transformations.CancelInProgressSequence;
@@ -65,12 +67,25 @@ public interface SingleNodeSequences
      */
     static void decommission(boolean shutdownNetworking, boolean force)
     {
+        decommission(shutdownNetworking, force, false);
+    }
+
+    /**
+     * @param skipAccordWait if set to true, will leave without waiting until Accord no longer needs the node
+     */
+    static void decommission(boolean shutdownNetworking, boolean force, boolean skipAccordWait)
+    {
         if (ClusterMetadataService.instance().isMigrating() || ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
             throw new IllegalStateException("This cluster is migrating to cluster metadata, can't decommission until that is done.");
 
         ClusterMetadata metadata = ClusterMetadata.current();
         checkCanDecommission(metadata);
         logger.debug("DECOMMISSIONING");
+
+        if (skipAccordWait)
+            logger.warn("Leaving without waiting for Accord, whose transactions can fail until the remaining nodes no longer need this one");
+        else
+            AccordDecommission.checkCanLeave(metadata, metadata.myNodeId());
 
         metadata = ReconfigureCMS.maybeReconfigureCMS(metadata, getBroadcastAddressAndPort());
         checkCanDecommission(metadata);
@@ -98,12 +113,44 @@ public interface SingleNodeSequences
         }
 
         StorageService.instance.clearTransientMode();
-        InProgressSequences.finishInProgressSequences(self);
+        InProgressSequences.finishInProgressSequences(self, false, sequence -> {
+            if (!skipAccordWait && sequence.nextStep() == Transformation.Kind.FINISH_LEAVE)
+                prepareAccordToLeave(sequence);
+        });
+        // before anything else, as a node that restarts without this would join again
+        if (ClusterMetadata.current().directory.peerState(self) == NodeState.LEFT)
+            SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.DECOMMISSIONED);
+        if (!skipAccordWait)
+            AccordDecommission.markStale(self);
         Gossiper.instance.unsafeBroadcastLeftStatus(FBUtilities.getBroadcastAddressAndPort(),
                                                     tokens,
                                                     ClusterMetadata.current().directory.allJoinedEndpoints());
         if (shutdownNetworking)
             StorageService.instance.shutdownNetworking();
+    }
+
+    private static void prepareAccordToLeave(MultiStepOperation<?> sequence)
+    {
+        try
+        {
+            AccordDecommission.prepareToLeave();
+        }
+        catch (Throwable t)
+        {
+            checkNotCancelled(sequence, t);
+            StorageService.instance.markDecommissionFailed();
+            logger.error("Decommission failed while waiting for Accord. Resume with nodetool decommission or abort with nodetool abortdecommission", t);
+            throw t;
+        }
+        checkNotCancelled(sequence, null);
+    }
+
+    private static void checkNotCancelled(MultiStepOperation<?> sequence, Throwable failure)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        // another sequence can have started meanwhile
+        if (!sequence.equals(metadata.inProgressSequences.get(metadata.myNodeId())))
+            throw new IllegalStateException("The decommission was cancelled while it waited for Accord", failure);
     }
 
     static void abortDecommission(String nodeId)
