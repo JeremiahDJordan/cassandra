@@ -94,7 +94,7 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
     }
 
     @SuppressWarnings({ "resource", "RedundantSuppression" }) // dataFile is closed along with the reader
-    private BtiTableReader openInternal(OpenReason openReason, boolean isFinal, Supplier<PartitionIndex> partitionIndexSupplier)
+    private BtiTableReader openInternal(OpenReason openReason, long lengthOverride, Supplier<PartitionIndex> partitionIndexSupplier)
     {
         IFilter filter = null;
         FileHandle dataFile = null;
@@ -111,7 +111,7 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
 
             partitionIndex = partitionIndexSupplier.get();
             rowIndexFile = indexWriter.rowIndexFHBuilder.complete();
-            dataFile = openDataFile(isFinal ? NO_LENGTH_OVERRIDE : dataWriter.getLastFlushOffset(), builder.getStatsMetadata());
+            dataFile = openDataFile(lengthOverride, builder.getStatsMetadata());
             filter = indexWriter.getFilterCopy();
 
             return builder.setPartitionIndex(partitionIndex)
@@ -137,7 +137,8 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         indexWriter.buildPartial(dataLength, partitionIndex ->
         {
             indexWriter.rowIndexFHBuilder.withLengthOverride(indexWriter.rowIndexWriter.getLastFlushOffset());
-            BtiTableReader reader = openInternal(OpenReason.EARLY, false, () -> partitionIndex);
+            // This much is on disk now. The last flush offset can include data that a direct writer still buffers.
+            BtiTableReader reader = openInternal(OpenReason.EARLY, dataLength, () -> partitionIndex);
             callWhenReady.accept(reader);
         });
     }
@@ -163,7 +164,7 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         if (maxDataAge < 0)
             maxDataAge = Clock.Global.currentTimeMillis();
 
-        return openInternal(openReason, true, indexWriter::completedPartitionIndex);
+        return openInternal(openReason, NO_LENGTH_OVERRIDE, indexWriter::completedPartitionIndex);
     }
 
     /**
