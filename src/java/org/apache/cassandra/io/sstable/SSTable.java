@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.io.sstable;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -46,6 +48,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.TOCComponent;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.metrics.TableMetrics;
@@ -119,12 +122,32 @@ public abstract class SSTable
                   .forEach(c -> tmpdesc.fileFor(c).tryMove(newdesc.fileFor(c)));
     }
 
+    /**
+     * The copy can be for another table than the one that the sstable was written for.
+     */
+    private static void clearCommitLogIntervals(Descriptor descriptor)
+    {
+        if (!descriptor.fileFor(Components.STATS).exists())
+            return;
+
+        try
+        {
+            descriptor.getMetadataSerializer().mutate(descriptor, "no commit log intervals", StatsMetadata::clearCommitLogIntervals);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     public static void copy(Descriptor tmpdesc, Descriptor newdesc, Set<Component> components)
     {
         components.stream()
                   .filter(c -> !newdesc.getFormat().generatedOnLoadComponents().contains(c))
                   .filter(c -> !c.equals(Components.DATA))
                   .forEach(c -> FileUtils.copyWithConfirm(tmpdesc.fileFor(c), newdesc.fileFor(c)));
+
+        clearCommitLogIntervals(newdesc);
 
         // do -Data last because -Data present should mean the sstable was completely copied before crash
         FileUtils.copyWithConfirm(tmpdesc.fileFor(Components.DATA), newdesc.fileFor(Components.DATA));
@@ -141,6 +164,8 @@ public abstract class SSTable
                   .filter(c -> !newdesc.getFormat().generatedOnLoadComponents().contains(c))
                   .filter(c -> !c.equals(Components.DATA))
                   .forEach(c -> FileUtils.createHardLinkWithConfirm(tmpdesc.fileFor(c), newdesc.fileFor(c)));
+
+        clearCommitLogIntervals(newdesc);
 
         // do -Data last because -Data present should mean the sstable was completely copied before crash
         FileUtils.createHardLinkWithConfirm(tmpdesc.fileFor(Components.DATA), newdesc.fileFor(Components.DATA));
