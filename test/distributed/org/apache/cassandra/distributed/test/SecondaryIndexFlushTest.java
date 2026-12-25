@@ -81,6 +81,24 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
     }
 
     @Test
+    public void testCommitLogIsSyncedIfIndexTableIsFlushedAlone() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(c -> c.set("commit_failure_policy", "ignore"))
+                                           .withInstanceInitializer(CommitLogSyncFailure::install)
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            cluster.schemaChange(withKeyspace("CREATE INDEX tbl_v_idx ON %s.tbl (v) USING 'legacy_local_table'"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 10)"), ConsistencyLevel.ALL);
+
+            cluster.get(1).runOnInstance(() -> CommitLogSyncFailure.enabled = true);
+            cluster.get(1).runOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl").indexManager.flushAllIndexesBlocking());
+            assertTrue(cluster.get(1).callOnInstance(() -> CommitLogSyncFailure.failed));
+        }
+    }
+
+    @Test
     public void testFlushWithFailedCommitLogSync() throws Throwable
     {
         for (String policy : new String[]{ "ignore", "stop_commit" })
