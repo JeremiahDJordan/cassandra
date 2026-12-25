@@ -209,6 +209,9 @@ Upgrading
       with and without USING TIMESTAMP is rejected by default, as an unlogged one is, see
       accord.mixed_time_source_handling. All of this also applies to single statements and unlogged batches
       on tables with materialized views or triggers.
+    - ALTER TABLE ... WITH transactional_mode is refused if it starts a migration and the node that gets the statement
+      has paxos_variant: v1, the default. Set v2 on all nodes first. Before, the migration started, and conditional
+      writes and SERIAL reads of the table failed until all nodes had been restarted with v2. (CASSANDRA-XXXXX)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
