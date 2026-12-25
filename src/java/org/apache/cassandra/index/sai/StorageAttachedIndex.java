@@ -38,8 +38,10 @@ import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Predicate;
 import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -62,6 +64,7 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -197,6 +200,14 @@ public class StorageAttachedIndex implements Index
 
     // Used to build indexes on newly added SSTables:
     private static final StorageAttachedIndexBuildingSupport INDEX_BUILDER_SUPPORT = new StorageAttachedIndexBuildingSupport();
+
+    /**
+     * The compactions that the initial build of an index stops, and waits for, before it selects the sstables to build:
+     * those that rewrite sstables, with writers that may have been created without the index. Major compactions aren't
+     * in {@link OperationType#REWRITES_SSTABLES}, which other code uses.
+     */
+    private static final Predicate<OperationType> COMPACTIONS_STOPPED_BY_INITIAL_BUILD =
+        type -> OperationType.REWRITES_SSTABLES.apply(type) || type == OperationType.MAJOR_COMPACTION;
 
     private static final Set<String> VALID_OPTIONS = ImmutableSet.of(NonTokenizingOptions.CASE_SENSITIVE,
                                                                      NonTokenizingOptions.NORMALIZE,
@@ -467,7 +478,7 @@ public class StorageAttachedIndex implements Index
 
             // even though we're skipping the index build, we still want to add any initial sstables that have indexes into SAI.
             // Index will be queryable if all existing sstables have index files; otherwise non-queryable
-            Set<SSTableReader> sstables = baseCfs.getLiveSSTables();
+            Iterable<SSTableReader> sstables = baseCfs.getSSTables(SSTableSet.CANONICAL);
             StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
             indexGroup.onSSTableChanged(Collections.emptyList(), sstables, Collections.singleton(this), validate);
 
@@ -496,10 +507,11 @@ public class StorageAttachedIndex implements Index
             }
         }
 
-        // stop in-progress compaction tasks to prevent compacted sstables not being indexed.
+        // Stop in-progress compaction tasks, and wait for them to stop, as their writers were created without this
+        // index, and their results could be added after the sstables to build are selected below.
         logger.debug(indexContext.logMessage("Stopping active compactions to make sure all sstables are indexed after initial build."));
         CompactionManager.instance.interruptCompactionFor(Collections.singleton(baseCfs.metadata()),
-                                                          OperationType.REWRITES_SSTABLES,
+                                                          COMPACTIONS_STOPPED_BY_INITIAL_BUILD,
                                                           Predicates.alwaysTrue(),
                                                           true,
                                                           TableOperation.StopTrigger.INDEX_BUILD);
@@ -890,7 +902,9 @@ public class StorageAttachedIndex implements Index
      */
     private synchronized List<SSTableReader> findNonIndexedSSTables(ColumnFamilyStore baseCfs, StorageAttachedIndexGroup group, boolean validate)
     {
-        Set<SSTableReader> sstables = baseCfs.getLiveSSTables();
+        // The canonical set has the sources of a running compaction as they were, also those it has read to the end, and
+        // none of its results opened early, which it adds when it completes.
+        Set<SSTableReader> sstables = Sets.newHashSet(baseCfs.getSSTables(SSTableSet.CANONICAL));
 
         assert group != null : "Missing index group on " + baseCfs.name;
         List<SSTableReader> nonIndexed = new ArrayList<>();
