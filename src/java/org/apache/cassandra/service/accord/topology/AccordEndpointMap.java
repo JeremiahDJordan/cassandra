@@ -60,5 +60,10 @@ public interface AccordEndpointMap
     @Nullable InetAddressAndPort mappedEndpointOrNull(Node.Id id, @Nullable Object logIdentityIfUnmapped);
 
     NodeStatus nodeStatus(Node.Id id);
+
+    /**
+     * The other nodes decide without a node that is hard removed, so its messages must be ignored if it is still running
+     */
+    default boolean isHardRemoved(Node.Id id) { return false; }
     default void updateMapping(ClusterMetadata metadata) {}
 }
