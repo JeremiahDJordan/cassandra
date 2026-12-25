@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.cql3.transactions;
 
+import java.nio.ByteBuffer;
+
 import com.google.common.base.Preconditions;
 
 import org.apache.cassandra.cql3.ColumnSpecification;
@@ -26,7 +28,9 @@ import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.service.accord.txn.TxnCondition;
 import org.apache.cassandra.service.accord.txn.TxnReference;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
 
 public class ConditionStatement
@@ -155,9 +159,11 @@ public class ConditionStatement
                 // TODO: Support for references on LHS and RHS
                 TxnReference ref = reference.toTxnReference(options);
                 checkTrue(ref.kind == TxnReference.Kind.COLUMN, "Condition %s requires COLUMN reference but given %s", kind, ref.kind);
+                ByteBuffer boundValue = value.bindAndGet(options);
+                checkFalse(boundValue == ByteBufferUtil.UNSET_BYTE_BUFFER, "Invalid 'unset' value in condition");
                 return new TxnCondition.Value(ref.asColumn(),
                                               kind.toTxnKind(reversed),
-                                              value.bindAndGet(options),
+                                              boundValue,
                                               options.getProtocolVersion());
             default:
                 throw new IllegalStateException();
