@@ -199,7 +199,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
             // not restricted
             if (RangeUtil.coversFullRing(keyRange))
             {
-                var estimate = estimateCost(rerankK, graph.size());
+                var estimate = estimateCost(limit, rerankK, graph.size());
                 return graph.search(queryVector, limit, rerankK, threshold, usePruning, Bits.ALL, context, estimate::updateStatistics);
             }
 
@@ -224,7 +224,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
 
             // Upper-bound cost based on maximum possible rows included
             int nRows = Math.toIntExact(maxSSTableRowId - minSSTableRowId + 1);
-            var initialCostEstimate = estimateCost(rerankK, nRows);
+            var initialCostEstimate = estimateCost(limit, rerankK, nRows);
             Tracing.logAndTrace(logger, "Search range covers {} rows in index of {} nodes; estimate for LIMIT {} is {}",
                                 nRows, graph.size(), rerankK, initialCostEstimate);
             // if the range spans a small number of rows, then generate scores from the sstable rows instead of searching the index
@@ -264,7 +264,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
             // Technically, we could also have another `shouldUseBruteForce` branch here, but we don't have
             // the code to generate rowids from ordinals, and it's a rare enough case that it doesn't seem worth
             // the trouble to add it.
-            var betterCostEstimate = estimateCost(rerankK, cardinality);
+            var betterCostEstimate = estimateCost(limit, rerankK, cardinality);
 
             return graph.search(queryVector, limit, rerankK, threshold, usePruning, bits, context, betterCostEstimate::updateStatistics);
         }
@@ -455,14 +455,18 @@ public class V2VectorIndexSearcher extends IndexSearcher
         }
     }
 
-    public double estimateAnnSearchCost(int rerankK, int candidates)
+    public double estimateAnnSearchCost(int limit, int rerankK, int candidates)
     {
-        var estimate = estimateCost(rerankK, candidates);
+        var estimate = estimateCost(limit, rerankK, candidates);
         return estimate.cost();
     }
 
-    private CostEstimate estimateCost(int rerankK, int candidates)
+    private CostEstimate estimateCost(int limit, int rerankK, int candidates)
     {
+        // a search without reranking looks for limit results in the graph
+        if (rerankK <= 0)
+            rerankK = limit;
+
         int rawExpectedNodes = getRawExpectedNodes(rerankK, candidates);
         // update the raw expected value with a linear interpolation based on observed data
         var observedValues = expectedActualNodesVisited.getSnapshot().values;
@@ -502,7 +506,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
         // Convert PKs to segment row ids and map to ordinals, skipping any that don't exist in this segment
         var segmentOrdinalPairs = flatmapPrimaryKeysToBitsAndRows(keys, context);
         var numRows = segmentOrdinalPairs.size();
-        final CostEstimate cost = estimateCost(rerankK, numRows);
+        final CostEstimate cost = estimateCost(limit, rerankK, numRows);
         Tracing.logAndTrace(logger, "{} relevant rows out of {} in range in index of {} nodes; estimate for LIMIT {} is {}",
                             numRows, keys.size(), graph.size(), limit, cost);
         if (numRows == 0)
