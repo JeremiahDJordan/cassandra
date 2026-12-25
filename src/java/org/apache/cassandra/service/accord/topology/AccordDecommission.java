@@ -318,7 +318,7 @@ public class AccordDecommission
      * The nodes that Accord does not wait for, but that count as failures: those that are marked stale, hard removed,
      * replaced or unregistered
      */
-    private static SortedArrayList<Node.Id> ineligible(ClusterMetadata metadata)
+    public static SortedArrayList<Node.Id> ineligible(ClusterMetadata metadata)
     {
         List<Node.Id> removed = new ArrayList<>();
         for (Directory.RemovedNode node : metadata.directory.removedNodes())
@@ -340,10 +340,10 @@ public class AccordDecommission
     /**
      * The shards of the given topology, and those of earlier epochs that are not retired
      */
-    private static List<Shard> openShards(Topology current)
+    public static List<Shard> openShards(Topology current)
     {
         List<Shard> shards = new ArrayList<>(current.shards());
-        for (ActiveEpoch epoch : AccordService.instance().topology().active())
+        for (ActiveEpoch epoch : AccordService.unsafeInstance().topology().active())
         {
             Ranges retired = epoch.retired();
             for (Shard shard : epoch.all().shards())

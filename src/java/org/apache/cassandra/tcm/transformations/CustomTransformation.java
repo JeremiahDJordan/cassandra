@@ -117,6 +117,12 @@ public class CustomTransformation implements Transformation
         return child.eligibleToCommit(metadata);
     }
 
+    @Override
+    public String checkCommit(ClusterMetadata metadata)
+    {
+        return child.checkCommit(metadata);
+    }
+
     public Result execute(ClusterMetadata prev)
     {
         return child.execute(prev);

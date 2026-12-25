@@ -24,6 +24,8 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.function.Supplier;
 
+import javax.annotation.Nullable;
+
 import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Ints;
 
@@ -116,6 +118,18 @@ public interface Transformation
     default boolean eligibleToCommit(ClusterMetadata metadata)
     {
         return kind().introducedIn.isEqualOrBefore(metadata.directory.commonSerializationVersion);
+    }
+
+    /**
+     * Invoked by the CMS member that commits this, but not when an entry of the log is enacted, so unlike {@link #execute}
+     * it can use what only this node knows
+     *
+     * @return the reason if this can't be committed, or null
+     */
+    @Nullable
+    default String checkCommit(ClusterMetadata metadata)
+    {
+        return null;
     }
 
     static Success success(ClusterMetadata.Transformer transformer, LockedRanges.AffectedRanges affectedRanges)

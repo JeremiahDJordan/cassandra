@@ -111,6 +111,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.SystemKeyspace.BootstrapState;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.journal.Descriptor;
 import org.apache.cassandra.journal.Params;
@@ -733,6 +734,10 @@ public class AccordService implements IAccordService, Shutdownable
         // stores that are added from here on bootstrap the ranges they gain with their topology change
         CommandStore[] restored = node.commandStores().all();
         finishTopologyInitialization();
+        if (topology().current().hardRemovedIds().contains(node.id()) || ClusterMetadata.current().accordNodeInfos.hardRemoved().contains(node.id()))
+            throw new ConfigurationException("This node was marked with nodetool accord mark_hard_removed and can't start again, " +
+                                             "as the other replicas have decided Accord transactions without it. " +
+                                             "Replace it with another node, unless it has been replaced or removed already.");
         WatermarkCollector.fetchAndReportWatermarksAsync(topology())
                           .addCallback((success, failure) -> {
                               topologyService.afterStartup(node);
