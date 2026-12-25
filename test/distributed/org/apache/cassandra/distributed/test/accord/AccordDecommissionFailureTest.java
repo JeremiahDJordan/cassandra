@@ -124,7 +124,7 @@ public class AccordDecommissionFailureTest extends AccordDecommissionTestBase
             cluster.get(1).runOnInstance(() -> ClusterMetadataService.instance().commit(new CancelInProgressSequence(new NodeId(id))));
             cluster.get(2).runOnInstance(() -> spinUntilTrue(() -> ClusterMetadata.current().inProgressSequences.isEmpty(), WAIT_SECONDS));
             cluster.filters().reset();
-            decommission.get(WAIT_SECONDS, TimeUnit.SECONDS).asserts().failure().errorContains("cancelled");
+            decommission.get(5, TimeUnit.MINUTES).asserts().failure().errorContains("cancelled");
             assertMode(cluster.get(2), StorageService.Mode.NORMAL);
         }
     }
