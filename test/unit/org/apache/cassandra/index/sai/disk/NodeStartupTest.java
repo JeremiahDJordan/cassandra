@@ -45,6 +45,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.SSTableComponentsWriter;
 import org.apache.cassandra.index.sai.disk.v1.SSTableIndexWriter;
 import org.apache.cassandra.index.sai.utils.IndexIdentifier;
 import org.apache.cassandra.index.sai.utils.IndexTermType;
@@ -93,8 +94,25 @@ public class NodeStartupTest extends SAITester
                                                                                       .add(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndex.class).onMethod("startPreJoinTask").atExit())
                                                                                       .build();
 
+    private static final Injections.Barrier preJoinStartWaitsForMarker = Injections.newBarrierAwait("pre_join_marker", 1, false)
+                                                                                   .add(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndex.class).onMethod("startPreJoinTask").atEntry())
+                                                                                   .build();
+
+    private static final Injections.Barrier markerReleasesPreJoinStart = Injections.newBarrierCountDown("pre_join_marker", 1, false)
+                                                                                   .add(InvokePointBuilder.newInvokePoint().onClass(IndexDescriptor.class).onMethod("createComponentOnDisk", IndexComponent.class).atExit())
+                                                                                   .build();
+
+    private static final Injections.Barrier buildWaitsAfterMarker = Injections.newBarrierAwait("marker_pre_join", 1, false)
+                                                                              .add(InvokePointBuilder.newInvokePoint().onClass(SSTableComponentsWriter.class).onMethod("complete").after("INVOKE createComponentOnDisk"))
+                                                                              .build();
+
+    private static final Injections.Barrier preJoinFinishReleasesMarker = Injections.newBarrierCountDown("marker_pre_join", 1, false)
+                                                                                    .add(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndex.class).onMethod("startPreJoinTask").atExit())
+                                                                                    .build();
+
     private static final Injections.Barrier[] barriers = new Injections.Barrier[] { preJoinWaitsForBuild, buildReleasesPreJoin, buildWaitsForPreJoin,
-                                                                                    preJoinReleasesBuild, preJoinStartWaitsMidBuild, midBuildReleasesPreJoinStart, midBuildWaitsPreJoinFinish, preJoinFinishReleasesMidBuild
+                                                                                    preJoinReleasesBuild, preJoinStartWaitsMidBuild, midBuildReleasesPreJoinStart, midBuildWaitsPreJoinFinish, preJoinFinishReleasesMidBuild,
+                                                                                    preJoinStartWaitsForMarker, markerReleasesPreJoinStart, buildWaitsAfterMarker, preJoinFinishReleasesMarker
     };
 
     private static final Injections.Counter buildCounter = Injections.newCounter("buildCounter")
@@ -167,7 +185,8 @@ public class NodeStartupTest extends SAITester
     {
         PRE_JOIN_RUNS_AFTER_BUILD(preJoinWaitsForBuild, buildReleasesPreJoin),
         PRE_JOIN_RUNS_BEFORE_BUILD(buildWaitsForPreJoin, preJoinReleasesBuild),
-        PRE_JOIN_RUNS_MID_BUILD(preJoinStartWaitsMidBuild, midBuildReleasesPreJoinStart, midBuildWaitsPreJoinFinish, preJoinFinishReleasesMidBuild);
+        PRE_JOIN_RUNS_MID_BUILD(preJoinStartWaitsMidBuild, midBuildReleasesPreJoinStart, midBuildWaitsPreJoinFinish, preJoinFinishReleasesMidBuild),
+        PRE_JOIN_RUNS_AFTER_GROUP_MARKER(preJoinStartWaitsForMarker, markerReleasesPreJoinStart, buildWaitsAfterMarker, preJoinFinishReleasesMarker);
 
         private final Injection[] injections;
 
@@ -230,6 +249,7 @@ public class NodeStartupTest extends SAITester
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.ALL_EMPTY, StartupTaskRunOrder.PRE_JOIN_RUNS_BEFORE_BUILD, 1, 1, 1, DOCS });
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.ALL_EMPTY, StartupTaskRunOrder.PRE_JOIN_RUNS_AFTER_BUILD, 1, 1, 1, DOCS });
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.ALL_EMPTY, StartupTaskRunOrder.PRE_JOIN_RUNS_MID_BUILD, 1, 1, 1, DOCS });
+        scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.ALL_EMPTY, StartupTaskRunOrder.PRE_JOIN_RUNS_AFTER_GROUP_MARKER, 1, 1, 1, DOCS });
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.PER_SSTABLE_INCOMPLETE, StartupTaskRunOrder.PRE_JOIN_RUNS_BEFORE_BUILD, 1, 1, 1, DOCS });
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.PER_SSTABLE_INCOMPLETE, StartupTaskRunOrder.PRE_JOIN_RUNS_AFTER_BUILD, 1, 1, 1, DOCS });
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.PER_SSTABLE_INCOMPLETE, StartupTaskRunOrder.PRE_JOIN_RUNS_MID_BUILD, 1, 1, 1, DOCS });
@@ -267,9 +287,9 @@ public class NodeStartupTest extends SAITester
         simulateNodeRestart();
 
         Assertions.assertThat(getNotQueryableIndexes()).isEmpty();
+        Assert.assertEquals(expectedDocuments, execute("SELECT * FROM %s WHERE v1 = '0'").size());
         assertTrue(isGroupIndexComplete());
         assertTrue(isColumnIndexComplete());
-        Assert.assertEquals(expectedDocuments, execute("SELECT * FROM %s WHERE v1 = '0'").size());
 
         Assert.assertEquals(builds, buildCounter.get());
         Assert.assertEquals(deletedPerSSTable, deletedPerSStableCounter.get());
