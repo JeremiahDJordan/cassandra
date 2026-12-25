@@ -19,15 +19,20 @@
 package org.apache.cassandra.tcm.sequences;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
@@ -94,13 +99,29 @@ public class DataMovements implements IVerbHandler<DataMovement.Status>
     public static class ResponseTracker
     {
         private final Set<InetAddressAndPort> expected = ConcurrentHashMap.newKeySet();
+        private final Map<InetAddressAndPort, Integer> generations = new HashMap<>();
         private final AsyncPromise<Object> promise = new AsyncPromise<>();
 
         public ResponseTracker(MovementMap movements)
         {
             movements.byEndpoint().forEach((endpoint, epMovements) -> expected.addAll(epMovements.byEndpoint().keySet()));
+            expected.forEach(this::hasRestarted); // remembers their generations
             if (expected.isEmpty())
                 promise.setSuccess(null);
+        }
+
+        /**
+         * @return whether the endpoint has a higher generation than when its generation was first seen here
+         */
+        private boolean hasRestarted(InetAddressAndPort endpoint)
+        {
+            EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+            if (state == null)
+                return false;
+
+            int generation = state.getHeartBeatState().getGeneration();
+            Integer first = generations.putIfAbsent(endpoint, generation);
+            return first != null && generation > first;
         }
 
         public void received(InetAddressAndPort from)
@@ -118,16 +139,35 @@ public class DataMovements implements IVerbHandler<DataMovement.Status>
                 promise.tryFailure(new RuntimeException("Data movement to " + from + " failed, see its log"));
         }
 
-        public void await()
+        /**
+         * Waits until all endpoints have reported. One that restarts has forgotten its movement and never reports, so
+         * that is a failure.
+         */
+        public void await(BooleanSupplier isCancelled)
         {
             try
             {
+                while (!promise.await(1, TimeUnit.SECONDS))
+                {
+                    if (isCancelled.getAsBoolean())
+                        promise.tryFailure(new RuntimeException("The operation was cancelled"));
+
+                    for (InetAddressAndPort endpoint : expected)
+                    {
+                        if (hasRestarted(endpoint))
+                            promise.tryFailure(new RuntimeException("Data movement to " + endpoint + " failed, as it has restarted"));
+                    }
+                }
                 promise.get();
             }
             catch (InterruptedException | ExecutionException e)
             {
                 throw new RuntimeException(e);
             }
+
+            // the last report can arrive after the operation was cancelled
+            if (isCancelled.getAsBoolean())
+                throw new RuntimeException("The operation was cancelled");
         }
 
         public Set<InetAddressAndPort> remaining()

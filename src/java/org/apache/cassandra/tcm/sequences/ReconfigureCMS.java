@@ -29,6 +29,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -88,6 +89,7 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.locator.MetaStrategy.entireRange;
 import static org.apache.cassandra.streaming.StreamOperation.RESTORE_REPLICA_COUNT;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
+import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 
 /**
  * This class is slightly different from most other MultiStepOperations in that it doesn't reify every component
@@ -208,7 +210,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
                 InetAddressAndPort endpoint = metadata.directory.endpoint(activeTransition.nodeId);
                 Replica replica = new Replica(endpoint, entireRange, true);
                 failed = "Some data streaming failed";
-                streamRanges(replica, activeTransition.streamCandidates(metadata.directory));
+                streamRanges(replica, activeTransition.streamCandidates(metadata.directory), transitionCMS::isSuperseded);
             }
             else
             {
@@ -320,7 +322,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
                                                         DatabaseDescriptor.getCmsReconfigurationWaitTimeout(), toRemove, inProgress));
     }
 
-    private static void initiateRemoteStreaming(Replica replicaForStreaming, Set<InetAddressAndPort> streamCandidates)
+    private static void initiateRemoteStreaming(Replica replicaForStreaming, Set<InetAddressAndPort> streamCandidates, BooleanSupplier isCancelled)
     {
         ClusterMetadata metadata = ClusterMetadata.current();
         EndpointsForRange.Builder efr = EndpointsForRange.builder(entireRange);
@@ -330,7 +332,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
                                                           new EndpointsByReplica(Collections.singletonMap(replicaForStreaming, efr.build())))
                                            .build();
 
-        String operationId = replicaForStreaming.toString();
+        String operationId = replicaForStreaming + "-" + nextTimeUUID();
         DataMovements.ResponseTracker responseTracker = DataMovements.instance.registerMovements(RESTORE_REPLICA_COUNT, operationId, movements);
         movements.byEndpoint().forEach((ep, epMovements) -> {
             DataMovement msg = new DataMovement(operationId, RESTORE_REPLICA_COUNT.name(), epMovements);
@@ -341,7 +343,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
 
         try
         {
-            responseTracker.await();
+            responseTracker.await(isCancelled);
         }
         finally
         {
@@ -349,7 +351,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
         }
     }
 
-    public static void streamRanges(Replica replicaForStreaming, Set<InetAddressAndPort> streamCandidates) throws ExecutionException, InterruptedException
+    public static void streamRanges(Replica replicaForStreaming, Set<InetAddressAndPort> streamCandidates, BooleanSupplier isCancelled) throws ExecutionException, InterruptedException
     {
         InetAddressAndPort endpoint = replicaForStreaming.endpoint();
 
@@ -380,7 +382,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
         // We are neither a target, nor a source, so initiate streaming on the target
         else
         {
-            initiateRemoteStreaming(replicaForStreaming, streamCandidates);
+            initiateRemoteStreaming(replicaForStreaming, streamCandidates, isCancelled);
         }
 
     }
