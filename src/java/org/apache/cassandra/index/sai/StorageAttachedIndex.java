@@ -82,8 +82,10 @@ import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.OrderPreservingPartitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.NonTokenizingOptions;
@@ -969,9 +971,6 @@ public class StorageAttachedIndex implements Index
         if (!baseCfs.getTracker().getView().liveMemtables.isEmpty())
             baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED);
 
-        // It is now safe to flush indexes directly from flushing Memtables.
-        initBuildStarted = true;
-
         StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
         assert indexGroup != null : "Index group does not exist for table " + baseCfs.keyspace + '.' + baseCfs.name;
 
@@ -982,8 +981,15 @@ public class StorageAttachedIndex implements Index
         Predicate<SSTableReader> isInTable = sstable -> baseCfs.getTracker().getCompacting().contains(sstable) || baseCfs.getLiveSSTables().contains(sstable);
         List<SSTableReader> nonIndexed = null;
         while (valid && nonIndexed == null)
-            nonIndexed = baseCfs.runWithCompactionsDisabled(() -> valid ? findNonIndexedSSTables(baseCfs, indexGroup, validation) : Collections.emptyList(),
-                                                            isInTable, OperationType.P0, true, false, false);
+            nonIndexed = baseCfs.runWithCompactionsDisabled(() -> {
+                if (!valid)
+                    return Collections.emptyList();
+
+                // It is now safe to flush indexes directly from flushing Memtables.
+                initBuildStarted = true;
+                baseCfs.indexManager.clearIncomplete(indexIdentifier.indexName);
+                return findNonIndexedSSTables(baseCfs, indexGroup, validation);
+            }, isInTable, OperationType.P0, true, false, false);
 
         for (int builds = 0; valid && !nonIndexed.isEmpty(); builds++)
         {
@@ -1006,14 +1012,22 @@ public class StorageAttachedIndex implements Index
         }
     }
 
+    /**
+     * @return whether the SSTable isn't in the view of this index, although it wasn't compacted and the index wasn't dropped
+     */
+    boolean isMissingFromView(SSTableReader sstable)
+    {
+        // Look at the view first, as an SSTable is marked compacted, and a dropped index invalid, before the view loses it
+        return !view().containsSSTable(sstable) && !sstable.isMarkedCompacted() && valid;
+    }
+
     private List<SSTableReader> findMissingFromView(ColumnFamilyStore baseCfs, Set<SSTableReader> sstables)
     {
         List<SSTableReader> missing = new ArrayList<>();
         // The canonical set has the unchanged reader of an SSTable that is being compacted
         for (SSTableReader sstable : baseCfs.getSSTables(SSTableSet.CANONICAL))
         {
-            // Look at the view first, as an SSTable is marked compacted before the view loses it
-            if (sstables.contains(sstable) && !view().containsSSTable(sstable) && !sstable.isMarkedCompacted())
+            if (sstables.contains(sstable) && isMissingFromView(sstable))
                 missing.add(sstable);
         }
         return missing;
@@ -1046,7 +1060,9 @@ public class StorageAttachedIndex implements Index
             if (baseCfs.indexManager.isIndexQueryable(this))
             {
                 logger.debug(indexIdentifier.logMessage("Skipping validation in pre-join task, as the initialization task has already made the index queryable..."));
-                baseCfs.indexManager.makeIndexQueryable(this, Status.BUILD_SUCCEEDED);
+                // Peers don't know the status if gossip wasn't enabled yet when it was set
+                if (Gossiper.instance.isEnabled())
+                    IndexStatusManager.instance.republishLocalIndexStatus();
                 return null;
             }
 
