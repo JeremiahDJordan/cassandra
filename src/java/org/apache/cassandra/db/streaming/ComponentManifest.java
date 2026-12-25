@@ -20,6 +20,7 @@ package org.apache.cassandra.db.streaming;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -63,6 +64,24 @@ public final class ComponentManifest implements Iterable<Component>
             File file = sstable.descriptor.fileFor(component);
             if (!file.exists())
                 continue;
+
+            components.put(component, file.length());
+        }
+
+        return new ComponentManifest(components);
+    }
+
+    static ComponentManifest create(SSTable sstable, Collection<Component> toStream)
+    {
+        // The files of a dropped index can still exist, as a query that uses the index keeps them
+        Set<Component> streamingComponents = sstable.getStreamingComponents();
+        LinkedHashMap<Component, Long> components = new LinkedHashMap<>(toStream.size());
+
+        for (Component component : toStream)
+        {
+            File file = sstable.descriptor.fileFor(component);
+            if (!streamingComponents.contains(component) || !file.exists())
+                throw new IllegalStateException(String.format("Entire SSTable streaming expects %s, but the SSTable no longer has it.", file));
 
             components.put(component, file.length());
         }
