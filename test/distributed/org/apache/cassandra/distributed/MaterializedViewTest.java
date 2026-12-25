@@ -20,9 +20,14 @@ package org.apache.cassandra.distributed;
 
 import org.junit.Test;
 
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.util.File;
 
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public class MaterializedViewTest extends TestBaseImpl
 {
@@ -44,6 +49,31 @@ public class MaterializedViewTest extends TestBaseImpl
             cluster.get(1).startup();
 
             cluster.coordinator(1).execute(withKeyspace("select * from %s.a_view"), ALL);
+        }
+    }
+
+    @Test
+    public void testTemporaryFilesOfViewAreRemovedAtStartup() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(c -> c.set("materialized_views_enabled", true))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            cluster.schemaChange(withKeyspace("CREATE MATERIALIZED VIEW %1$s.a_view AS SELECT * FROM %1$s.tbl WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 1)"), ALL);
+            cluster.get(1).flush(KEYSPACE);
+
+            for (String table : new String[]{ "tbl", "a_view" })
+            {
+                String directory = cluster.get(1).callOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(table).getLiveSSTables().iterator().next().descriptor.directory.absolutePath());
+                File leftover = new File(directory, "leftover" + Descriptor.TMP_EXT);
+                assertTrue(leftover.createFileIfNotExists());
+
+                cluster.get(1).shutdown().get();
+                cluster.get(1).startup();
+                assertFalse(table, leftover.exists());
+            }
         }
     }
 }

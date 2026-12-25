@@ -603,7 +603,8 @@ public final class SystemDistributedKeyspace
         List<LightweightCompressionDictionary> orphaned = new ArrayList<>();
         for (LightweightCompressionDictionary dict : dicts)
         {
-            TableMetadata tableMetadata = ClusterMetadata.current().schema.getTableMetadata(dict.keyspaceName, dict.tableName);
+            KeyspaceMetadata keyspace = ClusterMetadata.current().schema.getKeyspaces().getNullable(dict.keyspaceName);
+            TableMetadata tableMetadata = keyspace == null ? null : keyspace.getTableOrViewNullable(dict.tableName);
             if (tableMetadata == null || !tableMetadata.id.toLongString().equals(dict.tableId))
                 orphaned.add(dict);
         }
