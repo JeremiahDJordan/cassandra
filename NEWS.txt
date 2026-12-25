@@ -167,6 +167,15 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - A node that can't create an index of the schema no longer stops applying cluster metadata changes, and it starts.
+      The index is unavailable on that node. Writes succeed there. Coordinators send queries that use the index to other
+      replicas if they know its status and the index heeds it, which custom indexes don't do by default. The node
+      refuses the queries it still gets, so they fail if too few replicas have the index. This means that CREATE INDEX
+      succeeds although nodes may be unable to create the index. The client gets a warning if that is the case on the
+      node that ran the statement, the nodes log an error, and the status of the index in gossip is BUILD_FAILED.
+      nodetool rebuild_index, a change of the table and a restart try to create the index again. If an SAI index is
+      dropped while it is unavailable on a node, use another name for a new one, as the node may still have the files of
+      the dropped index. Disk errors and corrupt SSTables are still handled by disk_failure_policy. (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
