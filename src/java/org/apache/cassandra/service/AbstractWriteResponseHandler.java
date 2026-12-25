@@ -131,7 +131,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
     private boolean requestedCLAchieved = false;
 
     /**
-     * @param callback           A callback to be called when the write is successful.
+     * @param callback           A callback to be called when the write is successful or can't be any more, see {@link #failureReason()}.
      * @param hintOnFailure
      * @param requestTime
      */
@@ -449,6 +449,27 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
         condition.signalAll();
         if (callback != null)
             callback.run();
+    }
+
+    /**
+     * @return why the consistency level can't be reached any more, or null if it can. If a replica refused the write
+     * because this node was behind, it has caught up, and the reason is {@link RequestFailureReason#COORDINATOR_BEHIND}.
+     */
+    public @Nullable RequestFailureReason failureReason()
+    {
+        if (blockFor() + failures <= candidateReplicaCount())
+            return null;
+
+        boolean isTimeout = true;
+        for (Map.Entry<InetAddressAndPort, RequestFailureReason> entry : getFailureReasonByEndpointMap().entrySet())
+        {
+            if (!waitingFor(entry.getKey()))
+                continue;
+            if (entry.getValue() == COORDINATOR_BEHIND)
+                return COORDINATOR_BEHIND;
+            isTimeout &= entry.getValue() == RequestFailureReason.TIMEOUT;
+        }
+        return isTimeout ? RequestFailureReason.TIMEOUT : RequestFailureReason.UNKNOWN;
     }
 
     /**

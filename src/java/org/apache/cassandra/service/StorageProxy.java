@@ -36,6 +36,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -2772,10 +2773,60 @@ public class StorageProxy implements StorageProxyMBean
 
     // Must be called on a replica of the mutation. This replica becomes the
     // leader of this mutation.
-    public static AbstractWriteResponseHandler<IMutation> applyCounterMutationOnLeader(CounterMutation cm, String localDataCenter, Runnable callback, Dispatcher.RequestTime requestTime)
+    public static void applyCounterMutationOnLeader(CounterMutation cm, String localDataCenter, Consumer<AbstractWriteResponseHandler<?>> callback, Dispatcher.RequestTime requestTime)
     throws UnavailableException, OverloadedException
     {
-        return mutator.mutateCounterOnLeader(cm, localDataCenter, counterWritePerformer, callback, requestTime);
+        LeaderCallback leaderCallback = new LeaderCallback(counterWritePerformer, callback);
+        mutator.mutateCounterOnLeader(cm, localDataCenter, leaderCallback, leaderCallback, requestTime);
+    }
+
+    /**
+     * Sends the result of a counter mutation that this node has applied as the leader to the replicas again, which is
+     * harmless for those that have it.
+     */
+    public static void sendAppliedCounterMutation(CounterMutation cm, String localDataCenter, Consumer<AbstractWriteResponseHandler<?>> callback, Dispatcher.RequestTime requestTime)
+    throws UnavailableException, OverloadedException
+    {
+        cm.clearCachedSerializationsForRetry();
+        LeaderCallback leaderCallback = new LeaderCallback(standardWritePerformer, callback);
+        mutator.mutateStandard(cm.applied(), cm.consistency(), localDataCenter, leaderCallback, leaderCallback, WriteType.COUNTER, requestTime);
+    }
+
+    /**
+     * Calls back at most once, when the write has reached the consistency level or can't reach it any more, with the handler of
+     * the write, or null if a custom {@link Mutator} doesn't use the given performer.
+     */
+    private static class LeaderCallback implements WritePerformer, Runnable
+    {
+        private final WritePerformer performer;
+        private final Consumer<AbstractWriteResponseHandler<?>> callback;
+        private final AtomicBoolean called = new AtomicBoolean();
+        // set before the write starts, as the handler can call back before the write returns
+        private volatile AbstractWriteResponseHandler<IMutation> responseHandler;
+
+        private LeaderCallback(WritePerformer performer, Consumer<AbstractWriteResponseHandler<?>> callback)
+        {
+            this.performer = performer;
+            this.callback = callback;
+        }
+
+        @Override
+        public void apply(IMutation mutation,
+                          ReplicaPlan.ForWrite targets,
+                          AbstractWriteResponseHandler<IMutation> responseHandler,
+                          String localDataCenter,
+                          Dispatcher.RequestTime requestTime) throws OverloadedException
+        {
+            this.responseHandler = responseHandler;
+            performer.apply(mutation, targets, responseHandler, localDataCenter, requestTime);
+        }
+
+        @Override
+        public void run()
+        {
+            if (called.compareAndSet(false, true))
+                callback.accept(responseHandler);
+        }
     }
 
     // Same as applyCounterMutationOnLeader but must with the difference that it use the MUTATION stage to execute the write (while

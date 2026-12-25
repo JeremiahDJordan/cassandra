@@ -19,6 +19,7 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
@@ -37,9 +38,11 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.WriteFailureException;
+import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.utils.AssertionUtils;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_FAIL_WRITES_KS;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -125,6 +128,85 @@ public class CountersTest extends TestBaseImpl
             assertThatThrownBy(() -> cluster.coordinator(1).execute("UPDATE k.t SET total = total + 1 WHERE k = ?", ConsistencyLevel.ONE, notReplicatedOnNode1))
                 .matches(t -> t.getClass().getName().equals(WriteFailureException.class.getName()), "is a WriteFailureException");
         }
+    }
+
+    /**
+     * The leader of a forwarded update has applied it, but the other replica doesn't get the result.
+     */
+    @Test
+    public void testForwardedUpdateFailsIfResultIsNotReplicated() throws Throwable
+    {
+        testForwardedUpdateFailsIfResultIsNotReplicated(null);
+    }
+
+    /**
+     * The update reaches the ideal consistency level, but not the requested one.
+     */
+    @Test
+    public void testForwardedUpdateFailsIfOnlyIdealConsistencyLevelIsReached() throws Throwable
+    {
+        testForwardedUpdateFailsIfResultIsNotReplicated("ONE");
+    }
+
+    private static void testForwardedUpdateFailsIfResultIsNotReplicated(String idealConsistencyLevel) throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(3).withConfig(c -> c.with(GOSSIP, NATIVE_PROTOCOL)
+                                                                 .set("ideal_consistency_level", idealConsistencyLevel)
+                                                                 .set("write_request_timeout", "1s")
+                                                                 .set("counter_write_request_timeout", "10s")).start())
+        {
+            cluster.schemaChange("CREATE KEYSPACE k WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+            cluster.schemaChange("CREATE TABLE k.t (k int PRIMARY KEY, total counter)");
+            int key = keysWithoutReplicaOn(cluster, 1, 1).get(0);
+
+            cluster.filters().verbs(MUTATION_REQ.id).from(2, 3).to(2, 3).drop();
+            assertThatThrownBy(() -> cluster.coordinator(1).execute("UPDATE k.t SET total = total + 1 WHERE k = ?", ConsistencyLevel.QUORUM, key))
+                .is(AssertionUtils.isInstanceof(WriteTimeoutException.class));
+        }
+    }
+
+    /**
+     * The other replica refuses the result of a leader that is behind on the cluster metadata, as the coordinator is.
+     */
+    @Test
+    public void testForwardedUpdateIsReplicatedIfLeaderIsBehind() throws Throwable
+    {
+        Set<Integer> verbs = ImmutableSet.of(MUTATION_REQ.id, MUTATION_RSP.id, COUNTER_MUTATION_RSP.id, FAILURE_RSP.id,
+                                             TCM_FETCH_PEER_LOG_RSP.id, TCM_FETCH_CMS_LOG_RSP.id);
+        try (Cluster cluster = Cluster.build(3).withConfig(c -> c.with(GOSSIP, NATIVE_PROTOCOL).set("storage_compatibility_mode", "NONE")).start())
+        {
+            cluster.schemaChange("CREATE KEYSPACE k WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+            cluster.schemaChange("CREATE TABLE k.t (k int PRIMARY KEY, total counter)");
+
+            List<Integer> keys = keysWithoutReplicaOn(cluster, 3, 20);
+            StringBuilder batch = new StringBuilder("BEGIN COUNTER BATCH ");
+            for (int key : keys)
+                batch.append("UPDATE k.t SET total = total + 1 WHERE k = ").append(key).append("; ");
+            batch.append("APPLY BATCH");
+            cluster.coordinator(3).execute(batch.toString(), ConsistencyLevel.ALL);
+
+            // node2 and node3 learn nothing about the schema change, except from responses to their writes
+            cluster.filters().inbound().from(1).to(2, 3).messagesMatching((from, to, message) -> !verbs.contains(message.verb())).drop();
+            cluster.coordinator(1).execute("ALTER TABLE k.t WITH comment = 'test'", ConsistencyLevel.ONE);
+            assertTrue(epoch(cluster, 2) < epoch(cluster, 1));
+
+            cluster.coordinator(3).execute(batch.toString(), ConsistencyLevel.ALL);
+
+            for (int key : keys)
+                for (int node = 1; node <= 2; node++)
+                    assertRows(cluster.get(node).executeInternal("SELECT total FROM k.t WHERE k = ?", key), row(2L));
+        }
+    }
+
+    private static List<Integer> keysWithoutReplicaOn(Cluster cluster, int node, int count)
+    {
+        List<Integer> keys = new ArrayList<>();
+        for (int key = 0; keys.size() < count; key++)
+        {
+            if (!endpoints(cluster.get(1), key).contains("127.0.0." + node))
+                keys.add(key);
+        }
+        return keys;
     }
 
     private static List<String> endpoints(IInvokableInstance instance, int key)
