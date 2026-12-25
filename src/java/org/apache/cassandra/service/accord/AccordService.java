@@ -334,6 +334,7 @@ public class AccordService implements IAccordService, Shutdownable
     private volatile State state = State.INIT;
 
     private volatile BootstrapReason rebootstrapOnStart;
+    private volatile boolean loggedHardRemoved;
     private final Condition isShutdown = Condition.newOneTimeCondition();
 
     private static final IAccordService NOOP_SERVICE = new NoOpAccordService();
@@ -994,6 +995,11 @@ public class AccordService implements IAccordService, Shutdownable
     private void maybeReportMetadata(ClusterMetadata metadata)
     {
         endpointMapper.updateMapping(metadata);
+        if (!loggedHardRemoved && metadata.accordNodeInfos.hardRemoved().contains(node.id()))
+        {
+            loggedHardRemoved = true;
+            logger.error("This node was marked hard removed for Accord. The other nodes ignore it, so its transactions fail. Stop it, and don't start it again.");
+        }
 
         ActiveEpochs epochs = topology().active();
         if (!metadata.schema.hasAccordKeyspaces() && epochs.isEmpty())
