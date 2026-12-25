@@ -37,6 +37,8 @@ import java.util.stream.Stream;
 import java.util.zip.CRC32;
 import java.util.zip.GZIPInputStream;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
@@ -44,6 +46,7 @@ import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.CC4NodesFileReader;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.utils.FBUtilities;
@@ -144,6 +147,21 @@ public final class DseFixtures
     public static Path nodesLocalAfterTruncate()
     {
         return existing(ROOT.resolve("nodes").resolve(DseVersion.DSE_6_9_26.dir).resolve("local-after-truncate"));
+    }
+
+    /** Rewrites the release in a copy of {@code nodes/local}. */
+    public static void setReleaseVersion(Path local, String release) throws IOException
+    {
+        ObjectMapper mapper = CC4NodesFileReader.createCC4ObjectMapper();
+        Map<String, Object> content = mapper.readValue(Files.readAllBytes(local), new TypeReference<Map<String, Object>>() {});
+        content.put("release_version", release);
+        Files.write(local, mapper.writeValueAsBytes(content));
+    }
+
+    /** The table directories {@code <keyspace>/<table>-<id>} of a DSE 6 node after its first start. */
+    public static List<String> dataDirectories() throws IOException
+    {
+        return Files.readAllLines(existing(ROOT.resolve("system").resolve(DseVersion.DSE_6_9_26.dir).resolve("data-directories.txt")));
     }
 
     /**

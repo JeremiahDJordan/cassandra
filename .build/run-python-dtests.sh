@@ -82,7 +82,16 @@ fi
 [ "x${CASSANDRA_DIR}" != "x" ] || CASSANDRA_DIR="$(readlink -f $(dirname -- "$0")/..)"
 [ "x${CASSANDRA_DTEST_DIR}" != "x" ] || CASSANDRA_DTEST_DIR="$(readlink -f ${CASSANDRA_DIR}/../cassandra-dtest)"
 [ "x${DIST_DIR}" != "x" ] || DIST_DIR="${CASSANDRA_DIR}/build"
-[ "x${TMPDIR}" != "x" ] || { TMPDIR_SET=1 && export TMPDIR="$(mktemp -d ${DIST_DIR}/run-python-dtest.XXXXXX)" ; }
+if [ "x${TMPDIR}" = "x" ] ; then
+    TMPDIR_SET=1
+    # avoid Xmx/Xms/Xmn in the name, older cassandra-env.sh treats them in the gc log path as heap flags
+    TMPDIR="$(mktemp -d ${DIST_DIR}/run-python-dtest.XXXXXX)"
+    while [[ "${TMPDIR##*/}" == *Xm[xsn]* ]] ; do
+        rmdir "${TMPDIR}"
+        TMPDIR="$(mktemp -d ${DIST_DIR}/run-python-dtest.XXXXXX)"
+    done
+    export TMPDIR
+fi
 [ "x${CCM_CONFIG_DIR}" != "x" ] && ls $CCM_CONFIG_DIR
 
 export PYTHONIOENCODING="utf-8"
@@ -106,13 +115,8 @@ ALLOWED_DTEST_VARIANTS="large|latest|upgrade|novnode|latest"
 
 java_version=$(java -version 2>&1 | awk -F '"' '/version/ {print $2}' | awk -F. '{print $1}')
 project_name=$(grep '<project\s*basedir=' build.xml |sed -ne 's/.*name=\"\([^"]*\)\".*/\1/p')
-version=$(grep 'property\s*name=\"base.version\"' ${CASSANDRA_DIR}/build.xml |sed -ne 's/.*value=\"\([^"]*\)\".*/\1/p')
-java_version_default=`grep 'property\s*name="java.default"' ${CASSANDRA_DIR}/build.xml |sed -ne 's/.*value="\([^"]*\)".*/\1/p'`
 
-if { [ "${java_version}" -eq 17 ] || [ "${java_version}" -eq 21 ]; } && [[ "${target}" == "dtest-upgrade" ]] ; then
-    echo "Invalid JDK${java_version}. Only overlapping supported JDKs can be used when upgrading, as the same jdk must be used over the upgrade path."
-    exit 1
-fi
+version=$(grep 'property\s*name=\"base.version\"' ${CASSANDRA_DIR}/build.xml |sed -ne 's/.*value=\"\([^"]*\)\".*/\1/p')
 
 python_version=$(python -V 2>&1 | awk '{print $2}' | awk -F'.' '{print $1"."$2}')
 python_regx_supported_versions="^(3.8|3.9|3.10|3.11)$"
@@ -136,13 +140,19 @@ ant -quiet -silent resolver-dist-lib
 # Set up venv with dtest dependencies
 set -e # enable immediate exit if venv setup fails
 
-# fresh virtualenv and test logs results everytime
-[[ "/" == "${DIST_DIR}" ]] || rm -rf "${DIST_DIR}/venv" "${DIST_DIR}/test/{html,output,logs}"
+# fresh test logs results everytime
+[[ "/" == "${DIST_DIR}" ]] || rm -rf "${DIST_DIR}/test/{html,output,logs}"
 
-# re-use when possible the pre-installed virtualenv found in the cassandra-ubuntu-test docker image
-virtualenv-clone ${BUILD_HOME}/env${python_version} ${DIST_DIR}/venv || virtualenv --python=python${python_version} ${DIST_DIR}/venv
-source ${DIST_DIR}/venv/bin/activate
-pip3 install --exists-action w -r ${CASSANDRA_DTEST_DIR}/requirements.txt
+# fresh virtualenv everytime, unless DTEST_VENV_READY says that it was made for this run, with the requirements installed
+if [ "${DTEST_VENV_READY}" == "yes" ] ; then
+  source ${DIST_DIR}/venv/bin/activate
+else
+  [[ "/" == "${DIST_DIR}" ]] || rm -rf "${DIST_DIR}/venv"
+  # re-use when possible the pre-installed virtualenv found in the cassandra-ubuntu-test docker image
+  virtualenv-clone ${BUILD_HOME}/env${python_version} ${DIST_DIR}/venv || virtualenv --python=python${python_version} ${DIST_DIR}/venv
+  source ${DIST_DIR}/venv/bin/activate
+  pip3 install --exists-action w -r ${CASSANDRA_DTEST_DIR}/requirements.txt
+fi
 pip3 freeze
 
 ################################
@@ -176,11 +186,33 @@ touch ${DIST_DIR}/test_list.txt
 
 [[ $? -eq 0 ]] || { cat ${DIST_DIR}/test_stdout.txt ; exit 1; }
 
+# An empty test_list.txt is a failure
+if [[ ! -s "${DIST_DIR}/test_list.txt" ]] ; then
+    echo "No tests collected for ${DTEST_TARGET} on JDK${java_version}."
+    if [[ "${DTEST_TARGET}" == *"-upgrade"* ]] ; then
+        echo "  Every upgrade path was skipped: upgrade paths are only kept when the jdk is supported on both from/to."
+    fi
+    cat ${DIST_DIR}/test_stdout.txt
+    exit 1
+fi
+
 if [[ "${DTEST_SPLIT_CHUNK}" =~ ^[0-9]+/[0-9]+$ ]]; then
-    split_cmd=split
-    ( split --help 2>&1 ) | grep -q "r/K/N" || split_cmd=gsplit
-    command -v ${split_cmd} >/dev/null 2>&1 || { echo >&2 "${split_cmd} needs to be installed"; exit 1; }
-    SPLIT_TESTS=$(${split_cmd} -n r/${DTEST_SPLIT_CHUNK} ${DIST_DIR}/test_list.txt)
+    # With upgrade_tests/shared_cluster.py, the generated upgrade tests of an upgrade path and number of nodes share a
+    # cluster, so each group of them runs in one split. The other tests are dealt out one by one to the splits after those
+    # of the groups, or to all of them if there are no more splits than groups.
+    [ -f upgrade_tests/shared_cluster.py ] && shared_clusters=1 || shared_clusters=0
+    SPLIT_TESTS=$(awk -v shared="${shared_clusters}" -v part="${DTEST_SPLIT_CHUNK%/*}" -v total="${DTEST_SPLIT_CHUNK#*/}" '
+        { group = shared && match($0, /Nodes[0-9]+RF[0-9]+_Upgrade_[^:]*::/) ? substr($0, RSTART, RLENGTH) : "" }
+        NR == FNR {
+            if (group && !(group in index_of)) index_of[group] = groups++
+            next
+        }
+        {
+            if (group) slot = index_of[group] % total
+            else if (total > groups) slot = groups + others++ % (total - groups)
+            else slot = others++ % total
+            if (slot == part - 1) print
+        }' "${DIST_DIR}/test_list.txt" "${DIST_DIR}/test_list.txt") || exit 1
     if [[ -z "${SPLIT_TESTS}" ]]; then
       # something has to run in the split to generate a nosetest xml result (and to not rerun all tests)
       echo "Hacking ${DTEST_TARGET} to run only first test found as no tests in split ${DTEST_SPLIT_CHUNK} were found: "
@@ -197,7 +229,9 @@ fi
 SPLIT_TESTS="${SPLIT_TESTS//$'\n'/ }"
 
 pytest_results_file="${DIST_DIR}/test/output/nosetests.xml"
-pytest_opts="-vv --log-cli-level=DEBUG --junit-xml=${pytest_results_file} --junit-prefix=${DTEST_TARGET} -s"
+# INFO (not DEBUG): the driver's reconnect loop logs full tracebacks at DEBUG, which
+#  floods the Jenkins console (tens of MB per cell) and the controller's in-memory step log
+pytest_opts="-vv --log-cli-level=INFO --junit-xml=${pytest_results_file} --junit-prefix=${DTEST_TARGET} -s"
 
 echo ""
 echo "pytest ${pytest_opts} --cassandra-dir=${CASSANDRA_DIR} --keep-failed-test-dir ${DTEST_ARGS} ${SPLIT_TESTS}" 

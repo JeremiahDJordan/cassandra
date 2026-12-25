@@ -146,8 +146,9 @@ file, see NO_PEERS_FILE)` or `not used (see UNREADABLE_INPUT)`), the result with
 DSE_6_9` (`DSE_6_8` on DSE 6.8, `none (release not supported)` otherwise). That value turns the DSE 6 compatibility mode
 on and selects the SAI on-disk version HCD 2.0 writes (runbook section 2), unless a selector class is set with
 `-Dcassandra.sai.version.selector.class`, which takes precedence over the mode (runbook section 2 says to leave it
-unset); nothing checks the mode against the DSE release later, so set the value the report gives. The settings to carry
-into HCD 2.0's configuration are in the runbook (section 3b step 3), not in the report.
+unset). On DSE's data HCD 2.0 refuses to start in any other mode, `NONE` included and on a single node too (runbook
+appendix A.1). The settings to carry into HCD 2.0's configuration are in the runbook (section 3b step 3), not in the
+report.
 
 ## 3. Node mode: every finding
 
@@ -855,6 +856,7 @@ The tool sees DSE's files, not the running process, and only one node at a time.
 | Not checked | Where the runbook covers it |
 |---|---|
 | The live state: every node `UN` (`nodetool status`), the schema versions P2 expects (`describecluster`) | P1, P2 |
+| A table compressed with a class HCD 2.0 loads but DSE does not ship (one of your own): the node refuses to start | Appendix B |
 | NodeSync stopped (`nodetool nodesyncservice status`), no compaction or repair running (`compactionstats`) | P4, P6 |
 | No streams (`nodetool netstats`), the DSE hints delivered (the hints directory) | P6, 3b step 0 |
 | DSE's JVM options overriding `storage_port`/`ssl_storage_port`, and the port DSE listens on | Appendix A.11 |

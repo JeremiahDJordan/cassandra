@@ -119,7 +119,7 @@ public class ShadowedReadTimeoutTest extends CQLTester
     private ColumnFamilyStore populateWithStaleIndexEntries() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
-        createIndex("CREATE INDEX ON %s(v)");
+        createIndex("CREATE INDEX ON %s(v) USING 'legacy_local_table'");
         waitForTableIndexesQueryable();
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.disableAutoCompaction();

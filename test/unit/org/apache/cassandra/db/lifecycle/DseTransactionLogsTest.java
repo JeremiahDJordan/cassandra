@@ -730,7 +730,11 @@ public class DseTransactionLogsTest
                 loggers.get(i).setLevel(levels.get(i));
             }
         }
-        return appender.list;
+        // tidiers log on other threads: read the events under the appender's lock
+        synchronized (appender)
+        {
+            return new ArrayList<>(appender.list);
+        }
     }
 
     /**

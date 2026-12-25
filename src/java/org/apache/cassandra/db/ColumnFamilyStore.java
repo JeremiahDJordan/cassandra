@@ -43,6 +43,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
@@ -73,6 +75,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.primitives.Longs;
 import com.google.common.util.concurrent.RateLimiter;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -126,6 +129,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.exceptions.TruncateException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.internal.CassandraIndex;
@@ -160,6 +164,7 @@ import org.apache.cassandra.repair.consistent.admin.PendingStat;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompactionParams.TombstoneOption;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.DseCompressors;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -202,12 +207,14 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Refs;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
+import static java.lang.String.format;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLED_AUTO_COMPACTION_PROPERTY;
 import static org.apache.cassandra.config.CassandraRelevantProperties.MEMTABLE_RECLAIM_THREADS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.UNSAFE_SYSTEM;
 import static org.apache.cassandra.config.DatabaseDescriptor.getFlushWriters;
 import static org.apache.cassandra.db.commitlog.CommitLogPosition.NONE;
+import static org.apache.cassandra.schema.SchemaConstants.FILENAME_LENGTH;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.FBUtilities.now;
@@ -313,6 +320,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     /** Special values used when the local ranges are not changed with ring changes (e.g. local tables). */
     public static final int RING_VERSION_IRRELEVANT = -1;
+    private static final long NEVER_TRUNCATED = Long.MIN_VALUE;
 
     static
     {
@@ -378,6 +386,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      * so anyone else who wants to make sure flush doesn't interfere should as well.
      */
     private final Tracker data;
+
+    // held for writing when a truncation starts and ends, and for reading while streamed data is checked and added
+    private final ReadWriteLock truncationLock = new ReentrantReadWriteLock();
+    private final Condition noRunningTruncations = truncationLock.writeLock().newCondition();
+    private int runningTruncations;
+    // the end of the last truncation that succeeded
+    private long lastTruncationNanos = NEVER_TRUNCATED;
 
     /* The read order, used to track accesses to off-heap memtable storage */
     public final OpOrder readOrdering = new OpOrder();
@@ -595,7 +610,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             CompressionParams params = CompressionParams.fromMap(opts);
             params.validate();
-            metadata.setLocalOverrides(metadata().unbuild().compression(params).build());
+            TableMetadata overridden = metadata().unbuild().compression(params).build();
+            DseCompressors.checkTable(overridden);
+            metadata.setLocalOverrides(overridden);
         }
         catch (ConfigurationException e)
         {
@@ -1759,18 +1776,9 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     /**
      * Insert/Update the column family for this key.
      * Caller is responsible for acquiring Keyspace.switchLock
-     *
      * @param update to be applied
      * @param context write context for current update
-     * @param updateIndexes whether secondary indexes should be updated.
-     *                      When {@code false} this write is treated as a <em>nested</em> write: it skips the
-     *                      memtable pool's room-wait gate ({@link org.apache.cassandra.utils.memory.MemtableAllocator#awaitRoomToStart})
-     *                      and goes straight to {@link Memtable#putNested} instead of {@link Memtable#put}.
-     *                      Callers that pass {@code false} are already executing inside an enclosing mutation
-     *                      (e.g. a legacy 2i index write initiated from {@code indexer.onInserted()} under the
-     *                      base table's memtable-internal locks) and <strong>must not</strong> block for room,
-     *                      because doing so would deadlock the flush write-barrier (CASSANDRA-21019).
-     *                      As a consequence, a nested write may allocate slightly beyond the gated limit.
+     * @param updateIndexes whether secondary indexes should be updated
      */
     public void apply(PartitionUpdate update, CassandraWriteContext context, boolean updateIndexes)
 
@@ -1976,6 +1984,117 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     }
 
     /**
+     * Adds streamed sstables unless this table is being truncated or was truncated since the given time.
+     *
+     * @param sinceNanos the {@code nanoTime} at which the stream started
+     * @param beforeAdd run right before the sstables are added, not run if they aren't
+     * @return whether the sstables were added
+     */
+    public boolean addStreamedSSTables(Collection<SSTableReader> sstables, long sinceNanos, Runnable beforeAdd)
+    {
+        boolean added = data.addSSTables(sstables, OperationType.STREAM, add -> runUnlessTruncated(sinceNanos, () -> {
+            beforeAdd.run();
+            add.run();
+        }));
+        if (added)
+            CompactionManager.instance.submitBackground(this);
+        return added;
+    }
+
+    /**
+     * Runs a step that adds streamed data to this table, unless a truncation of the table is running or has ended since
+     * the given time. A truncation that starts while the step runs waits for it, and then removes what it added.
+     *
+     * @return whether the step was run
+     */
+    public boolean runUnlessTruncated(long sinceNanos, Runnable addData)
+    {
+        truncationLock.readLock().lock();
+        try
+        {
+            if (isTruncatedSince(sinceNanos))
+                return false;
+
+            addData.run();
+            return true;
+        }
+        finally
+        {
+            truncationLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Waits until no truncation of this table is running, but no longer than a client waits for a TRUNCATE.
+     *
+     * @return whether a truncation has succeeded since the given time, and none is running
+     */
+    public boolean awaitTruncation(long sinceNanos)
+    {
+        long deadlineNanos = nanoTime() + DatabaseDescriptor.getTruncateRpcTimeout(TimeUnit.NANOSECONDS);
+        truncationLock.writeLock().lock();
+        try
+        {
+            while (runningTruncations > 0)
+            {
+                if (!Uninterruptibles.awaitUninterruptibly(noRunningTruncations, deadlineNanos - nanoTime(), TimeUnit.NANOSECONDS))
+                    return false;
+            }
+            return isTruncatedSince(sinceNanos);
+        }
+        finally
+        {
+            truncationLock.writeLock().unlock();
+        }
+    }
+
+    /**
+     * @return whether a truncation of this table is running, or one that succeeded has ended since the given time
+     */
+    public boolean isTruncatedSince(long sinceNanos)
+    {
+        truncationLock.readLock().lock();
+        try
+        {
+            return runningTruncations > 0 || lastTruncationNanos != NEVER_TRUNCATED && lastTruncationNanos - sinceNanos >= 0;
+        }
+        finally
+        {
+            truncationLock.readLock().unlock();
+        }
+    }
+
+    private void truncationStarted()
+    {
+        truncationLock.writeLock().lock();
+        try
+        {
+            runningTruncations++;
+        }
+        finally
+        {
+            truncationLock.writeLock().unlock();
+        }
+    }
+
+    private void truncationEnded(boolean succeeded)
+    {
+        truncationLock.writeLock().lock();
+        try
+        {
+            runningTruncations--;
+            if (succeeded)
+                lastTruncationNanos = nanoTime();
+            if (runningTruncations == 0)
+                noRunningTruncations.signalAll();
+        }
+        finally
+        {
+            truncationLock.writeLock().unlock();
+        }
+    }
+
+    /**
      * Calculate expected file size of SSTable after compaction.
      *
      * If operation type is {@code CLEANUP} and we're not dealing with an index sstable,
@@ -2074,7 +2193,15 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (!isIndex() || !SecondaryIndexManager.isIndexColumnFamilyStore(this))
             return false;
 
-        truncateBlocking();
+        try
+        {
+            truncateBlocking();
+        }
+        catch (TruncateException e)
+        {
+            logger.warn("Unable to truncate {} to rebuild index after scrub failure", name, e);
+            return false;
+        }
 
         logger.warn("Rebuilding index for {} because of <{}>", name, failure.getMessage());
 
@@ -2260,10 +2387,10 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         //   2) or we can ensure than any data the filter selects is in the cached partition
 
         // We can guarantee that a partition is fully cached if the number of rows it contains is less than
-        // what we're caching. Wen doing that, we should be careful about expiring cells: we should count
-        // something expired that wasn't when the partition was cached, or we could decide that the whole
-        // partition is cached when it's not. This is why we use CachedPartition#cachedLiveRows.
-        if (cached.cachedLiveRows() < metadata().params.caching.rowsPerPartitionToCache())
+        // what we were caching when it was cached. When doing that, we should be careful about expiring cells: we
+        // should count something expired that wasn't when the partition was cached, or we could decide that the whole
+        // partition is cached when it's not. This is why we use CachedPartition#isFullyCached.
+        if (cached.isFullyCached())
             return true;
 
         // If the whole partition isn't cached, then we must guarantee that the filter cannot select data that
@@ -2481,6 +2608,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             throw new IllegalStateException(String.format("can not take ephemeral snapshot (%s) while ttl is specified too", snapshotName));
         }
 
+        validateSnapshotName(snapshotName);
+
         if (rateLimiter == null)
             rateLimiter = DatabaseDescriptor.getSnapshotRateLimiter();
 
@@ -2501,6 +2630,44 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
 
         return createSnapshot(snapshotName, ephemeral, ttl, snapshottedSSTables, creationTime);
+    }
+
+    private void validateSnapshotName(String snapshotName)
+    {
+        if (snapshotName.contains(File.pathSeparator()))
+        {
+            throw new IllegalArgumentException("Snapshot name cannot contain " + File.pathSeparator());
+        }
+
+        if (snapshotName.equals(".") || snapshotName.equals(".."))
+        {
+            throw new IllegalArgumentException("Snapshot name '" + snapshotName + "' is reserved");
+        }
+
+        if (!CassandraRelevantProperties.SNAPSHOT_NAME_VALIDATION.getBoolean())
+            return;
+
+        // the length of valid snapshot name has to be less than or equal to FILENAME_LEGTH - that is 255 -
+        // we are following the max length as it is in SchemaConstants for table name.
+        if (snapshotName.length() > SchemaConstants.FILENAME_LENGTH)
+        {
+            throw new IllegalArgumentException(format("Snapshot name must not be more than %d characters long for " +
+                                                      "resolved snapshot name (got %d characters for \"%s\")",
+                                                      FILENAME_LENGTH, snapshotName.length(), snapshotName));
+        }
+
+        // Allowed characters are a conservative subset of the AWS S3 "Safe characters" set
+        // (https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html#object-key-guidelines):
+        //   0-9  a-z  A-Z  -  _  .
+        // plus '+', which is not an S3 "Safe character" but can legitimately appear in system
+        // snapshot names via version build metadata (e.g. an upgrade snapshot "<millis>-upgrade-5.0.4+build-...").
+        // The remaining S3-safe characters (! * ' ( )) are intentionally excluded as they are
+        // shell-significant and error-prone in paths, and the path separator '/' is excluded too,
+        // which is what blocks traversal attempts such as "../../mysnapshot"
+        if (!Pattern.compile("[a-zA-Z0-9_.+-]+").matcher(snapshotName).matches())
+        {
+            throw new IllegalArgumentException("Snapshot name contains illegal characters: " + snapshotName);
+        }
     }
 
     protected TableSnapshot createSnapshot(String tag, boolean ephemeral, DurationSpec.IntSecondsBound ttl, Set<SSTableReader> sstables, Instant creationTime) {
@@ -2677,13 +2844,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (!skipMemtable)
         {
             Memtable current = getTracker().getView().getCurrentMemtable();
-            if (!current.isClean())
-            {
-                if (current.shouldSwitch(FlushReason.SNAPSHOT))
-                    FBUtilities.waitOnFuture(switchMemtableIfCurrent(current, FlushReason.SNAPSHOT));
-                else
-                    current.performSnapshot(snapshotName);
-            }
+            if (!current.shouldSwitch(FlushReason.SNAPSHOT) && !current.isClean())
+                current.performSnapshot(snapshotName);
+            // waits for the flushes that are running too, whose rows aren't in the current memtable any more
+            if (hasRowsToFlush())
+                forceBlockingFlush(FlushReason.SNAPSHOT);
         }
         return snapshotWithoutMemtable(snapshotName, predicate, ephemeral, ttl, rateLimiter, creationTime);
     }
@@ -3084,6 +3249,28 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      */
     private void truncateBlocking(boolean noSnapshot)
     {
+        List<ColumnFamilyStore> truncated = Lists.newArrayList(viewManager.allViewsCfs());
+        truncated.add(this);
+
+        // first of all, so that streamed data is either added before and truncated below, or not added
+        for (ColumnFamilyStore cfs : truncated)
+            cfs.truncationStarted();
+
+        boolean succeeded = false;
+        try
+        {
+            truncate(noSnapshot);
+            succeeded = true;
+        }
+        finally
+        {
+            for (ColumnFamilyStore cfs : truncated)
+                cfs.truncationEnded(succeeded);
+        }
+    }
+
+    private void truncate(boolean noSnapshot)
+    {
         // We have two goals here:
         // - truncate should delete everything written before truncate was invoked
         // - but not delete anything that isn't part of the snapshot we create.
@@ -3133,40 +3320,37 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             for (SSTableReader sstable : cfs.getLiveSSTables())
                 now = Math.max(now, sstable.maxDataAge);
         truncatedAt = now;
-
-        Runnable truncateRunnable = new Runnable()
+        Throwable failure = null;
+        try
         {
-            @Override
-            public void run()
-            {
-                log.log("Truncating {}.{} with truncatedAt={}", getKeyspaceName(), getTableName(), truncatedAt);
-                // since truncation can happen at different times on different nodes, we need to make sure
-                // that any repairs are aborted, otherwise we might clear the data on one node and then
-                // stream in data that is actually supposed to have been deleted
-                ActiveRepairService.instance().abort((prs) -> prs.getTableIds().contains(metadata.id),
-                                                   "Stopping parent sessions {} due to truncation of tableId="+metadata.id);
-                data.notifyTruncated(replayAfter, truncatedAt);
+            // run with sstable reloading disabled so that remote storage does not reload sstables we are discarding
+            Boolean[] result = new Boolean[1];
+            storageHandler.runWithReloadingDisabled(() -> {
+                result[0] = runWithCompactionsDisabled(() -> runTruncate(truncatedAt, noSnapshot, replayAfter), OperationType.P0, true, true, AbstractTableOperation.StopTrigger.TRUNCATE);
+            });
+            Boolean succeeded = result[0];
+            // null means compactions couldn't be disabled, not failure of the truncate work itself
+            if (succeeded == null)
+                failure = new TruncateException("Unable to stop in-progress compactions. Please retry when current compaction tasks have completed or overall system load has decreased.");
+            else if (!succeeded)
+                failure = new TruncateException("Truncate failed.");
+        }
+        catch (Throwable t)
+        {
+            failure = t;
+        }
 
-                if (!noSnapshot && isAutoSnapshotEnabled())
-                    snapshot(Keyspace.getTimestampedSnapshotNameWithPrefix(name, SNAPSHOT_TRUNCATE_PREFIX), DatabaseDescriptor.getAutoSnapshotTtl());
+        try
+        {
+            viewManager.build();
+        }
+        catch (Throwable t)
+        {
+            failure = merge(failure, t);
+        }
 
-                discardSSTables(truncatedAt);
+        maybeFail(failure);
 
-                indexManager.truncateAllIndexesBlocking(truncatedAt);
-                viewManager.truncateBlocking(replayAfter, truncatedAt);
-
-                SystemKeyspace.saveTruncationRecord(metadata.id, truncatedAt, replayAfter);
-                logger.trace("cleaning out row cache");
-                invalidateCaches();
-
-            }
-        };
-
-        storageHandler.runWithReloadingDisabled(() -> {
-            runWithCompactionsDisabled(FutureTask.callable(truncateRunnable), OperationType.P0, true, true, AbstractTableOperation.StopTrigger.TRUNCATE);
-        });
-
-        viewManager.build();
         log.log("Truncate of {}.{} is complete", getKeyspaceName(), name);
     }
 
@@ -3176,6 +3360,30 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             return logger::debug;
         else
             return logger::info;
+    }
+
+    private boolean runTruncate(long truncatedAt, boolean noSnapshot, CommitLogPosition replayAfter)
+    {
+        truncateLogger().log("Truncating {}.{} with truncatedAt={}", getKeyspaceName(), getTableName(), truncatedAt);
+        // since truncation can happen at different times on different nodes, we need to make sure
+        // that any repairs are aborted, otherwise we might clear the data on one node and then
+        // stream in data that is actually supposed to have been deleted
+        ActiveRepairService.instance().abort((prs) -> prs.getTableIds().contains(metadata.id),
+                                             "Stopping parent sessions {} due to truncation of tableId=" + metadata.id);
+        data.notifyTruncated(replayAfter, truncatedAt);
+
+        if (!noSnapshot && isAutoSnapshotEnabled())
+            snapshot(Keyspace.getTimestampedSnapshotNameWithPrefix(name, SNAPSHOT_TRUNCATE_PREFIX), DatabaseDescriptor.getAutoSnapshotTtl());
+
+        discardSSTables(truncatedAt);
+
+        indexManager.truncateAllIndexesBlocking(truncatedAt);
+        viewManager.truncateBlocking(replayAfter, truncatedAt);
+
+        SystemKeyspace.saveTruncationRecord(metadata.id, truncatedAt, replayAfter);
+        logger.trace("cleaning out row cache");
+        invalidateCaches();
+        return true;
     }
 
     /**
@@ -3275,7 +3483,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 // interrupt in-progress compactions
                 CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation, trigger);
 
-                CompactionManager.instance.waitForCessation(toInterruptFor, sstablesPredicate);
+                // keep interrupting until done, as operations holding matching sstables may start new tasks meanwhile
+                CompactionManager.instance.waitForCessation(toInterruptFor, sstablesPredicate, interruptValidation, trigger);
 
                 // doublecheck that we finished, instead of timing out
                 if (!allCompactionsFinished(toInterruptFor, sstablesPredicate))
@@ -3713,6 +3922,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     public boolean isIndex()
     {
         return metadata().isIndex();
+    }
+
+    /**
+     * @return true if the table or one of its index tables has rows in a memtable, also in one that is being flushed
+     */
+    private boolean hasRowsToFlush()
+    {
+        for (ColumnFamilyStore cfs : concatWithIndexes())
+        {
+            View view = cfs.getTracker().getView();
+            if (!view.getCurrentMemtable().isClean() || view.liveMemtables.size() > 1 || !view.flushingMemtables.isEmpty())
+                return true;
+        }
+        return false;
     }
 
     public Iterable<ColumnFamilyStore> concatWithIndexes()

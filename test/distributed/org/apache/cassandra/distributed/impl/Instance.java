@@ -27,6 +27,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.security.Permission;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -54,6 +55,7 @@ import org.slf4j.LoggerFactory;
 import io.netty.util.concurrent.GlobalEventExecutor;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.auth.AuthCache;
+import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.batchlog.Batch;
 import org.apache.cassandra.batchlog.BatchlogManager;
 import org.apache.cassandra.concurrent.ExecutorFactory;
@@ -102,6 +104,7 @@ import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.hints.DTestSerializer;
 import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -123,6 +126,7 @@ import org.apache.cassandra.schema.MigrationCoordinator;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspace;
+import org.apache.cassandra.repair.autorepair.AutoRepair;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.CassandraDaemon;
 import org.apache.cassandra.service.ClientState;
@@ -182,6 +186,8 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
  */
 public class Instance extends IsolatedExecutor implements IInvokableInstance
 {
+    static final long ROLE_SETUP_DELAY_MS = 500; // down from 10s default
+
     private Logger inInstancelogger; // Defer creation until running in the instance context
     public final IInstanceConfig config;
     private volatile boolean initialized = false;
@@ -556,7 +562,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     {
         if (DatabaseDescriptor.isDaemonInitialized())
             MessagingService.instance().versions.set(toCassandraInetAddressAndPort(endpoint), version);
-        else
+        else if (inInstancelogger != null)
             inInstancelogger.warn("Skipped setting messaging version for {} to {} as daemon not initialized yet. Stacktrace attached for debugging.",
                         endpoint, version, new RuntimeException());
     }
@@ -635,9 +641,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 LoggingSupportFactory.getLoggingSupport().onStartup();
 
                 FileUtils.setFSErrorHandler(new DefaultFSErrorHandler());
+                CassandraDaemon.getInstanceForTesting().runStartupChecksBeforeCommitLogStart();
                 CassandraDaemon.getInstanceForTesting().migrateSystemDataIfNeeded();
                 CassandraDaemon.logSystemInfo(inInstancelogger);
-                CassandraDaemon.getInstanceForTesting().runStartupChecksBeforeCommitLogStart();
                 CommitLog.instance.start();
 
                 // MessagingService setup needs to be configured before any interaction with Schema because Schema
@@ -759,7 +765,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                     }
                     JVMStabilityInspector.removeShutdownHooks();
 
-                    Gossiper.waitToSettle();
+                    // by name, as this instance's class loader has its own Cluster
+                    if (cluster.getClass().getName().equals(Cluster.class.getName()))
+                        waitForGossipToSettle(cluster);
+                    else
+                        Gossiper.waitToSettle();
                 }
                 else
                 {
@@ -815,6 +825,22 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         initialized = true;
     }
 
+    /**
+     * As {@link Gossiper#waitToSettle()}, but over as soon as this node and the nodes that finished their startup have
+     * the same gossip state.
+     */
+    private void waitForGossipToSettle(ICluster<? extends IInstance> cluster)
+    {
+        GossipHelper.waitToSettle(() -> {
+            List<IInvokableInstance> nodes = new ArrayList<>();
+            nodes.add(this);
+            cluster.stream()
+                   .filter(peer -> peer.config().num() != config.num() && !peer.isShutdown() && peer.liveMemberCount() > 0)
+                   .forEach(peer -> nodes.add((IInvokableInstance) peer));
+            return nodes;
+        });
+    }
+
     private synchronized void startJmx()
     {
         this.isolatedJmx = new IsolatedJmx(this, inInstancelogger);
@@ -860,9 +886,14 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     @Override
     public void postStartup()
     {
-        sync(() ->
-            StorageService.instance.doAuthSetup(false)
-        ).run();
+        sync(() -> {
+            StorageService.instance.doAuthSetup(false);
+
+            // the reads and writes of the default role's setup would disturb a test: wait for its first run, on the same thread
+            if (config.has(GOSSIP) && AuthKeyspace.SUPERUSER_SETUP_DELAY <= ROLE_SETUP_DELAY_MS)
+                FBUtilities.waitOnFuture(ScheduledExecutors.optionalTasks.schedule(() -> {}, AuthKeyspace.SUPERUSER_SETUP_DELAY, TimeUnit.MILLISECONDS),
+                                         Duration.ofMinutes(1));
+        }).run();
     }
 
     private Config loadConfig(IInstanceConfig overrides)
@@ -883,7 +914,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     public Future<Void> shutdown(boolean graceful)
     {
         inInstancelogger.info("Shutting down instance {} / {}", config.num(), config.broadcastAddress().getHostString());
-        if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean())
+        // a drained node has already flushed every keyspace and shut down its flush executors
+        if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean() && !StorageService.instance.isDrained())
             flush(SchemaKeyspace.metadata().name);
 
         Future<?> future = async((ExecutorService executor) -> {
@@ -929,7 +961,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> Gossiper.instance.stopShutdownAndWait(1L, MINUTES),
                                 CompactionManager.instance::forceShutdown,
                                 () -> BatchlogManager.instance.shutdownAndWait(1L, MINUTES),
-                                shutdownHints,
+                                HintsService.instance::pauseDispatch,
                                 () -> CompactionLogger.shutdownNowAndWait(1L, MINUTES),
                                 () -> AuthCache.shutdownAllAndWait(1L, MINUTES),
                                 () -> Sampler.shutdownNowAndWait(1L, MINUTES),
@@ -947,7 +979,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> DiagnosticSnapshotService.instance.shutdownAndWait(1L, MINUTES),
                                 () -> shutdownAndWait(Collections.singletonList(ActiveRepairService.repairCommandExecutor())),
                                 () -> ActiveRepairService.instance().shutdownNowAndWait(1L, MINUTES),
-                                () -> SnapshotManager.shutdownAndWait(1L, MINUTES)
+                                () -> AutoRepair.instance.shutdownBlocking(),
+                                () -> SnapshotManager.shutdownAndWait(1L, MINUTES),
+                                () -> IndexStatusManager.instance.shutdownAndWait(1L, MINUTES)
             );
 
             internodeMessagingStarted = false;
@@ -960,6 +994,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> Stage.shutdownAndWait(1L, MINUTES),
                                 () -> SharedExecutorPool.SHARED.shutdownAndWait(1L, MINUTES)
             );
+
+            // HintsService must shut down after Stage, or threads from the latter may write to a buffer it has freed.
+            error = parallelRun(error, executor, shutdownHints);
 
             // The deletions of the sstables a compaction made obsolete run on the non-periodic tasks executor, queued
             // when the last reference to each goes, and SSTableReader.GlobalTidy deletes nothing for a descriptor that

@@ -25,6 +25,7 @@ import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
 import org.apache.cassandra.service.DseUpgradeMarker;
 
@@ -59,6 +60,7 @@ public class Dse6ModeToUpgradingTest extends DseModeToUpgradingTestBase
                 cluster.startup();
                 init(cluster, NODES);
                 createTables(cluster);
+                createDseTableDirectories(cluster, DseFixtures.dataDirectories());
                 for (IInvokableInstance instance : cluster)
                     restart(instance, "DSE_6_9");
             }

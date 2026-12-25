@@ -96,6 +96,50 @@ Behaviour that differs from HCD 1.2:
       for a new column, ALTER TYPE rejects adding a field with a duration to a user type where a column sorts its
       values, even a column that already has such a duration, and slice restrictions and CREATE INDEX on such a column
       are still rejected.
+    - Compressed and encrypted SSTable writers honour `trickle_fsync` (CASSANDRA-21487), which is `true` in the
+      default cassandra.yaml: SSTable writes of compressed or encrypted tables (flush, compaction, streaming that
+      doesn't stream entire SSTables) fdatasync the data file, and the partition and row index files when indexes are
+      encrypted, every `trickle_fsync_interval` (10 MiB by default) of uncompressed data. HCD 1.2 ignored
+      `trickle_fsync` for these files. Set `trickle_fsync: false` to turn it off.
+    - Native transport connections that don't reach READY (TLS handshake, STARTUP and authentication) within
+      `native_transport_auth_timeout` (15 s by default) are closed without an error (CASSANDRA-21756). Set it to
+      `0ms` to turn it off.
+    - A native protocol v5 request that fits in one frame but is larger than `native_transport_max_message_size` is
+      refused with an error and the connection stays open (CASSANDRA-21956). On a connection that doesn't throw on
+      overload (THROW_ON_OVERLOAD in STARTUP, or `native_transport_throw_on_overload` when STARTUP doesn't set it), a
+      v5 request beyond `native_transport_max_request_data_in_flight` or
+      `native_transport_max_request_data_in_flight_per_ip` is processed once earlier requests release their bytes,
+      and the connection stops reading until then, instead of being processed beyond the limit.
+    - A STARTUP message with more than 64 options, an option key longer than 256 bytes, an option value longer than
+      1024 bytes, or a key or value with a control character is refused with a protocol error (CASSANDRA-21755).
+      The limits are the system properties `cassandra.startup_client_option.max_count`,
+      `cassandra.startup_client_option.key_max_length` and `cassandra.startup_client_option.value_max_length`; a
+      negative value means no limit.
+
+5.0.10
+======
+
+New features
+------------
+    - The UnifiedCompactionStrategy table option max_sstables_per_shard_factor accepts 0, which turns off the
+      compaction of all sstables of a shard that holds more than this factor times the level's fanout sstables.
+      (CASSANDRA-21615)
+
+Upgrading
+---------
+    - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
+      deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
+      while a rollback to 4.0 is possible. (CASSANDRA-21956)
+    - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
+      return the same value as the address column. This avoids the risk of client connections overwhelming
+      DNS. (CASSANDRA-21539)
+    - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor to 0 until every node
+      runs this version or later. Earlier versions reject 0. When one of them coordinates a schema change that
+      validates the whole table definition, such as ALTER TABLE ... ADD, it rejects the change for any table that
+      sets the option to 0. Before downgrading, set the option to 1 or more on those tables. (CASSANDRA-21615)
+    - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
+      the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
+      bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
 
 5.0.9
 =====
@@ -197,12 +241,28 @@ Upgrading
       in UPGRADING once every node ran 5.0, although the nodes still in HCD_1 or CASSANDRA_4 stored such expirations in
       formats that read them back as invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter and the offline
       tools apply the limit of their configured mode too (see below).
+    - A node refuses to start on the data of a DataStax Enterprise 5.1, 6.8 or 6.9 node in any other
+      storage_compatibility_mode than the one of its DSE release: DSE_5_1, DSE_6_8 or DSE_6_9. This holds for HCD_1, the
+      mode of the shipped cassandra.yaml, and for UPGRADING and NONE too, and for a single node: it can no longer go
+      straight from DSE to NONE, but starts in its DSE mode first, then in UPGRADING, then in NONE
+      (docs/dse-to-cc5/RUNBOOK-DSE51.md and RUNBOOK-DSE6.md). Earlier releases started outside the DSE modes, and
+      could leave data on which neither the DSE mode nor DSE itself started. The refusal comes before the node changes
+      an existing file (it creates configured directories that do not exist) and names the mode to set ("nodes/local in
+      the metadata directory names DSE release ..." or "The data directories are those of a DSE ... node"). A node also
+      refuses to start on data of a DSE 6 release other than 6.8 and 6.9, on data of DSE 6 when metadata_directory is
+      not DSE's, and, whatever its data, when it cannot read its metadata or data directories ("Unable to check ..."). A
+      node upgraded from DSE starts in UPGRADING and NONE once a start in its DSE mode has replayed the commit log. The
+      refusals hold for the first start on DSE's data, with a metadata_directory without the files of another
+      installation; after it they depend on metadata_directory, which must stay the same through the whole upgrade.
     - In storage_compatibility_mode DSE_6_8, DSE_6_9 and DSE_5_1, a coordinator refuses a read with a LIKE pattern
       other than a prefix ('ab%'), suffix ('%ab') or substring ('%ab%') match, such as 'a_b', 'a%b', '%a_b%' or a
       pattern without wildcards: DSE replicas would answer it with wrong rows. In DSE_5_1 it also refuses a read whose
       replicas filter an IN restriction (on a regular column, on a partition key column when the partition key is not
       fully restricted, or on a clustering column that follows an unrestricted one): DSE 5.1 replicas fail it. An IN
       that selects partitions or rows by their key is served. Both are served again from UPGRADING.
+    - In storage_compatibility_mode DSE_6_8, DSE_6_9 and DSE_5_1, auto-repair scheduling (auto_repair.enabled, with
+      -Dcassandra.autorepair.enable=true) is refused at startup and through JMX: system_distributed keeps the
+      definition DSE wrote, without the auto-repair tables, until UPGRADING.
     - The offline tools that write sstables (sstableupgrade, sstablescrub, sstablesplit) and clients such as
       CQLSSTableWriter write what a node in their configured storage compatibility mode writes: the
       storage_compatibility_mode of the cassandra.yaml they read or, for a client, the system property
@@ -253,6 +313,119 @@ Upgrading
         partition instead of the row an index identified; the query now reads the row the index identified.
       - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
         or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
+    - nodetool relocatesstables, and nodetool compact of a table that does not use UnifiedCompactionStrategy, now fail
+      with an error if the running compactions of the table can not be stopped. Before, relocatesstables reported
+      success although nothing was done.
+    - TRUNCATE fails if a node that owns data is not alive, also where it left the node out without an error before.
+      It is also sent to nodes that are joining, and data of a table that is being streamed to a node while the table
+      is truncated is not added any more. A bootstrap, rebuild, decommission or move discards it and goes on, or fails
+      if the truncation fails on that node or the node has to wait for it longer than truncate_request_timeout. A
+      repair or bulk load (sstableloader) of the table fails. A decommission, move or repair also fails if the table
+      is truncated between the start of the operation and the sending of its data. An operation that failed has to be
+      run again: a bootstrap with "nodetool bootstrap resume", and a move after a restart of the node. Before, the
+      truncated rows came back in all of these cases. They still do while the node that sends the data or the one that
+      receives it is not upgraded yet, and can when the node that sends the data is truncated later than the one that
+      receives it, or with the files of a bulk load that starts to send them after the TRUNCATE. A view update that
+      was sent before the TRUNCATE and arrives after it can also leave a row in a materialized view.
+    - A repair or bulk load (sstableloader) of a table with materialized views now flushes the views too, and reports
+      success only after the table and its views are flushed. Before, rows of a view were lost if the node stopped
+      before the view was flushed for another reason. This is one more flush for each view and one of system.batches
+      for each stream session and table, so a repair with many sessions can leave more small sstables in the views and
+      in system.batches.
+    - Setting the native transport timeout at runtime, with setNativeTransportTimeoutMillis of the JMX MBean
+      `org.apache.cassandra.db:type=StorageService`, now takes effect: it changes the deadlines of requests, load
+      shedding and when a queued request is refused. Before, a node kept using the timeout it had at its first request,
+      although the getter returned the new one.
+    - A full repair with --sequential or --dc-parallel that is limited with -local, -dc or -hosts could leave out part
+      of the data and still report success. Run such repairs again once all nodes are upgraded, if possible within
+      gc_grace_seconds, as deleted data can come back otherwise. Until then, use the default parallel repair of
+      nodetool for them. This includes full repairs that a tool starts through JMX with dataCenters or hosts, unless it
+      sets parallelism to parallel: sequential is the default there. Let such tools set it until all nodes are
+      upgraded. A sequential or DC-parallel full repair of several tables now takes a snapshot of each table; before,
+      only of the first one.
+    - An incremental repair with --push no longer marks sstables as repaired. It copies data only from the node that
+      coordinates it to the others. That node can miss data that the others have, and later incremental repairs skipped
+      it. If you ran such repairs without -hosts, -dc and -local, run a full repair (nodetool repair -full) on each
+      node that coordinated one, of all ranges that they covered. Do it before the tombstones in them reach
+      gc_grace_seconds if possible, as deleted data can come back otherwise. Until all nodes are upgraded, use --push
+      only with -full.
+    - ANN options, index hints and SAI optimizer options, which need messaging versions DS 11, DS 12 and DS 20, are
+      checked when the query runs against the nodes it can contact: only this node at NODE_LOCAL, the nodes of this
+      node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node in the ring otherwise, whether or not
+      it is a replica of the keyspace. Earlier releases checked every node in the ring whatever the consistency level,
+      so a LOCAL_* or NODE_LOCAL query is now accepted while another datacenter still runs an earlier release, and a
+      NODE_LOCAL query while another node of this datacenter does. Index hints are no longer also checked when the
+      query is prepared. A node counts by the version it announced and the messaging connections to it, where earlier
+      releases counted only the connections, and so does a live node whose version isn't known yet. In the DSE
+      compatibility modes, the DSE read guard refuses these queries instead, whatever the peers, with its message, and
+      nodetool compatstatus counts them, except at NODE_LOCAL, on virtual tables, or when the option has no effect, as
+      an index hint without a restriction to filter by. The peers aren't checked for queries on local system and
+      virtual tables.
+      The new new_feature_peer_version_check setting in cassandra.yaml (messaging, the default, or none, also set at
+      runtime through the StorageService MBean) turns these checks off with none: a read with these options then fails
+      on an older node.
+    - In storage_compatibility_mode HCD_1 and CASSANDRA_4 and the DSE compatibility modes, CREATE TABLE, ALTER TABLE,
+      CREATE MATERIALIZED VIEW and ALTER MATERIALIZED VIEW refuse allow_auto_snapshot = false and
+      incremental_backups = false: HCD 1.2, Cassandra 4.x and DSE have neither column in system_schema.tables and
+      system_schema.views and can't load a schema that has them, and the schema has them only for false. A table or
+      view that already has either option false, set in these modes by an earlier build, can't go back to HCD 1.2:
+      setting it to true removes it from the schema row, but the schema sstables still name the column. Set the
+      options once every node runs in UPGRADING or NONE.
+    - In storage_compatibility_mode HCD_1 and CASSANDRA_4 and the DSE compatibility modes, the memtable option in the
+      schema and in DESCRIBE leaves out the parameters of SkipListMemtable, TrieMemtable and TrieMemtableStage1, such
+      as shards: HCD 1.2 can't load a table that has them. This release still uses those of cassandra.yaml. A table or
+      view created by an earlier build with such parameters keeps them in the schema until its next ALTER: alter it
+      before a node goes back to HCD 1.2.
+    - SELECT queries with a function in GROUP BY, such as GROUP BY k, floor(c, 1h), are rejected with an
+      InvalidRequestException while the query can contact a node on a messaging version before 5.0: only this node at
+      NODE_LOCAL, the nodes of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node in the
+      ring otherwise, whether or not it is a replica of the keyspace. A node counts by the version it announced and
+      the messaging connections to it, and so does a live node whose version isn't known yet. A query that reads
+      nothing, such as one with an empty IN, isn't refused. DataStax 4.0 (HCD 1.x) replicas can't read such a query and
+      failed it. new_feature_peer_version_check: none turns the check off; a read that then reaches such a node fails
+      for that replica. In the DSE compatibility modes, the DSE read guard refuses such a query instead, whatever the
+      peers, except at NODE_LOCAL and on virtual tables.
+    - During an upgrade from DataStax 4.0 (HCD 1.x), its nodes must announce their default messaging version: 5.0
+      recognizes them by it. Lowering it with -Dds.current_messaging_version is not supported.
+
+5.0.8
+======
+
+New features
+------------
+    - CEP-37 Auto Repair is a fully automated scheduler that provides repair orchestration within Apache Cassandra. This
+    significantly reduces operational overhead by eliminating the need for operators to deploy external tools to submit
+    and manage repairs. See
+    https://cwiki.apache.org/confluence/display/CASSANDRA/CEP-37+Apache+Cassandra+Unified+Repair+Solution for more
+    details on the motivation and design.
+
+Upgrading
+---------
+    - The auto-repair feature requires enabling the JVM property `cassandra.autorepair.enable=true` (add
+      `-Dcassandra.autorepair.enable=true` to JVM options) before starting the node. This property creates the required
+      schema elements for auto-repair, including the auto_repair column in system_schema.tables and system_schema.views,
+      as well as the auto_repair_history and auto_repair_priority tables in system_distributed. After enabling this
+      property, you still need to enable auto-repair scheduling either in cassandra.yaml under the `auto_repair` section
+      or at runtime via JMX.
+
+      Users who do not intend to use auto-repair can leave this property disabled (the default) to maintain schema
+      compatibility with pre-5.0.8 nodes during rolling upgrades. This property must be set consistently across all
+      nodes before startup and cannot be changed at runtime.
+
+      WARNING: This property is non-reversible. Once enabled, it cannot be disabled. Attempting to start a node
+      with `cassandra.autorepair.enable=false` after it was previously enabled will cause the node to fail during
+      initialization due to schema incompatibility (the persisted schema contains auto-repair columns that are not
+      recognized when the property is disabled). To disable auto-repair scheduling after the property has been
+      enabled, use cassandra.yaml or JMX instead of changing the JVM property.
+
+      IMPORTANT: The `cassandra.autorepair.enable` property must be enabled consistently across all nodes in the
+      cluster before any schema changes are made. When some nodes have the property enabled and others do not, the
+      system_distributed keyspace schema generation will differ between nodes (generation 7 with auto-repair vs
+      generation 6 without), causing schema disagreement. This is similar to what happens during a major version
+      upgrade when new system tables are added. Any schema change (e.g. CREATE KEYSPACE) attempted while nodes
+      are in this inconsistent state will time out and schema versions will not converge until all nodes are
+      brought up with the same setting. Once all nodes have the property set consistently, schema will converge
+      automatically.
 
 5.0.7
 ======

@@ -278,11 +278,22 @@ public class BaseCompactionStrategyTest
 
         when(ret.getInterval()).thenReturn(Interval.create(first, last, ret));
         when(ret.estimatedKeys()).thenReturn(ShardManager.PER_PARTITION_SPAN_THRESHOLD * 2);
+        when(ret.getEstimatedPartitionSize()).thenReturn(null); // ShardManager.partitionCount falls back to estimatedKeys
 
         diskIndexMap.put(ret, diskIndex);
         if (diskIndex >= diskIndexes)
             diskIndexes = diskIndex + 1;
         return ret;
+    }
+
+    Token diskStart(int diskIndex)
+    {
+        return diskBoundaryPositions == null || diskIndex == 0 ? partitioner.getMinimumToken() : diskBoundaryPositions.get(diskIndex - 1);
+    }
+
+    Token diskEnd(int diskIndex)
+    {
+        return diskBoundaryPositions == null ? partitioner.getMaximumToken() : diskBoundaryPositions.get(diskIndex);
     }
 
     List<SSTableReader> mockSSTables(int numSSTables, long bytesOnDisk, double hotness, long timestamp)
@@ -292,8 +303,8 @@ public class BaseCompactionStrategyTest
 
     List<SSTableReader> mockSSTables(int numSSTables, long bytesOnDisk, double hotness, long timestamp, int diskIndex, boolean repaired, TimeUUID pendingRepair)
     {
-        final Token minimumToken = partitioner.getMinimumToken();
-        final Token maximumToken = partitioner.getMaximumToken();
+        final Token minimumToken = diskStart(diskIndex);
+        final Token maximumToken = diskEnd(diskIndex);
         DecoratedKey first = new BufferDecoratedKey(partitioner.split(minimumToken, maximumToken, 0.000001 + random.nextDouble() * 0.0002),
                                                     ByteBuffer.allocate(0));
         DecoratedKey last = new BufferDecoratedKey(partitioner.split(minimumToken, maximumToken, 0.999999 - random.nextDouble() * 0.0002),

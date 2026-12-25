@@ -194,6 +194,11 @@ primary key liveness; rows whose hidden cell differs (base rows written by `UPDA
 or expiring `v`) are not in it. The upgrade from DSE does not support materialized views (they are
 dropped on DSE before it): these files record what DSE writes for one.
 
+## `system/dse-6.9.26/data-directories.txt`
+
+The table directories of a node started from the 6.9.26 install (Cassandra workload): `ls -d */*` in its data
+directory. DSE 6.8.66 makes the same.
+
 ## `system/dse-6.9.26/local-7ad54392bcdd35a684174e047860b377/`
 
 `bb-17-bti-Statistics.db`: the statistics component, alone, of the `system.local` sstable a DSE 6.9.26 node wrote by
@@ -562,6 +567,9 @@ path it prints on the `SSTable:` line was cut to `system/<table dir>/<sstable>`.
 node's single file the header lines are `=== compacted/<table dir>/<Data file>` and
 `=== flushed/<table dir>/<Data file>`. `workloads` is a
 `frozen<set<text>>` in both tables.
+
+`system/dse-5.1.51/data-directories.txt` lists the table directories of another node, started once from the
+`dse-server:5.1.51` image as it is (Cassandra workload, no client): `ls -d */*` in its data directory.
 
 ### `sstables/dse-5.1.51-user/`
 

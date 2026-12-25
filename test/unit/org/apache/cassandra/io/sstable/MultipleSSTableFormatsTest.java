@@ -158,6 +158,51 @@ public class MultipleSSTableFormatsTest extends CQLTester
         checkRead(content);
     }
 
+    @Test
+    public void testStorageAttachedIndex() throws Throwable
+    {
+        for (SSTableFormat<?, ?> format : DatabaseDescriptor.getSSTableFormats().values())
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(format);
+
+            createTable("CREATE TABLE %s (pk int, ck int, val int, payload text, PRIMARY KEY (pk, ck))");
+            disableCompaction();
+            String index = createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+
+            // partitions of several column_index_size blocks
+            String payload = "x".repeat(200);
+            for (int pk = 0; pk < 3; pk++)
+                for (int ck = 0; ck < 100; ck++)
+                    execute("INSERT INTO %s (pk, ck, val, payload) VALUES (?, ?, ?, ?)", pk, ck, ck % 25, payload);
+            flush();
+            execute("UPDATE %s SET val = 3 WHERE pk = 0 AND ck = 50");
+            execute("DELETE FROM %s WHERE pk = 1 AND ck >= 30 AND ck < 60");
+            execute("DELETE FROM %s WHERE pk = 2");
+            flush();
+            Assertions.assertThat(createdFormats()).containsExactly(format, format);
+            checkIndexedRead();
+
+            compact();
+            Assertions.assertThat(createdFormats()).containsExactly(format);
+            checkIndexedRead();
+
+            // an index built from the sstable
+            dropIndex("DROP INDEX %s." + index);
+            createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+            checkIndexedRead();
+        }
+    }
+
+    private void checkIndexedRead()
+    {
+        assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE val = 3"),
+                                row(0, 3), row(0, 28), row(0, 50), row(0, 53), row(0, 78),
+                                row(1, 3), row(1, 28), row(1, 78));
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0 AND val = 3 AND ck > 28 AND ck < 78"), row(50), row(53));
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 1 AND val >= 23"), row(23), row(24), row(73), row(74), row(98), row(99));
+        assertEmpty(execute("SELECT ck FROM %s WHERE pk = 2 AND val = 3"));
+    }
+
     private List<SSTableFormat<?, ?>> createdFormats()
     {
         return ColumnFamilyStore.getIfExists(KEYSPACE, currentTable())

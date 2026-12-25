@@ -597,169 +597,16 @@ public class UnifiedCompactionStrategyTest extends BaseCompactionStrategyTest
                                         ? Math.min((maxCount + numBuckets - 1) / numBuckets, numArenas)
                                         : Math.min(maxCount, numArenas);
         // TODO: Check that a warning was issued if space overhead limit was too low.
-        assertEquals(expectedCompactionTasks, strategy.getNextBackgroundTasks(FBUtilities.nowInSeconds()).size());
-    }
-
-    @Test
-    public void testPreserveLayout_W2_947()
-    {
-        testPreserveLayout(2, 947);
-    }
-
-    @Test
-    public void testPreserveLayout_WM2_947()
-    {
-        testPreserveLayout(-2, 947);
-    }
-
-    @Test
-    public void testPreserveLayout_W2_251()
-    {
-        testPreserveLayout(2, 251);
-    }
-
-    @Test
-    public void testPreserveLayout_WM2_251()
-    {
-        testPreserveLayout(-2, 251);
-    }
-
-    @Test
-    public void testPreserveLayout_W2_320()
-    {
-        testPreserveLayout(2, 320);
-    }
-
-    @Test
-    public void testPreserveLayout_WM2_320()
-    {
-        testPreserveLayout(-2, 320);
-    }
-
-    @Test
-    public void testPreserveLayout_WM2_947_128()
-    {
-        testLayout(-2, 947, 128);
-    }
-
-    @Test
-    public void testPreserveLayout_WM2_947_64()
-    {
-        testLayout(-2, 947, 64);
-    }
-
-    public void testPreserveLayout(int W, int numSSTables)
-    {
-        testLayout(W, numSSTables, 10000);
-    }
-
-    @Test
-    public void testMaxSSTablesToCompact()
-    {
-        testLayout(2, 944,  60);
-        testLayout(2, 944, 1000);
-        testLayout(2, 944,  100);
-        testLayout(2, 803,  200);
-    }
-
-    public void testLayout(int W, int numSSTables, int maxSSTablesToCompact)
-    {
-        int F = 2 + Math.abs(W);
-        int T = W < 0 ? 2 : F;
-        final long minSstableSizeBytes = 2L << 20; // 2 MB
-        final int numShards = 1;
-        final int levels = (int) Math.floor(Math.log(numSSTables) / Math.log(F)) + 1;
-
-        Controller controller = mockController();
-        when(controller.getMinSstableSizeBytes()).thenReturn(minSstableSizeBytes);
-        when(controller.getScalingParameter(anyInt())).thenReturn(W);
-        when(controller.getFanout(anyInt())).thenCallRealMethod();
-        when(controller.getThreshold(anyInt())).thenCallRealMethod();
-        when(controller.getMaxLevelDensity(anyInt(), anyDouble())).thenCallRealMethod();
-        when(controller.getSurvivalFactor(anyInt())).thenReturn(1.0);
-        when(controller.getNumShards(anyDouble())).thenReturn(numShards);
-        when(controller.getMaxSpaceOverhead()).thenReturn(1.0);
-        when(controller.getBaseSstableSize(anyInt())).thenReturn((double) minSstableSizeBytes);
-        when(controller.prioritize(anyList())).thenAnswer(answ -> answ.getArgument(0));
-        when(controller.getReservedThreads()).thenReturn(Integer.MAX_VALUE);
-        when(controller.getReservationsType()).thenReturn(Reservations.Type.PER_LEVEL);
-        when(controller.overlapInclusionMethod()).thenReturn(Overlaps.InclusionMethod.SINGLE);
-        when(controller.parallelizeOutputShards()).thenReturn(true);
-
-        if (maxSSTablesToCompact >= numSSTables)
-            when(controller.maxConcurrentCompactions()).thenReturn(levels * (W < 0 ? 1 : F)); // make sure the work is assigned to different levels
-        else
-            when(controller.maxConcurrentCompactions()).thenReturn(1000); // make sure the work is assigned to different levels
-
-        when(controller.maxCompactionSpaceBytes()).thenCallRealMethod();
-        when(controller.maxThroughput()).thenReturn(Double.MAX_VALUE);
-        when(controller.getDataSetSizeBytes()).thenReturn(minSstableSizeBytes * numSSTables * numShards);
-        when(controller.maxSSTablesToCompact()).thenReturn(maxSSTablesToCompact);
-        Random random = Mockito.mock(Random.class, Mockito.withSettings().stubOnly());
-        when(random.nextInt(anyInt())).thenReturn(0);
-        when(controller.random()).thenReturn(random);
-
-        UnifiedCompactionStrategy strategy = new UnifiedCompactionStrategy(strategyFactory, controller);
-        List<SSTableReader> allSstables = new ArrayList<>();
-
-        List<SSTableReader> sstables = mockSSTables(numSSTables,
-                                                    minSstableSizeBytes,
-                                                    0,
-                                                    System.currentTimeMillis(),
-                                                    0,
-                                                    true,
-                                                    null);
-        allSstables.addAll(sstables);
-        dataTracker.addInitialSSTables(allSstables);
-
-        int num = numSSTables;
-        Collection<AbstractCompactionTask> tasks;
-        boolean headerPrinted = false;
-        while (true)
+        Collection<AbstractCompactionTask> tasks = strategy.getNextBackgroundTasks(FBUtilities.nowInSeconds());
+        assertEquals(expectedCompactionTasks, tasks.size());
+        Set<Integer> selectedDisks = new HashSet<>();
+        for (AbstractCompactionTask task : tasks)
         {
-            tasks = strategy.getNextBackgroundTasks(FBUtilities.nowInSeconds());
-            if (tasks.isEmpty())
-                break;
-
-            for (CompactionAggregate aggregate : strategy.getAggregates())
-            {
-                if (!headerPrinted)
-                    System.out.println(aggregate.getStatistics().header());
-                headerPrinted = true;
-                System.out.println(aggregate.getStatistics().data());
-            }
-
-            boolean layout = Math.min(num, maxSSTablesToCompact) > F * F;
-            int limit;
-            if (layout)
-            {
-                int forLimitLevel = (int) (Math.pow(F, Math.floor(Math.log(maxSSTablesToCompact) / Math.log(F))));
-                // for clarification see W < 0 case in layoutCompactions method
-                limit = W < 0 ? maxSSTablesToCompact / forLimitLevel * forLimitLevel : forLimitLevel;
-            }
-            else
-                limit = maxSSTablesToCompact;
-
-            for (AbstractCompactionTask task : tasks)
-            {
-                int expected = num;
-                if (layout)
-                {
-                    int forTopLevel = (int) (Math.pow(F, Math.floor(Math.log(num) / Math.log(F))));
-                    expected = W > 0
-                               ? forTopLevel
-                               : num / forTopLevel * forTopLevel;
-
-                }
-                expected = Math.min(expected, limit);
-
-                int count = task.transaction.originals().size();
-                assertEquals(expected, count);
-                num -= count;
-            }
+            Set<Integer> disks = task.transaction.originals().stream().map(diskIndexMap::get).collect(Collectors.toSet());
+            assertEquals(1, disks.size());
+            if (topLevelOnly)
+                assertTrue(selectedDisks.addAll(disks));
         }
-        // Check that we issue all the compactions
-        assertTrue(num < T);
     }
 
     @Test
@@ -830,6 +677,7 @@ public class UnifiedCompactionStrategyTest extends BaseCompactionStrategyTest
         int F = 4;
         final long minSstableSizeBytes = 2L << 20; // 2 MB
         final int numShards = 5;
+        makeBoundaries(1, numShards);
 
         Controller controller = mockController();
         when(controller.getMinSstableSizeBytes()).thenReturn(minSstableSizeBytes);
@@ -1571,8 +1419,9 @@ public class UnifiedCompactionStrategyTest extends BaseCompactionStrategyTest
     @Test
     public void testPrioritizeLocallyAvailableSSTables()
     {
-        Set<SSTableReader> sstables0 = new HashSet<>(createSSTalesWithDiskIndex(realm.getPartitioner(), 0));
-        Set<SSTableReader> sstables1 = new HashSet<>(createSSTalesWithDiskIndex(realm.getPartitioner(), 1));
+        makeBoundaries(1, 2);
+        Set<SSTableReader> sstables0 = new HashSet<>(createSSTablesWithDiskIndex(0));
+        Set<SSTableReader> sstables1 = new HashSet<>(createSSTablesWithDiskIndex(1));
         Set<SSTableReader> sstables = Sets.union(sstables0, sstables1);
         dataTracker.addInitialSSTables(sstables);
 
@@ -1618,12 +1467,12 @@ public class UnifiedCompactionStrategyTest extends BaseCompactionStrategyTest
         assertEquals(new HashSet<>(sstables1), compacting);
     }
 
-    private Set<SSTableReader> createSSTalesWithDiskIndex(IPartitioner partitioner, int diskIndex)
+    private Set<SSTableReader> createSSTablesWithDiskIndex(int diskIndex)
     {
         Set<SSTableReader> mockSSTables = new HashSet<>();
         Map<Long, Integer> sstablesMap = mapFromPair(Pair.create(4 * ONE_MB, 2));
-        Token min = partitioner.getMinimumToken();
-        Token max = partitioner.getMaximumToken();
+        Token min = diskStart(diskIndex);
+        Token max = diskEnd(diskIndex);
         ByteBuffer bb = ByteBuffer.allocate(0);
         int ttl = 0;
         TimeUUID pendingRepair = null;

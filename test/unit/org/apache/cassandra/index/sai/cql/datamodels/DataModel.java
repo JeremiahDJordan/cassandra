@@ -18,8 +18,11 @@
  */
 package org.apache.cassandra.index.sai.cql.datamodels;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -221,6 +224,10 @@ public interface DataModel
         String primaryKey;
         List<String> keys;
 
+        // the results of the queries on the table without indexes since the last write, flush or compaction, by query
+        // and values: the query sets that differ only in their fetch size share them
+        private final Map<List<Object>, List<Object>> nonIndexedResults = new HashMap<>();
+
         public BaseDataModel(List<Pair<String, String>> columns, List<String> rows)
         {
             this.keyColumns = ImmutableList.of(Pair.create("p", "int"));
@@ -286,6 +293,7 @@ public interface DataModel
 
         public void flush(Executor tester) throws Throwable
         {
+            nonIndexedResults.clear();
             tester.flush(KEYSPACE, indexedTable);
             tester.flush(KEYSPACE, nonIndexedTable);
         }
@@ -298,6 +306,7 @@ public interface DataModel
 
         public void compact(Executor tester) throws Throwable
         {
+            nonIndexedResults.clear();
             tester.compact(KEYSPACE, indexedTable);
             tester.compact(KEYSPACE, nonIndexedTable);
         }
@@ -383,6 +392,7 @@ public interface DataModel
 
         public void executeLocal(Executor tester, String query, Object... values) throws Throwable
         {
+            nonIndexedResults.clear();
             tester.executeLocal(formatIndexedQuery(query), values);
             tester.executeLocal(formatNonIndexedQuery(query), values);
         }
@@ -399,7 +409,17 @@ public interface DataModel
 
         public List<Object> executeNonIndexed(Executor tester, String query, int fetchSize, Object... values) throws Throwable
         {
-            return tester.executeRemote(formatNonIndexedQuery(query), fetchSize, values);
+            List<Object> key = new ArrayList<>(values.length + 1);
+            key.add(query);
+            Collections.addAll(key, values);
+
+            List<Object> result = nonIndexedResults.get(key);
+            if (result == null)
+            {
+                result = tester.executeRemote(formatNonIndexedQuery(query), fetchSize, values);
+                nonIndexedResults.put(key, result);
+            }
+            return result;
         }
 
         @Override

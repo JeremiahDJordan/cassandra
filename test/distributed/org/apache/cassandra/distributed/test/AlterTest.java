@@ -19,6 +19,7 @@
 package org.apache.cassandra.distributed.test;
 
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.ImmutableMap;
 import org.junit.Assert;
@@ -50,6 +51,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.api.TokenSupplier.evenlyDistributedTokens;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.singleDcNetworkTopology;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.fail;
 
@@ -141,6 +143,8 @@ public class AlterTest extends TestBaseImpl
             IInvokableInstance node1 = cluster.get(1);
             IInvokableInstance node2 = ClusterUtils.addInstance(cluster, node1.config(), c -> c.set("memtable", ImmutableMap.of()));
             node2.startup(cluster);
+            // a schema change pushed before node 2 has the table fails there
+            await().atMost(1, TimeUnit.MINUTES).until(() -> node1.schemaVersion().equals(node2.schemaVersion()));
 
             try
             {

@@ -32,12 +32,14 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.schema.DefaultCompressionSelector;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CLIENT_STORAGE_COMPATIBILITY_MODE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.apache.cassandra.config.DseCompatibilityConfig.DSE_6_TRIE_INDEX_FORMAT_VERSION;
@@ -128,6 +130,35 @@ public class DseCompatibilityConfigTest
             assertThat(DseCompat.enabled()).as(storage.name()).isEqualTo(storage.isDse());
             assertThat(DseCompat.isDse6()).as(storage.name()).isEqualTo(storage.isDse6());
             assertThat(DseCompat.writesForDse6()).as(storage.name()).isEqualTo(storage.isDse6());
+        }
+    }
+
+    /** The refusal of a checksum type other than CRC32, also asserted by {@link DseCompatibilityConfigToolTest}. */
+    static String checksumTypeRefusal(String found)
+    {
+        return "storage_compatibility_mode DSE_6_8 requires the sstable checksum type CRC32, found " + found +
+               ": DSE 6 only reads the digest Digest.crc32; remove -D" + SSTABLE_CHECKSUM_TYPE.getKey() +
+               " from the JVM options (conf/jvm-server.options or JVM_EXTRA_OPTS for the node, " +
+               "conf/jvm-clients.options or JVM_OPTS for a tool), then restart the node or run the tool again";
+    }
+
+    @Test
+    public void dse6RequiresTheChecksumTypeCrc32()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+        for (String type : new String[]{ "CRC32C", "CRC64NVME" })
+        {
+            try (WithProperties properties = new WithProperties().set(SSTABLE_CHECKSUM_TYPE, type))
+            {
+                assertThatThrownBy(() -> DseCompatibilityConfig.apply(dse6Config()))
+                .as(type)
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessage(checksumTypeRefusal(type));
+            }
+        }
+        try (WithProperties properties = new WithProperties().set(SSTABLE_CHECKSUM_TYPE, "CRC32"))
+        {
+            DseCompatibilityConfig.apply(dse6Config());
         }
     }
 
@@ -285,6 +316,43 @@ public class DseCompatibilityConfigTest
         finally
         {
             DatabaseDescriptor.setPaxosStatePurging(purgingBefore);
+        }
+    }
+
+    /**
+     * In the DSE modes auto-repair scheduling is refused, in cassandra.yaml and through JMX: system_distributed keeps
+     * DSE's definition, without the auto-repair tables, until UPGRADING.
+     */
+    @Test
+    public void dseRefusesAutoRepairScheduling()
+    {
+        try (WithProperties autoRepair = new WithProperties().set(CassandraRelevantProperties.AUTOREPAIR_ENABLE, true))
+        {
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8,
+                                                                                 StorageCompatibilityMode.DSE_6_9,
+                                                                                 StorageCompatibilityMode.DSE_5_1 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                Config config = dse6Config();
+                config.storage_compatibility_mode = mode;
+                config.auto_repair = new AutoRepairConfig(true);
+                String refusal = "storage_compatibility_mode " + mode + " refuses auto-repair scheduling: it is not " +
+                                 "available while the upgrade from DSE is in progress";
+                assertThatThrownBy(() -> DseCompatibilityConfig.apply(config))
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessage(refusal);
+
+                AutoRepairConfig scheduling = new AutoRepairConfig(false);
+                assertThatThrownBy(scheduling::startScheduler)
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessage(refusal);
+                assertThat(scheduling.isAutoRepairSchedulingEnabled()).isFalse();
+            }
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+            Config none = new Config();
+            none.auto_repair = new AutoRepairConfig(true);
+            DseCompatibilityConfig.apply(none);
         }
     }
 

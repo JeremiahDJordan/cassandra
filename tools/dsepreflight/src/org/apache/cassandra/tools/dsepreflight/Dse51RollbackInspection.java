@@ -36,6 +36,7 @@ import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Sets;
 
 import org.apache.cassandra.auth.CassandraAuthorizer;
 import org.apache.cassandra.db.Directories;
@@ -60,6 +61,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.service.DseStartupChecks;
 import org.apache.cassandra.service.DseUpgradeMarker;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
@@ -102,15 +104,10 @@ final class Dse51RollbackInspection
      * tool does not load {@code SystemKeyspace}).
      */
     @VisibleForTesting
-    static final Set<String> OWN_SYSTEM_TABLES = Set.of(SystemKeyspace.PAXOS_REPAIR_HISTORY,
-                                                        SystemKeyspace.PAXOS_REPAIR_STATE, SystemKeyspace.PEERS_V2,
-                                                        SystemKeyspace.PEER_EVENTS_V2,
-                                                        SystemKeyspace.SSTABLE_ACTIVITY_V2,
-                                                        SystemKeyspace.TABLE_ESTIMATES,
-                                                        SystemKeyspace.AVAILABLE_RANGES_V2,
-                                                        SystemKeyspace.TRANSFERRED_RANGES_V2,
-                                                        SystemKeyspace.VIEW_BUILDS_IN_PROGRESS,
-                                                        SystemKeyspace.REPAIRS, SystemKeyspace.TOP_PARTITIONS);
+    static final Set<String> OWN_SYSTEM_TABLES = Sets.union(DseStartupChecks.SYSTEM_TABLES_DSE_LACKS,
+                                                            // DSE 6 has these
+                                                            Set.of(SystemKeyspace.VIEW_BUILDS_IN_PROGRESS,
+                                                                   SystemKeyspace.REPAIRS));
     /** This software's tables of {@code system_schema}, which DSE 5.1 does not have. */
     @VisibleForTesting
     static final Set<String> OWN_SCHEMA_TABLES = Set.of(SchemaKeyspaceTables.COLUMN_MASKS);

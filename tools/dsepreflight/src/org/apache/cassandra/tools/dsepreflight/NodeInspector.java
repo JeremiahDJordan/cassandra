@@ -428,20 +428,6 @@ final class NodeInspector
     }
 
     /**
-     * The storage compatibility mode of a node upgraded from the DSE 6 release {@code release}: {@code DSE_6_8} or
-     * {@code DSE_6_9}, or null for any other release.
-     */
-    @Nullable
-    static StorageCompatibilityMode dse6StorageMode(@Nullable CassandraVersion release)
-    {
-        int[] minorAndPatch = DseCompat.dse6MinorAndPatch(release);
-        if (minorAndPatch == null)
-            return null;
-        return minorAndPatch[0] == 8 ? StorageCompatibilityMode.DSE_6_8
-                                     : minorAndPatch[0] == 9 ? StorageCompatibilityMode.DSE_6_9 : null;
-    }
-
-    /**
      * The first release of its DSE line the upgrade accepts ({@link #DSE51_FIRST_PATCH}), {@code <line>.<patch>}, when
      * {@code release} and {@code dseVersion} record an earlier one of DSE 5.1, 6.8 or 6.9; null otherwise.
      */
@@ -504,7 +490,7 @@ final class NodeInspector
         localRelease = parse(local.releaseVersion);
         StorageCompatibilityMode storageMode = dse51 ? (isDse51(local.releaseVersion, local.dseVersion)
                                                         ? StorageCompatibilityMode.DSE_5_1 : null)
-                                                     : dse6StorageMode(localRelease);
+                                                     : DseCompat.dse6Mode(localRelease);
         String required = storageMode == null ? null : requiredRelease(local.releaseVersion, local.dseVersion);
         report.storageCompatibilityMode = storageMode == null || required != null ? null : storageMode.name();
         String name = dse51 && local.dseVersion == null ? "DSE 5.1 (release " + local.releaseVersion + ')'
@@ -573,7 +559,7 @@ final class NodeInspector
     {
         if (release != null && isDse51Release(release))
             return StorageCompatibilityMode.DSE_5_1;
-        return dse6StorageMode(release);
+        return DseCompat.dse6Mode(release);
     }
 
     /** Whether a recorded release is of the source release: DSE 6's {@code 4.0.0.x}, DSE 5.1's {@code 3.11.3.x}. */

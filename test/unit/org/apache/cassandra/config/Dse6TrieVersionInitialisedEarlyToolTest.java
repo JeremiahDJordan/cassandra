@@ -65,7 +65,8 @@ public class Dse6TrieVersionInitialisedEarlyToolTest
             Descriptor descriptor = new Descriptor(new File(FileUtils.getTempDir(), "ks/tbl"), "ks", "tbl",
                                                    new SequenceBasedSSTableId(1),
                                                    DatabaseDescriptor.getSelectedSSTableFormat());
-            assertThatThrownBy(() -> DataComponent.buildWriter(descriptor, metadata, SequentialWriterOption.DEFAULT,
+            assertThatThrownBy(() -> DataComponent.buildWriter(descriptor, metadata.params.compression,
+                                                               SequentialWriterOption.DEFAULT,
                                                                new MetadataCollector(metadata.comparator),
                                                                OperationType.WRITE))
             .isInstanceOf(ConfigurationException.class)

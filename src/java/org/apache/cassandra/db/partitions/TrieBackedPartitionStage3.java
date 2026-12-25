@@ -55,6 +55,7 @@ import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryBaseTrie;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.RangeTrie;
+import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieEntriesIterator;
 import org.apache.cassandra.db.tries.TrieSet;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
@@ -135,7 +136,7 @@ public class TrieBackedPartitionStage3 implements Partition
                                    livenessInfo,
                                    Row.Deletion.regular(deletion),
                                    columnsBTree,
-                                   minLocalDeletionTime);
+                                   deletion.isLive() ? minLocalDeletionTime : Long.MIN_VALUE);
         }
 
         public int dataSize()
@@ -148,7 +149,7 @@ public class TrieBackedPartitionStage3 implements Partition
         public long unsharedHeapSizeExcludingData()
         {
             long heapSize = EMPTY_ROWDATA_SIZE
-                            + BTree.sizeOfStructureOnHeap(columnsBTree)
+                            + BTree.sizeOnHeapOf(columnsBTree)
                             + livenessInfo.unsharedHeapSize();
 
             return BTree.accumulate(columnsBTree, (ColumnData cd, long v) -> v + cd.unsharedHeapSizeExcludingData(), heapSize);
@@ -266,7 +267,43 @@ public class TrieBackedPartitionStage3 implements Partition
                : new WithEnsureOnHeap(partitionKey, columnMetadata, encodingStats, rowCountIncludingStatic, tombstoneCount, trie, metadata, ensureOnHeap);
     }
 
-    class RowIterator extends TrieEntriesIterator.WithNullFiltering<Object, Row>
+    /// Base of the iterators of this partition. A reversed cursor lists the deletion of a row on the return path, after
+    /// the data of the row, and [#combineDataAndDeletion] is called separately for the two. This class combines them.
+    abstract class EntriesIterator<V extends Unfiltered> extends TrieEntriesIterator.WithNullFiltering<Object, V>
+    {
+        private final Direction direction;
+
+        EntriesIterator(Trie<Object> trie, Direction direction)
+        {
+            super(trie, direction);
+            this.direction = direction;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public V next()
+        {
+            V current = super.next();
+            if (direction.isForward() || !current.isRow())
+                return current;
+
+            // The deletion can only be the very next content; don't look for the next entry beyond it.
+            advanceToNextContent();
+            V following = peekNextIfAvailable();
+            if (following == null || !following.isRow())
+                return current;
+
+            // The clusterings must be the same: different rows can have clusterings that only compare as equal, e.g. NaNs.
+            DeletionTime deletion = ((Row) following).deletion().time();
+            if (deletion.isLive() || !current.clustering().equals(following.clustering()))
+                return current;
+
+            consumeNext();
+            return (V) ((Row) current).withRowDeletion(deletion);
+        }
+    }
+
+    class RowIterator extends EntriesIterator<Row>
     {
         public RowIterator(DeletionAwareTrie<Object, TrieTombstoneMarker> trie, Direction direction)
         {
@@ -279,16 +316,10 @@ public class TrieBackedPartitionStage3 implements Partition
         {
             if (content instanceof RowData)
                 return toRow((RowData) content,
-                             getClustering(bytes, byteLength));
+                             getClustering(bytes, byteLength),
+                             DeletionTime.LIVE);
             if (content instanceof Row)
-            {
-                BTreeRow row = (BTreeRow) content;
-                return BTreeRow.create(getClustering(bytes, byteLength),
-                                       row.primaryKeyLivenessInfo(),
-                                       row.deletion(),
-                                       row.getBTree(),
-                                       row.getMinLocalDeletionTime());
-            }
+                return toRow((Row) content, getClustering(bytes, byteLength));
 
             TrieTombstoneMarker marker = (TrieTombstoneMarker) content;
             DeletionTime pointDeletion = marker.pointDeletion();
@@ -313,9 +344,15 @@ public class TrieBackedPartitionStage3 implements Partition
 
     /// Conversion from [RowData] to [Row]. [WithEnsureOnHeap] overrides this to do the necessary copying
     /// (hence the non-static method).
-    Row toRow(RowData data, Clustering<?> clustering)
+    Row toRow(RowData data, Clustering<?> clustering, DeletionTime deletion)
     {
-        return data.toRow(clustering, DeletionTime.LIVE);
+        return data.toRow(clustering, deletion);
+    }
+
+    /// Gives a row returned by [#combineDataAndDeletion] its clustering.
+    private Row toRow(Row row, Clustering<?> clustering)
+    {
+        return toRow(rowToData(row), clustering, row.deletion().time());
     }
 
     /// Put the given unfiltered in the trie, used by methods to build stand-alone partitions.
@@ -439,7 +476,7 @@ public class TrieBackedPartitionStage3 implements Partition
     {
         // Static rows can only be deleted via the partition deletion. There is no need to check and apply that here.
         RowData staticRow = (RowData) trie.get(STATIC_CLUSTERING_PATH);
-        return staticRow != null ? staticRow.toRow(Clustering.STATIC_CLUSTERING, DeletionTime.LIVE) : Rows.EMPTY_STATIC_ROW;
+        return staticRow != null ? toRow(staticRow, Clustering.STATIC_CLUSTERING, DeletionTime.LIVE) : Rows.EMPTY_STATIC_ROW;
     }
 
     public boolean isEmpty()
@@ -498,7 +535,7 @@ public class TrieBackedPartitionStage3 implements Partition
         RowData data = (RowData) trie.get(path);
         DeletionTime deletion = TrieTombstoneMarker.applicableDeletionOrLive(trie, true, path);
         if (data != null)
-            return data.toRow(clustering, deletion);
+            return toRow(data, clustering, deletion);
         else if (!deletion.isLive())
             return BTreeRow.emptyDeletedRow(clustering, Row.Deletion.regular(deletion));
         else
@@ -549,7 +586,7 @@ public class TrieBackedPartitionStage3 implements Partition
     /// we extract the partition-level deletion from its coverage of the static row and filter out tombstone ranges that
     /// switch to it.
     class UnfilteredIterator
-    extends TrieEntriesIterator.WithNullFiltering<Object, Unfiltered>
+    extends EntriesIterator<Unfiltered>
     implements UnfilteredRowIterator
     {
         final boolean reversed;
@@ -580,18 +617,12 @@ public class TrieBackedPartitionStage3 implements Partition
         {
             if (content instanceof RowData)
                 return toRow((RowData) content,
-                             getClustering(bytes, byteLength))    // deletion is given as range tombstone
+                             getClustering(bytes, byteLength),
+                             DeletionTime.LIVE)    // deletion is given as range tombstone
                        .filter(selection, metadata());
             if (content instanceof Row)
-            {
-                BTreeRow row = (BTreeRow) content;
-                return BTreeRow.create(getClustering(bytes, byteLength),
-                                       row.primaryKeyLivenessInfo(),
-                                       row.deletion(),
-                                       row.getBTree(),
-                                       row.getMinLocalDeletionTime())
+                return toRow((Row) content, getClustering(bytes, byteLength))
                        .filter(selection, metadata());
-            }
 
             TrieTombstoneMarker marker = (TrieTombstoneMarker) content;
             DeletionTime pointDeletion = marker.pointDeletion();
@@ -661,7 +692,7 @@ public class TrieBackedPartitionStage3 implements Partition
             ((DeletionAwareTrie.DeletionsStopControl) cursor).stopIssuingDeletions(this);
 
             Unfiltered next = peekNextIfAvailable();
-            if (next != null && next.isRangeTombstoneMarker())
+            if (next != null && (next.isRangeTombstoneMarker() || ((Row) next).isEmptyAfterDeletion()))
                 consumeNext();
             return true;
         }
@@ -735,9 +766,9 @@ public class TrieBackedPartitionStage3 implements Partition
         }
 
         @Override
-        public Row toRow(RowData data, Clustering<?> clustering)
+        Row toRow(RowData data, Clustering<?> clustering, DeletionTime deletion)
         {
-            return ensureOnHeap.applyToRow(super.toRow(data, clustering));
+            return ensureOnHeap.applyToRow(super.toRow(data, clustering, deletion));
         }
     }
 

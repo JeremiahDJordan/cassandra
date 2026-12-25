@@ -131,6 +131,32 @@ public class PreviewRepairTest extends TestBaseImpl
         }
     }
 
+    /**
+     * a sequential preview of repaired data validates the repair snapshot, which also holds unrepaired sstables;
+     * data that only one node has in unrepaired sstables must not show up as a repaired data mismatch
+     */
+    @Test
+    public void testSequentialPreviewWithUnrepairedData() throws Throwable
+    {
+        try(Cluster cluster = init(Cluster.build(2).withConfig(config -> config.with(GOSSIP).with(NETWORK)).start()))
+        {
+            cluster.schemaChange("create table " + KEYSPACE + ".tbl (id int primary key, t int)");
+            insert(cluster.coordinator(1), 0, 100);
+            cluster.forEach((node) -> node.flush(KEYSPACE));
+            assertTrue(cluster.get(1).callOnInstance(repair(options(false, false))).success);
+            waitMarkedRepaired(cluster);
+
+            cluster.get(1).executeInternal("insert into " + KEYSPACE + ".tbl (id, t) values (?, ?)", 1000, 1000);
+            cluster.get(1).flush(KEYSPACE);
+
+            Map<String, String> options = options(true, false);
+            options.put(RepairOption.PARALLELISM_KEY, RepairParallelism.SEQUENTIAL.toString());
+            RepairResult rs = cluster.get(1).callOnInstance(repair(options));
+            assertTrue(rs.success);
+            assertFalse(rs.wasInconsistent);
+        }
+    }
+
     public static void waitLogsRepairFullyFinished(Cluster cluster, long[] marks) throws TimeoutException
     {
         for (int i = 0; i < cluster.size(); i++)
@@ -543,7 +569,8 @@ public class PreviewRepairTest extends TestBaseImpl
             }));
             try
             {
-                await.await(1, MINUTES);
+                if (!await.await(1, MINUTES))
+                    success.set(false);
             }
             catch (InterruptedException e)
             {
