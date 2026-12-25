@@ -184,8 +184,8 @@ public class AccordWriteInteroperabilityTest extends AccordTestBase
                          {
                              int originalFromNodeIndex = to.getAddress().getAddress()[3];
                              boolean respondingToInteropApply = interopApplies.remove(ImmutableList.of(originalFromNodeIndex, nodeIndex, message.idAsLong()));
-                             // It should be async/not interop because Paxos no longer reads and the mode doesn't respect commit CL
-                             if (transactionalMode.ignoresSuppliedCommitCL() && (migration == Migration.notNeeded || migration == Migration.secondPhase || migration == Migration.finished))
+                             // It should be async/not interop because only Accord reads and the mode doesn't respect commit CL
+                             if (transactionalMode.ignoresSuppliedCommitCL() && (migration == Migration.notNeeded || migration == Migration.finished))
                              {
                                  assertFalse(respondingToInteropApply);
                                  return;
@@ -231,7 +231,7 @@ public class AccordWriteInteroperabilityTest extends AccordTestBase
                  if (migration == Migration.secondPhase || migration == Migration.finished)
                      nodetool(cluster.coordinator(1), "repair", "-skip-paxos", "-skip-accord", KEYSPACE, accordTableName);
                  if (migration == Migration.finished)
-                    nodetool(cluster.coordinator(1), "repair", "-skip-accord", KEYSPACE, accordTableName);
+                    nodetool(cluster.coordinator(1), "repair", "-full", "-skip-accord", KEYSPACE, accordTableName);
 
                  String finalQuery = query;
                  org.apache.cassandra.distributed.api.ConsistencyLevel consistencyLevel = org.apache.cassandra.distributed.api.ConsistencyLevel.QUORUM;
@@ -253,10 +253,10 @@ public class AccordWriteInteroperabilityTest extends AccordTestBase
                      assertEquals(0, messageCount(Verb.ACCORD_INTEROP_APPLY_REQ));
                      assertEquals(0, messageCount(Verb.ACCORD_INTEROP_APPLY_REQ));
                  }
-                 // If it's a transactional mode that ignores supplied commit CL and this isn't the first phase of migration
+                 // If it's a transactional mode that ignores supplied commit CL and there is no migration, or it has finished,
                  // then it should be able to do regular Accord apply because nothing besides Accord should be reading the key by the time
-                 // the Accord txn starts
-                 else if (transactionalMode.ignoresSuppliedCommitCL() && migration != migration.firstPhase)
+                 // the Accord txn starts. In the second phase non-SERIAL reads don't go through Accord yet
+                 else if (transactionalMode.ignoresSuppliedCommitCL() && (migration == Migration.notNeeded || migration == Migration.finished))
                  {
                      spinAssertEquals(3, () -> messageCount(Verb.ACCORD_APPLY_REQ));
                      assertEquals(0, messageCount(Verb.ACCORD_INTEROP_APPLY_REQ));
