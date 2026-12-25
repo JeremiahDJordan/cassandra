@@ -336,7 +336,7 @@ public class TableMigrationState
         if (consensusMigratedAt == null)
         {
             // It hasn't been migrated and needs migration if it is in a migrating range
-            return migratingRanges.intersects(key.getToken());
+            return !migratingRanges.intersects(key.getToken());
         }
         else
         {

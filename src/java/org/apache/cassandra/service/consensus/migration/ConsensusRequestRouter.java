@@ -267,11 +267,9 @@ public class ConsensusRequestRouter
 
             if (tms.targetProtocol == paxos)
             {
-                // Run the Accord barrier txn now so replicas don't start independent
-                // barrier transactions to accomplish the migration
-                // They still might need to go through the fast local path for barrier txns
-                // at each replica, but they won't create their own txn since we created it here
-                long maxHLC = ConsensusKeyMigrationState.repairKeyAccord(key, tms.tableId, tms.minMigrationEpoch(token).getEpoch(), requestTime, true, isForWrite);
+                // Run the Accord barrier txn now, so that the ones that the replicas may still have to create
+                // don't have much left to wait for
+                long maxHLC = ConsensusKeyMigrationState.repairKeyAccord(key, tms.tableId, tms.minMigrationEpoch(token).getEpoch(), requestTime, isForWrite);
                 return pickPaxos(maxHLC);
             }
             // Fall through for repairKeyPaxos
@@ -881,10 +879,7 @@ public class ConsensusRequestRouter
             {
                 checkState(!keysNeedingBarrier.isEmpty());
                 checkState(maxRequiredEpoch != Long.MIN_VALUE);
-                // Local barriers don't support multiple keys so create a global one unless there is a single key
-                // See BarrierType enum for explanation of global vs local
-                boolean global = keysNeedingBarrier.size() > 1 ? true : false;
-                ConsensusKeyMigrationState.repairKeysAccord(keysNeedingBarrier, tm.id, maxRequiredEpoch, requestTime, global, false);
+                ConsensusKeyMigrationState.repairKeysAccord(keysNeedingBarrier, tm.id, maxRequiredEpoch, requestTime, false);
             }
         }
 
