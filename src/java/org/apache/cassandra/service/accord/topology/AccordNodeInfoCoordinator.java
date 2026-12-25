@@ -109,7 +109,34 @@ public class AccordNodeInfoCoordinator implements TopologyListener, IEndpointSta
 
     void updateDownStatusAsync(Node.Id node, Status status, long updateTimeMillis, long updateDelayMillis)
     {
-        Stage.MISC.execute(() -> updateDownStatus(node, status, updateTimeMillis, updateDelayMillis, Long.MAX_VALUE));
+        Stage.MISC.execute(() -> updateDownStatusIfObserved(node, status, updateTimeMillis, updateDelayMillis));
+    }
+
+    /**
+     * An update waits for the ones before it, and is retried while the CMS can't be reached. The node can come up or go down
+     * again meanwhile, or declare that it shuts down.
+     */
+    void updateDownStatusIfObserved(Node.Id node, Status status, long updateTimeMillis, long updateDelayMillis)
+    {
+        if (observedStatus(node, status) != status)
+            return;
+        if (!shouldUpdatePeerStatus(currentMetadata(), node, status, updateTimeMillis, updateDelayMillis))
+            return;
+
+        updateDownStatus(node, status, updateTimeMillis, updateDelayMillis, Long.MAX_VALUE);
+
+        // a change during the commit was not reported, as the metadata had not changed yet
+        Status observed = observedStatus(node, status);
+        if (observed != status)
+            maybeUpdateDownStatus(node, observed);
+    }
+
+    private Status observedStatus(Node.Id node, Status ifUnknown)
+    {
+        Boolean isAlive = isAlive(node);
+        if (isAlive == null)
+            return ifUnknown;
+        return isAlive ? Status.NORMAL : Status.MAYBE_DOWN;
     }
 
     void updateDownStatus(Node.Id node, Status status, long updateTimeMillis, long updateDelayMillis, long deadlineLimitNanos)
