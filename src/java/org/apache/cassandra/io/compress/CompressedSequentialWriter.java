@@ -60,6 +60,9 @@ public class CompressedSequentialWriter extends SequentialWriter
 
     private long uncompressedSize = 0, compressedSize = 0;
 
+    // whether chunks that are part of the full checksum were truncated
+    private boolean recomputeFullChecksum = false;
+
     private final MetadataCollector sstableMetadataCollector;
 
     private final ByteBuffer crcCheckBuffer = ByteBuffer.allocate(4);
@@ -300,6 +303,9 @@ public class CompressedSequentialWriter extends SequentialWriter
 
         bufferOffset = truncateTarget - buffer.position();
         chunkCount = realMark.nextChunkIndex - 1;
+        uncompressedSize = bufferOffset;
+        compressedSize = chunkOffset - 4L * chunkCount; // without the checksums
+        recomputeFullChecksum = true;
 
         // truncate data and index file
         truncate(chunkOffset, bufferOffset);
@@ -317,6 +323,16 @@ public class CompressedSequentialWriter extends SequentialWriter
         {
             throw new FSWriteError(e, getPath());
         }
+    }
+
+    private void writeDigestFile()
+    {
+        if (digestFile.isEmpty())
+            return;
+
+        if (recomputeFullChecksum)
+            crcMetadata.recomputeFullChecksum(getFile());
+        crcMetadata.writeFullChecksum(digestFile.get());
     }
 
     /**
@@ -390,7 +406,7 @@ public class CompressedSequentialWriter extends SequentialWriter
         protected void doPrepare()
         {
             syncInternal();
-            digestFile.ifPresent(crcMetadata::writeFullChecksum);
+            writeDigestFile();
             sstableMetadataCollector.addCompressionRatio(compressedSize, uncompressedSize);
             metadataWriter.finalizeLength(current(), chunkCount).prepareToCommit();
         }
