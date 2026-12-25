@@ -428,7 +428,7 @@ public final class ColumnCondition
         @Override
         public boolean isNull(Row row)
         {
-            return column.type.isNull(elementValue(row));
+            return elementType.isNull(elementValue(row));
         }
 
         /**

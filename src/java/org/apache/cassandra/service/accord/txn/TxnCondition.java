@@ -386,7 +386,7 @@ public abstract class TxnCondition
                     if (exists)
                     {
                         ByteBuffer element = ref.getFrozenCollectionElement(cell);
-                        exists = !ref.getFrozenCollectionElementType().isNull(element);
+                        exists = !ref.getElementSelectionType().isNull(element);
                     }
                 }
                 else if (ref.isFieldSelection())
@@ -619,7 +619,10 @@ public abstract class TxnCondition
         public boolean applies(TxnData data)
         {
             Bound bounds = getBounds(data);
-            if (reference.column().type.unwrap().isNull(bounds.value))
+            AbstractType<?> type = reference.isElementSelection() ? reference.getElementSelectionType()
+                                                                  : reference.isFieldSelection() ? reference.getFieldSelectionType()
+                                                                                                 : reference.column().type.unwrap();
+            if (type.isNull(bounds.value))
                 return false;
             Row row = reference.getRow(data);
             if (bounds.isNull(row))

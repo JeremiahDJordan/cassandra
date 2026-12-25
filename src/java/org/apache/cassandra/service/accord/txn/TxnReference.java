@@ -35,8 +35,6 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.CompositeType;
-import org.apache.cassandra.db.marshal.Int32Type;
-import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.marshal.ValueAccessor;
@@ -416,11 +414,10 @@ public abstract class TxnReference
             return collectionType.getSerializer().getSerializedValue(collection.buffer(), path.get(0), collectionType.nameComparator());
         }
 
-        public AbstractType<?> getFrozenCollectionElementType()
+        public AbstractType<?> getElementSelectionType()
         {
             CollectionType<?> type = (CollectionType<?>) column.type.unwrap();
-            if (type instanceof ListType) return Int32Type.instance; // by index is the only thing supported right now; see getFrozenCollectionElement
-            return type.nameComparator();
+            return type.kind == SET ? type.nameComparator() : type.valueComparator();
         }
 
         public ByteBuffer getFrozenFieldValue(Cell<?> udt)
