@@ -20,7 +20,10 @@ package org.apache.cassandra.hints;
 import java.io.IOException;
 import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ManagementFactory;
+import java.util.UUID;
+import java.util.concurrent.Future;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import org.junit.BeforeClass;
 import org.junit.Rule;
@@ -41,6 +44,7 @@ public class HintsWriteExecutorTest
     public static void beforeClass()
     {
         DatabaseDescriptor.daemonInitialization();
+        HintsBufferTest.defineSchema();
     }
 
     /**
@@ -63,6 +67,37 @@ public class HintsWriteExecutorTest
         long retained = directMemoryUsed() - before;
         assertTrue("Expected the write buffer to be released, " + retained + " bytes of direct memory are still held",
                    retained < HintsWriteExecutor.WRITE_BUFFER_SIZE);
+    }
+
+    @Test
+    public void testFlushOfStoresWritesHintsOfTheReplacedBuffer() throws Exception
+    {
+        HintsCatalog catalog = HintsCatalog.load(new File(temporaryFolder.newFolder().toPath()), ImmutableMap.of());
+        HintsWriteExecutor executor = new HintsWriteExecutor(catalog);
+        HintsBufferPool pool = new HintsBufferPool(256, executor::flushBuffer);
+        HintsBufferPool otherPool = new HintsBufferPool(256, executor::flushBuffer);
+        HintsStore store = catalog.get(UUID.randomUUID());
+        HintsBuffer first = pool.currentBuffer();
+        pool.write(ImmutableList.of(store.hostId), HintsBufferTest.createHint(0, 0));
+
+        // buffers with a pending write hold up the tasks behind them
+        HintsBuffer blockedBefore = HintsBuffer.create(256);
+        HintsBuffer blockedAfter = HintsBuffer.create(256);
+        HintsBuffer.Allocation pendingBefore = blockedBefore.allocate(1);
+        HintsBuffer.Allocation pendingAfter = blockedAfter.allocate(1);
+        executor.flushBuffer(blockedBefore, otherPool);
+        Future<?> flush = executor.flushBufferPool(pool, ImmutableList.of(store));
+        executor.flushBuffer(blockedAfter, otherPool);
+        while (pool.currentBuffer() == first)
+            pool.write(ImmutableList.of(UUID.randomUUID()), HintsBufferTest.createHint(0, 0));
+
+        pendingBefore.close();
+        flush.get();
+        boolean written = store.isWriting();
+        pendingAfter.close();
+        executor.shutdownBlocking();
+
+        assertTrue(written);
     }
 
     private static long directMemoryUsed()
