@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.io.sstable;
 
+import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
@@ -42,6 +43,7 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.File;
@@ -59,6 +61,7 @@ import io.netty.channel.embedded.EmbeddedChannel;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
 
 public class SSTableZeroCopyWriterTest
 {
@@ -185,6 +188,15 @@ public class SSTableZeroCopyWriterTest
         assertNotEquals(sstable.getFilename(), reader.getFilename());
         assertEquals(sstable.estimatedKeys(), reader.estimatedKeys());
         assertEquals(sstable.isPendingRepair(), reader.isPendingRepair());
+        assertTrue(reader.getComponents().contains(Components.TOC));
+        try
+        {
+            assertEquals(reader.getComponents(), TOCComponent.loadTOC(desc));
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
 
         assertRowCount(expectedRowCount);
     }
