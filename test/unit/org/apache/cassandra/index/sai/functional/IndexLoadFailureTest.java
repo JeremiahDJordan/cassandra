@@ -17,8 +17,10 @@
 package org.apache.cassandra.index.sai.functional;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -31,6 +33,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
@@ -42,10 +45,12 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.v1.MetadataSource;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
+import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.StorageService;
 
@@ -272,6 +277,125 @@ public class IndexLoadFailureTest extends SAITester
         }
         build.get(1, TimeUnit.MINUTES);
         assertEquals(2, execute("SELECT id1 FROM %s WHERE v1 >= 0").size());
+    }
+
+    /**
+     * The index writer of a compaction can't be created, and a rebuild starts and ends before the result is added.
+     */
+    @Test
+    public void testCompactionWithoutIndexWriterDuringRebuild() throws Throwable
+    {
+        createTableWithOneSSTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String v = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForIndexQueryable(v);
+        execute("INSERT INTO %s (k, v) VALUES (1, 0)");
+        flush();
+
+        testCompactionWithoutIndexWriter(v, () -> cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(v)));
+    }
+
+    /**
+     * An SSTable without index files is added while the rebuild of two indexes marks them as not built, and is rebuilt too.
+     */
+    @Test
+    public void testFlushWithoutIndexWriterAddedWhenRebuildStarts() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String v = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        String w = createIndex(String.format(CREATE_INDEX_TEMPLATE, "w"));
+        waitForTableIndexesQueryable();
+        execute("INSERT INTO %s (k, v, w) VALUES (0, 0, 0)");
+        flush();
+
+        Injections.Barrier holdRebuild = Injections.newBarrier("hold_rebuild", 2, false)
+                                                   .add(InvokePointBuilder.newInvokePoint().onClass(SystemKeyspace.class).onMethod("setIndexRemoved"))
+                                                   .build();
+        Injections.Counter writerFailures = failure("failed_writers", InvokePointBuilder.newInvokePoint().onClass(RowMapping.class).onMethod("create"));
+        Injections.inject(holdRebuild, writerFailures);
+        CompletableFuture<Void> rebuild = CompletableFuture.runAsync(() -> cfs.indexManager.rebuildIndexesBlocking(Set.of(v, w)));
+        waitForAssert(() -> assertEquals(1, holdRebuild.getCount()), 1, TimeUnit.MINUTES);
+        execute("INSERT INTO %s (k, v, w) VALUES (1, 0, 0)");
+        flush();
+        assertTrue(writerFailures.get() > 0);
+        writerFailures.disable();
+        holdRebuild.countDown();
+
+        rebuild.get(1, TimeUnit.MINUTES);
+        assertEquals(2, execute("SELECT k FROM %s WHERE v = 0").size());
+        assertEquals(2, execute("SELECT k FROM %s WHERE w = 0").size());
+    }
+
+    /**
+     * The index writer of a compaction that started after the initial build has selected its SSTables can't be created, and
+     * the build ends before the result is added.
+     */
+    @Test
+    public void testCompactionWithoutIndexWriterDuringInitialBuild() throws Throwable
+    {
+        createTableWithOneSSTable();
+        execute("INSERT INTO %s (k, v) VALUES (1, 0)");
+        flush();
+        Injections.Barrier holdBuild = hold(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndex.class).onMethod("groupBySize"));
+        String v = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForAssert(() -> assertEquals(1, holdBuild.getCount()), 1, TimeUnit.MINUTES);
+
+        testCompactionWithoutIndexWriter(v, () -> {
+            holdBuild.countDown();
+            waitForIndexBuilds(v);
+        });
+    }
+
+    private void testCompactionWithoutIndexWriter(String index, Runnable build) throws Throwable
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Injections.Counter writerFailures = failure("failed_writers", InvokePointBuilder.newInvokePoint().onClass(RowMapping.class).onMethod("create"));
+        Injections.Barrier holdCompaction = Injections.newBarrier("hold_compaction", 2, false)
+                                                      .add(InvokePointBuilder.newInvokePoint().onClass(SSTableRewriter.class).onMethod("doPrepare"))
+                                                      .build();
+        Injections.inject(writerFailures, holdCompaction);
+        CompletableFuture<Void> compaction = CompletableFuture.runAsync(this::compact);
+        waitForAssert(() -> assertEquals(1, holdCompaction.getCount()), 1, TimeUnit.MINUTES);
+        assertTrue(writerFailures.get() > 0);
+        writerFailures.disable();
+
+        build.run();
+        // the rows are still in the sources of the compaction
+        assertEquals(2, execute("SELECT k FROM %s WHERE v = 0").size());
+
+        holdCompaction.countDown();
+        compaction.get(1, TimeUnit.MINUTES);
+        assertFalse(cfs.indexManager.isIndexQueryable(index));
+
+        holdCompaction.disable();
+        cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(index));
+        assertEquals(2, execute("SELECT k FROM %s WHERE v = 0").size());
+    }
+
+    // One SSTable, so that a build of the index has a single builder
+    private void createTableWithOneSSTable()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        disableCompaction();
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+        flush();
+    }
+
+    private static Injections.Counter failure(String name, InvokePointBuilder invokePoint)
+    {
+        return Injections.newCounter(name)
+                         .add(invokePoint)
+                         .withLastActionBuilder(action -> action.actions().doThrow(RuntimeException.class, quote("Injected failure")))
+                         .build();
+    }
+
+    private static Injections.Barrier hold(InvokePointBuilder invokePoint) throws Throwable
+    {
+        Injections.Barrier barrier = Injections.newBarrier("hold_build", 2, false).add(invokePoint).build();
+        Injections.inject(barrier);
+        return barrier;
     }
 
     private StorageAttachedIndex index(String name)
