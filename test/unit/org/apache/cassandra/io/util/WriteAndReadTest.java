@@ -189,7 +189,8 @@ public class WriteAndReadTest
         System.out.println("Prefix " + length);
 
         File parentDir = new File(JAVA_IO_TMPDIR.getString());
-        Descriptor descriptor = new Descriptor(parentDir, "ks", "cf" + length, new SequenceBasedSSTableId(1));
+        Descriptor descriptor = new Descriptor(parentDir, "ks", "cf" + length, new SequenceBasedSSTableId(1),
+                                               BtiFormat.getInstance());
         FileHandle.Builder indexFhBuilder = new FileHandle.Builder(descriptor.fileFor(BtiFormat.Components.PARTITION_INDEX))
                                             .withChunkCache(ChunkCache.instance)
                                             .bufferSize(PageAware.PAGE_SIZE);
