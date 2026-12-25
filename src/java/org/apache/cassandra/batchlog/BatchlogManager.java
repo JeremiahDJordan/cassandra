@@ -34,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -110,7 +111,8 @@ public class BatchlogManager implements BatchlogManagerMBean
     public static final long BATCHLOG_REPLAY_TIMEOUT = BATCHLOG_REPLAY_TIMEOUT_IN_MS.getLong(DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS) * 2);
 
     private volatile long totalBatchesReplayed = 0; // no concurrency protection necessary as only written by replay thread.
-    private volatile TimeUUID lastReplayedUuid = TimeUUID.minAtUnixMillis(0);
+    // the next replay looks at the batches with an id from this time on
+    private final AtomicLong replayFrom = new AtomicLong();
 
     // Batches whose mutations have completed (applied locally, acknowledged by remote replicas, or
     // hinted) in an earlier replay cycle but whose interceptor callback failed, mapped to the hosts
@@ -244,6 +246,17 @@ public class BatchlogManager implements BatchlogManagerMBean
                .appendAll("mutations", mutations);
 
         builder.buildAsMutation().apply(writeOptions);
+        instance.replayFrom(batch.id.unix(MILLISECONDS));
+    }
+
+    /**
+     * The id of a batch has the time of the coordinator's clock, which can be behind the time up to which this node has
+     * replayed.
+     */
+    private void replayFrom(long timestamp)
+    {
+        if (timestamp < replayFrom.get())
+            replayFrom.accumulateAndGet(timestamp, Math::min);
     }
 
     @VisibleForTesting
@@ -281,7 +294,7 @@ public class BatchlogManager implements BatchlogManagerMBean
     @VisibleForTesting
     void resetLastReplayedUuid()
     {
-        lastReplayedUuid = TimeUUID.minAtUnixMillis(0);
+        replayFrom.set(0);
     }
 
     public void forceBatchlogReplay() throws Exception
@@ -418,7 +431,7 @@ public class BatchlogManager implements BatchlogManagerMBean
         }
         setRate(DatabaseDescriptor.getBatchlogReplayThrottleInKiB());
 
-        TimeUUID limitUuid = TimeUUID.maxAtUnixMillis(currentTimeMillis() - getBatchlogTimeout());
+        long limit = currentTimeMillis() - getBatchlogTimeout();
         ColumnFamilyStore store = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.BATCHES);
         int pageSize = calculatePageSize(store);
         // The only live content where token(id) <= token(lastReplayedUuid) are batches retained because
@@ -431,9 +444,21 @@ public class BatchlogManager implements BatchlogManagerMBean
         String query = String.format("SELECT id, mutations, version FROM %s.%s WHERE token(id) > token(?) AND token(id) <= token(?)",
                                      SchemaConstants.SYSTEM_KEYSPACE_NAME,
                                      SystemKeyspace.BATCHES);
-        UntypedResultSet batches = executeInternalWithPaging(query, PageSize.inRows(pageSize), lastReplayedUuid, limitUuid);
-        TimeUUID firstKept = processBatchlogEntries(batches, pageSize, rateLimiter);
-        lastReplayedUuid = firstKept == null ? limitUuid : TimeUUID.maxAtUnixMillis(firstKept.unix(MILLISECONDS) - 1);
+        // set before the query, so that a batch stored during the replay can still move it back
+        long previous = replayFrom.getAndSet(limit);
+        try
+        {
+            TimeUUID lastReplayedUuid = TimeUUID.minAtUnixMillis(previous);
+            UntypedResultSet batches = executeInternalWithPaging(query, PageSize.inRows(pageSize), lastReplayedUuid, TimeUUID.maxAtUnixMillis(limit));
+            TimeUUID firstKept = processBatchlogEntries(batches, pageSize, rateLimiter);
+            if (firstKept != null)
+                replayFrom(firstKept.unix(MILLISECONDS));
+        }
+        catch (Throwable t)
+        {
+            replayFrom(previous);
+            throw t;
+        }
         if (!batchesAwaitingInterceptor.isEmpty())
             NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
                              "{} batches whose mutations were replayed are retained in the batchlog awaiting successful interceptor callbacks",
