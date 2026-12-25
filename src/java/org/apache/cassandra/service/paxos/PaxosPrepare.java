@@ -24,7 +24,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -34,6 +33,11 @@ import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import accord.coordinate.Exhausted;
+import accord.coordinate.Preempted;
+import accord.coordinate.Timeout;
+
+import org.apache.cassandra.concurrent.ExecutorLocals;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -68,14 +72,18 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.utils.TriFunction;
+import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static java.util.Collections.emptyMap;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
 import static org.apache.cassandra.exceptions.RequestFailureReason.UNKNOWN;
 import static org.apache.cassandra.locator.InetAddressAndPort.Serializer.inetAddressAndPortSerializer;
 import static org.apache.cassandra.net.Verb.PAXOS2_PREPARE_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS2_PREPARE_RSP;
+import static org.apache.cassandra.service.accord.IAccordService.NO_HLC;
 import static org.apache.cassandra.service.consensus.migration.ConsensusKeyMigrationState.getKeyMigrationState;
 import static org.apache.cassandra.service.paxos.Ballot.Flag.NONE;
 import static org.apache.cassandra.service.paxos.Commit.Accepted;
@@ -108,6 +116,8 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.CollectionSerializers.deserializeMap;
 import static org.apache.cassandra.utils.CollectionSerializers.serializeMap;
 import static org.apache.cassandra.utils.CollectionSerializers.serializedMapSize;
+import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
+import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 import static org.apache.cassandra.utils.concurrent.Awaitable.SyncAwaitable.waitUntil;
 
 /**
@@ -436,9 +446,9 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
     /**
      * Submit the message to our peers, and submit it for local execution if relevant
      */
-    static <R extends AbstractRequest<R>> void start(PaxosPrepare prepare, Participants participants, Message<R> send, BiFunction<R, InetAddressAndPort, Response> selfHandler)
+    static <R extends AbstractRequest<R>> void start(PaxosPrepare prepare, Participants participants, Message<R> send, TriFunction<R, Long, InetAddressAndPort, Response> selfHandler)
     {
-        R toSelf = null;
+        Message<R> toSelf = null;
         for (int i = 0, size = participants.sizeOfPoll() ; i < size ; ++i)
         {
             InetAddressAndPort destination = participants.voter(i);
@@ -446,16 +456,88 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
             Message<R> message = isPending ? withoutRead(send) : send;
             logger.trace("{} to {}", send.payload, destination);
             if (shouldExecuteOnSelf(destination))
-                toSelf = message.payload;
+                toSelf = message;
             else
                 MessagingService.instance().sendWithCallback(message, destination, prepare);
         }
 
         if (toSelf != null)
         {
-            R request = toSelf;
-            send.verb().stage.execute(() -> prepare.executeOnSelf(request, selfHandler));
+            Message<R> request = toSelf;
+            send.verb().stage.execute(() -> afterKeyMigration(request, maxHLC -> prepare.executeOnSelf(request.payload, maxHLC, selfHandler),
+                                                              failure -> prepare.onFailure(getBroadcastAddressAndPort(), failure)));
         }
+    }
+
+    /**
+     * Process a request once Accord has finished the earlier transactions of the key, if the key still has to be migrated.
+     * This must not hold up the thread meanwhile, as it belongs to a stage that applies mutations.
+     *
+     * @param process is given the max HLC of the transactions, or NO_HLC if the key did not have to be migrated
+     */
+    static <R extends AbstractRequest<R>> void afterKeyMigration(Message<R> message, Consumer<Long> process, Consumer<RequestFailure> onFailure)
+    {
+        AbstractRequest<R> request = message.payload;
+        long maxHLC = NO_HLC;
+        Future<Long> keyMigration = null;
+        try
+        {
+            if (request.needsKeyMigration())
+            {
+                KeyMigrationState keyMigrationState = getKeyMigrationState(request.table.id, request.partitionKey);
+                if (keyMigrationState.paxosReadSatisfiedByKeyMigration())
+                    maxHLC = keyMigrationState.maxAccordHLC();
+                else
+                    keyMigration = keyMigrationState.performAccordToPaxosKeyMigration(request.isForWrite);
+            }
+        }
+        catch (Exception e)
+        {
+            onFailure.accept(keyMigrationFailure(request, e));
+            return;
+        }
+
+        if (keyMigration == null)
+        {
+            process.accept(maxHLC);
+            return;
+        }
+
+        ExecutorLocals locals = ExecutorLocals.current();
+        keyMigration.addCallback((ignore, migrationFailure) -> message.verb().stage.execute(locals, () -> {
+            if (approxTime.now() > message.expiresAtNanos())
+            {
+                Tracing.trace("Discarding {} (timed out)", message.verb());
+                MessagingService.instance().metrics.recordDroppedMessage(message, message.elapsedSinceCreated(NANOSECONDS), NANOSECONDS);
+                return;
+            }
+
+            if (migrationFailure != null)
+            {
+                onFailure.accept(keyMigrationFailure(request, migrationFailure));
+                return;
+            }
+
+            try
+            {
+                // the table may have been altered again meanwhile, so that the key has to be migrated once more
+                afterKeyMigration(message, process, onFailure);
+            }
+            catch (Throwable t)
+            {
+                onFailure.accept(RequestFailure.forException(t));
+                throw t;
+            }
+        }));
+    }
+
+    private static RequestFailure keyMigrationFailure(AbstractRequest<?> request, Throwable failure)
+    {
+        if (failure instanceof Timeout || failure instanceof Exhausted || failure instanceof Preempted)
+            return RequestFailure.TIMEOUT;
+
+        logger.error("Failed to migrate the key of {}", request, failure);
+        return RequestFailure.forException(failure);
     }
 
     // TODO: extend Sync?
@@ -1034,6 +1116,14 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
 
         abstract R withoutRead();
 
+        /**
+         * Whether Accord has to finish the earlier transactions of the key before this request can be processed
+         */
+        boolean needsKeyMigration()
+        {
+            return !isForRecovery;
+        }
+
         public String toString()
         {
             return "Prepare(" + ballot + ')';
@@ -1146,10 +1236,15 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
         public void doVerb(Message<Request> message)
         {
             ClusterMetadataService.instance().fetchLogFromPeerOrCMS(ClusterMetadata.current(), message.from(), message.epoch());
+            afterKeyMigration(message, maxHLC -> process(message, maxHLC),
+                              failure -> MessagingService.instance().respondWithFailure(failure.reason, message));
+        }
 
+        private static void process(Message<Request> message, long maxHLC)
+        {
             try
             {
-                Response response = execute(message.payload, message.from());
+                Response response = execute(message.payload, maxHLC, message.from());
                 if (response == null)
                     MessagingService.instance().respondWithFailure(UNKNOWN, message);
                 else
@@ -1161,7 +1256,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
             }
         }
 
-        static Response execute(AbstractRequest<?> request, InetAddressAndPort from)
+        static Response execute(AbstractRequest<?> request, long maxHLC, InetAddressAndPort from)
         {
             if (!isInRangeAndShouldProcess(from, request.partitionKey, request.table, request.read != null))
                 return null;
@@ -1176,10 +1271,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
                 {
                     if (ConsensusRequestRouter.instance.isKeyInMigratingOrMigratedRangeFromPaxos(request.table.id, request.partitionKey))
                         throw new RetryOnDifferentSystemException();
-                    KeyMigrationState keyMigrationState = getKeyMigrationState(cm, request.table.id, request.partitionKey);
-                    // Make sure the operation is safe and there is no Accord state that needs application
-                    // Also need to know max HLC in order to accept this ballot
-                    long maxHLC = keyMigrationState.maybePerformAccordToPaxosKeyMigration(request.isForWrite);
+                    // Accord has no state left that needs application, but its max HLC is needed to accept this ballot
                     if (maxHLC >= request.ballot.unixMicros())
                         return new Rejected(Ballot.atUnixMicrosWithLsb(maxHLC + 1, 0, request.ballot.flag()));
                 }
