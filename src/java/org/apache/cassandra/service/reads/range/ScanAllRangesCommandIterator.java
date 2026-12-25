@@ -18,7 +18,11 @@
 
 package org.apache.cassandra.service.reads.range;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import com.google.common.base.Preconditions;
@@ -26,9 +30,11 @@ import com.google.common.base.Preconditions;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.EmptyIterators;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -73,6 +79,8 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
         // get all replicas to contact
         Set<InetAddressAndPort> replicasToQuery = null;
         ConsistencyLevel consistencyLevel = null;
+        Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = new HashMap<>();
+        int planCount = 0;
         while (replicaPlans.hasNext())
         {
             if (replicasToQuery == null)
@@ -81,6 +89,9 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
             ReplicaPlan.ForRangeRead replicaPlan = replicaPlans.next();
             replicasToQuery.addAll(replicaPlan.contacts().endpoints());
             consistencyLevel = replicaPlan.consistencyLevel();
+            for (InetAddressAndPort endpoint : replicaPlan.readCandidates().endpoints())
+                replicatedRanges.computeIfAbsent(endpoint, e -> new ReplicatedRanges()).add(replicaPlan.range(), planCount);
+            planCount++;
         }
 
         if (replicasToQuery == null || replicasToQuery.isEmpty())
@@ -95,7 +106,11 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
         for (InetAddressAndPort endpoint : replicasToQuery)
         {
             Tracing.trace("Enqueuing request to {}", endpoint);
-            Message<ReadCommand> message = command.createMessage(false, requestTime);
+            // A node may still have data of ranges that it doesn't replicate anymore, so it has to know those it does
+            ReplicatedRanges ranges = replicatedRanges.get(endpoint);
+            Message<ReadCommand> message = ranges.planCount == planCount
+                                           ? command.createMessage(false, requestTime)
+                                           : command.createMessage(requestTime, ranges.ranges);
             MessagingService.instance().sendWithCallback(message, endpoint, handler);
             nodes++;
         }
@@ -107,5 +122,26 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
 
         // skip read-repair for top-k query because data mismatch may be caused by top-k algorithm instead of actual inconsistency.
         return new SingleRangeResponse(resolver, handler, NoopReadRepair.instance);
+    }
+
+    /**
+     * The ranges of the replica plans that a node is a candidate for, with adjacent ones joined.
+     */
+    private static class ReplicatedRanges
+    {
+        private final List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>();
+        private int planCount = 0;
+        private int lastPlan = -1;
+
+        private void add(AbstractBounds<PartitionPosition> range, int plan)
+        {
+            int last = ranges.size() - 1;
+            if (last >= 0 && lastPlan == plan - 1)
+                ranges.set(last, ranges.get(last).withNewRight(range.right));
+            else
+                ranges.add(range);
+            lastPlan = plan;
+            planCount++;
+        }
     }
 }
