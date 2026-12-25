@@ -107,6 +107,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Refs;
 
@@ -154,6 +155,9 @@ public class StorageAttachedIndex implements Index
                                         ss.add(sstable);
                                 }
 
+                                // A truncation can have made the index queryable since the rebuild started
+                                if (isFullRebuild && group.table().indexManager.isIndexQueryable(sai))
+                                    group.table().indexManager.makeIndexNonQueryable(sai, Status.FULL_REBUILD_STARTED);
                                 group.prepareIndexSSTablesForRebuild(ss, sai);
 
                                 ss.forEach((sstable) ->
@@ -778,10 +782,53 @@ public class StorageAttachedIndex implements Index
     {
         /*
          * index files will be removed as part of base sstable lifecycle in {@link LogTransaction#delete(java.io.File)}
-         * asynchronously, but we need to mark the index queryable because if the truncation is during the initial
-         * build of the index it won't get marked queryable by the build.
+         * asynchronously, but we need to mark the index queryable, as its build can have failed on the SSTables that the
+         * truncation has removed. If the truncation has kept an SSTable that the index doesn't have, the index stays as
+         * it is.
          */
         return () -> {
+            // The index can be dropped or unloaded while the table is truncated
+            StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+            if (dropped || unloaded || group == null || !group.containsIndex(this) || baseCfs.indexManager.isIndexQueryable(this))
+                return null;
+
+            // Until the initialization task has flushed them, the memtables can have rows that were written before the index
+            // was created, which its memtable index doesn't have. That task makes the index queryable, unless it fails.
+            if (!canFlushFromMemtableIndex)
+            {
+                logger.info(indexContext.logMessage("Not making index queryable during table truncation, as its initialization hasn't flushed the memtables"));
+                return null;
+            }
+
+            List<SSTableReader> nonIndexed;
+            try
+            {
+                synchronized (this)
+                {
+                    // The SSTables must not be loaded for an index that was dropped while this waited for the monitor
+                    if (dropped || unloaded || !group.containsIndex(this))
+                        return null;
+
+                    nonIndexed = findNonIndexedSSTables(baseCfs, group, false);
+                }
+            }
+            catch (Throwable t)
+            {
+                JVMStabilityInspector.inspectThrowable(t);
+                // Throwing it would fail the truncation, which has removed its SSTables already
+                logger.warn(indexContext.logMessage("Not making index queryable during table truncation"), t);
+                return null;
+            }
+
+            if (!nonIndexed.isEmpty())
+            {
+                logger.info(indexContext.logMessage("Not making index queryable during table truncation, as it doesn't have the kept SSTables {}"), nonIndexed);
+                return null;
+            }
+
+            if (dropped || unloaded || !group.containsIndex(this))
+                return null;
+
             logger.info(indexContext.logMessage("Making index queryable during table truncation"));
             baseCfs.indexManager.makeIndexQueryable(this, Status.BUILD_SUCCEEDED);
             return null;

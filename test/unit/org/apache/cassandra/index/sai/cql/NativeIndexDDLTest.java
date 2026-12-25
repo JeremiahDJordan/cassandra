@@ -29,6 +29,8 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -60,6 +62,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ReversedType;
@@ -70,11 +73,13 @@ import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v1.bitpack.NumericValuesWriter;
@@ -736,6 +741,203 @@ public class NativeIndexDDLTest extends SAITester
         {
             cfs.unloadCf();
         }
+    }
+
+    @Test
+    public void shouldRejectQueriesAfterTruncateThatKeepsUnindexedSSTable() throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+        execute("INSERT INTO %s (id1, v1, v2) VALUES ('0', 0, '0')");
+        flush();
+
+        // hold the truncation after it has picked the time before which it drops SSTables
+        Injections.Barrier delayTruncate = holdTruncate();
+        try
+        {
+            CompletableFuture<Void> truncate = CompletableFuture.runAsync(() -> truncate(false));
+            waitForAssert(() -> assertEquals(1, delayTruncate.getCount()));
+
+            execute("INSERT INTO %s (id1, v1, v2) VALUES ('1', 1, '0')");
+            flush();
+            Injections.inject(failNDIInitialializaion);
+            waitForIndexBuilds(createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v1")));
+
+            assertFalse(truncate.isDone());
+            delayTruncate.countDown();
+            truncate.get(30, TimeUnit.SECONDS);
+            assertEquals(1, getCurrentColumnFamilyStore().getLiveSSTables().size());
+            assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1>=0")).isInstanceOf(ReadFailureException.class);
+        }
+        finally
+        {
+            delayTruncate.countDown();
+        }
+    }
+
+    @Test
+    public void shouldRejectQueriesAfterTruncateBeforeInitialBuildFlushesMemtable() throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+
+        // hold the truncation after it has replaced the memtable
+        Injections.Barrier delayTruncate = holdTruncate();
+        try
+        {
+            CompletableFuture<Void> truncate = CompletableFuture.runAsync(() -> truncate(false));
+            waitForAssert(() -> assertEquals(1, delayTruncate.getCount()));
+
+            // rows written before the index is created, which its memtable index doesn't have, flushed when the
+            // index is created; that flush is held before its SSTable is added to the table
+            int rowCount = 10;
+            for (int i = 0; i < rowCount; i++)
+                execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
+            holdFlush();
+            CompletableFuture<String> index = CompletableFuture.supplyAsync(() -> createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v1")));
+            assertTrue(flushHeld.await(30, TimeUnit.SECONDS));
+
+            assertFalse(truncate.isDone());
+            delayTruncate.countDown();
+            truncate.get(30, TimeUnit.SECONDS);
+            assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1>=0")).isInstanceOf(ReadFailureException.class);
+
+            releaseFlush();
+            waitForIndexQueryable(index.get(30, TimeUnit.SECONDS));
+            assertEquals(rowCount, executeNet("SELECT id1 FROM %s WHERE v1>=0").all().size());
+        }
+        finally
+        {
+            releaseFlush();
+            delayTruncate.countDown();
+        }
+    }
+
+    @Test
+    public void shouldRejectQueriesAfterTruncateThatKeepsSSTableWhoseIndexFailsToLoad() throws Throwable
+    {
+        verifyTruncateThatKeepsSSTableWhoseIndexFailedToLoad(true);
+    }
+
+    @Test
+    public void shouldFindRowsAfterTruncateThatLoadsIndexOfKeptSSTable() throws Throwable
+    {
+        verifyTruncateThatKeepsSSTableWhoseIndexFailedToLoad(false);
+    }
+
+    /**
+     * @param failsAgain whether the index of the kept SSTable, which failed to load after the flush, also fails to load
+     *                   during the truncation
+     */
+    private void verifyTruncateThatKeepsSSTableWhoseIndexFailedToLoad(boolean failsAgain) throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+        String index = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v1"));
+        waitForIndexQueryable(index);
+
+        int rowCount = 10;
+        for (int i = 0; i < rowCount; i++)
+            execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
+        flush();
+
+        Injections.Counter loadFailures = Injections.newCounter("fail_sstable_index_load")
+                                                    .add(InvokePointBuilder.newInvokePoint().onClass(SSTableIndex.class).onMethod("createSearchableIndex").atEntry())
+                                                    .withLastActionBuilder(action -> action.actions().doThrow(RuntimeException.class, Expression.quote("Injected failure!")))
+                                                    .build();
+        loadFailures.disable();
+        Injections.inject(loadFailures);
+
+        // hold the truncation after it has picked the time before which it drops SSTables
+        Injections.Barrier delayTruncate = holdTruncate();
+        try
+        {
+            CompletableFuture<Void> truncate = CompletableFuture.runAsync(() -> truncate(false));
+            waitForAssert(() -> assertEquals(1, delayTruncate.getCount()));
+
+            // the kept SSTable has complete index components that fail to load
+            loadFailures.reset();
+            loadFailures.enable();
+            for (int i = rowCount; i < rowCount * 2; i++)
+                execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
+            flush();
+            long failuresOnFlush = loadFailures.get();
+            assertTrue(failuresOnFlush > 0);
+            assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1>=0")).isInstanceOf(ReadFailureException.class);
+
+            if (!failsAgain)
+                loadFailures.disable();
+            assertFalse(truncate.isDone());
+            delayTruncate.countDown();
+            truncate.get(30, TimeUnit.SECONDS);
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            assertEquals(1, cfs.getLiveSSTables().size());
+            assertTrue(IndexDescriptor.isIndexBuildCompleteOnDisk(cfs.getLiveSSTables().iterator().next(), getIndexContext(index)));
+            if (failsAgain)
+            {
+                // the truncation loaded the kept SSTable again
+                assertTrue(loadFailures.get() > failuresOnFlush);
+                assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1>=0")).isInstanceOf(ReadFailureException.class);
+            }
+            else
+            {
+                assertEquals(rowCount, executeNet("SELECT id1 FROM %s WHERE v1>=0").all().size());
+            }
+        }
+        finally
+        {
+            loadFailures.disable();
+            delayTruncate.countDown();
+        }
+    }
+
+    private static volatile Tracker heldFlushTracker;
+    private static volatile CountDownLatch flushHeld;
+    private static volatile CountDownLatch flushReleased;
+
+    @SuppressWarnings("unused") // called by the injection of holdFlush
+    public static void holdFlushOf(Tracker tracker) throws InterruptedException
+    {
+        if (tracker != heldFlushTracker)
+            return;
+
+        heldFlushTracker = null;
+        flushHeld.countDown();
+        flushReleased.await(60, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Holds the next flush of the current table before its SSTable is added to the table.
+     */
+    private void holdFlush() throws Throwable
+    {
+        flushHeld = new CountDownLatch(1);
+        flushReleased = new CountDownLatch(1);
+        heldFlushTracker = getCurrentColumnFamilyStore().getTracker();
+        Injections.inject(Injections.newCustom("hold_flush")
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(Tracker.class).onMethod("replaceFlushed"))
+                                    .add(ActionBuilder.newActionBuilder()
+                                                      .actions()
+                                                      .doAction(Expression.expr(NativeIndexDDLTest.class.getName())
+                                                                          .method("holdFlushOf")
+                                                                          .args(Expression.THIS)))
+                                    .build());
+    }
+
+    private static void releaseFlush()
+    {
+        heldFlushTracker = null;
+        if (flushReleased != null)
+            flushReleased.countDown();
+    }
+
+    private static Injections.Barrier holdTruncate() throws Throwable
+    {
+        Injections.Barrier barrier = Injections.newBarrier("holdTruncate", 2, false)
+                                               .add(InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("runWithCompactionsDisabled"))
+                                               .build();
+        Injections.inject(barrier);
+        return barrier;
     }
 
     @Test
