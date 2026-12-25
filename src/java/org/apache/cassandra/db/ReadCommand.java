@@ -1194,12 +1194,17 @@ public abstract class ReadCommand extends AbstractReadQuery
      */
     private static Message<ReadCommand> withStaticCandidatesParam(Message<ReadCommand> message)
     {
+        return withCustomParam(message, STATIC_CANDIDATES_PARAMS);
+    }
+
+    protected static Message<ReadCommand> withCustomParam(Message<ReadCommand> message, Map<String, byte[]> params)
+    {
         Map<String, byte[]> existing = message.header.customParams();
         if (existing == null || existing.isEmpty())
-            return message.withParam(ParamType.CUSTOM_MAP, STATIC_CANDIDATES_PARAMS);
+            return message.withParam(ParamType.CUSTOM_MAP, params);
 
         Map<String, byte[]> customParams = new HashMap<>(existing);
-        customParams.putAll(STATIC_CANDIDATES_PARAMS);
+        customParams.putAll(params);
         return message.withParam(ParamType.CUSTOM_MAP, customParams);
     }
 
