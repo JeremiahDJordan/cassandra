@@ -259,6 +259,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.BOOTSTRAP_
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONSISTENT_RANGE_MOVEMENT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONSISTENT_SIMULTANEOUS_MOVES_ALLOW;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DRAIN_EXECUTOR_TIMEOUT_MS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_ENDPOINTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_VERSIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JOIN_RING;
 import static org.apache.cassandra.config.CassandraRelevantProperties.LOAD_RING_STATE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.OVERRIDE_DECOMMISSION;
@@ -2269,6 +2271,18 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     }
 
     /**
+     * With the skip_schema_check properties a node also goes on when it can't pull the schema from any live node, as from
+     * DataStax 4.0 nodes, and would then join without streaming any table.
+     */
+    private static void checkHasSchema()
+    {
+        if (Schema.instance.isEmpty())
+            throw new IllegalStateException(String.format("Could not get the schema. At least one node with the same major version must be up to supply it, " +
+                                                          "and not be skipped with -D%s or -D%s; DataStax 4.0 nodes can't supply it",
+                                                          IGNORED_SCHEMA_CHECK_ENDPOINTS.getKey(), IGNORED_SCHEMA_CHECK_VERSIONS.getKey()));
+    }
+
+    /**
      * Bootstrap node by fetching data from other nodes.
      * If node is bootstrapping as a new node, then this also announces bootstrapping to the cluster.
      *
@@ -2280,6 +2294,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     @VisibleForTesting
     public boolean bootstrap(final Collection<Token> tokens, long bootstrapTimeoutMillis)
     {
+        // before the node announces itself; one that hasn't seen a seed fails below
+        if (Gossiper.instance.seenAnySeed())
+            checkHasSchema();
+
         isBootstrapMode = true;
         SystemKeyspace.updateTokens(tokens); // DON'T use setToken, that makes us part of the ring locally which is incorrect until we are done bootstrapping
 
@@ -2310,6 +2328,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Gossiper.instance.announceShutdown();
             throw new IllegalStateException("Unable to contact any seeds: " + Gossiper.instance.getSeeds());
         }
+        checkHasSchema();
 
         if (RESET_BOOTSTRAP_PROGRESS.getBoolean())
         {

@@ -192,6 +192,13 @@ Upgrading
     - memtable_offheap_space: 0 is now rejected at startup when memtable_allocation_type is
     offheap_buffers or offheap_objects. Set a positive memtable_offheap_space, or an allocation
     type that does not allocate off-heap. See CASSANDRA-21019.
+    - A node that bootstraps, also to replace another node, fails to start if it still has no schema after waiting for
+      one, whatever -Dcassandra.skip_schema_check, -Dcassandra.skip_schema_check_for_endpoints and
+      -Dcassandra.skip_schema_check_for_versions are set to. Before, these let it join without streaming any table, and
+      its tables stayed empty until a repair. A 5.0 node doesn't get the schema from 4.0 nodes, so during an upgrade from
+      4.0 a new 5.0 node needs another 5.0 node that is up, and one of these properties to skip the 4.0 nodes. If no 5.0
+      node is up, bootstrap or replace with a 4.0 node. Remove the property once the 4.0 nodes are upgraded, as a node
+      doesn't pull schema changes from the endpoints and versions it skips.
     - In storage_compatibility_mode UPGRADING, expirations stay limited to 2038-01-19T03:14:06Z, as in HCD_1,
       CASSANDRA_4, DSE_6_8 and DSE_6_9; only a node in NONE accepts them up to 2106. Earlier releases lifted the limit
       in UPGRADING once every node ran 5.0, although the nodes still in HCD_1 or CASSANDRA_4 stored such expirations in
