@@ -17,8 +17,12 @@
  */
 package org.apache.cassandra.io.util;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.Optional;
+
+import org.apache.cassandra.io.FSReadError;
 
 public class ChecksummedSequentialWriter extends SequentialWriter
 {
@@ -27,8 +31,12 @@ public class ChecksummedSequentialWriter extends SequentialWriter
                                                                                           .build();
 
     private final SequentialWriter crcWriter;
-    private final ChecksumWriter crcMetadata;
+    private final DataPosition firstChecksum;
+    private ChecksumWriter crcMetadata;
     private final Optional<File> digestFile;
+
+    // whether flushed data that has checksums was truncated
+    private boolean recomputeChecksums = false;
 
     public ChecksummedSequentialWriter(File file, File crcPath, File digestFile, SequentialWriterOption option)
     {
@@ -36,6 +44,7 @@ public class ChecksummedSequentialWriter extends SequentialWriter
         crcWriter = new SequentialWriter(crcPath, CRC_WRITER_OPTION);
         crcMetadata = new ChecksumWriter(crcWriter);
         crcMetadata.writeChunkSize(buffer.capacity());
+        firstChecksum = crcWriter.mark();
         this.digestFile = Optional.ofNullable(digestFile);
     }
 
@@ -47,6 +56,45 @@ public class ChecksummedSequentialWriter extends SequentialWriter
         toAppend.position(0);
         toAppend.limit(buffer.position());
         crcMetadata.appendDirect(toAppend, false);
+    }
+
+    @Override
+    public void resetAndTruncate(DataPosition mark)
+    {
+        long flushed = getLastFlushOffset();
+        super.resetAndTruncate(mark);
+        if (current() < flushed)
+            recomputeChecksums = true;
+    }
+
+    /**
+     * Writes the checksums of all chunks again. After a truncation, the data isn't flushed at the chunk boundaries that
+     * {@link DataIntegrityMetadata.ChecksumValidator} expects.
+     */
+    private void recomputeChecksums()
+    {
+        crcWriter.resetAndTruncate(firstChecksum);
+        crcMetadata = new ChecksumWriter(crcWriter);
+        ByteBuffer chunk = ByteBuffer.allocate(buffer.capacity());
+        try (FileChannel channel = getFile().newReadChannel())
+        {
+            int read;
+            do
+            {
+                read = channel.read(chunk);
+                if (chunk.position() > 0 && (read < 0 || !chunk.hasRemaining()))
+                {
+                    chunk.flip();
+                    crcMetadata.appendDirect(chunk, false);
+                    chunk.clear();
+                }
+            }
+            while (read >= 0);
+        }
+        catch (IOException e)
+        {
+            throw new FSReadError(e, getFile());
+        }
     }
 
     protected class TransactionalProxy extends SequentialWriter.TransactionalProxy
@@ -67,6 +115,8 @@ public class ChecksummedSequentialWriter extends SequentialWriter
         protected void doPrepare()
         {
             syncInternal();
+            if (recomputeChecksums)
+                recomputeChecksums();
             digestFile.ifPresent(crcMetadata::writeFullChecksum);
             crcWriter.prepareToCommit();
         }
