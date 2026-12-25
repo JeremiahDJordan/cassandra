@@ -415,6 +415,36 @@ public class CommitLog implements CommitLogMBean
     }
 
     /**
+     * Flushes the commit log to disk, and handles a failure as the thread that syncs it does, by the commit failure
+     * policy. If the commit log goes on after a failure, that thread retries the sync.
+     */
+    public void syncAndHandleErrors()
+    {
+        try
+        {
+            sync(true);
+        }
+        catch (Throwable t)
+        {
+            boolean goesOn = false;
+            try
+            {
+                goesOn = executor.handleSyncError(t);
+            }
+            catch (IllegalStateException e)
+            {
+                // the stop policy can't stop gossip if the node isn't in the normal state, as during a drain
+                logger.error("Failed to apply the commit failure policy", e);
+            }
+
+            if (goesOn)
+                executor.requestExtraSync();
+            else
+                executor.shutdown();
+        }
+    }
+
+    /**
      * Preempts the CLExecutor, telling to to sync immediately
      */
     public void requestExtraSync()
