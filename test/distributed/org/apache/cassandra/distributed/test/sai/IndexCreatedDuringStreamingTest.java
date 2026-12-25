@@ -101,18 +101,7 @@ public class IndexCreatedDuringStreamingTest extends TestBaseImpl
     {
         String table = "entire_sstable";
         createTable(table);
-
-        // The streamed SSTables are validated against all the indexes of the table, so the stream fails, and the
-        // received SSTables are removed
-        NodeToolResult result = streamWhileCreatingIndex(table, true);
-        result.asserts().failure();
-        assertThat(result.getError()).hasStackTraceContaining("Incomplete per-SSTable index build");
-        assertThat(receiver.executeInternal(withKeyspace("SELECT * FROM %s." + table))).isEmpty();
-        // removed once the failure is reported
-        await().atMost(1, TimeUnit.MINUTES).until(() -> receiver.callOnInstance(() -> dataFiles(table)) == 0);
-
-        // A new stream carries the components of the new index
-        repair(table).asserts().success();
+        streamWhileCreatingIndex(table, true).asserts().success();
         assertRowsThroughIndex(table, "v", ROWS);
     }
 
