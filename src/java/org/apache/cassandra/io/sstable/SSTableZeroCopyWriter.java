@@ -36,7 +36,9 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.SequentialWriter;
@@ -133,6 +135,9 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
 
         for (ZeroCopySequentialWriter writer : componentWriters.values())
             writer.finish();
+
+        components.add(Components.TOC);
+        TOCComponent.updateTOC(descriptor, components);
 
         return finished();
     }
