@@ -29,6 +29,7 @@ import java.util.SortedMap;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 
 import org.apache.cassandra.io.sstable.KeyReader;
@@ -42,7 +43,9 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.Tracker;
+import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
@@ -148,6 +151,10 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
         SSTableWatcher.instance.onIndexBuild(sstable, indexes);
 
+        // An SSTable that is streamed or imported isn't live yet, so the indexes don't use it.
+        // One that is being compacted can leave the live set before the compaction ends.
+        View view = tracker.getView();
+        boolean isLive = view.liveSSTables().contains(sstable) || Iterables.contains(view.select(SSTableSet.CANONICAL), sstable);
         IndexDescriptor indexDescriptor = group.descriptorFor(sstable);
 
         Set<Component> replacedComponents = new HashSet<>();
@@ -164,7 +171,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 prepareForRebuild(indexDescriptor.perIndexComponents(index.getIndexContext()), replacedComponents);
 
             long keyCount = SSTableReader.getApproximateKeyCount(Set.of(sstable));
-            indexWriter = new StorageAttachedIndexWriter(indexDescriptor, metadata, indexes, txn, keyCount, perIndexComponentsOnly, group.table().metric);
+            indexWriter = new StorageAttachedIndexWriter(indexDescriptor, metadata, indexes, txn, keyCount, perIndexComponentsOnly, isLive, group.table().metric);
 
             indexWriter.begin();
 
@@ -206,7 +213,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                     keys.advance();
                 }
 
-                completeSSTable(txn, indexWriter, indexDescriptor, sstable, indexes, perSSTableFileLock, replacedComponents);
+                completeSSTable(txn, indexWriter, indexDescriptor, sstable, isLive, indexes, perSSTableFileLock, replacedComponents);
             }
             long timeTaken = Clock.Global.nanoTime() - startTimeNanos;
             group.table().metric.updateStorageAttachedIndexBuildTime(timeTaken);
@@ -329,6 +336,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                                  StorageAttachedIndexWriter indexWriter,
                                  IndexDescriptor indexDescriptor,
                                  SSTableReader sstable,
+                                 boolean isLive,
                                  Set<StorageAttachedIndex> indexes,
                                  CountDownLatch latch,
                                  Set<Component> replacedComponents) throws InterruptedException
@@ -360,9 +368,10 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
         // Register components from the descriptor that owns the writers. The context cache may have been
         // evicted before this point, and a reader lookup would reconstruct a descriptor from the pre-build TOC.
-        sstable.registerComponents(group.activeComponents(indexDescriptor), tracker);
+        // The size of an SSTable that isn't live yet is tracked once it's added to the table.
+        sstable.registerComponents(group.activeComponents(indexDescriptor), isLive ? tracker : null);
         if (!replacedComponents.isEmpty())
-            sstable.unregisterComponents(replacedComponents, tracker);
+            sstable.unregisterComponents(replacedComponents, isLive ? tracker : null);
 
         /**
          * During memtable flush, it completes the transaction first which opens the flushed sstable,
@@ -371,6 +380,10 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         txn.trackNewAttachedIndexFiles(sstable);
         // there is nothing to commit. Close() effectively abort the transaction.
         txn.close();
+
+        // An SSTable that isn't live yet joins the index views once it's added to the table.
+        if (!isLive)
+            return;
 
         Set<StorageAttachedIndex> incomplete = group.onSSTableChanged(Collections.emptyList(), Collections.singleton(sstable), existing, false);
         if (!incomplete.isEmpty())
