@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.function.IntConsumer;
 import javax.annotation.Nullable;
 
+import org.agrona.collections.IntArrayList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,6 +33,7 @@ import io.github.jbellis.jvector.graph.GraphSearcher;
 import io.github.jbellis.jvector.graph.disk.feature.FeatureId;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
 import io.github.jbellis.jvector.quantization.PQVectors;
@@ -214,7 +216,7 @@ public class CassandraDiskAnn
      * @param threshold the minimum similarity score to accept
      * @param usePruning whether to use pruning to speed up the search
      * @param acceptBits a Bits indicating which row IDs are acceptable, or null if no constraints
-     * @param context unused (vestige from HNSW, retained in signature to allow calling both easily)
+     * @param context has the rerank floors of the query, and counts the time of the search
      * @param nodesVisitedConsumer a consumer that will be called with the number of nodes visited during the search
      * @return Iterator of Row IDs associated with the vectors near the query. If a threshold is specified, only vectors
      * with a similarity score >= threshold will be returned.
@@ -265,12 +267,21 @@ public class CassandraDiskAnn
             // Threshold searches don't resume, so they rerank every candidate, and they score against the geo point
             // instead of the query's ANN target, so they don't share its rerank floor.
             boolean isThresholdSearch = threshold > 0;
-            float rerankFloor = isThresholdSearch ? 0 : context.getAnnRerankFloor(switchedToCosine);
+            // Fused graphs have no approximate score for a single row, which the floor needs.
+            RerankFloor floor = V3OnDiskFormat.ENABLE_RERANK_FLOOR && !isThresholdSearch && !isRerankless && compressedVectors != null
+                                ? context.getAnnRerankFloor(compression, switchedToCosine)
+                                : null;
+            RecordingReranker reranker = null;
+            if (floor != null)
+            {
+                reranker = new RecordingReranker(ssp.reranker());
+                ssp = new DefaultSearchScoreProvider(ssp.scoreFunction(), reranker);
+            }
             long start = nanoTime();
-            var result = searcher.search(ssp, limit, rerankK, threshold, rerankFloor, ordinalsMap.ignoringDeleted(acceptBits));
+            var result = searcher.search(ssp, limit, rerankK, threshold, floor == null ? 0 : floor.get(), ordinalsMap.ignoringDeleted(acceptBits));
             long elapsed = nanoTime() - start;
-            if (V3OnDiskFormat.ENABLE_RERANK_FLOOR && !isThresholdSearch)
-                context.updateAnnRerankFloor(result.getWorstApproximateScoreInTopK(), switchedToCosine);
+            if (floor != null)
+                reranker.addTo(floor, ssp.scoreFunction());
             Tracing.trace("DiskANN search for {}/{} rerankless={}, usePruning={} visited {} nodes, reranked {} to return {} results from {}",
                           limit, rerankK, isRerankless, usePruning, result.getVisitedCount(), result.getRerankedCount(), result.getNodes().length, source);
             columnQueryMetrics.onSearchResult(result, elapsed, false);
@@ -323,6 +334,36 @@ public class CassandraDiskAnn
     public VectorCompression getCompression()
     {
         return compression;
+    }
+
+    /**
+     * Remembers the nodes that the first search of a segment reranks.
+     */
+    private static class RecordingReranker implements ScoreFunction.ExactScoreFunction
+    {
+        private final ScoreFunction.ExactScoreFunction delegate;
+        @Nullable
+        private IntArrayList nodes = new IntArrayList();
+
+        private RecordingReranker(ScoreFunction.ExactScoreFunction delegate)
+        {
+            this.delegate = delegate;
+        }
+
+        private void addTo(RerankFloor floor, ScoreFunction approximate)
+        {
+            for (int i = 0; i < nodes.size(); i++)
+                floor.add(approximate.similarityTo(nodes.getInt(i)));
+            nodes = null;
+        }
+
+        @Override
+        public float similarityTo(int node)
+        {
+            if (nodes != null)
+                nodes.addInt(node);
+            return delegate.similarityTo(node);
+        }
     }
 
     public CompressedVectors getCompressedVectors()
