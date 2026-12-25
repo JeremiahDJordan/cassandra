@@ -1006,8 +1006,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                // failed, as a failed build would, so they don't stay counted as building forever.
                                if (sstableBuild != null)
                                    sstableBuild.removeIndexes(groupedIndexes);
-                               logAndMarkIndexesFailed(groupedIndexes, t, false);
                                unbuiltIndexes.addAll(groupedIndexes);
+                               logAndMarkIndexesFailed(groupedIndexes, t, false);
                                SettableFuture<Object> failed = SettableFuture.create();
                                failed.setException(t);
                                futures.add(failed);
@@ -1038,8 +1038,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                        t.addSuppressed(t2);
                                    }
                                }
-                               logAndMarkIndexesFailed(groupedIndexes, t, false);
                                unbuiltIndexes.addAll(groupedIndexes);
+                               logAndMarkIndexesFailed(groupedIndexes, t, false);
                                SettableFuture<Object> failed = SettableFuture.create();
                                Futures.whenAllComplete(builderFutures).run(() -> failed.setException(t), ImmediateExecutor.INSTANCE);
                                futures.add(failed);
@@ -1062,11 +1062,11 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                        // SSTables to it while they are being marked failed.
                                        if (sstableBuild != null)
                                            sstableBuild.removeIndexes(groupedIndexes);
+                                       unbuiltIndexes.addAll(groupedIndexes);
                                        logAndMarkIndexesFailed(groupedIndexes, t, false);
                                    }
                                    finally
                                    {
-                                       unbuiltIndexes.addAll(groupedIndexes);
                                        build.setException(t);
                                    }
                                }
@@ -1096,11 +1096,11 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                        IllegalStateException failure = failedDuringBuild(failed);
                                        try
                                        {
+                                           unbuiltIndexes.addAll(failed);
                                            logAndMarkIndexesFailed(failed, failure, false);
                                        }
                                        finally
                                        {
-                                           unbuiltIndexes.addAll(failed);
                                            build.setException(failure);
                                        }
                                    }
