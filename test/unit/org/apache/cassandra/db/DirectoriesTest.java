@@ -69,6 +69,7 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.service.DefaultFSErrorHandler;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
@@ -394,6 +395,31 @@ public class DirectoriesTest
         finally 
         {
             DatabaseDescriptor.setDiskFailurePolicy(origPolicy);
+        }
+    }
+
+    @Test
+    public void testWriteableLocationsWithoutUnwritableDirectory() throws IOException
+    {
+        Path tmpDir = Files.createTempDirectory("testWriteableLocations");
+        DataDirectory broken = new DataDirectory(tmpDir.resolve("broken").toFile());
+        DataDirectory healthy = new DataDirectory(tmpDir.resolve("healthy").toFile());
+        Directories directories = new Directories(CFM.iterator().next(), Arrays.asList(broken, healthy));
+        try
+        {
+            // the first file of a flush that can't be created is its transaction log
+            DisallowedDirectories.maybeMarkUnwritable(new File(directories.getLocationForDisk(broken), "nb_txn_flush_c1d8d5a0-9c0e-11ec-8f7a-ab5d5c0f6d1e.log"));
+
+            assertArrayEquals(new DataDirectory[]{ healthy }, directories.getWriteableLocations());
+
+            DisallowedDirectories.maybeMarkUnwritable(directories.getLocationForDisk(healthy));
+
+            assertArrayEquals(new DataDirectory[]{ broken, healthy }, directories.getWriteableLocations());
+        }
+        finally
+        {
+            DisallowedDirectories.clearUnwritableUnsafe();
+            FileUtils.deleteRecursive(new File(tmpDir.toFile().getPath()));
         }
     }
 
