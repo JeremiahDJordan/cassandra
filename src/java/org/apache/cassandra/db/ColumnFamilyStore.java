@@ -238,6 +238,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         INDEX_REMOVED,
         INDEX_TABLE_FLUSH,
         VIEW_BUILD_STARTED,
+        VIEW_BUILD_COMPLETED,
         INTERNALLY_FORCED,  // explicitly requested flush, necessary for the operation of an internal table
         USER_FORCED, // flush explicitly requested by the user (e.g. nodetool flush)
         STARTUP,

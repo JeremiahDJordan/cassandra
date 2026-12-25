@@ -340,6 +340,7 @@ Merged from 4.1:
  * Fix races deleting CDC files and commit log segments (CASSANDRA-19039)
  * PreV5Handlers.toFlushItem may leak memory on disconnected channel (CASSANDRA-21766)
 Merged from 4.0:
+ * Flush a materialized view before it is marked as built (CASSANDRA-XXXXX)
  * Don't let incremental repair sessions wait for good for participants or the coordinator (CASSANDRA-XXXXX)
  * Refuse to add full replicas to a keyspace with transient ones (CASSANDRA-XXXXX)
  * Refuse an unset map key in conditions, and an empty list index or unset set element in updates (CASSANDRA-XXXXX)
