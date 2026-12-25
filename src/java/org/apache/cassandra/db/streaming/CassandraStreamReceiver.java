@@ -323,12 +323,12 @@ public class CassandraStreamReceiver implements StreamReceiver
             }
             else
             {
-                // Validate the SSTable-attached indexes of entire SSTables. Otherwise, the flush observers have
-                // written the indexes in sstableAttachedIndexesAtStart, so only the indexes created since are built.
+                // Validate the SSTable-attached indexes of entire SSTables, and build the missing ones, as DataStax 4.0
+                // nodes send entire SSTables without them. Otherwise, the flush observers have written the indexes in
+                // sstableAttachedIndexesAtStart, so only the indexes created since are built.
                 // Any exception thrown doing so fails the stream.
                 Lock addLock = cfs.indexManager.buildSSTableAttachedIndexesBeforeAdding(readers,
                                                                                         receivedEntireSSTable ? Collections.emptySet() : sstableAttachedIndexesAtStart,
-                                                                                        receivedEntireSSTable,
                                                                                         receivedEntireSSTable);
                 try
                 {
