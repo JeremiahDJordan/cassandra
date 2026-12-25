@@ -124,7 +124,9 @@ public abstract class ReferenceValue
             {
                 reference.checkResolved();
                 checkTrue(reference.column() != null, "substitution references must reference a column (%s)", reference);
-                return new Substitution((RowDataReference) reference.prepare(null, receiver));
+                RowDataReference prepared = (RowDataReference) reference.prepare(null, receiver);
+                prepared.collectMarkerSpecification(bindVariables, null);
+                return new Substitution(prepared);
             }
 
             @Override
