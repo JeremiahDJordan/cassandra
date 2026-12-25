@@ -383,7 +383,7 @@ public abstract class ColumnCondition
             {
                 MapType<?, ?> mapType = (MapType<?, ?>) column.type;
                 ByteBuffer rowValue = rowMapValue(mapType, row);
-                return isSatisfiedBy(mapType.getKeysType(), rowValue);
+                return isSatisfiedBy(mapType.getValuesType(), rowValue);
             }
 
             ListType<?> listType = (ListType<?>) column.type;
