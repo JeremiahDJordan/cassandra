@@ -238,25 +238,25 @@ public class StreamPlan
     }
 
     /**
-     * Returns an array containing the non-accord tables for the given keyspace. Since the relevant StreamPlan methods
-     * interpret an empty array to mean all tables, null is returned if there are no non-accord tables in
-     * the given keyspace
+     * Returns an array containing the non-accord tables for the given keyspace, and all of its views, as Accord doesn't
+     * manage these. Since the relevant StreamPlan methods interpret an empty array to mean all tables, null is returned
+     * if there are no non-accord tables or views in the given keyspace
      * @param ksm
      * @return
      */
     public static String[] nonAccordTablesForKeyspace(KeyspaceMetadata ksm)
     {
-        String[] result = ksm.tables.stream()
-                                    .filter(tbl -> !tbl.requiresAccordSupport())
-                                    .map(tbl -> tbl.name)
-                                    .toArray(String[]::new);
+        List<String> result = new ArrayList<>();
+        for (TableMetadata tbl : ksm.tablesAndViews())
+            if (tbl.isView() || !tbl.requiresAccordSupport())
+                result.add(tbl.name);
 
-        return result.length > 0 ? result : null;
+        return result.isEmpty() ? null : result.toArray(new String[0]);
     }
 
     public static boolean hasNonAccordTables(KeyspaceMetadata ksm)
     {
-        return ksm.tables.stream().anyMatch(tbl -> !tbl.requiresAccordSupport());
+        return nonAccordTablesForKeyspace(ksm) != null;
     }
 
     public static boolean hasAccordTables(KeyspaceMetadata ksm)
