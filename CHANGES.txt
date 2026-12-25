@@ -145,6 +145,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Write the SAI group completion marker after closing the files it stands for, so that a starting node does not delete the files of a running index build, which left the index non-queryable or without the rows of the SSTable (CASSANDRA-XXXXX)
  * Check the attached indexes of all entire SSTables that a stream receives (CASSANDRA-XXXXX)
  * Use the plan of the vector index for ANN queries that restrict columns with legacy secondary indexes (CASSANDRA-XXXXX)
  * Refuse ANN ordering on vector columns with only a legacy secondary index (CASSANDRA-XXXXX)
