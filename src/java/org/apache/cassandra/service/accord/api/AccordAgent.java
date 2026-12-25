@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.service.accord.api;
 
+import java.util.Collections;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -74,6 +75,7 @@ import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.metrics.AccordReplicaMetrics;
 import org.apache.cassandra.metrics.AccordSystemMetrics;
 import org.apache.cassandra.service.RetryStrategy;
+import org.apache.cassandra.service.accord.AccordOperations;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.debug.AccordTracing;
 import org.apache.cassandra.service.accord.execution.InconsistentEntryException;
@@ -220,6 +222,16 @@ public class AccordAgent implements Agent, OwnershipEventListener
     }
 
     /**
+     * To be called before the bootstrap, as it can wait for the replicas for a long time before it fails
+     */
+    public static void warnIfReplacedNodeIsNeeded()
+    {
+        String description = describeReplacedNode(AccordService.unsafeInstance().topology().currentLocal().ranges(), "The bootstrap then continues by itself");
+        if (!description.isEmpty())
+            logger.error("Can't finish the bootstrap for Accord yet.{}", description);
+    }
+
+    /**
      * The bootstrap needs a quorum of the replicas from before the replacement, which can include the replaced node
      */
     private static String describeReplacedNode(Ranges ranges, String next)
@@ -245,9 +257,10 @@ public class AccordAgent implements Agent, OwnershipEventListener
         if (blocked.isEmpty())
             return "";
 
-        return String.format(" Ranges %s have no quorum without the replaced node %s (%s). If it will never start again, run " +
-                             "nodetool accord mark_hard_removed %s on any node. %s.",
-                             blocked, replaced.id(), metadata.directory.endpoint(replaced), replaced.id(), next);
+        String rejected = AccordOperations.checkReplicasRemain(metadata, Collections.singleton(replaced), false);
+        return String.format(" Ranges %s have no quorum without the replaced node %s (%s). ", blocked, replaced.id(), metadata.directory.endpoint(replaced)) +
+               (rejected == null ? String.format("If it will never start again, run nodetool accord mark_hard_removed %s on any node. %s.", replaced.id(), next)
+                                 : rejected + " See the documentation for replacing a dead node.");
     }
 
     @Override
