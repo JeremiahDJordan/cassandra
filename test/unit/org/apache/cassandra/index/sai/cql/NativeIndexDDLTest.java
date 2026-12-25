@@ -1150,6 +1150,9 @@ public class NativeIndexDDLTest extends SAITester
                     // Wait for all compactions/builds to complete after truncate
                     waitForCompactions();
 
+                    // The builds see the stop once they go on, and don't fail
+                    waitForIndexBuilds(IndexMetadata.generateDefaultIndexName(currentTable(), V1_COLUMN_IDENTIFIER));
+                    waitForIndexBuilds(IndexMetadata.generateDefaultIndexName(currentTable(), V2_COLUMN_IDENTIFIER));
                     waitForTableIndexesQueryable();
                 }
                 finally
