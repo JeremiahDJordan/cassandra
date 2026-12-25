@@ -18,9 +18,13 @@
 
 package org.apache.cassandra.cql3;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -28,13 +32,23 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.google.common.collect.Collections2;
+import com.google.common.collect.Iterables;
+
 import org.hamcrest.Matchers;
 import org.junit.After;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
+import org.apache.cassandra.config.Config.DiskAccessMode;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -51,6 +65,12 @@ public class EarlyOpenCompactionTest extends CQLTester
     private final Random random = new Random();
     private ExecutorService executor;
 
+    private final DiskAccessMode diskAccessMode = DatabaseDescriptor.getDiskAccessMode();
+    private final DiskAccessMode backgroundWriteDiskAccessMode = DatabaseDescriptor.getBackgroundWriteDiskAccessMode();
+    private final SSTableFormat<?, ?> sstableFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+    private final int preemptiveOpenInterval = DatabaseDescriptor.getSSTablePreemptiveOpenIntervalInMiB();
+    private final int compactionThroughput = (int) DatabaseDescriptor.getCompactionThroughputBytesPerSec();
+
     @After
     public void cleanupAfter() throws Throwable
     {
@@ -60,7 +80,11 @@ public class EarlyOpenCompactionTest extends CQLTester
             executor.shutdownNow();
             executor.awaitTermination(1, TimeUnit.MINUTES);
         }
-        DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(50);
+        DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(preemptiveOpenInterval);
+        DatabaseDescriptor.setDiskAccessMode(diskAccessMode);
+        DatabaseDescriptor.setBackgroundWriteDiskAccessMode(backgroundWriteDiskAccessMode);
+        DatabaseDescriptor.setSelectedSSTableFormat(sstableFormat);
+        DatabaseDescriptor.setCompactionThroughputBytesPerSec(compactionThroughput);
     }
 
     @Test
@@ -152,6 +176,65 @@ public class EarlyOpenCompactionTest extends CQLTester
         System.out.println("Test completed successfully");
     }
     
+    @Test
+    public void testEarlyOpenOfMappedFileWithDirectWrites() throws Throwable
+    {
+        Assume.assumeTrue("Direct I/O is not supported", FileUtils.isDirectIOSupported(new File(DatabaseDescriptor.getAllDataFileLocations()[0])));
+        DatabaseDescriptor.setSelectedSSTableFormat("bti");
+        DatabaseDescriptor.setDiskAccessMode(DiskAccessMode.mmap);
+        DatabaseDescriptor.setBackgroundWriteDiskAccessMode(DiskAccessMode.direct);
+        DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(1);
+
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, data blob) " +
+                    "WITH compression = {'class': 'LZ4Compressor'} AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        int partitions = 40_000;
+        for (int pk = 0; pk < partitions; pk++)
+        {
+            execute("INSERT INTO %s (pk, data) VALUES (?, ?)", pk, randomBlob(pk));
+            if (pk == partitions / 2)
+                flush();
+        }
+        flush();
+        Set<SSTableReader> sources = cfs.getLiveSSTables();
+        assertEquals(2, sources.size());
+        DecoratedKey lastKey = Collections.max(Collections2.transform(sources, SSTableReader::getLast));
+
+        // slow enough to read while the result is opened early
+        DatabaseDescriptor.setCompactionThroughputMebibytesPerSec(10);
+        CompletableFuture<Void> compaction = CompletableFuture.runAsync(cfs::forceMajorCompaction);
+        boolean openedPartially = false;
+        try
+        {
+            while (!compaction.isDone())
+            {
+                // the complete result is opened early too
+                openedPartially |= Iterables.any(cfs.getLiveSSTables(), sstable -> sstable.openReason == SSTableReader.OpenReason.EARLY
+                                                                                   && sstable.getLast().compareTo(lastKey) < 0);
+                int pk = random.nextInt(partitions);
+                assertRows(execute("SELECT data FROM %s WHERE pk = ?", pk), row(randomBlob(pk)));
+            }
+        }
+        finally
+        {
+            compaction.get();
+        }
+
+        assertTrue(openedPartially);
+        assertTrue(Collections.disjoint(sources, cfs.getLiveSSTables()));
+        for (int pk = 0; pk < partitions; pk++)
+            assertRows(execute("SELECT data FROM %s WHERE pk = ?", pk), row(randomBlob(pk)));
+    }
+
+    /** Incompressible data that depends only on the key. */
+    private static ByteBuffer randomBlob(int pk)
+    {
+        byte[] data = new byte[500];
+        new Random(pk).nextBytes(data);
+        return ByteBuffer.wrap(data);
+    }
+
     private class VerificationTask implements Runnable
     {
         @Override
