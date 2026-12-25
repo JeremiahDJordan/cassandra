@@ -120,7 +120,7 @@ public abstract class Rows
 
     public static long collectMaxTimestamp(Row row)
     {
-        long maxTimestamp = row.primaryKeyLivenessInfo().timestamp();
+        long maxTimestamp = Math.max(row.primaryKeyLivenessInfo().timestamp(), row.deletion().time().markedForDeleteAt());
         for (ColumnData cd : row)
         {
             if (cd.column().isSimple())
