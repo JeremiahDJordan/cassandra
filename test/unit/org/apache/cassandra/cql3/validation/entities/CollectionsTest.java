@@ -2176,4 +2176,32 @@ public class CollectionsTest extends CQLTester
                              "UPDATE %s SET l[0] = 0 WHERE pk=1 AND ck IN (1, 2)");
         execute("INSERT INTO %s (pk, ck, l) VALUES (1, 2, [40, 50, 60])");
     }
+
+    @Test
+    public void testNamesStartingWithNonAsciiCharacter() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, \"\u00e9s\" set<int> static, v int, m map<int, int>, \"\u00e9m\" map<int, int>, PRIMARY KEY (k, c))");
+
+        execute("INSERT INTO %s (k, c, \"\u00e9s\", v, m, \"\u00e9m\") VALUES (0, 0, {1, 2}, 0, {1 : 1}, {1 : 1, 2 : 2})");
+        flush();
+        execute("INSERT INTO %s (k, c, \"\u00e9s\", v, \"\u00e9m\") VALUES (0, 0, {3}, 1, {3 : 3})");
+
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT \"\u00e9s\", v, m, \"\u00e9m\" FROM %s WHERE k = 0"),
+                                             row(set(3), 1, map(1, 1), map(3, 3))));
+
+        compact();
+        assertRows(execute("SELECT \"\u00e9s\", v, m, \"\u00e9m\" FROM %s WHERE k = 0"),
+                   row(set(3), 1, map(1, 1), map(3, 3)));
+    }
+
+    /**
+     * Clients keep the metadata of a prepared SELECT *, so the order of its columns must not change between versions.
+     */
+    @Test
+    public void testWildcardOrderWithNamesStartingWithNonAsciiCharacter()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, z int, m map<int, int>, \"\u00e9i\" int, \"\u00e9m\" map<int, int>)");
+
+        assertColumnNames(execute("SELECT * FROM %s"), "k", "\u00e9i", "a", "m", "z", "\u00e9m");
+    }
 }
