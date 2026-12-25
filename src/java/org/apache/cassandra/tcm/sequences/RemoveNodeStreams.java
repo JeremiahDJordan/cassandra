@@ -36,6 +36,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.streaming.DataMovement;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.membership.EndpointLookup;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
@@ -44,6 +45,7 @@ import org.apache.cassandra.tcm.ownership.PlacementDeltas;
 import org.apache.cassandra.tcm.ownership.ReplicaGroups;
 
 import static org.apache.cassandra.streaming.StreamOperation.RESTORE_REPLICA_COUNT;
+import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 
 public class RemoveNodeStreams implements LeaveStreams
 {
@@ -56,12 +58,18 @@ public class RemoveNodeStreams implements LeaveStreams
     public void execute(NodeId leaving, PlacementDeltas startLeave, PlacementDeltas midLeave, PlacementDeltas finishLeave) throws ExecutionException, InterruptedException
     {
         ClusterMetadata metadata = ClusterMetadata.current();
+        MultiStepOperation<?> removal = metadata.inProgressSequences.get(leaving);
+        if (removal == null)
+            throw new IllegalStateException("The operation was cancelled");
+
         MovementMap movements = movementMap(metadata.placements(),
                                             metadata.directory,
                                             leaving,
                                             startLeave);
         movements.forEach((params, eps) -> logger.info("Removenode movements: {}: {}", params, eps));
-        String operationId = leaving.toUUID().toString();
+        failed.set(false);
+        // an id for each attempt, as a report of an earlier one doesn't say that this one is complete
+        String operationId = leaving.toUUID() + "-" + nextTimeUUID();
         responseTracker = DataMovements.instance.registerMovements(RESTORE_REPLICA_COUNT, operationId, movements);
         movements.byEndpoint().forEach((endpoint, epMovements) -> {
             DataMovement msg = new DataMovement(operationId, RESTORE_REPLICA_COUNT.name(), epMovements);
@@ -72,7 +80,7 @@ public class RemoveNodeStreams implements LeaveStreams
 
         try
         {
-            responseTracker.await();
+            responseTracker.await(removal::isSuperseded);
             finished.set(true);
         }
         catch (Exception e)

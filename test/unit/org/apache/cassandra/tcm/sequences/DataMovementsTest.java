@@ -57,6 +57,6 @@ public class DataMovementsTest
         tracker.failure(destination);
         tracker.failure(destination);
         tracker.received(destination);
-        assertThatThrownBy(tracker::await).hasCauseInstanceOf(ExecutionException.class);
+        assertThatThrownBy(() -> tracker.await(() -> false)).hasCauseInstanceOf(ExecutionException.class);
     }
 }
