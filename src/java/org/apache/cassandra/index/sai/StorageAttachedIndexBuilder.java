@@ -737,6 +737,19 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         }
         catch (Throwable t)
         {
+            if (isInitialBuild && t instanceof CompactionInterruptedException && trigger() == StopTrigger.TRUNCATE)
+            {
+                // The initial build looks for the SSTables that the truncate has kept at its end
+                if (indexWriter != null)
+                    indexWriter.abort(t, false);
+                // The other indexes that this build rebuilds can have lost their files on the SSTable
+                Set<StorageAttachedIndex> others = new HashSet<>(nonQueryableOnAbort);
+                others.removeAll(requestedIndexes);
+                removeFromViews(sstable, makeNonQueryable(others, t), t);
+                logger.info(logMessage("Ending the build of indexes {}, as the table has been truncated"), indexes);
+                return true;
+            }
+
             if (indexWriter != null)
             {
                 // The index is only affected if the SSTable is live: for one that isn't yet, the failure fails the
