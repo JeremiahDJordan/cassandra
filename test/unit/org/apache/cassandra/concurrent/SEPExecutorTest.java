@@ -20,6 +20,8 @@ package org.apache.cassandra.concurrent;
 
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -35,6 +37,9 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.util.ChannelProxy;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -289,16 +294,52 @@ public class SEPExecutorTest
     }
 
     @Test
-    public void testMaybeExecuteImmediatelyCountsCompletedTask() throws InterruptedException, TimeoutException
+    public void testMaybeExecuteImmediatelyCountsCompletedTask() throws Exception
     {
         SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool");
         try
         {
             LocalAwareExecutorPlus executor = sharedPool.newExecutor(1, "TEST", "TEST");
-            AtomicReference<Thread> ranOn = new AtomicReference<>();
-            executor.maybeExecuteImmediately(() -> ranOn.set(Thread.currentThread()));
-            assertThat(ranOn.get()).isSameAs(Thread.currentThread());
+            LocalAwareExecutorPlus caller = sharedPool.newExecutor(1, "TEST", "CALLER");
+            boolean ranOnCaller = caller.submit(() -> {
+                AtomicReference<Thread> ranOn = new AtomicReference<>();
+                executor.maybeExecuteImmediately(() -> ranOn.set(Thread.currentThread()));
+                return ranOn.get() == Thread.currentThread();
+            }).get(10, TimeUnit.SECONDS);
+            assertThat(ranOnCaller).isTrue();
             assertThat(executor.getCompletedTaskCount()).isEqualTo(1);
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testMaybeExecuteImmediatelyOnInterruptedThread() throws Exception
+    {
+        // a read on an interrupted thread closes the channel, which other readers share
+        File file = FileUtils.createDeletableTempFile("SEPExecutorTest", ".db");
+        Files.write(file.toPath(), new byte[]{ 1 });
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool");
+        try (ChannelProxy channel = new ChannelProxy(file))
+        {
+            LocalAwareExecutorPlus executor = sharedPool.newExecutor(1, "TEST", "TEST");
+            CountDownLatch readDone = new CountDownLatch(1);
+            Thread.currentThread().interrupt();
+            try
+            {
+                executor.maybeExecuteImmediately(() -> {
+                    channel.read(ByteBuffer.allocate(1), 0);
+                    readDone.countDown();
+                });
+            }
+            finally
+            {
+                Thread.interrupted();
+            }
+            assertThat(channel.read(ByteBuffer.allocate(1), 0)).isEqualTo(1);
+            assertThat(readDone.await(10, TimeUnit.SECONDS)).isTrue();
         }
         finally
         {
