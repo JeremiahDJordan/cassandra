@@ -34,8 +34,10 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.concurrent.JMXEnabledThreadPoolExecutor;
 import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
 
 /**
@@ -110,6 +112,24 @@ final class HintsDispatchExecutor
     Future transfer(HintsCatalog catalog, Supplier<UUID> hostIdSupplier)
     {
         return executor.submit(new TransferHintsTask(catalog, hostIdSupplier));
+    }
+
+    /**
+     * Rewrite the hints for a node that has left the ring as hints for the replicas that own their tokens now.
+     */
+    Future convert(HintsStore store, Runnable onCompletion)
+    {
+        return executor.submit(() -> {
+            try
+            {
+                // the new hints are throttled when they are dispatched
+                new DispatchHintsTask(store, store.hostId, true).convert();
+            }
+            finally
+            {
+                onCompletion.run();
+            }
+        });
     }
 
     void completeDispatchBlockingly(HintsStore store)
@@ -298,6 +318,24 @@ final class HintsDispatchExecutor
             }
         }
 
+        private void convert()
+        {
+            HintsDescriptor descriptor;
+            while ((descriptor = store.poll()) != null)
+            {
+                try
+                {
+                    convert(descriptor);
+                }
+                catch (RuntimeException | FSError e)
+                {
+                    logger.error("Failed to convert hints file {}, deleting it", descriptor.fileName(), e);
+                    store.cleanUp(descriptor);
+                    store.delete(descriptor);
+                }
+            }
+        }
+
         // for each hint in the hints file for a node that isn't part of the ring anymore, write RF hints for each replica
         private void convert(HintsDescriptor descriptor)
         {
@@ -305,11 +343,19 @@ final class HintsDispatchExecutor
 
             try (HintsReader reader = HintsReader.open(file, rateLimiter))
             {
-                reader.forEach(page -> page.hintsIterator().forEachRemaining(HintsService.instance::writeForAllReplicas));
+                reader.forEach(page -> page.hintsIterator().forEachRemaining(this::convert));
                 store.delete(descriptor);
                 store.cleanUp(descriptor);
                 logger.info("Finished converting hints file {}", descriptor.fileName());
             }
+        }
+
+        private void convert(Hint hint)
+        {
+            // no hints are written for the local node, which can be one of the replicas now
+            if (StorageProxy.instance.appliesLocally(hint.mutation))
+                hint.apply();
+            HintsService.instance.writeForAllReplicas(hint);
         }
     }
 

@@ -3060,7 +3060,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (logger.isDebugEnabled())
             logger.debug("Node {} state left, tokens {}", endpoint, tokens);
 
-        excise(tokens, endpoint, extractExpireTime(pieces));
+        // The new owners have streamed their data from the node, or from nowhere if it was assassinated. So they lack the
+        // writes that there are hints for.
+        excise(tokens, endpoint, extractExpireTime(pieces), true);
     }
 
     /**
@@ -3114,7 +3116,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             if (VersionedValue.REMOVED_TOKEN.equals(state))
             {
-                excise(removeTokens, endpoint, extractExpireTime(pieces));
+                excise(removeTokens, endpoint, extractExpireTime(pieces), false);
             }
             else if (VersionedValue.REMOVING_TOKEN.equals(state))
             {
@@ -3142,7 +3144,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         }
     }
 
-    private void excise(Collection<Token> tokens, InetAddressAndPort endpoint)
+    private void excise(Collection<Token> tokens, InetAddressAndPort endpoint, boolean convertHints)
     {
         logger.info("Removing tokens {} for {}", tokens, endpoint);
 
@@ -3152,7 +3154,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             // enough time for writes to expire and MessagingService timeout reporter callback to fire, which is where
             // hints are mostly written from - using getMinRpcTimeout() / 2 for the interval.
             long delay = DatabaseDescriptor.getMinRpcTimeout(MILLISECONDS) + DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS);
-            ScheduledExecutors.optionalTasks.schedule(() -> HintsService.instance.excise(hostId), delay, MILLISECONDS);
+            ScheduledExecutors.optionalTasks.schedule(() -> HintsService.instance.excise(hostId, convertHints), delay, MILLISECONDS);
         }
 
         removeEndpoint(endpoint);
@@ -3163,10 +3165,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         PendingRangeCalculatorService.instance.update();
     }
 
-    private void excise(Collection<Token> tokens, InetAddressAndPort endpoint, long expireTime)
+    private void excise(Collection<Token> tokens, InetAddressAndPort endpoint, long expireTime, boolean convertHints)
     {
         addExpireTimeIfFound(endpoint, expireTime);
-        excise(tokens, endpoint);
+        excise(tokens, endpoint, convertHints);
     }
 
     /** unlike excise we just need this endpoint gone without going through any notifications **/
@@ -4971,7 +4973,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             {
                 UUID hostId = tokenMetadata.getHostId(endpoint);
                 Gossiper.instance.advertiseTokenRemoved(endpoint, hostId);
-                excise(tokenMetadata.getTokens(endpoint), endpoint);
+                excise(tokenMetadata.getTokens(endpoint), endpoint, false);
             }
             replicatingNodes.clear();
             removingNode = null;
@@ -5056,7 +5058,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Uninterruptibles.sleepUninterruptibly(100, MILLISECONDS);
         }
 
-        excise(tokens, endpoint);
+        excise(tokens, endpoint, false);
 
         // gossiper will indicate the token has left
         Gossiper.instance.advertiseTokenRemoved(endpoint, hostId);
