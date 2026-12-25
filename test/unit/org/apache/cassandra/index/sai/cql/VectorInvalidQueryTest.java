@@ -34,6 +34,10 @@ import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.disk.vector.VectorValidation;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -401,5 +405,44 @@ public class VectorInvalidQueryTest extends SAITester
         options.updateConsistency(consistencyLevel);
 
         return ((ResultMessage.Rows)statement.execute(queryState, options, Dispatcher.RequestTime.forImmediateExecution())).result;
+    }
+
+    @Test
+    public void testIndexBuildWithSlowAdditionAfterSkippedVector() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, value vector<float, 2>, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 0, [0.0, 0.0])");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 1, [1.0, 1.0])");
+        flush();
+
+        // not reached by the zero vector, which makes the method throw
+        Injections.inject(Injections.newPause("slow_vector_addition", 500)
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(VectorValidation.class).onMethod("validateIndexable").atExit())
+                                    .build());
+        try
+        {
+            createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'cosine'}");
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+        assertRows(execute("SELECT ck FROM %s ORDER BY value ANN OF [1.0, 1.0] LIMIT 10"), row(1));
+    }
+
+    @Test
+    public void testIndexBuildWithSegmentsWithoutVectors()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, value vector<float, 2>, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 0, [1.0, 1.0])");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 1, [0.0, 0.0])");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 2, [1.0, 2.0])");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 3, [0.0, 0.0])");
+        flush();
+
+        // one row per segment
+        SegmentBuilder.updateLastValidSegmentRowId(0);
+        createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'cosine'}");
+        assertRows(execute("SELECT ck FROM %s ORDER BY value ANN OF [1.0, 1.0] LIMIT 10"), row(0), row(2));
     }
 }
