@@ -39,6 +39,7 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -131,6 +132,13 @@ public class IndexBuildDuringCompactionTest extends SAITester
         while (hold)
             Thread.sleep(20);
         holding = false;
+    }
+
+    /** Called by the injected condition to hold only a rewrite of the SSTables of {@link #holdTable}. */
+    @SuppressWarnings("unused")
+    public static boolean isOfHoldTable(Set<SSTableReader> sources)
+    {
+        return sources.stream().anyMatch(sstable -> sstable.metadata().id.equals(holdTable.metadata().id));
     }
 
     /**
@@ -395,6 +403,45 @@ public class IndexBuildDuringCompactionTest extends SAITester
         waitForAssert(() -> assertThat(cfs.indexManager.isIndexBuilding(index)).isFalse(), 60, TimeUnit.SECONDS);
         assertThat(cfs.indexManager.isIndexQueryable(index)).isTrue();
         assertAllRowsFound("w", SSTABLES * ROWS_PER_SSTABLE);
+    }
+
+    /**
+     * Indexes are dropped while a compaction has moved the starts of its sources. The compaction must not count their
+     * deleted files among those of its sources, as the files of the table couldn't be listed before it is committed.
+     */
+    @Test
+    public void testDropIndexesWhileCompactionHasMovedStarts() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int, pad blob)");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        createIndex(String.format(CREATE_INDEX_TEMPLATE, "w"));
+        waitForTableIndexesQueryable();
+        writeLargeSSTables();
+        DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(1);
+
+        CompletableFuture<Void> compaction = startCompactionHeldOnceStartsAreMoved(cfs);
+        for (Index index : cfs.indexManager.listIndexes())
+            dropIndex("DROP INDEX %s." + index.getIndexMetadata().name);
+
+        Injections.Barrier holdCommit = Injections.newBarrier("hold_commit", 2, false)
+                                                  .add(InvokePointBuilder.newInvokePoint()
+                                                                         .onClass(SSTableRewriter.class)
+                                                                         .onMethod("doCommit"))
+                                                  .withLastActionBuilder(action -> action.conditions().when(Expression.expr(IndexBuildDuringCompactionTest.class.getName())
+                                                                                                                      .method("isOfHoldTable")
+                                                                                                                      .args(Expression.expr("$0.transaction.originals()"))))
+                                                  .build();
+        Injections.inject(holdCommit);
+        hold = false;
+        waitForAssert(() -> assertThat(holdCommit.getCount()).isEqualTo(1), 120, TimeUnit.SECONDS);
+        assertThat(cfs.getDirectories().sstableLister(Directories.OnTxnErr.THROW).skipTemporary(true).list()).hasSize(SSTABLES);
+
+        holdCommit.countDown();
+        holdCommit.disable();
+        compaction.get(120, TimeUnit.SECONDS);
+        assertThat(cfs.getLiveSSTables()).hasSize(1);
     }
 
     /**
