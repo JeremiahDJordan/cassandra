@@ -30,10 +30,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -42,12 +44,16 @@ import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.dht.ByteOrderedPartitioner.BytesToken;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.AbstractNetworkTopologySnitch;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
@@ -66,6 +72,7 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -156,6 +163,44 @@ public class CleanupTest
         assert expectedMaxTimestamps.equals(getMaxTimestampList(cfs));
 
         // check data is still there
+        assertEquals(LOOPS, Util.getAll(Util.cmd(cfs).build()).size());
+    }
+
+    @Test
+    public void testStopCleanup() throws Throwable
+    {
+        TokenMetadata tmd = StorageService.instance.getTokenMetadata();
+        tmd.clearUnsafe();
+        tmd.updateNormalToken(token(new byte[]{ 50 }), InetAddressAndPort.getByName("127.0.0.1"));
+
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1);
+        cfs.truncateBlocking();
+        fillCF(cfs, "val", LOOPS);
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+
+        Injections.Barrier holdCleanup = Injections.newBarrier("hold_cleanup", 2, false)
+                                                   .add(InvokePointBuilder.newInvokePoint().onClass(SSTableRewriter.class).onMethod("append"))
+                                                   .build();
+        Injections.inject(holdCleanup);
+        try
+        {
+            CompletableFuture<Void> cleanup = CompletableFuture.runAsync(() -> CompactionManager.instance.forceUserDefinedCleanup(sstable.getFilename()));
+            Util.spinAssertEquals(1L, holdCleanup::getCount, 30);
+
+            assertThatThrownBy(cfs::forceMajorCompaction).hasMessageContaining("Unable to cancel in-progress compactions");
+
+            CompactionManager.instance.stopCompaction("CLEANUP");
+            holdCleanup.countDown();
+            holdCleanup.disable();
+            assertThatThrownBy(cleanup::join).hasCauseInstanceOf(CompactionInterruptedException.class);
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+
+        assertEquals(Collections.singleton(sstable), cfs.getLiveSSTables());
+        assertTrue(cfs.getTracker().getCompacting().isEmpty());
         assertEquals(LOOPS, Util.getAll(Util.cmd(cfs).build()).size());
     }
 
