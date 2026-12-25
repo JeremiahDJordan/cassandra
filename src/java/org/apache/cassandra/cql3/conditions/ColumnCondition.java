@@ -667,9 +667,13 @@ public abstract class ColumnCondition
             }
 
             Cell<?> cell = getCell(row, column);
-            return cell == null
-                      ? null
-                      : userType.split(cell.buffer())[userType.fieldPosition(field)];
+            if (cell == null)
+                return null;
+
+            // a value written before the field was added to the type doesn't have it
+            ByteBuffer[] fields = userType.split(cell.buffer());
+            int position = userType.fieldPosition(field);
+            return position < fields.length ? fields[position] : null;
         }
 
         private boolean isSatisfiedBy(ByteBuffer rowValue)
