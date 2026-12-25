@@ -390,13 +390,14 @@ writes. Paxos continues to execute all SERIAL writes because Accord is
 unable to execute SERIAL writes since it can't read yet.
 
 After a data repair completes the second phase of migration to Accord
-begins and all operations are executed on Accord after Paxos key
-migration is run to ensure that the key being read by Accord has no
+begins and all writes and SERIAL reads are executed on Accord after Paxos
+key migration is run to ensure that the key being read by Accord has no
 unapplied Paxos transactions. After a Paxos repair {plus} data repair
 (full only) the remaining Paxos writes will be visible at `ALL` and
-Accord can begin executing reads at `ONE` instead of the requested
-consistency level and performing asynchronous commit and ignore the
-requested commit/write consistency level.
+Accord can begin executing non-SERIAL reads as well, and reading at `ONE`
+instead of the requested consistency level. Once the whole table has
+completed the migration, Accord performs asynchronous commit and ignores
+the requested commit/write consistency level.
 
 A quirk of incremental repair is that it flushes memtables before Paxos
 repair runs and as a result it doesn't replicate at `ALL` the data that
