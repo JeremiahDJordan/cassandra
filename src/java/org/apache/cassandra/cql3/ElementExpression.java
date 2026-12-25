@@ -226,6 +226,9 @@ public final class ElementExpression
                 return new ElementExpression(kind, elementType, keyOrIndexType, term);
             }
 
+            if (!column.type.isUDT())
+                throw invalidRequest("Invalid field access syntax for non-UDT column %s", column.name);
+
             UserType userType = (UserType) column.type;
             int fieldPosition = userType.fieldPosition(udtField);
             if (fieldPosition == -1)
