@@ -72,9 +72,9 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
-import static org.apache.cassandra.dht.Range.compareRightToken;
 import static org.apache.cassandra.service.consensus.migration.ConsensusKeyMigrationState.getConsensusMigratedAt;
 import static org.apache.cassandra.service.consensus.migration.ConsensusMigrationTarget.paxos;
 import static org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.ConsensusRoutingTarget.accord;
@@ -730,7 +730,6 @@ public class ConsensusRequestRouter
         if (tm == null || (!tm.params.transactionalMode.nonSerialReadsThroughAccord && !tm.params.transactionalMigrationFrom.nonSerialReadsThroughAccord()))
             return ImmutableList.of(new RangeReadWithTarget(read, RangeReadTarget.normal));
 
-        List<RangeReadWithTarget> result = null;
         TransactionalMode transactionalMode = tm.params.transactionalMode;
         TransactionalMigrationFromMode transactionalMigrationFromMode = tm.params.transactionalMigrationFrom;
         boolean transactionalModeReadsThroughAccord = transactionalMode.nonSerialReadsThroughAccord;
@@ -750,62 +749,37 @@ public class ConsensusRequestRouter
         }
 
 
-        // AbstractBounds can potentially be left/right inclusive while Range used to track migration is only right inclusive
-        // The right way to tackle this seems to be to find the tokens that intersect the key range and then split until
-        // until nothing intersects
-        AbstractBounds<PartitionPosition> keyRange = read.dataRange().keyRange();
-        AbstractBounds<PartitionPosition> remainder = keyRange;
-
         // Migrating to Accord we only read through Accord when the range is fully migrated, but migrating back
         // we stop reading from Accord as soon as the range is marked migrating and do key migration on read
         NormalizedRanges<Token> migratedRanges = transactionalModeReadsThroughAccord ? tms.migratedRanges : tms.migratingAndMigratedRanges;
 
-        // Add the preceding range if any
-        if (!migratedRanges.isEmpty())
-        {
-            Token firstMigratingToken = migratedRanges.get(0).left.getToken();
-            int leftCmp = keyRange.left.getToken().compareTo(firstMigratingToken);
-            int rightCmp = compareRightToken(keyRange.right.getToken(), firstMigratingToken);
-            if (leftCmp <= 0)
-            {
-                if (rightCmp <= 0)
-                    return ImmutableList.of(new RangeReadWithTarget(read, migrationFromTarget));
-                AbstractBounds<PartitionPosition> precedingRange = keyRange.withNewRight(rightCmp <= 0 ? keyRange.right : firstMigratingToken.maxKeyBound());
-                // Could be an empty bound, it's fine to let a min KeyBound and max KeyBound through as that isn't empty
-                if (!precedingRange.left.equals(precedingRange.right))
-                {
-                    result = new ArrayList<>();
-                    result.add(new RangeReadWithTarget(read.forSubRange(precedingRange, true), migrationFromTarget));
-                }
-            }
-        }
-
-        boolean hadAccordReads = false;
+        List<RangeReadWithTarget> result = new ArrayList<>();
+        AbstractBounds<PartitionPosition> remainder = read.dataRange().keyRange();
+        checkArgument(!AbstractBounds.strictlyWrapsAround(remainder.left, remainder.right), "Wrap around not handled");
         for (Range<Token> r : migratedRanges)
         {
-            Pair<AbstractBounds<PartitionPosition>, AbstractBounds<PartitionPosition>> intersectionAndRemainder = Range.intersectionAndRemainder(remainder, r);
-            if (intersectionAndRemainder.left != null)
+            if (!r.left.isMinimum())
             {
-                if (result == null)
-                    result = new ArrayList<>();
-                PartitionRangeReadCommand subRead = read.forSubRange(intersectionAndRemainder.left, result.isEmpty() ? true : false);
-                result.add(new RangeReadWithTarget(subRead, migrationToTarget));
-                hadAccordReads = true;
+                Pair<AbstractBounds<PartitionPosition>, AbstractBounds<PartitionPosition>> split = splitAfter(remainder, r.left);
+                if (split.left != null)
+                    result.add(new RangeReadWithTarget(read.forSubRange(split.left, result.isEmpty()), migrationFromTarget));
+                remainder = split.right;
+                if (remainder == null)
+                    break;
             }
-            remainder = intersectionAndRemainder.right;
+
+            Pair<AbstractBounds<PartitionPosition>, AbstractBounds<PartitionPosition>> split = r.right.isMinimum() ? Pair.create(remainder, null) : splitAfter(remainder, r.right);
+            if (split.left != null)
+                result.add(new RangeReadWithTarget(read.forSubRange(split.left, result.isEmpty()), migrationToTarget));
+            remainder = split.right;
             if (remainder == null)
                 break;
         }
 
         if (remainder != null)
-        {
-            if (result != null)
-                result.add(new RangeReadWithTarget(read.forSubRange(remainder, false), migrationFromTarget));
-            else
-                return ImmutableList.of(new RangeReadWithTarget(read.forSubRange(remainder, true), migrationFromTarget));
-        }
+            result.add(new RangeReadWithTarget(read.forSubRange(remainder, result.isEmpty()), migrationFromTarget));
 
-        checkState(result != null && !result.isEmpty(), "Shouldn't have null or empty result");
+        checkState(!result.isEmpty(), "Shouldn't have empty result");
         checkState(result.get(0).read.dataRange().startKey().equals(read.dataRange().startKey()), "Split reads should encompass entire range");
         checkState(result.get(result.size() - 1).read.dataRange().stopKey().equals(read.dataRange().stopKey()), "Split reads should encompass entire range");
         if (result.size() > 1)
@@ -818,12 +792,20 @@ public class ConsensusRequestRouter
         }
 
         //TODO (later): https://issues.apache.org/jira/browse/CASSANDRA-20211 Range reads could use a barrier
-        if (hadAccordReads)
-        {
-            // do barrier
-        }
-
         return result;
+    }
+
+    /**
+     * Split the bounds after the last key of the token. The left or right part is null if there is nothing on that side.
+     */
+    private static Pair<AbstractBounds<PartitionPosition>, AbstractBounds<PartitionPosition>> splitAfter(AbstractBounds<PartitionPosition> bounds, Token token)
+    {
+        PartitionPosition position = token.maxKeyBound();
+        if (bounds.left.compareTo(position) >= 0)
+            return Pair.create(null, bounds);
+        if (!bounds.right.isMinimum() && bounds.right.compareTo(position) <= 0)
+            return Pair.create(bounds, null);
+        return bounds.split(position);
     }
 
     /**
