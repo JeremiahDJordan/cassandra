@@ -21,9 +21,11 @@ package org.apache.cassandra.distributed.test;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableSet;
 
 import org.junit.Test;
 
@@ -37,13 +39,22 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_FAIL_WRITES_KS;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.net.Verb.COUNTER_MUTATION_RSP;
+import static org.apache.cassandra.net.Verb.FAILURE_RSP;
+import static org.apache.cassandra.net.Verb.MUTATION_REQ;
+import static org.apache.cassandra.net.Verb.MUTATION_RSP;
+import static org.apache.cassandra.net.Verb.TCM_FETCH_CMS_LOG_RSP;
+import static org.apache.cassandra.net.Verb.TCM_FETCH_PEER_LOG_RSP;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class CountersTest extends TestBaseImpl
 {
@@ -164,5 +175,46 @@ public class CountersTest extends TestBaseImpl
             cluster.coordinator(2).execute(withKeyspace("select a,d from %s.t where a = 'a1'"), ConsistencyLevel.QUORUM);
             cluster.coordinator(3).execute(withKeyspace("select a,d from %s.t where a = 'a1'"), ConsistencyLevel.QUORUM);
         }
+    }
+
+    /**
+     * A coordinator that is behind on the cluster metadata learns so from the other replica, after it has counted the
+     * updates that it leads itself.
+     */
+    @Test
+    public void testUpdateIsCountedOnceIfCoordinatorIsBehind() throws Throwable
+    {
+        Set<Integer> verbs = ImmutableSet.of(MUTATION_REQ.id, MUTATION_RSP.id, COUNTER_MUTATION_RSP.id, FAILURE_RSP.id,
+                                             TCM_FETCH_PEER_LOG_RSP.id, TCM_FETCH_CMS_LOG_RSP.id);
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(c -> c.with(GOSSIP, NATIVE_PROTOCOL).set("storage_compatibility_mode", "NONE"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, c counter)"));
+
+            StringBuilder batch = new StringBuilder("BEGIN COUNTER BATCH ");
+            for (int k = 0; k < 20; k++)
+                batch.append(withKeyspace("UPDATE %s.t SET c = c + 1 WHERE k = ")).append(k).append("; ");
+            batch.append("APPLY BATCH");
+            for (int i = 0; i < 5; i++)
+                cluster.coordinator(1).execute(batch.toString(), ConsistencyLevel.ALL);
+
+            // node2 learns nothing about the schema change, except from responses to its writes
+            cluster.filters().inbound().from(1).to(2).messagesMatching((from, to, message) -> !verbs.contains(message.verb())).drop();
+            cluster.coordinator(1).execute(withKeyspace("ALTER TABLE %s.t WITH comment = 'test'"), ConsistencyLevel.ONE);
+            assertTrue(epoch(cluster, 2) < epoch(cluster, 1));
+
+            cluster.coordinator(2).execute(batch.toString(), ConsistencyLevel.ALL);
+            assertEquals(epoch(cluster, 1), epoch(cluster, 2));
+
+            for (int k = 0; k < 20; k++)
+                for (int node = 1; node <= 2; node++)
+                    assertRows(cluster.get(node).executeInternal(withKeyspace("SELECT c FROM %s.t WHERE k = ?"), k), row(6L));
+        }
+    }
+
+    private static long epoch(Cluster cluster, int node)
+    {
+        return cluster.get(node).callOnInstance(() -> ClusterMetadata.current().epoch.getEpoch());
     }
 }

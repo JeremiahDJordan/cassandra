@@ -132,6 +132,9 @@ public class CounterMutation implements IMutation
     private final Mutation mutation;
     private final ConsistencyLevel consistency;
 
+    // The result on the replica that has counted this mutation, null before
+    private volatile Mutation applied;
+
 
     public CounterMutation(Mutation mutation, ConsistencyLevel consistency)
     {
@@ -202,6 +205,23 @@ public class CounterMutation implements IMutation
     }
 
     /**
+     * @return the result of {@link #applyCounterMutation}, or null if this node has not applied this mutation. Applying
+     * it again would add the whole count, but its result can be sent any number of times.
+     */
+    public Mutation applied()
+    {
+        return applied;
+    }
+
+    @Override
+    public void clearCachedSerializationsForRetry()
+    {
+        mutation.clearCachedSerializationsForRetry();
+        if (applied != null)
+            applied.clearCachedSerializationsForRetry();
+    }
+
+    /**
      * Applies the counter mutation, returns the result Mutation (for replication to other nodes).
      *
      * 1. Grabs the striped cell-level locks in the proper order
@@ -234,6 +254,7 @@ public class CounterMutation implements IMutation
 
             Mutation result = resultBuilder.build();
             result.apply();
+            applied = result;
             return result;
         }
         finally
