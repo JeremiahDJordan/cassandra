@@ -1381,11 +1381,13 @@ public class CompactionManager implements CompactionManagerMBean
         List<SSTableReader> finished;
 
         int nowInSec = FBUtilities.nowInSeconds();
-        try (SSTableRewriter writer = SSTableRewriter.construct(cfs, txn, false, sstable.maxDataAge);
-             ISSTableScanner scanner = cleanupStrategy.getScanner(sstable);
+        try (ISSTableScanner scanner = cleanupStrategy.getScanner(sstable);
              CompactionController controller = new CompactionController(cfs, txn.originals(), getDefaultGcBefore(cfs, nowInSec));
              Refs<SSTableReader> refs = Refs.ref(singleton(sstable));
-             CompactionIterator ci = new CompactionIterator(OperationType.CLEANUP, Collections.singletonList(scanner), controller, nowInSec, UUIDGen.getTimeUUID()))
+             CompactionIterator ci = new CompactionIterator(OperationType.CLEANUP, Collections.singletonList(scanner), controller, nowInSec, UUIDGen.getTimeUUID());
+             NonThrowingCloseable c = active.onOperationStart(ci.getOperation());
+             // closed before the operation ends, so that whoever stops the cleanup finds the sstable as it was
+             SSTableRewriter writer = SSTableRewriter.construct(cfs, txn, false, sstable.maxDataAge))
         {
             StatsMetadata metadata = sstable.getSSTableMetadata();
             writer.switchWriter(createWriter(cfs, compactionFileLocation, expectedBloomFilterSize, metadata.repairedAt, metadata.pendingRepair, metadata.isTransient, sstable, txn));
@@ -1730,17 +1732,17 @@ public class CompactionManager implements CompactionManagerMBean
         }
 
         CompactionStrategy strategy = cfs.getCompactionStrategy();
-        try (SharedTxn sharedTxn = new SharedTxn(txn);
-             SSTableRewriter fullWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge);
-             SSTableRewriter transWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge);
-             SSTableRewriter unrepairedWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge);
-
-             ScannerList scanners = strategy.getScanners(txn.originals());
+        try (ScannerList scanners = strategy.getScanners(txn.originals());
              CompactionController controller = new CompactionController(cfs, sstableAsSet, getDefaultGcBefore(cfs, nowInSec));
              CompactionIterator ci = getAntiCompactionIterator(scanners.scanners, controller, nowInSec, UUIDGen.getTimeUUID(), isCancelled))
         {
             TableOperation op = ci.getOperation();
-            try (NonThrowingCloseable cls = active.onOperationStart(op))
+            // the writers are closed before the operation ends, as for a cleanup
+            try (NonThrowingCloseable cls = active.onOperationStart(op);
+                 SharedTxn sharedTxn = new SharedTxn(txn);
+                 SSTableRewriter fullWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge);
+                 SSTableRewriter transWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge);
+                 SSTableRewriter unrepairedWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge))
             {
                 int expectedBloomFilterSize = Math.max(cfs.metadata().params.minIndexInterval, (int)(SSTableReader.getApproximateKeyCount(sstableAsSet)));
 
@@ -1779,32 +1781,32 @@ public class CompactionManager implements CompactionManagerMBean
                             lastBytesScanned = bytesScanned;
                     }
                 }
+
+                fullWriter.prepareToCommit();
+                transWriter.prepareToCommit();
+                unrepairedWriter.prepareToCommit();
+                txn.checkpoint();
+                txn.obsoleteOriginals();
+                txn.prepareToCommit();
+
+                List<SSTableReader> fullSSTables = new ArrayList<>(fullWriter.finished());
+                List<SSTableReader> transSSTables = new ArrayList<>(transWriter.finished());
+                List<SSTableReader> unrepairedSSTables = new ArrayList<>(unrepairedWriter.finished());
+
+                fullWriter.commit();
+                transWriter.commit();
+                unrepairedWriter.commit();
+                txn.commit();
+                logger.info("Anticompacted {} in {}.{} to full = {}, transient = {}, unrepaired = {} for {}",
+                            sstableAsSet,
+                            cfs.keyspace.getName(),
+                            cfs.getTableName(),
+                            fullSSTables,
+                            transSSTables,
+                            unrepairedSSTables,
+                            pendingRepair);
+                return fullSSTables.size() + transSSTables.size() + unrepairedSSTables.size();
             }
-
-            fullWriter.prepareToCommit();
-            transWriter.prepareToCommit();
-            unrepairedWriter.prepareToCommit();
-            txn.checkpoint();
-            txn.obsoleteOriginals();
-            txn.prepareToCommit();
-
-            List<SSTableReader> fullSSTables = new ArrayList<>(fullWriter.finished());
-            List<SSTableReader> transSSTables = new ArrayList<>(transWriter.finished());
-            List<SSTableReader> unrepairedSSTables = new ArrayList<>(unrepairedWriter.finished());
-
-            fullWriter.commit();
-            transWriter.commit();
-            unrepairedWriter.commit();
-            txn.commit();
-            logger.info("Anticompacted {} in {}.{} to full = {}, transient = {}, unrepaired = {} for {}",
-                        sstableAsSet,
-                        cfs.keyspace.getName(),
-                        cfs.getTableName(),
-                        fullSSTables,
-                        transSSTables,
-                        unrepairedSSTables,
-                        pendingRepair);
-            return fullSSTables.size() + transSSTables.size() + unrepairedSSTables.size();
         }
         catch (CompactionInterruptedException e)
         {

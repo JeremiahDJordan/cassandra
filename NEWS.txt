@@ -266,6 +266,15 @@ Upgrading
       ALTER TABLE ... WITH compaction = {...} with all the options of the table, as it replaces the whole map. A node
       that has stored scaling parameters for the table (<keyspace>.<table>-controller-config.JSON in the metadata
       directory) keeps using those with the adaptive controller.
+    - nodetool cleanup is registered as an active operation, so nodetool compactionstats lists it and nodetool stop
+      CLEANUP stops the SSTables being cleaned up at that time. Operations that stop the compactions of a table also
+      stop a running cleanup of it. Before, they waited for it for up to a minute, and failed if it took longer. These
+      are for example TRUNCATE, nodetool compact, scrub, verify, upgradesstables, garbagecollect, relocatesstables and
+      another nodetool cleanup, and incremental repairs that include the SSTable. nodetool compact of a whole table
+      that uses UnifiedCompactionStrategy skips the SSTables being cleaned up instead. CREATE INDEX of a storage
+      attached index stops the cleanup too. The stopped nodetool cleanup fails, and has to be run again.
+    - Queries through a storage attached index could miss rows if it was created on an earlier release while nodetool
+      cleanup or an incremental repair ran on the table. Run nodetool rebuild_index for such an index.
     - The schema stores the element type of a vector as Apache Cassandra does, with frozen<> on frozen complex types:
       for example vector<frozen<tuple<int, int>>, 2> instead of vector<tuple<int, int>, 2>. Both forms parse to the
       same type, and stored rows keep their text until the column, type or function is changed. Nodes of earlier
