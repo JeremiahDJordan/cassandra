@@ -21,6 +21,7 @@ import java.net.InetAddress;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -29,10 +30,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.epoll.Epoll;
-import io.netty.channel.epoll.EpollEventLoopGroup;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.epoll.EpollIoHandler;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.util.Version;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.cql3.SystemKeyspacesFiltering;
@@ -65,16 +68,8 @@ public class NativeTransportService
         if (initialized)
             return;
 
-        if (useEpoll())
-        {
-            workerGroup = new EpollEventLoopGroup();
-            logger.info("Netty using native Epoll event loop");
-        }
-        else
-        {
-            workerGroup = new NioEventLoopGroup();
-            logger.info("Netty using Java NIO event loop");
-        }
+        workerGroup = newEventLoopGroup();
+        logger.info("Netty using {} event loop", useEpoll() ? "native Epoll" : "Java NIO");
 
         int nativePort = DatabaseDescriptor.getNativeTransportPort();
         int nativePortSSL = DatabaseDescriptor.getNativeTransportPortSSL();
@@ -175,6 +170,16 @@ public class NativeTransportService
             logger.warn("epoll not available", Epoll.unavailabilityCause());
 
         return enableEpoll && Epoll.isAvailable();
+    }
+
+    /**
+     * @return event loops for the transport of {@link #useEpoll}, whose threads have the names Netty's deprecated groups give them
+     */
+    public static EventLoopGroup newEventLoopGroup()
+    {
+        boolean epoll = useEpoll();
+        ThreadFactory threadFactory = new DefaultThreadFactory(epoll ? "epollEventLoopGroup" : "nioEventLoopGroup", Thread.MAX_PRIORITY);
+        return new MultiThreadIoEventLoopGroup(threadFactory, epoll ? EpollIoHandler.newFactory() : NioIoHandler.newFactory());
     }
 
     /**

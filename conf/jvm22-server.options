@@ -123,6 +123,11 @@
 # inferior performance and risks exceeding MaxDirectMemory
 -Dio.netty.tryReflectionSetAccessible=true
 
+# Revert changes in defaults introduced in Netty 4.2 (https://netty.io/wiki/netty-4.2-migration-guide.html). Unlike in
+# Netty 4.1, an epoll event loop that polls and finds no events can still run tasks for up to a second before it polls again.
+-Dio.netty.allocator.type=pooled
+-Dio.netty.eventLoop.ioRatio=50
+
 ### Enable vector incubator feature (simd support)
 
 --add-modules jdk.incubator.vector

@@ -25,6 +25,7 @@ import io.netty.buffer.AbstractByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.buffer.UnpooledUnsafeDirectByteBuf;
+import io.netty.util.internal.CleanableDirectBuffer;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.utils.memory.BufferPool;
 import org.apache.cassandra.utils.memory.BufferPools;
@@ -140,18 +141,26 @@ public abstract class BufferPoolAllocator extends AbstractByteBufAllocator
         }
 
         @Override
-        protected ByteBuffer allocateDirect(int initialCapacity)
+        protected CleanableDirectBuffer allocateDirectBuffer(int capacity)
         {
             // The pool must get back this allocation, not a view of it.
-            wrapped = bufferPool.getAtLeast(initialCapacity, BufferType.OFF_HEAP);
-            return wrapped;
-        }
+            ByteBuffer allocation = bufferPool.getAtLeast(capacity, BufferType.OFF_HEAP);
+            wrapped = allocation;
+            return new CleanableDirectBuffer()
+            {
+                @Override
+                public ByteBuffer buffer()
+                {
+                    return allocation;
+                }
 
-        @Override
-        protected void freeDirect(ByteBuffer buffer)
-        {
-            // noop
-            // buffer is put back into the pool by deallocate()
+                @Override
+                public void clean()
+                {
+                    // noop
+                    // buffer is put back into the pool by capacity() or deallocate()
+                }
+            };
         }
 
         @Override

@@ -34,7 +34,7 @@ import org.slf4j.LoggerFactory;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.*;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.handler.codec.MessageToMessageDecoder;
 import io.netty.handler.codec.MessageToMessageEncoder;
 import io.netty.handler.ssl.SslContext;
@@ -254,7 +254,7 @@ public class SimpleClient implements Closeable
     {
         // Configure the client.
         bootstrap = new Bootstrap()
-                    .group(new NioEventLoopGroup(new NamedThreadFactory("SimpleClient-nioEventLoopGroup")))
+                    .group(new MultiThreadIoEventLoopGroup(new NamedThreadFactory("SimpleClient-nioEventLoopGroup"), NioIoHandler.newFactory()))
                     .channel(io.netty.channel.socket.nio.NioSocketChannel.class)
                     .option(ChannelOption.TCP_NODELAY, true)
                     .option(ChannelOption.AUTO_CLOSE, closeOnWriteFailure);

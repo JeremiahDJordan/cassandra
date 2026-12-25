@@ -1742,6 +1742,10 @@
         <jvmarg value="-Dcassandra.use_nix_recursive_delete=${cassandra.use_nix_recursive_delete}"/>
         <jvmarg value="-Dio.netty.allocator.useCacheForAllThreads=true"/>
         <jvmarg value="-Dio.netty.allocator.maxOrder=11"/>
+        <jvmarg value="-Dio.netty.allocator.type=pooled"/>
+        <jvmarg value="-Dio.netty.eventLoop.ioRatio=50"/>
+        <!-- Netty's JFR listener keeps the class loader that loaded Netty, which in in-JVM dtests and the simulator is that of each node -->
+        <jvmarg value="-Dio.netty.jfr.enabled=false"/>
 
         <jvmarg line="${java-jvmargs}"/>
         <!-- disable shrinks in quicktheories CASSANDRA-15554 -->

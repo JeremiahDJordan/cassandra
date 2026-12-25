@@ -480,6 +480,15 @@ Upgrading
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
       while a rollback to 4.0 is possible. (CASSANDRA-21956)
+    - Netty is upgraded from 4.1 to 4.2. The jvm*-server.options files set io.netty.allocator.type=pooled and
+      io.netty.eventLoop.ioRatio=50, the defaults of 4.1. Add both if you keep the files of an earlier release. Even
+      with this ioRatio, an epoll event loop that polls and finds no events can run tasks for up to a second before it
+      polls again, where 4.1 ran at most 64. Client TLS contexts of Netty 4.2 verify hostnames by default. Cassandra
+      still does so only with require_endpoint_verification, but a custom ssl_context_factory that builds its client
+      contexts itself, instead of extending AbstractSslContextFactory, has to call
+      SslContextBuilder.endpointIdentificationAlgorithm(null) to connect without verification. The NetworkDirectMemory
+      metric includes the event arrays of Netty's epoll event loops, which were part of UsedNioDirectMemory. An array
+      has 48 KiB on x86-64 and 64 KiB on aarch64 at first, and doubles when a poll fills it.
     - Amazon Corretto Crypto Provider is upgraded to 2.6.0, which needs glibc 2.34 or later on Linux and macOS 15
       or later. On older systems the provider is not installed and the node uses the JRE's providers, or does
       not start when fail_on_missing_provider is true.
