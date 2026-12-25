@@ -918,4 +918,25 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
                                  "UPDATE %s SET v = {a: 0, b: 'bc'} WHERE k = 0 IF v.a IN ?", unset());
         }
     }
+
+    @Test
+    public void testMapElementConditionOnValuesOfOtherTypeThanKeys() throws Throwable
+    {
+        for (boolean frozen : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, m " + (frozen ? "frozen<map<text, int>>" : "map<text, int>") + ")");
+            execute("INSERT INTO %s (k, m) VALUES (0, {'a': -1})");
+            assertRows(execute("UPDATE %s SET v = 1 WHERE k = 0 IF m['a'] > 1"), row(false, map("a", -1)));
+            assertRows(execute("UPDATE %s SET v = 1 WHERE k = 0 IF m['a'] < 1"), row(true));
+
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, m " + (frozen ? "frozen<map<text, decimal>>" : "map<text, decimal>") + ")");
+            execute("INSERT INTO %s (k, m) VALUES (0, {'a': 1.0})");
+            assertRows(execute("UPDATE %s SET v = 1 WHERE k = 0 IF m['a'] = 1.00"), row(true));
+            assertRows(execute("UPDATE %s SET v = 1 WHERE k = 0 IF m['a'] IN (1.00, 2)"), row(true));
+
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, m " + (frozen ? "frozen<map<uuid, text>>" : "map<uuid, text>") + ")");
+            execute("INSERT INTO %s (k, m) VALUES (0, {00000000-0000-0000-0000-000000000001: 'bar'})");
+            assertRows(execute("UPDATE %s SET v = 1 WHERE k = 0 IF m[00000000-0000-0000-0000-000000000001] > 'aaaa'"), row(true));
+        }
+    }
 }
