@@ -31,10 +31,15 @@ import accord.local.Node;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.service.accord.AccordOperations;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeId;
 
+import static org.apache.cassandra.Util.spinUntilSuccess;
+import static org.apache.cassandra.Util.spinUntilTrue;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.getNodeId;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
 public class AccordNodetoolTest extends TestBaseImpl
 {
@@ -61,6 +66,21 @@ public class AccordNodetoolTest extends TestBaseImpl
 
             cluster.get(1).nodetoolResult("accord", "mark_rejoining", "1").asserts().failure().errorContains("it is not stale");
             cluster.get(1).nodetoolResult("accord", "mark_rejoining", "4").asserts().failure().errorContains("not present in the directory");
+
+            // Reject the operation if the remaining replicas are stale, also if data loss is accepted:
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int) WITH transactional_mode='full'"));
+            cluster.get(1).nodetoolResult("accord", "mark_stale", "3").asserts().success();
+            cluster.get(1).runOnInstance(() -> spinUntilTrue(() -> {
+                String rejected = AccordOperations.checkReplicasRemain(ClusterMetadata.current(), ImmutableSet.of(new NodeId(2)), true);
+                return rejected != null && rejected.contains("nodes [3] of the replicas [1, 2, 3]");
+            }, 60));
+            assertNull(cluster.get(1).callOnInstance(() -> AccordOperations.checkReplicasRemain(ClusterMetadata.current(), ImmutableSet.of(new NodeId(2), new NodeId(3)), true)));
+            cluster.get(1).nodetoolResult("accord", "mark_hard_removed", "2").asserts().failure().errorContains("it is up");
+            cluster.get(1).nodetoolResult("accord", "mark_hard_removed", "4").asserts().failure().errorContains("no such node");
+
+            // A node that has left is not removed or replaced any more, but can be marked:
+            cluster.get(3).nodetoolResult("decommission", "--force", "--skip-accord-wait").asserts().success();
+            spinUntilSuccess(() -> cluster.get(1).nodetoolResult("accord", "mark_hard_removed", "3").asserts().success(), 60);
         }
     }
 
