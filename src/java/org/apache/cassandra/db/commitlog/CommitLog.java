@@ -426,18 +426,7 @@ public class CommitLog implements CommitLogMBean
         }
         catch (Throwable t)
         {
-            boolean goesOn = false;
-            try
-            {
-                goesOn = executor.handleSyncError(t);
-            }
-            catch (IllegalStateException e)
-            {
-                // the stop policy can't stop gossip if the node isn't in the normal state, as during a drain
-                logger.error("Failed to apply the commit failure policy", e);
-            }
-
-            if (goesOn)
+            if (executor.handleSyncError(t))
                 executor.requestExtraSync();
             else
                 executor.shutdown();
