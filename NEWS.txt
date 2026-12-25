@@ -1967,6 +1967,9 @@ Upgrading
       can be missing from them. Restore the table from them, for example with nodetool import before you create its
       indexes, or delete them by hand. Move them away on every affected node before you create a table with the same id
       (WITH ID), or with the same name if the directory has no id in its name, as the node loads them otherwise.
+    - A materialized view no longer has a transactional_mode. It doesn't take accord.default_transactional_mode, and
+      CREATE and ALTER MATERIALIZED VIEW refuse a transactional_mode or transactional_migration_from other than off
+      and none. Views that have a mode in the schema work as with off.
 
 Deprecation
 -----------

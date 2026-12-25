@@ -131,6 +131,7 @@ public final class CreateViewStatement extends AlterSchemaStatement
             throw ire("Materialized views are disabled. Enable in cassandra.yaml to use.");
 
         super.validate(state);
+        attrs.validateForView();
         attrs.validateStorageCompatibility();
         Guardrails.tableProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
 

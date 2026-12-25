@@ -241,6 +241,9 @@ public class TableMetadata implements SchemaElement
         epoch = builder.epoch;
         partitioner = builder.partitioner;
         kind = builder.kind;
+        // Accord doesn't manage views, their updates are ordinary writes
+        if (kind == Kind.VIEW)
+            builder.params.transactionalMode(TransactionalMode.off).transactionalMigrationFrom(TransactionalMigrationFromMode.none);
         params = builder.params.build();
 
         indexName = kind == Kind.INDEX ? name.substring(name.indexOf('.') + 1) : null;
