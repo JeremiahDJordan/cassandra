@@ -113,8 +113,8 @@ public class WatermarkCollector implements TopologyListener
             Snapshot snapshot;
             synchronized (WatermarkCollector.this)
             {
-                List<Map.Entry<Range, Long>> closedSnapshot = closed.foldlWithBounds((epoch, list, start, end) -> { list.add(Map.entry(start.rangeFactory().newRange(start, end), epoch)); return list; }, new ArrayList<>(), Predicates.alwaysFalse());
-                List<Map.Entry<Range, Long>> retiredSnapshot = retired.foldlWithBounds((epoch, list, start, end) -> { list.add(Map.entry(start.rangeFactory().newRange(start, end), epoch)); return list; }, new ArrayList<>(), Predicates.alwaysFalse());
+                List<Map.Entry<Range, Long>> closedSnapshot = toList(closed);
+                List<Map.Entry<Range, Long>> retiredSnapshot = toList(retired);
                 Long2LongHashMap syncedSnapshot = new Long2LongHashMap(synced.size(), 0.6f, -1);
                 syncedSnapshot.putAll(synced);
                 snapshot = new Snapshot(closedSnapshot, retiredSnapshot, syncedSnapshot);
@@ -128,7 +128,7 @@ public class WatermarkCollector implements TopologyListener
     {
         SharedContext context = SharedContext.Global.instance;
         List<InetAddressAndPort> peers = new ArrayList<>();
-        for (InetAddressAndPort peer : ClusterMetadata.current().directory.allAddresses())
+        for (InetAddressAndPort peer : ClusterMetadata.current().directory.allJoinedEndpoints())
         {
             if (!peer.equals(FBUtilities.getBroadcastAddressAndPort()))
                 peers.add(peer);
@@ -155,6 +155,21 @@ public class WatermarkCollector implements TopologyListener
                        topologyManager.onReadyToCoordinate(node, e.getValue());
                    }
                });
+    }
+
+    void forEachRetiredEpoch(BiConsumer<Ranges, Long> consumer)
+    {
+        List<Map.Entry<Range, Long>> retiredSnapshot;
+        synchronized (this)
+        {
+            retiredSnapshot = toList(retired);
+        }
+        forEachEpoch(consumer, retiredSnapshot);
+    }
+
+    private static List<Map.Entry<Range, Long>> toList(ReducingRangeMap<Long> epochs)
+    {
+        return epochs.foldlWithBounds((epoch, list, start, end) -> { list.add(Map.entry(start.rangeFactory().newRange(start, end), epoch)); return list; }, new ArrayList<>(), Predicates.alwaysFalse());
     }
 
     private static void forEachEpoch(BiConsumer<Ranges, Long> forEachEpoch, List<Map.Entry<Range, Long>> rangesAndEpochs)
