@@ -658,7 +658,10 @@ public class UserType extends TupleType implements SchemaElement
             return cell == null ? null : cell.buffer();
         }
 
-        return unpack(((Cell<?>) columnData).buffer()).get(fieldPosition(field));
+        // a value written before the field was added to the type doesn't have it
+        List<ByteBuffer> fields = unpack(((Cell<?>) columnData).buffer());
+        int position = fieldPosition(field);
+        return position < fields.size() ? fields.get(position) : null;
     }
 
     @Override

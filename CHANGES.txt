@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Treat a field that a frozen UDT value doesn't have yet as null in conditions (CASSANDRA-XXXXX)
  * Look up a frozen map's element in a condition with the comparator of its keys (CASSANDRA-XXXXX)
  * Refuse top-K reads of a partition that the replica doesn't own (CASSANDRA-XXXXX)
  * Refuse a restriction on a list element, which was ignored (CASSANDRA-XXXXX)
