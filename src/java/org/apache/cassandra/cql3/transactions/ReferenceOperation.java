@@ -18,6 +18,10 @@
 
 package org.apache.cassandra.cql3.transactions;
 
+import java.nio.ByteBuffer;
+
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.cql3.Operation;
@@ -102,16 +106,23 @@ public class ReferenceOperation
         return kind.toOperation(receiver, null, null, null).requiresRead();
     }
 
+    /**
+     * @return the operation with its bound values, or null if its value is unset and it leaves the column as it is
+     */
+    @Nullable
     public TxnReferenceOperation bindAndGet(QueryOptions options)
     {
+        ByteBuffer boundKey = key != null ? checkIndexOrKey(key.bindAndGet(options), receiver) : null;
         TxnReferenceValue boundValue = value.bindAndGet(options);
         // the value of this operation is the index
         if (kind == TxnReferenceOperation.Kind.ListDiscarderByIndex)
             checkIndexOrKey(((TxnReferenceValue.Constant) boundValue).getValue(), receiver);
+        else if (boundValue instanceof TxnReferenceValue.Constant && ((TxnReferenceValue.Constant) boundValue).getValue() == ByteBufferUtil.UNSET_BYTE_BUFFER)
+            return null;
 
         return new TxnReferenceOperation(kind,
                                          receiver, table,
-                                         key != null ? checkIndexOrKey(key.bindAndGet(options), receiver) : null,
+                                         boundKey,
                                          field != null ? field.bytes : null,
                                          boundValue);
     }
