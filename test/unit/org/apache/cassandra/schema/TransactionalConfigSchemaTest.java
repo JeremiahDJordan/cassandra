@@ -23,13 +23,17 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
+import org.apache.cassandra.service.paxos.Paxos;
 
 import static java.lang.String.format;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TransactionalConfigSchemaTest
 {
@@ -40,6 +44,7 @@ public class TransactionalConfigSchemaTest
         DatabaseDescriptor.daemonInitialization();
         ServerTestUtils.prepareServer();
         SchemaTestUtil.addOrUpdateKeyspace(KeyspaceMetadata.create(KEYSPACE, KeyspaceParams.simple(1), Tables.of()));
+        Paxos.setPaxosVariant(Config.PaxosVariant.v2);
     }
 
     private static void process(String fmt, Object... objects)
@@ -73,6 +78,40 @@ public class TransactionalConfigSchemaTest
 
         process("ALTER TABLE ks.%s WITH transactional_mode='%s'", table, TransactionalMode.full);
         assertTransactionalMode(table, TransactionalMode.full, TransactionalMigrationFromMode.off);
+    }
+
+    // conditional writes would fail until the nodes run Paxos v2
+    @Test
+    public void migrationNeedsPaxosV2()
+    {
+        String table = "paxos_v1_table";
+        process("CREATE TABLE ks.%s (k int primary key, v int)", table);
+
+        Paxos.setPaxosVariant(Config.PaxosVariant.v1);
+        try
+        {
+            assertThatThrownBy(() -> process("ALTER TABLE ks.%s WITH transactional_mode='%s'", table, TransactionalMode.full))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("with paxos_variant: v1");
+            assertTransactionalMode(table, TransactionalMode.off, TransactionalMigrationFromMode.none);
+
+            // none of these needs a migration
+            process("ALTER TABLE ks.%s WITH transactional_mode='%s'", table, TransactionalMode.off);
+            process("ALTER TABLE ks.%s WITH transactional_mode='%s' AND transactional_migration_from='%s'", table, TransactionalMode.full, TransactionalMigrationFromMode.none);
+            assertTransactionalMode(table, TransactionalMode.full, TransactionalMigrationFromMode.none);
+            process("ALTER TABLE ks.%s WITH transactional_mode='%s'", table, TransactionalMode.mixed_reads);
+            assertTransactionalMode(table, TransactionalMode.mixed_reads, TransactionalMigrationFromMode.none);
+            process("ALTER TABLE ks.%s WITH transactional_mode='%s'", table, TransactionalMode.full);
+
+            // a migration that was started before can be reverted
+            process("ALTER TABLE ks.%s WITH transactional_mode='%s' AND transactional_migration_from='%s'", table, TransactionalMode.full, TransactionalMigrationFromMode.off);
+            process("ALTER TABLE ks.%s WITH transactional_mode='%s'", table, TransactionalMode.off);
+            assertTransactionalMode(table, TransactionalMode.off, TransactionalMigrationFromMode.full);
+        }
+        finally
+        {
+            Paxos.setPaxosVariant(Config.PaxosVariant.v2);
+        }
     }
 
     // changing transactional mode with an incomplete migration should fail, unless the migration mode is explicitly updated

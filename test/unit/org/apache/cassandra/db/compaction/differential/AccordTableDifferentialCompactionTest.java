@@ -28,10 +28,12 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -86,6 +88,7 @@ public class AccordTableDifferentialCompactionTest extends DifferentialCompactio
     public static void startAccord()
     {
         DatabaseDescriptor.setAccordTransactionsEnabled(true);
+        Paxos.setPaxosVariant(Config.PaxosVariant.v2);
         AccordService.localStartup(ClusterMetadata.current().myNodeId());
         AccordService.distributedStartup();
     }
