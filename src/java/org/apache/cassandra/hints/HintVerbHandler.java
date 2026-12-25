@@ -140,6 +140,7 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         else
         {
             // the common path - the node is both the destination and a valid replica for the hint.
+            HintsService.instance.writeForPendingReplicas(hint);
             // The origin of a replayed hint is the node that held it, which is where the write was
             // coordinated from and so may well be another datacenter; Mutation.without preserves it across
             // the truncation filtering Hint.applyFuture does.
