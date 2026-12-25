@@ -494,8 +494,12 @@ public class StorageAttachedIndex implements Index
             if (!anyMissing)
                 return;
 
-            // A compaction can take a moment to add its result, or to restore its sources if it's being stopped
-            TimeUnit.SECONDS.sleep(1);
+            // A compaction can take a moment to add its result, or to restore its sources if it's being stopped. A truncate
+            // that is still running can remove the sstables.
+            do
+            {
+                TimeUnit.SECONDS.sleep(1);
+            } while (baseCfs.isRunningWithCompactionsDisabled());
 
             // the view of an index that was dropped or unloaded meanwhile is empty
             StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
