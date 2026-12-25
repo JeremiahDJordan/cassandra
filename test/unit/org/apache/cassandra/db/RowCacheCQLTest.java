@@ -109,4 +109,17 @@ public class RowCacheCQLTest extends CQLTester
                    row(2, 2, 2, 2),
                    row(2, 3, 2, 3));
     }
+
+    @Test
+    public void testStaticRowWithPartialCache() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (k int, c int, s int static, v int, PRIMARY KEY (k, c)) WITH caching = { 'keys': 'ALL', 'rows_per_partition': '1' }");
+        execute("INSERT INTO %s (k, c, s, v) VALUES (1, 1, 1, 1)");
+        execute("INSERT INTO %s (k, c, v) VALUES (1, 2, 2)");
+        // puts the first row into the cache
+        assertRows(execute("SELECT v FROM %s WHERE k = 1 LIMIT 1"), row(1));
+
+        assertEmpty(execute("SELECT s, v FROM %s WHERE k = 1 AND c IN ()"));
+    }
 }
