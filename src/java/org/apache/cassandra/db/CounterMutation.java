@@ -177,7 +177,8 @@ public class CounterMutation implements IMutation
     @Override
     public Supplier<Mutation> hintOnFailure()
     {
-        return null;
+        // only the leader waits for other replicas, which get the result once it has been applied
+        return this::applied;
     }
 
     public void validateSize(int version, int overhead)

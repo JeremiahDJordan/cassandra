@@ -23,11 +23,13 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableSet;
 
+import org.awaitility.Awaitility;
 import org.junit.Test;
 
 import org.apache.cassandra.db.Keyspace;
@@ -195,6 +197,24 @@ public class CountersTest extends TestBaseImpl
             for (int key : keys)
                 for (int node = 1; node <= 2; node++)
                     assertRows(cluster.get(node).executeInternal("SELECT total FROM k.t WHERE k = ?", key), row(2L));
+        }
+    }
+
+    @Test
+    public void testResultIsHintedIfReplicaDoesNotAnswer() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2).withConfig(c -> c.with(GOSSIP, NATIVE_PROTOCOL).set("write_request_timeout", "1s")).start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, c counter)"));
+
+            cluster.filters().verbs(MUTATION_REQ.id).from(1).to(2).drop();
+            for (int k = 0; k < 20; k++)
+                cluster.coordinator(1).execute(withKeyspace("UPDATE %s.t SET c = c + 1 WHERE k = ?"), ConsistencyLevel.ONE, k);
+
+            Awaitility.await().atMost(1, TimeUnit.MINUTES)
+                      .until(() -> cluster.get(2).executeInternal(withKeyspace("SELECT c FROM %s.t")).length == 20);
+            for (int k = 0; k < 20; k++)
+                assertRows(cluster.get(2).executeInternal(withKeyspace("SELECT c FROM %s.t WHERE k = ?"), k), row(1L));
         }
     }
 
