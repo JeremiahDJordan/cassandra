@@ -162,7 +162,7 @@ public final class CqlBuilder
 
     public CqlBuilder append(AbstractType<?> type)
     {
-        return append(type.asCQL3Type().toString());
+        return append(CQL3Type.statementText(type));
     }
 
     public CqlBuilder append(ColumnIdentifier column)

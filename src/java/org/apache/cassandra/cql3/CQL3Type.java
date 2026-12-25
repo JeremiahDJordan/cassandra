@@ -189,6 +189,14 @@ public interface CQL3Type
     String NESTED_EMPTY_TYPE = "'" + EmptyType.class.getName() + '\'';
 
     /**
+     * The text of a type in a statement, where the name of {@link EmptyType} would be parsed as a user type too.
+     */
+    static String statementText(AbstractType<?> type)
+    {
+        return type.unwrap() == EmptyType.instance ? NESTED_EMPTY_TYPE : type.asCQL3Type().toString();
+    }
+
+    /**
      * The text of a type inside another one.
      */
     private static String nestedText(AbstractType<?> type, boolean alreadyFrozen, boolean forceFrozen)

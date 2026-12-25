@@ -36,7 +36,10 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.CqlBuilder;
+import org.apache.cassandra.db.marshal.EmptyType;
+import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -531,6 +534,40 @@ public class DescribeStatementTest extends CQLTester
         if (src.startsWith(begin))
             return src.substring(begin.length());
         return src;
+    }
+
+    @Test
+    public void testDescribeTableWithEmptyType() throws Throwable
+    {
+        String table = createTable(KEYSPACE_PER_TEST, "CREATE TABLE %s (pk int, c 'org.apache.cassandra.db.marshal.EmptyType', v 'org.apache.cassandra.db.marshal.EmptyType', " +
+                                                      "PRIMARY KEY (pk, c)) WITH CLUSTERING ORDER BY (c DESC)");
+        String name = KEYSPACE_PER_TEST + "." + table;
+        String statement = executeDescribeNet("DESCRIBE TABLE " + name).one().getString("create_statement");
+
+        execute("DROP TABLE " + name);
+        execute(statement);
+        TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE_PER_TEST, table);
+        assertEquals(ReversedType.getInstance(EmptyType.instance), metadata.getColumn(ColumnIdentifier.getInterned("c", false)).type);
+        assertEquals(EmptyType.instance, metadata.getColumn(ColumnIdentifier.getInterned("v", false)).type);
+    }
+
+    @Test
+    public void testDescribeFunctionsWithEmptyType() throws Throwable
+    {
+        String emptyType = "'org.apache.cassandra.db.marshal.EmptyType'";
+        String function = createFunction(KEYSPACE_PER_TEST, "int, " + emptyType, "CREATE FUNCTION %s(s int, v " + emptyType + ") " +
+                                                                                 "CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return s;'");
+        String aggregate = createAggregate(KEYSPACE_PER_TEST, emptyType, "CREATE AGGREGATE %s(" + emptyType + ") " +
+                                                                         "SFUNC " + shortFunctionName(function) + " STYPE int INITCOND 0");
+        String functionStatement = executeDescribeNet("DESCRIBE FUNCTION " + function).one().getString("create_statement");
+        String aggregateStatement = executeDescribeNet("DESCRIBE AGGREGATE " + aggregate).one().getString("create_statement");
+
+        execute("DROP AGGREGATE " + aggregate);
+        execute("DROP FUNCTION " + function);
+        execute(functionStatement);
+        execute(aggregateStatement);
+        assertEquals(functionStatement, executeDescribeNet("DESCRIBE FUNCTION " + function).one().getString("create_statement"));
+        assertEquals(aggregateStatement, executeDescribeNet("DESCRIBE AGGREGATE " + aggregate).one().getString("create_statement"));
     }
 
     @Test

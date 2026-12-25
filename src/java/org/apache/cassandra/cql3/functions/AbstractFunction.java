@@ -158,7 +158,7 @@ public abstract class AbstractFunction implements Function
      */
     protected String toCqlString(AbstractType<?> type)
     {
-        return type.asCQL3Type().toString();
+        return CQL3Type.statementText(type);
     }
 
     @Override
