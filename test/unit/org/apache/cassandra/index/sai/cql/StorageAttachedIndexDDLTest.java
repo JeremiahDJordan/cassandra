@@ -785,7 +785,7 @@ public class StorageAttachedIndexDDLTest extends SAITester
 
         // hold the truncation after it has picked the time before which it drops SSTables
         Injections.Barrier delayTruncate = Injections.newBarrier("delayTruncate", 2, false)
-                                                     .add(InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("runWithCompactionsDisabled"))
+                                                     .add(InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("runWithCompactionsDisabled", "Callable", "OperationType", "boolean", "boolean"))
                                                      .build();
         Injections.inject(delayTruncate);
         CompletableFuture<Void> truncate = CompletableFuture.runAsync(() -> truncate(false));
