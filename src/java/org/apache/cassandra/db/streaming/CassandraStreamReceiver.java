@@ -133,7 +133,7 @@ public class CassandraStreamReceiver implements StreamReceiver
         }
         txn.update(finished);
         sstables.addAll(finished);
-        receivedEntireSSTable = file.isEntireSSTable();
+        receivedEntireSSTable |= file.isEntireSSTable();
     }
 
     @Override
