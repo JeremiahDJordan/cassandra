@@ -21,7 +21,10 @@ import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -62,6 +65,7 @@ import org.apache.cassandra.index.sai.metrics.IndexGroupMetrics;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.metrics.TableStateMetrics;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
+import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -153,9 +157,10 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             // on disk. Note that we copy the contexts list because we're going to clear the manager, and we need to
             // make sure this does not clear the `contexts` collection below (since it exists to be used after the clear).
             Collection<SSTableContext> contexts = new ArrayList<>(contextManager.allContexts());
+            Map<Descriptor, SSTableReader> canonical = canonicalSSTables(baseCfs);
             contexts.forEach(context -> {
                 var components = context.usedPerSSTableComponents();
-                context.sstable.unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
+                canonical.getOrDefault(context.descriptor(), context.sstable).unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
             });
 
             contextManager.clear();
@@ -164,6 +169,19 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 SSTableWatcher.instance.onIndexDropped(baseCfs.metadata(), context.usedPerSSTableComponents().forWrite());
             });
         }
+    }
+
+    /**
+     * The readers to unregister the components of dropped indexes from. The indexes can have an older reader of an SSTable,
+     * and a running compaction puts another one in the live set. The canonical reader must not keep components whose files
+     * are gone, as a compaction of the SSTable records how many files it has.
+     */
+    static Map<Descriptor, SSTableReader> canonicalSSTables(ColumnFamilyStore cfs)
+    {
+        Map<Descriptor, SSTableReader> canonical = new HashMap<>();
+        for (SSTableReader sstable : cfs.getSSTables(SSTableSet.CANONICAL))
+            canonical.put(sstable.descriptor, sstable);
+        return canonical;
     }
 
     @Override
@@ -423,7 +441,8 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     public synchronized Set<StorageAttachedIndex> onSSTableChanged(Collection<SSTableReader> removed, Iterable<SSTableReader> added,
                                                             Set<StorageAttachedIndex> indexes, boolean validate)
     {
-        Optional<Set<SSTableContext>> optValid = contextManager.update(removed, added, validate, indices);
+        Map<StorageAttachedIndex, Set<SSTableReader>> unloadable = new HashMap<>();
+        Optional<Set<SSTableContext>> optValid = contextManager.update(removed, added, validate, indices, unloadable);
         if (optValid.isEmpty())
         {
             // This means at least one sstable had invalid per-sstable components, so mark all indexes non-queryable.
@@ -435,7 +454,12 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
 
         for (StorageAttachedIndex index : indexes)
         {
-            Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(removed, optValid.get(), validate);
+            // An SSTable that is loaded again, for example because a compaction of it was stopped, can have lost its
+            // per-SSTable components to the rebuild of another index. An index that still has the SSTable in its view goes
+            // on serving it from the files it has open.
+            Set<SSTableReader> toRemove = new HashSet<>(removed);
+            toRemove.removeAll(unloadable.getOrDefault(index, Collections.emptySet()));
+            Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(toRemove, optValid.get(), validate);
 
             if (!invalid.isEmpty())
             {
@@ -444,18 +468,34 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 incomplete.add(index);
             }
         }
+
+        for (Map.Entry<StorageAttachedIndex, Set<SSTableReader>> entry : unloadable.entrySet())
+        {
+            StorageAttachedIndex index = entry.getKey();
+            View view = index.getIndexContext().getView();
+            List<Descriptor> missing = new ArrayList<>();
+            for (SSTableReader sstable : entry.getValue())
+            {
+                if (!view.containsSSTableIndex(sstable.descriptor))
+                    missing.add(sstable.descriptor);
+            }
+            if (missing.isEmpty() || !baseCfs.indexManager.isIndexQueryable(index))
+                continue;
+
+            logger.warn(index.getIndexContext().logMessage("The per-SSTable index components of {} are gone, so the index can't serve " +
+                                                           "these SSTables. It is non-queryable until it is rebuilt or the node is restarted."), missing);
+            index.makeIndexNonQueryable();
+        }
         return incomplete;
     }
 
     /**
      * Adds an SSTable whose components for the given indexes are complete on disk to the views of these indexes. The
      * cached descriptor of the SSTable can be older than the components, for example if a compaction that was stopped
-     * restored the SSTable while its index was built. It is replaced then, as the SSTable would be skipped with it. Other
-     * indexes can have skipped the SSTable for lack of its per-SSTable components, so it is added to the views of the
-     * queryable ones that don't have it. An index that isn't queryable gets it from its own build.
+     * restored the SSTable while its index was built. It is replaced then, as the SSTable would be skipped with it.
      *
-     * @return the set of the given column indexes that were marked as non-queryable as a result of their per-SSTable
-     * index files being corrupt or being unable to successfully update their views
+     * @return the set of column indexes that were marked as non-queryable as a result of their per-SSTable index files
+     * being corrupt or being unable to successfully update their views
      */
     synchronized Set<StorageAttachedIndex> onSSTableBuilt(SSTableReader sstable, Set<StorageAttachedIndex> indexes, boolean validate)
     {
@@ -474,20 +514,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         for (IndexContext context : contexts)
             outdated |= isOutdated(cached.perIndexComponents(context), onDisk.perIndexComponents(context));
 
-        // Without per-SSTable components, which another rebuild can have deleted since, every index would skip the SSTable
+        // The descriptor isn't replaced if another rebuild has deleted the per-SSTable components again
         outdated &= onDisk.perSSTableComponents().isComplete();
-        if (!outdated)
-            return onSSTableChanged(Collections.emptyList(), built, indexes, validate);
-
-        Set<StorageAttachedIndex> toUpdate = new HashSet<>(indexes);
-        for (StorageAttachedIndex index : indices)
-        {
-            if (baseCfs.indexManager.isIndexQueryable(index) && !index.getIndexContext().getView().containsSSTableIndex(sstable.descriptor))
-                toUpdate.add(index);
-        }
-        Set<StorageAttachedIndex> incomplete = new HashSet<>(onSSTableChanged(built, built, toUpdate, validate));
-        incomplete.retainAll(indexes);
-        return incomplete;
+        return onSSTableChanged(outdated ? built : Collections.emptyList(), built, indexes, validate);
     }
 
     private static boolean isOutdated(IndexComponents.ForRead cached, IndexComponents.ForRead onDisk)
