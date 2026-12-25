@@ -833,6 +833,16 @@ public class InsertUpdateIfConditionTest extends CQLTester
                    row(7, 7, null, null, 7));
     }
 
+    @Test
+    public void testUnsetValueOfAddition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a tinyint, b smallint, c int, d text)");
+        execute("INSERT INTO %s (k, a, b, c, d) VALUES (0, 1, 2, 3, 'a')");
+
+        assertRows(execute("UPDATE %s SET a = a + ?, b = b - ?, c = c + ?, d = d + ? WHERE k = 0 IF EXISTS", unset(), unset(), unset(), unset()), row(true));
+        assertRows(execute("SELECT * FROM %s"), row(0, (byte) 1, (short) 2, 3, "a"));
+    }
+
     /**
      * Test for CASSANDRA-12060, using a table without clustering.
      */
