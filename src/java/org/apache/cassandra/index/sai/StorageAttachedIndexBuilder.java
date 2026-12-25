@@ -371,7 +371,17 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         // there is nothing to commit. Close() effectively abort the transaction.
         txn.close();
 
-        Set<StorageAttachedIndex> incomplete = group.onSSTableBuilt(sstable, existing, false);
+        Set<StorageAttachedIndex> incomplete = new HashSet<>(group.onSSTableBuilt(sstable, existing, false));
+        if (isFullRebuild)
+        {
+            // A rebuild of another index at the same time can have deleted the per-SSTable components and failed. An initial
+            // build looks for the SSTables it missed at its end.
+            for (StorageAttachedIndex index : existing)
+            {
+                if (!index.getIndexContext().getView().containsSSTableIndex(sstable.descriptor) && !sstable.isMarkedCompacted())
+                    incomplete.add(index);
+            }
+        }
         if (!incomplete.isEmpty())
         {
             // If this occurs during an initial index build, there is only one index in play, and
