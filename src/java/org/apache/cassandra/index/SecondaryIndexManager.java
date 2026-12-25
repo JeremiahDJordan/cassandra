@@ -589,12 +589,19 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // also when the indexes were already writable: an index can miss a write that the memtable applied
         baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED);
 
+        // An index that loses an sstable after the sstables are selected must fail its build, so mark the indexes first. What
+        // they have lost before is selected.
+        Set<Index> marked = markIndexesBuilding(toRebuild, true, false);
+        if (marked.isEmpty())
+            return;
+        marked.forEach(this::forgetRunningBuildInvalidations);
+
         // Now that we are tracking new writes and we haven't left untracked contents on the memtables, we are ready to
         // index the sstables
         try (ColumnFamilyStore.RefViewFragment viewFragment = baseCfs.selectAndReference(View.selectFunction(SSTableSet.CANONICAL));
              Refs<SSTableReader> allSSTables = viewFragment.refs)
         {
-            buildIndexesBlocking(allSSTables, toRebuild, true);
+            FBUtilities.waitOnFuture(submitIndexBuilds(allSSTables, marked, true, null));
         }
     }
 
