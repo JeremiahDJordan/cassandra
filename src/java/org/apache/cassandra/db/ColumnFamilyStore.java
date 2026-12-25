@@ -1622,7 +1622,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             for (Map.Entry<ColumnFamilyStore, Memtable> entry : memtables.entrySet())
             {
-                if (entry.getKey() != ColumnFamilyStore.this && !entry.getValue().isClean())
+                if ((entry.getKey() != ColumnFamilyStore.this || isIndex()) && !entry.getValue().isClean())
                     return true;
             }
             return false;
