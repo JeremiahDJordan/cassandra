@@ -17,15 +17,28 @@
  */
 package org.apache.cassandra.exceptions;
 
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.tcm.Epoch;
 
 public class UnknownTableException extends IncompatibleSchemaException
 {
     public final TableId id;
 
+    /** the epoch of the table on the node that sent it, null if it didn't send one */
+    @Nullable
+    public final Epoch epoch;
+
     public UnknownTableException(String msg, TableId id)
+    {
+        this(msg, id, null);
+    }
+
+    public UnknownTableException(String msg, TableId id, @Nullable Epoch epoch)
     {
         super(msg);
         this.id = id;
+        this.epoch = epoch;
     }
 }

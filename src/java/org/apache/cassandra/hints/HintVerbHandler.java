@@ -59,8 +59,8 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
 
         // If we see an unknown table id, it means the table, or one of the tables in the mutation, had been dropped.
         // In that case there is nothing we can really do, or should do, other than log it go on.
-        // This will *not* happen due to a not-yet-seen table, because we don't transfer hints unless there
-        // is schema agreement between the sender and the receiver.
+        // If the hint has the epoch of the table, one for a table that this node hasn't seen yet doesn't get here, see
+        // HintMessage.Serializer#deserialize.
         if (hint == null)
         {
             if (logger.isTraceEnabled())
