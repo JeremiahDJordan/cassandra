@@ -104,7 +104,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     private final SSTableContextManager contextManager;
     private final Version version;
 
-
+    // The SSTables written without index files, as their index writer couldn't be created, until they are added to the
+    // table. Those of a write that fails later stay here.
+    private final Set<Descriptor> writtenWithoutIndexes = ConcurrentHashMap.newKeySet();
 
     StorageAttachedIndexGroup(ColumnFamilyStore baseCfs)
     {
@@ -296,6 +298,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             String message = "Unable to create storage-attached index writer on SSTable flush." +
                              " All indexes from this table are going to be marked as non-queryable and will need to be rebuilt.";
             logger.error(indexDescriptor.logMessage(message), t);
+            writtenWithoutIndexes.add(descriptor);
             indices.forEach(StorageAttachedIndex::makeIndexNonQueryable);
             return null;
         }
@@ -371,6 +374,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             // validate index checksum.
             boolean validate = notice.fromStreaming() || notice.memtable().isEmpty();
             onSSTableChanged(Collections.emptySet(), notice.added, indices, validate);
+            failIndexesMissingWritten(notice.added);
         }
         else if (notification instanceof SSTableListChangedNotification)
         {
@@ -378,6 +382,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
 
             // Avoid validation for index files just written during compaction.
             onSSTableChanged(notice.removed, notice.added, indices, false);
+            failIndexesMissingWritten(notice.added);
         }
         else if (notification instanceof MemtableRenewedNotification)
         {
@@ -401,6 +406,26 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             index.makeIndexNonQueryable();
 
             throw Throwables.unchecked(t);
+        }
+    }
+
+    /**
+     * Makes the indexes that lack an SSTable written without index files non-queryable. A full build that didn't know the
+     * SSTable can have made them queryable since its index writer couldn't be created. Called after the views change,
+     * as an initial build that sees this looks for the SSTables that its view lacks.
+     */
+    private synchronized void failIndexesMissingWritten(Iterable<SSTableReader> added)
+    {
+        for (SSTableReader sstable : added)
+        {
+            if (!writtenWithoutIndexes.remove(sstable.descriptor) || sstable.isMarkedCompacted())
+                continue;
+
+            for (StorageAttachedIndex index : indices)
+            {
+                if (!index.getIndexContext().getView().containsSSTableIndex(sstable.descriptor))
+                    index.makeIndexNonQueryable();
+            }
         }
     }
 
