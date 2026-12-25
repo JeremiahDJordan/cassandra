@@ -555,6 +555,41 @@ public class GossiperTest
     }
 
     @Test
+    public void testHeartbeatsOfQuarantinedEndpoint() throws UnknownHostException
+    {
+        VersionedValue.VersionedValueFactory valueFactory = new VersionedValue.VersionedValueFactory(partitioner);
+        Util.initGossipTokens(partitioner, endpointTokens, hosts, hostIds, 2);
+        InetAddressAndPort endpoint = hosts.get(1);
+        List<Token> tokens = Collections.singletonList(endpointTokens.get(1));
+        try
+        {
+            Gossiper.instance.injectApplicationState(endpoint, ApplicationState.STATUS_WITH_PORT, valueFactory.left(tokens, Gossiper.computeExpireTime()));
+            Gossiper.instance.removeEndpoint(endpoint);
+            assertFalse(isHeartbeat(endpoint, new HeartBeatState(1, VersionGenerator.getNextVersion())));
+            assertFalse(isHeartbeat(endpoint, new HeartBeatState(2, 1)));
+
+            // another node bootstraps with the same address
+            Gossiper.instance.injectApplicationState(endpoint, ApplicationState.STATUS_WITH_PORT, valueFactory.bootstrapping(tokens));
+            assertTrue(isHeartbeat(endpoint, new HeartBeatState(1, VersionGenerator.getNextVersion())));
+            assertTrue(isHeartbeat(endpoint, new HeartBeatState(2, 1)));
+        }
+        finally
+        {
+            Gossiper.instance.endpointStateMap.clear();
+            Gossiper.instance.clearQuarantinedEndpoints();
+            FailureDetector.instance.remove(endpoint);
+        }
+    }
+
+    private static boolean isHeartbeat(InetAddressAndPort endpoint, HeartBeatState remote)
+    {
+        FailureDetector.instance.remove(endpoint);
+        Gossiper.instance.notifyFailureDetector(ImmutableMap.of(endpoint, new EndpointState(remote)));
+        // lists the endpoints with their intervals between heartbeats
+        return FailureDetector.instance.toString().contains(endpoint.toString());
+    }
+
+    @Test
     public void orderingComparator()
     {
         qt().forAll(epStateMapGen()).checkAssert(map -> {
