@@ -27,8 +27,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.function.Predicate;
+
+import com.google.common.base.Joiner;
+import com.google.common.collect.Sets;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -127,6 +131,53 @@ public abstract class PrepareCMSReconfiguration implements Transformation
             throw new IllegalStateException(String.format("Too many nodes are currently DOWN or ignored to safely perform " +
                                                           "the reconfiguration (only %d of %d members could be placed)",
                                                           newCms.size(), expectedSize));
+    }
+
+    /**
+     * Members are added and removed one by one, and each step is committed by a majority of the members at that time.
+     */
+    public void verifyMajority(ClusterMetadata prev, Set<NodeId> down)
+    {
+        Set<NodeId> members = new HashSet<>(prev.fullCMSMemberIds());
+        // without members, the CMS isn't initialized yet, which the commit refuses
+        if (!members.isEmpty() && !hasLiveMajority(members, down))
+            throw new IllegalStateException(String.format("The CMS has no majority of live members, so it can't be reconfigured until enough of " +
+                                                          "those that are DOWN are back: %s", endpoints(prev, Sets.intersection(members, down))));
+
+        Diff diff = getDiff(prev);
+        members.addAll(diff.additions);
+        for (NodeId removal : diff.removals)
+        {
+            members.remove(removal);
+            if (!hasLiveMajority(members, down))
+                throw new IllegalStateException(String.format("The reconfiguration would leave the CMS without a majority of live members " +
+                                                              "when it removes %s, as %s would still be members and are DOWN. First run " +
+                                                              "nodetool cms reconfigure %s, which has the number of live members in each " +
+                                                              "datacenter and removes the others, and then repeat this reconfiguration",
+                                                              prev.directory.endpoint(removal), endpoints(prev, Sets.intersection(members, down)),
+                                                              liveMembersByDatacenter(prev, down)));
+        }
+    }
+
+    private static String liveMembersByDatacenter(ClusterMetadata metadata, Set<NodeId> down)
+    {
+        Map<String, Integer> live = new TreeMap<>();
+        for (NodeId member : Sets.difference(metadata.fullCMSMemberIds(), down))
+            live.merge(metadata.directory.location(member).datacenter, 1, Integer::sum);
+        return Joiner.on(' ').withKeyValueSeparator(':').join(live);
+    }
+
+    private static boolean hasLiveMajority(Set<NodeId> members, Set<NodeId> down)
+    {
+        return Sets.difference(members, down).size() >= (members.size() / 2) + 1;
+    }
+
+    private static List<InetAddressAndPort> endpoints(ClusterMetadata metadata, Set<NodeId> nodes)
+    {
+        List<InetAddressAndPort> endpoints = new ArrayList<>(nodes.size());
+        for (NodeId node : nodes)
+            endpoints.add(metadata.directory.endpoint(node));
+        return endpoints;
     }
 
     private static void serializeDownNodes(PrepareCMSReconfiguration transformation, DataOutputPlus out, Version version) throws IOException
