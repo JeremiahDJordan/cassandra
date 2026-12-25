@@ -396,7 +396,7 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
             return cell == null ? null : cell.buffer();
         }
 
-        return getSerializer().getSerializedValue(((Cell<?>) columnData).buffer(), keyOrIndex, getValuesType());
+        return getSerializer().getSerializedValue(((Cell<?>) columnData).buffer(), keyOrIndex, getKeysType());
     }
 
     /**

@@ -21,6 +21,7 @@ package org.apache.cassandra.cql3.validation.operations;
 import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.List;
+import java.util.UUID;
 
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -829,6 +830,22 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
             else
                 assertRows(execute("UPDATE %s set m['foo'] = 'bar', m['bar'] = 'foo' WHERE k = 1 IF m[?] IN (?, ?)", "foo", "blah", null), row(true));
         }
+    }
+
+    @Test
+    public void testItemOfFrozenMapWithDifferentKeyAndValueTypes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m frozen<map<int, text>>, n frozen<map<text, uuid>>, o frozen<map<text, boolean>>)");
+        Object m = map(-1, "a", 1, "b");
+        UUID id = UUID.randomUUID();
+        execute("INSERT INTO %s (k, m, n, o) VALUES (0, ?, ?, {'a' : true, 'b' : false})", m, map("x", id));
+
+        assertRows(execute("UPDATE %s SET m = ? WHERE k = 0 IF m[1] = 'b' AND m[-1] = 'a' AND m[2] = null", m), row(true));
+        assertRows(execute("UPDATE %s SET m = ? WHERE k = 0 IF n['x'] = ? AND n['y'] = null", m, id), row(true));
+        assertRows(execute("UPDATE %s SET m = ? WHERE k = 0 IF m[1] = null", m), row(false, m));
+
+        // as boolean values the two keys would be equal
+        assertRows(execute("UPDATE %s SET m = ? WHERE k = 0 IF o['b'] = true", m), row(false, map("a", true, "b", false)));
     }
 
     @Test
