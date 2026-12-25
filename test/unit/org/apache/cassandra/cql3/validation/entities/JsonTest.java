@@ -1401,6 +1401,25 @@ public class JsonTest extends CQLTester
                    row("{\"a\": 100}"),
                    row("{\"a\": 20}"));
 
+        // Check ordering with wildcard
+        assertRows(execute("SELECT JSON * FROM %s WHERE a IN (20, 100) ORDER BY b"),
+                   row("{\"a\": 20, \"b\": 30}"),
+                   row("{\"a\": 100, \"b\": 200}"));
+
+        assertRows(execute("SELECT JSON * FROM %s WHERE a IN (20, 100) ORDER BY b DESC"),
+                   row("{\"a\": 100, \"b\": 200}"),
+                   row("{\"a\": 20, \"b\": 30}"));
+
+        assertRows(execute("SELECT JSON * FROM %s WHERE a IN (20, 100) ORDER BY b LIMIT 1"),
+                   row("{\"a\": 20, \"b\": 30}"));
+
+        assertRows(execute("SELECT JSON * FROM %s WHERE a IN (20, 100) ORDER BY b DESC LIMIT 1"),
+                   row("{\"a\": 100, \"b\": 200}"));
+
+        assertRows(execute("SELECT JSON * FROM %s WHERE a IN (20, 100) GROUP BY a ORDER BY b"),
+                   row("{\"a\": 20, \"b\": 30}"),
+                   row("{\"a\": 100, \"b\": 200}"));
+
         // Check ordering with alias
         assertRows(execute("SELECT JSON a, b as c FROM %s WHERE a IN (20, 100) ORDER BY b"),
                    row("{\"a\": 20, \"c\": 30}"),
