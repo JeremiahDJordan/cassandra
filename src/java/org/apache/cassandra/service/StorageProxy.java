@@ -1003,8 +1003,13 @@ public class StorageProxy implements StorageProxyMBean
             }
 
             // wait for writes.  throws TimeoutException if necessary
-            for (AbstractWriteResponseHandler<IMutation> responseHandler : responseHandlers)
-                responseHandler.get();
+            for (int i = 0; i < responseHandlers.length; i++)
+            {
+                if (mutations.get(i) instanceof CounterMutation)
+                    awaitCounterWrite((CounterMutation) mutations.get(i), responseHandlers[i], localDataCenter, requestTime);
+                else
+                    responseHandlers[i].get();
+            }
         }
         catch (WriteTimeoutException|WriteFailureException ex)
         {
@@ -1054,6 +1059,37 @@ public class StorageProxy implements StorageProxyMBean
             writeMetrics.addNano(latency);
             writeMetricsForLevel(consistencyLevel).addNano(latency);
             updateCoordinatorWriteLatencyTableMetric(mutations, latency);
+        }
+    }
+
+    /**
+     * Waits for a counter write, and retries it if this node was behind on the cluster metadata. The caller must not
+     * retry all of its mutations for that, as the other counters, and this one if this node is its leader, would count
+     * twice.
+     */
+    private static void awaitCounterWrite(CounterMutation mutation,
+                                          AbstractWriteResponseHandler<IMutation> responseHandler,
+                                          String localDataCenter,
+                                          Dispatcher.RequestTime requestTime)
+    {
+        while (true)
+        {
+            try
+            {
+                responseHandler.get();
+                return;
+            }
+            catch (CoordinatorBehindException e)
+            {
+                writeMetrics.retryCoordinatorBehind.mark();
+                writeMetricsForLevel(mutation.consistency()).retryCoordinatorBehind.mark();
+                Tracing.trace("Got {} from a counter mutation, will retry", e);
+                mutation.clearCachedSerializationsForRetry();
+                Mutation applied = mutation.applied();
+                responseHandler = applied == null
+                                  ? mutateCounter(mutation, localDataCenter, requestTime)
+                                  : performWrite(applied, mutation.consistency(), localDataCenter, standardWritePerformer, null, WriteType.COUNTER, requestTime);
+            }
         }
     }
 
