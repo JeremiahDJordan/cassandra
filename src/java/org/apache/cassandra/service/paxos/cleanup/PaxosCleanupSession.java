@@ -116,6 +116,8 @@ public class PaxosCleanupSession extends AsyncFuture<Void> implements Runnable,
     public void run()
     {
         ctx.paxosRepairState().setSession(this);
+        ctx.gossiper().register(this);
+        addListener(() -> ctx.gossiper().unregister(this));
         startNextOrFinish();
         if (!isDone())
             timeout = TimeoutTask.schedule(this);
@@ -131,6 +133,9 @@ public class PaxosCleanupSession extends AsyncFuture<Void> implements Runnable,
 
     private synchronized void startNextOrFinish()
     {
+        if (isDone())
+            return;
+
         InetAddressAndPort endpoint = pendingCleanups.poll();
 
         if (endpoint == null)
@@ -165,6 +170,10 @@ public class PaxosCleanupSession extends AsyncFuture<Void> implements Runnable,
 
     synchronized void finish(InetAddressAndPort from, PaxosCleanupResponse finished)
     {
+        // the session can fail while a response is on its way
+        if (isDone())
+            return;
+
         Preconditions.checkArgument(from.equals(inProgress), "Received unexpected cleanup complete response from %s for session %s. Expected %s", from, session, inProgress);
         inProgress = null;
 
@@ -182,7 +191,7 @@ public class PaxosCleanupSession extends AsyncFuture<Void> implements Runnable,
     {
         // don't fail if we've already completed the cleanup for the unavailable endpoint,
         // if it's something that affects availability, the ongoing sessions will fail themselves
-        if (!pendingCleanups.contains(unavailable))
+        if (!pendingCleanups.contains(unavailable) && !unavailable.equals(inProgress))
             return;
 
         fail(String.format("Paxos cleanup session %s failed after %s %s", session, unavailable, reason));
