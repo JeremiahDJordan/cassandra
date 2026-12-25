@@ -173,6 +173,7 @@ import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.concurrent.AsyncFuture;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Condition;
@@ -1402,7 +1403,17 @@ public class AccordService implements IAccordService, Shutdownable
         AccordCommandStores commandStores = (AccordCommandStores)node.commandStores();
         Set<TableId> tableIds = commandStores.shutdownStores();
         commandStores.waitForQuiescence();
-        journal.writeSafeStopMarker();
+        try
+        {
+            journal.writeSafeStopMarker();
+        }
+        catch (Throwable t)
+        {
+            // the rest of the node still has to stop cleanly
+            JVMStabilityInspector.inspectThrowable(t);
+            logger.error("Can't write the stop marker of the Accord journal, as the journal may not be complete on disk. With accord.journal.stopMarkerFailurePolicy: EXIT, " +
+                         "the default, this node will not start again. Once the cause is fixed, start it once with REBOOTSTRAP, so that it gets the state of its ranges from the other replicas", t);
+        }
         scheduler.shutdownNow();
         toFuture(flushCaches()).map(ignore -> {
             return AccordColumnFamilyStores.commandsForKey.forceFlush(DRAIN);

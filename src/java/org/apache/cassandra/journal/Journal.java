@@ -325,11 +325,20 @@ public class Journal<K, V>
         return state == State.STOPPED_READABLE;
     }
 
+    /**
+     * Wait until everything that was written before this method was called is durable
+     */
     public void fsync()
     {
         ActiveSegment<K, V> active = currentSegment;
-        int position = active.writtenToAtLeast();
+        int position = active.updateWrittenTo();
         flusher.requestExtraFlush();
+        for (Segment<K, V> segment : segments().allSorted(true))
+        {
+            // the journal may have just switched to a new segment
+            if (segment.isActive() && segment != active)
+                flusher.awaitFsync(segment.asActive(), segment.asActive().updateWrittenTo());
+        }
         flusher.awaitFsync(active, position);
     }
 

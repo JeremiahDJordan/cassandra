@@ -19,7 +19,10 @@ package org.apache.cassandra.journal;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.assertj.core.api.Assertions;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -28,11 +31,15 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.JVMKiller;
+import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.KillerForTests;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class JournalTest
 {
@@ -80,6 +87,106 @@ public class JournalTest
         assertEquals(4L, (long) journal.readLast(id4));
 
         journal.stop();
+    }
+
+    @Test
+    public void testFsyncCoversEarlierWrites() throws IOException
+    {
+        testFsyncCoversEarlierWrites(Params.FlushMode.GROUP);
+        testFsyncCoversEarlierWrites(Params.FlushMode.PERIODIC);
+    }
+
+    private static void testFsyncCoversEarlierWrites(Params.FlushMode flushMode) throws IOException
+    {
+        Journal<TimeUUID, Long> journal = startJournal(new TestParams()
+        {
+            @Override
+            public FlushMode flushMode()
+            {
+                return flushMode;
+            }
+        });
+
+        for (long i = 0; i < 10; i++)
+        {
+            RecordPointer pointer = journal.asyncWrite(nextTimeUUID(), i);
+            journal.fsync();
+            assertTrue(journal.currentActiveSegment().fsyncedTo() > pointer.position);
+        }
+
+        journal.stop();
+    }
+
+    @Test(timeout = 60_000)
+    public void testFsyncFailsIfFlusherHasTerminated() throws IOException
+    {
+        testFsyncFailsIfFlusherHasTerminated(Params.FlushMode.GROUP, "disk-flusher");
+        testFsyncFailsIfFlusherHasTerminated(Params.FlushMode.PERIODIC, "fsync");
+    }
+
+    private static void testFsyncFailsIfFlusherHasTerminated(Params.FlushMode flushMode, String failingThread) throws IOException
+    {
+        AtomicBoolean fail = new AtomicBoolean();
+        Journal<TimeUUID, Long> journal = startJournal(new TestParams()
+        {
+            @Override
+            public FlushMode flushMode()
+            {
+                return flushMode;
+            }
+
+            @Override
+            public FailurePolicy failurePolicy()
+            {
+                return FailurePolicy.STOP_JOURNAL;
+            }
+
+            @Override
+            public long flushPeriod(TimeUnit units)
+            {
+                if (fail.get() && Thread.currentThread().getName().contains(failingThread))
+                    throw new IllegalStateException("The flusher fails");
+                return super.flushPeriod(units);
+            }
+
+            @Override
+            public long periodicBlockPeriod(TimeUnit units)
+            {
+                return units.convert(1, TimeUnit.HOURS);
+            }
+        });
+
+        JVMKiller killer = JVMStabilityInspector.replaceKiller(new KillerForTests());
+        try
+        {
+            fail.set(true);
+            Assertions.assertThatThrownBy(() -> {
+                // the first one can still be done before the flusher fails
+                for (long i = 0; i < 10; i++)
+                {
+                    journal.asyncWrite(nextTimeUUID(), i);
+                    journal.fsync();
+                }
+            }).hasMessageContaining("its flusher has terminated after an error");
+            Assertions.assertThatThrownBy(journal::stop).hasMessageContaining("its flusher has terminated after an error");
+        }
+        finally
+        {
+            JVMStabilityInspector.replaceKiller(killer);
+            journal.flusher.shutdown();
+            journal.releaser.shutdown();
+            journal.closer.shutdown();
+        }
+    }
+
+    private static Journal<TimeUUID, Long> startJournal(TestParams params) throws IOException
+    {
+        File directory = new File(Files.createTempDirectory("JournalTest"));
+        directory.deleteRecursiveOnExit();
+        Journal<TimeUUID, Long> journal =
+            new Journal<>("TestJournal", directory, params, TimeUUIDKeySupport.INSTANCE, LongSerializer.INSTANCE, SegmentCompactor.noop(), new OpOrder());
+        journal.start(0L);
+        return journal;
     }
 
     static class LongSerializer implements ValueSerializer<TimeUUID, Long>

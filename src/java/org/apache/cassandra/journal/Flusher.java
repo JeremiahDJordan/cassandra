@@ -43,6 +43,7 @@ import org.apache.cassandra.utils.concurrent.WaitQueue;
 import static java.lang.String.format;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.concurrent.ExecutorFactory.SystemThreadTag.NON_DAEMON;
 import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.Interrupts.SYNCHRONIZED;
@@ -574,8 +575,18 @@ final class Flusher<K, V>
                 signal.cancel();
                 break;
             }
-            signal.awaitThrowUncheckedOnInterrupt();
+            if (isTerminated())
+            {
+                signal.cancel();
+                throw new IllegalStateException("Journal " + journal.name + " can't be synced, as its flusher has terminated after an error");
+            }
+            signal.awaitThrowUncheckedOnInterrupt(1, SECONDS);
         }
+    }
+
+    private boolean isTerminated()
+    {
+        return flushExecutor.isTerminated() || fsyncExecutor != null && fsyncExecutor.isTerminated();
     }
 
     private long flushPeriodNanos()
