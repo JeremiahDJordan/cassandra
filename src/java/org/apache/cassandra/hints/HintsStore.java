@@ -23,6 +23,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
@@ -58,6 +59,9 @@ final class HintsStore
     private volatile long lastUsedTimestamp;
     private volatile HintsWriter hintsWriter;
 
+    // set if hints for this host may be lost because a flush failed
+    private final AtomicBoolean flushFailed = new AtomicBoolean();
+
     private HintsStore(UUID hostId, File hintsDirectory, ImmutableMap<String, Object> writerParams, List<HintsDescriptor> descriptors)
     {
         this.hostId = hostId;
@@ -82,6 +86,19 @@ final class HintsStore
     int getDispatchQueueSize()
     {
         return dispatchDequeue.size();
+    }
+
+    void setFlushFailed()
+    {
+        flushFailed.set(true);
+    }
+
+    /**
+     * @return whether a flush of hints for this host has failed since the last call
+     */
+    boolean clearFlushFailed()
+    {
+        return flushFailed.getAndSet(false);
     }
 
     InetAddressAndPort address()
