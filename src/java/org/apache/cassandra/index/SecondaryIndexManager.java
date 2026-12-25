@@ -515,12 +515,17 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         if (needsFlush)
             baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED);
 
+        // An index that loses an sstable after the sstables are selected must fail its build, so mark the indexes first. What
+        // they have lost before is selected.
+        markIndexesBuilding(toRebuild, true, false);
+        toRebuild.forEach(this::forgetRunningBuildInvalidations);
+
         // Now that we are tracking new writes and we haven't left untracked contents on the memtables, we are ready to
         // index the sstables
         try (ColumnFamilyStore.RefViewFragment viewFragment = baseCfs.selectAndReference(View.selectFunction(SSTableSet.CANONICAL));
              Refs<SSTableReader> allSSTables = viewFragment.refs)
         {
-            buildIndexesBlocking(allSSTables, toRebuild, true);
+            FBUtilities.waitOnFuture(buildMarkedIndexesAsync(allSSTables, toRebuild, true));
         }
     }
 
@@ -713,7 +718,11 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // Mark all indexes as building: this step must happen first, because if any index can't be marked, the whole
         // process needs to abort
         markIndexesBuilding(indexes, isFullRebuild, false);
+        return buildMarkedIndexesAsync(sstables, indexes, isFullRebuild);
+    }
 
+    private java.util.concurrent.Future<?> buildMarkedIndexesAsync(Collection<SSTableReader> sstables, Set<Index> indexes, boolean isFullRebuild)
+    {
         // Build indexes in a try/catch, so that any index not marked as either built or failed will be marked as failed:
         final Set<Index> builtIndexes = Sets.newConcurrentHashSet();
         final Set<Index> unbuiltIndexes = Sets.newConcurrentHashSet();
