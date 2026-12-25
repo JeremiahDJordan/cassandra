@@ -42,13 +42,13 @@ import org.junit.Test;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.concurrent.SEPExecutor;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -59,23 +59,17 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
-import org.apache.cassandra.locator.AbstractReplicationStrategy;
-import org.apache.cassandra.locator.EndpointsForToken;
+import org.apache.cassandra.locator.BaseProximity;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.ReplicaLayout;
-import org.apache.cassandra.locator.ReplicaUtils;
-import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageProxy.LocalReadRunnable;
-import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
-import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.DiagnosticSnapshotService;
 import org.apache.cassandra.utils.Throwables;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
-import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -464,7 +458,7 @@ public class RepairDigestTrackingTest extends TestBaseImpl
      * local reads triggered by read repair (after speculative reads) execute at roughly the same time.
      *
      * This test depends on whether node1 gets a data or a digest request first, we force it to be a digest request
-     * in the forTokenReadSorted ByteBuddy rule below.
+     * by sorting the local replica last.
      */
     @Test
     public void testLocalDataAndRemoteRequestConcurrency() throws Exception
@@ -489,6 +483,8 @@ public class RepairDigestTrackingTest extends TestBaseImpl
             cluster.forEach(i -> i.runOnInstance(markAllRepaired()));
             cluster.forEach(i -> i.runOnInstance(assertRepaired()));
 
+            cluster.get(1).runOnInstance(() -> DatabaseDescriptor.setNodeProximity(new HighestAddressFirst()));
+
             long logPositionBeforeQuery = cluster.get(1).logs().mark();
             Object[][] rows = cluster.coordinator(1).execute("SELECT * FROM " + KS_TABLE + " WHERE id=0", ConsistencyLevel.QUORUM);
             assertEquals(1, rows.length);
@@ -499,6 +495,15 @@ public class RepairDigestTrackingTest extends TestBaseImpl
             List<String> result = cluster.get(1).logs().grepForErrors(logPositionBeforeQuery).getResult();
             assertEquals(Collections.emptyList(), result);
             Assert.assertTrue("Encountered an error", result.isEmpty());
+        }
+    }
+
+    private static class HighestAddressFirst extends BaseProximity
+    {
+        @Override
+        public int compareEndpoints(InetAddressAndPort target, Replica r1, Replica r2)
+        {
+            return r2.endpoint().compareTo(r1.endpoint());
         }
     }
 
@@ -519,12 +524,6 @@ public class RepairDigestTrackingTest extends TestBaseImpl
 
                 new ByteBuddy().rebase(SinglePartitionReadCommand.class)
                                .method(named("executeLocally"))
-                               .intercept(MethodDelegation.to(BBHelper.class))
-                               .make()
-                               .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
-
-                new ByteBuddy().rebase(ReplicaLayout.class)
-                               .method(named("forTokenReadSorted").and(takesArguments(ClusterMetadata.class, Keyspace.class, AbstractReplicationStrategy.class, TableId.class, Token.class, ReadCoordinator.class)))
                                .intercept(MethodDelegation.to(BBHelper.class))
                                .make()
                                .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
@@ -551,23 +550,6 @@ public class RepairDigestTrackingTest extends TestBaseImpl
                     barrier.await();
                 }
                 return zuperCall.call();
-            }
-            catch (Exception e)
-            {
-                throw Throwables.unchecked(e);
-            }
-        }
-
-        @SuppressWarnings({ "unused" })
-        public static ReplicaLayout.ForTokenRead forTokenReadSorted(ClusterMetadata metadata, Keyspace keyspace, AbstractReplicationStrategy replicationStrategy, TableId tableId, Token token, org.apache.cassandra.service.reads.ReadCoordinator coordinator)
-        {
-            try
-            {
-                EndpointsForToken.Builder builder = EndpointsForToken.builder(token, 3);
-                builder.add(ReplicaUtils.full(InetAddressAndPort.getByName("127.0.0.3")));
-                builder.add(ReplicaUtils.full(InetAddressAndPort.getByName("127.0.0.2")));
-                builder.add(ReplicaUtils.full(InetAddressAndPort.getByName("127.0.0.1")));
-                return new ReplicaLayout.ForTokenRead(replicationStrategy, builder.build());
             }
             catch (Exception e)
             {
