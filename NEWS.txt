@@ -525,12 +525,13 @@ Upgrading
       rebuild_index on the nodes concerned. Older versions ignore the content of the marker. CREATE INDEX
       of a storage-attached index is rejected while a build of a dropped index of the same name on the table is still
       running on the node that runs the statement: retry once the build has stopped.
-    - A node that receives SSTables by streaming (repair, rebuild, bootstrap, decommission...) without entire-SSTable
-      streaming, or by nodetool import, builds only the storage-attached indexes those SSTables are missing before
-      adding them. A failure or stop of that build (nodetool stop INDEX_BUILD, a major compaction...) fails the
-      stream or the import, which don't add the SSTables, without making the index non-queryable on the node. Once
-      the SSTables are added, an index still missing some of them is built on them by its initial build if that is
-      running, and is made non-queryable otherwise, until nodetool rebuild_index or a restart.
+    - A node that receives SSTables by streaming (repair, rebuild, bootstrap, decommission...) or by nodetool import
+      builds only the storage-attached indexes those SSTables are missing before adding them. That includes SSTables
+      streamed entire, as DataStax 4.0 nodes send them without their index files; such a stream used to fail. A
+      failure or stop of that build (nodetool stop INDEX_BUILD, a major compaction...) fails the stream or the
+      import, which don't add the SSTables, without making the index non-queryable on the node. Once the SSTables are
+      added, an index still missing some of them is built on them by its initial build if that is running, and is
+      made non-queryable otherwise, until nodetool rebuild_index or a restart.
     - A storage-attached index (SAI) build that doesn't rebuild every index of the table (the initial build of an
       index created on an existing table, or the build of the indexes missing on streamed or imported sstables)
       validates the checksums of the per-SSTable index files it would otherwise reuse, and if they fail, rewrites them
