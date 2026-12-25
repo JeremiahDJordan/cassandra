@@ -40,6 +40,16 @@ public class DecommissionMockTest extends AbstractNodetoolMock
     }
 
     @Test
+    public void testDecomissionSkippingAccordWait() throws Throwable
+    {
+        StorageServiceMBean mock = getMock(STORAGE_SERVICE_MBEAN);
+        when(mock.isDecommissioning()).thenReturn(false);
+        when(mock.getBootstrapState()).thenReturn("COMPLETED");
+        invokeNodetool("decommission", "--skip-accord-wait").assertOnCleanExit();
+        Mockito.verify(mock).decommission(false, true);
+    }
+
+    @Test
     public void testDecomissionInProgress() throws Throwable
     {
         StorageServiceMBean mock = getMock(STORAGE_SERVICE_MBEAN);

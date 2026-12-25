@@ -1068,6 +1068,11 @@ public class NodeProbe implements AutoCloseable
         ssProxy.decommission(force);
     }
 
+    public void decommission(boolean force, boolean skipAccordWait) throws InterruptedException
+    {
+        ssProxy.decommission(force, skipAccordWait);
+    }
+
     public void abortDecommission(String nodeId)
     {
         ssProxy.abortDecommission(nodeId);
