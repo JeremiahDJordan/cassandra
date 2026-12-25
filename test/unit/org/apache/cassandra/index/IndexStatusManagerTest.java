@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 import org.junit.Test;
@@ -392,7 +393,7 @@ public class IndexStatusManagerTest
         Index.QueryPlan qp = mockedQueryPlan(indexes);
         ConsistencyLevel cl = mockedConsistencyLevel(testcase.numRequired);
 
-        EndpointsForRange actual = IndexStatusManager.instance.filterForQuery(endpoints, ks, qp, cl);
+        EndpointsForRange actual = IndexStatusManager.instance.filterForQuery(endpoints, ks, qp, cl, UnaryOperator.identity());
 
         assertArrayEquals(
                 testcase.expected.stream().toArray(),
