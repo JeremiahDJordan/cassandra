@@ -177,9 +177,8 @@ public class AccordReplaceDeadNodeTest extends TestBaseImpl
             ClusterUtils.stopUnchecked(failed);
             String address = failed.config().broadcastAddress().getAddress().getHostAddress();
             cluster.get(1).runOnInstance(() -> spinUntilTrue(() -> Gossiper.instance.getLiveMembers().stream().noneMatch(e -> e.getHostAddress(false).equals(address)), 60));
-            cluster.get(1).nodetoolResult("abortbootstrap", "--node", failedId).asserts().success();
-
             // the epochs of the replacement count the aborted node as a replica, and both nodes are a quorum of the three
+            cluster.get(1).nodetoolResult("abortbootstrap", "--node", failedId).asserts().failure().errorContains("has been aborted").errorContains("--accept-data-loss");
             spinUntilSuccess(() -> cluster.get(1).nodetoolResult("accord", "mark_hard_removed", failedId).asserts().failure().errorContains("--accept-data-loss"), 60);
             // also if the node that sends the mark has not seen the other one
             assertThatThrownBy(() -> cluster.get(3).runOnInstance(() -> ClusterMetadataService.instance().commit(new AccordMarkHardRemoved(Collections.singleton(NodeId.fromString(failedId)), false))))
