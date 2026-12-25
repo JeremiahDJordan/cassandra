@@ -189,6 +189,7 @@ public class AutoSavingCache<K extends CacheKey, V> extends InstrumentingCache<K
             try
             {
                 logger.info("reading saved cache {}", dataPath);
+                cacheLoader.prepareToDeserialize(dataPath.lastModified());
                 in = new DataInputStreamPlus(new LengthAvailableInputStream(new BufferedInputStream(streamFactory.getInputStream(dataPath, crcPath)), dataPath.length()));
 
                 //Check the schema has not changed since CFs are looked up by name which is ambiguous
@@ -437,6 +438,11 @@ public class AutoSavingCache<K extends CacheKey, V> extends InstrumentingCache<K
         void serialize(K key, DataOutputPlus out, ColumnFamilyStore cfs) throws IOException;
 
         Future<Pair<K, V>> deserialize(DataInputPlus in, ColumnFamilyStore cfs) throws IOException;
+
+        /**
+         * @param savedAt the time in milliseconds at which the cache was saved
+         */
+        default void prepareToDeserialize(long savedAt) { }
 
         default void cleanupAfterDeserialize() { }
     }

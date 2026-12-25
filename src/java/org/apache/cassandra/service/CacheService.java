@@ -38,6 +38,7 @@ import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.partitions.CachedBTreePartition;
 import org.apache.cassandra.db.partitions.CachedPartition;
 import org.apache.cassandra.db.rows.*;
+import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.SSTableIdFactory;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
@@ -420,6 +421,12 @@ public class CacheService implements CacheServiceMBean
         // by orders of magnitude. So we cache the sstables once and rely on cleanupAfterDeserialize to cleanup any
         // cached state we may have accumulated during the load.
         Map<Pair<String, String>, Map<SSTableId, SSTableReader>> cachedSSTableReaders = new ConcurrentHashMap<>();
+        private long savedAt = Long.MAX_VALUE;
+
+        public void prepareToDeserialize(long savedAt)
+        {
+            this.savedAt = savedAt;
+        }
 
         public void serialize(KeyCacheKey key, DataOutputPlus out, ColumnFamilyStore cfs) throws IOException
         {
@@ -474,7 +481,10 @@ public class CacheService implements CacheServiceMBean
                     generationToSSTableReader = new HashMap<>(cfs.getLiveSSTables().size());
                     for (SSTableReader ssTableReader : cfs.getSSTables(SSTableSet.CANONICAL))
                     {
-                        generationToSSTableReader.put(ssTableReader.descriptor.id, ssTableReader);
+                        // Sequential identifiers can start again after a restart, and then a newer sstable has the
+                        // identifier of the one whose positions were saved
+                        if (ssTableReader.getCreationTimeFor(Component.DATA) <= savedAt)
+                            generationToSSTableReader.put(ssTableReader.descriptor.id, ssTableReader);
                     }
 
                     cachedSSTableReaders.putIfAbsent(qualifiedName, generationToSSTableReader);
@@ -502,6 +512,7 @@ public class CacheService implements CacheServiceMBean
         public void cleanupAfterDeserialize()
         {
             cachedSSTableReaders.clear();
+            savedAt = Long.MAX_VALUE;
         }
     }
 }
