@@ -125,10 +125,12 @@ public class CompactionControllerTest extends SchemaLoader
             applyMutation(cfs.metadata(), key, timestamp3);
 
             assertPurgeBoundary(controller.getPurgeEvaluator(key), timestamp3); //second sstable and second memtable
+
+            cfs.forceBlockingFlush();
+            assertPurgeBoundary(controller.getPurgeEvaluator(key), timestamp3); //second sstable and one flushed since the controller was created
         }
 
         // check max purgeable timestamp again without any sstables but with different insertion orders on the memtable
-        cfs.forceBlockingFlush();
 
         //newest to oldest
         try (CompactionController controller = new CompactionController(cfs, null, 0))
@@ -197,6 +199,31 @@ public class CompactionControllerTest extends SchemaLoader
         expired = CompactionController.getFullyExpiredSSTables(cfs, compacting, overlapping, gcBefore, true);
         assertNotNull(expired);
         assertEquals(1, expired.size());
+    }
+
+    @Test
+    public void testGetFullyExpiredSSTablesWithDataFlushedSinceCreation()
+    {
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF2);
+        cfs.truncateBlocking();
+
+        DecoratedKey key = Util.dk("k1");
+        long timestamp = FBUtilities.timestampMicros();
+
+        applyDeleteMutation(cfs.metadata(), key, timestamp);
+        cfs.forceBlockingFlush();
+
+        Set<SSTableReader> compacting = Sets.newHashSet(cfs.getLiveSSTables());
+        int gcBefore = (int) (System.currentTimeMillis() / 1000) + 5;
+        try (CompactionController controller = new CompactionController(cfs, compacting, gcBefore))
+        {
+            assertEquals(compacting, controller.getFullyExpiredSSTables());
+
+            applyMutation(cfs.metadata(), key, timestamp - 5);
+            cfs.forceBlockingFlush();
+            assertTrue(controller.getFullyExpiredSSTables().isEmpty());
+        }
     }
 
     @Test
