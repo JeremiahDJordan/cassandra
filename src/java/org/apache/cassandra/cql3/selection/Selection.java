@@ -128,20 +128,36 @@ public abstract class Selection
 
     public static Selection wildcard(TableMetadata table, boolean isJson, boolean returnStaticContentOnPartitionWithNoRows)
     {
+        return wildcard(table, Collections.emptySet(), isJson, returnStaticContentOnPartitionWithNoRows);
+    }
+
+    public static Selection wildcard(TableMetadata table,
+                                     Set<ColumnMetadata> orderingColumns,
+                                     boolean isJson,
+                                     boolean returnStaticContentOnPartitionWithNoRows)
+    {
         List<ColumnMetadata> all = new ArrayList<>(table.columns().size());
         Iterators.addAll(all, table.allColumnsInSelectOrder());
-        return new SimpleSelection(table, all, Collections.emptySet(), true, isJson, returnStaticContentOnPartitionWithNoRows);
+
+        // The ordering columns are among the selected ones, but a JSON row only has them if they are added to it
+        return new SimpleSelection(table,
+                                   all,
+                                   isJson ? orderingColumns : Collections.emptySet(),
+                                   true,
+                                   isJson,
+                                   returnStaticContentOnPartitionWithNoRows);
     }
 
     public static Selection wildcardWithGroupBy(TableMetadata table,
                                                 VariableSpecifications boundNames,
+                                                Set<ColumnMetadata> orderingColumns,
                                                 boolean isJson,
                                                 boolean returnStaticContentOnPartitionWithNoRows)
     {
         return fromSelectors(table,
                              Lists.newArrayList(table.allColumnsInSelectOrder()),
                              boundNames,
-                             Collections.emptySet(),
+                             orderingColumns,
                              Collections.emptySet(),
                              true,
                              isJson,
