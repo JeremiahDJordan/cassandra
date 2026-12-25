@@ -751,6 +751,9 @@ public final class StatementRestrictions
                 throw IndexRestrictions.indexNotFound(expression.targetIndex, table);
 
             Index index = indexRegistry.getIndex(table.indexes.get(expression.targetIndex.getName()).get());
+            if (index == null)
+                throw IndexRestrictions.unavailableIndex(expression.targetIndex);
+
             if (!index.getIndexMetadata().isCustom())
                 throw IndexRestrictions.nonCustomIndexInExpression(expression.targetIndex);
 
