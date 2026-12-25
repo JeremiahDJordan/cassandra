@@ -727,18 +727,15 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * @param sstables SSTables that aren't live yet, and are about to be added to the table
      * @param complete SSTable-attached indexes known to be complete on the SSTables, e.g. because their writers wrote
      *                 them, which are not validated
-     * @param throwOnIncomplete whether to throw rather than build an index that is incomplete on the SSTables
      * @param validateChecksum whether to validate the checksums of the index components
      *
      * @return the lock to release once the SSTables are added
      *
-     * @throws IllegalStateException if an index is incomplete on the SSTables and {@code throwOnIncomplete} is true,
-     * or it is still incomplete after the last build
+     * @throws IllegalStateException if an index is still incomplete on the SSTables after the last build
      * @throws UncheckedIOException if there is a problem validating any on-disk component
      */
     public Lock buildSSTableAttachedIndexesBeforeAdding(Collection<SSTableReader> sstables,
                                                         Set<Index> complete,
-                                                        boolean throwOnIncomplete,
                                                         boolean validateChecksum)
     {
         Lock lock = sstableAttachedIndexesAddLock.readLock();
@@ -760,7 +757,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 return lock;
 
             Set<Index> indexes = listSSTableAttachedIndexes();
-            if (validateSSTableAttachedIndexes(sstables, throwOnIncomplete || builds == MAX_SSTABLE_ATTACHED_INDEX_BUILDS, validateChecksum))
+            if (validateSSTableAttachedIndexes(sstables, builds == MAX_SSTABLE_ATTACHED_INDEX_BUILDS, validateChecksum))
             {
                 complete = indexes;
             }
