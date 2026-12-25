@@ -562,6 +562,40 @@ public class ScrubTest
         assertOrderedAll(cfs, 10);
     }
 
+    @Test(timeout = 120000)
+    public void testScrubCorruptedChunkNoIndex() throws Throwable
+    {
+        SSTableFormat<?, ?> selected = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(BigFormat.getInstance());
+        try
+        {
+            CompactionManager.instance.disableAutoCompaction();
+            QueryProcessor.process(String.format("CREATE TABLE \"%s\".test_corrupted_chunk (k int PRIMARY KEY, v blob) WITH compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 4}", ksName), ConsistencyLevel.ONE);
+            ColumnFamilyStore cfs = keyspace.getColumnFamilyStore("test_corrupted_chunk");
+            byte[] value = new byte[1024];
+            for (int i = 0; i < 100; i++)
+            {
+                ThreadLocalRandom.current().nextBytes(value);
+                QueryProcessor.executeInternal(String.format("INSERT INTO \"%s\".test_corrupted_chunk (k, v) VALUES (?, ?)", ksName), i, ByteBuffer.wrap(value));
+            }
+            Util.flush(cfs);
+
+            SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+            sstableIndexPaths(sstable).forEach(File::tryDelete);
+            long middle = sstable.onDiskLength() / 2;
+            overrideWithGarbage(sstable, middle, middle + 1024);
+
+            performScrub(cfs, true, true, false, 1);
+
+            int partitions = Util.getAll(Util.cmd(cfs).build()).size();
+            assertTrue("Expected the partitions before the corrupted chunk, got " + partitions, partitions > 0 && partitions < 100);
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(selected);
+        }
+    }
+
     @Test
     @BMRule(name = "skip partition order verification", targetClass = "SortedTableWriter", targetMethod = "verifyPartition", action = "return true")
     public void testScrubOutOfOrder()
