@@ -55,6 +55,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
+import com.google.common.collect.MapMaker;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.FutureCallback;
@@ -226,6 +227,11 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     private final Map<String, AtomicInteger> inProgressBuilds = Maps.newConcurrentMap();
 
+    /**
+     * The indexes whose running build must not make them queryable, see {@link #invalidateRunningBuilds}.
+     */
+    private final Set<Index> invalidatedBuilds = Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
+
     // executes tasks returned by Indexer#addIndexColumn which may require index(es) to be (re)built
     private static final ListeningExecutorService asyncExecutor = MoreExecutors.listeningDecorator(
     new JMXEnabledThreadPoolExecutor(1,
@@ -312,8 +318,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // if there's no initialization, just mark as built (if it should be queryable) and return:
         if (initialBuildTask == null)
         {
-            if (IndexBuildDecider.instance.isIndexQueryableAfterInitialBuild(baseCfs))
-                markIndexBuilt(index, true);
+            if (IndexBuildDecider.instance.isIndexQueryableAfterInitialBuild(baseCfs) && !markIndexBuilt(index, true))
+            {
+                IllegalStateException failure = failedDuringBuild(Collections.singleton(index));
+                logAndMarkIndexesFailed(Collections.singleton(index), failure, true);
+                return Futures.immediateFailedFuture(failure);
+            }
 
             return Futures.immediateFuture(null);
         }
@@ -332,8 +342,19 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             @Override
             public void onSuccess(Object o)
             {
-                if (IndexBuildDecider.instance.isIndexQueryableAfterInitialBuild(baseCfs))
-                    markIndexBuilt(index, true);
+                if (IndexBuildDecider.instance.isIndexQueryableAfterInitialBuild(baseCfs) && !markIndexBuilt(index, true))
+                {
+                    IllegalStateException failure = failedDuringBuild(Collections.singleton(index));
+                    try
+                    {
+                        logAndMarkIndexesFailed(Collections.singleton(index), failure, true);
+                    }
+                    finally
+                    {
+                        initialization.setException(failure);
+                    }
+                    return;
+                }
 
                 initialization.set(o);
             }
@@ -681,13 +702,30 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                {
                                    try
                                    {
+                                       Set<Index> failed = new HashSet<>();
                                        for (Index index : groupedIndexes)
                                        {
-                                           markIndexBuilt(index, isFullRebuild);
-                                           builtIndexes.add(index);
+                                           if (markIndexBuilt(index, isFullRebuild))
+                                               builtIndexes.add(index);
+                                           else
+                                               failed.add(index);
                                        }
-                                       logger.info("Index build of {} completed", Index.joinNames(groupedIndexes));
-                                       build.set(o);
+                                       if (failed.isEmpty())
+                                       {
+                                           logger.info("Index build of {} completed", Index.joinNames(groupedIndexes));
+                                           build.set(o);
+                                           return;
+                                       }
+                                       IllegalStateException failure = failedDuringBuild(failed);
+                                       try
+                                       {
+                                           logAndMarkIndexesFailed(failed, failure, false);
+                                       }
+                                       finally
+                                       {
+                                           unbuiltIndexes.addAll(failed);
+                                           build.setException(failure);
+                                       }
                                    }
                                    catch (Throwable t)
                                    {
@@ -813,6 +851,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                             if (isFullRebuild)
                             {
                                 needsFullRebuild.remove(indexName);
+                                invalidatedBuilds.remove(index);
                                 makeIndexNonQueryable(index, Index.Status.FULL_REBUILD_STARTED);
                             }
 
@@ -827,12 +866,25 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      *
      * @param index the index to be marked as built
      * @param isFullRebuild {@code true} if this method is invoked as a full index rebuild, {@code false} otherwise
+     * @return {@code false} if it is a full rebuild that was invalidated while it ran (see {@link #invalidateRunningBuilds}).
+     * The index isn't marked then, and the caller has to mark it failed.
      */
-    public synchronized void markIndexBuilt(Index index, boolean isFullRebuild)
+    public synchronized boolean markIndexBuilt(Index index, boolean isFullRebuild)
     {
         String indexName = index.getIndexMetadata().name;
+        if (isFullRebuild && invalidatedBuilds.remove(index))
+            return false;
+
         if (isFullRebuild)
+        {
             makeIndexQueryable(index, Index.Status.BUILD_SUCCEEDED);
+            // It can have been invalidated since, and the index made non-queryable before it was made queryable here
+            if (invalidatedBuilds.remove(index))
+            {
+                makeIndexNonQueryable(index, Index.Status.BUILD_FAILED);
+                return false;
+            }
+        }
 
         AtomicInteger counter = inProgressBuilds.get(indexName);
         if (counter != null)
@@ -845,6 +897,33 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                     SystemKeyspace.setIndexBuilt(baseCfs.keyspace.getName(), indexName);
             }
         }
+        return true;
+    }
+
+    /**
+     * Makes a full build of the specified index that is running fail when it completes, because the index has lost data that
+     * the build may have built already. Not synchronized, as indexes call it under their own locks.
+     */
+    public void invalidateRunningBuilds(Index index)
+    {
+        invalidatedBuilds.add(index);
+    }
+
+    /**
+     * Forgets that the running build of the specified index was invalidated (see {@link #invalidateRunningBuilds}), when
+     * that build looks for what the index has lost.
+     *
+     * @return whether the build was invalidated
+     */
+    public boolean forgetRunningBuildInvalidations(Index index)
+    {
+        return invalidatedBuilds.remove(index);
+    }
+
+    private static IllegalStateException failedDuringBuild(Collection<Index> indexes)
+    {
+        return new IllegalStateException(String.format("Index %s lost data while it was being built, and needs a full rebuild",
+                                                       Index.joinNames(indexes)));
     }
 
     /**
@@ -1439,7 +1518,18 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         return index == null ? null : getIndexGroup(index);
     }
 
-    @VisibleForTesting
+    /**
+     * @return whether another build of the index is in progress besides the one that asks
+     */
+    public boolean hasSeveralBuildsInProgress(String index)
+    {
+        AtomicInteger builds = inProgressBuilds.get(index);
+        return builds != null && builds.get() > 1;
+    }
+
+    /**
+     * @return whether a build of the index has failed since its last full build started
+     */
     public boolean needsFullRebuild(String index)
     {
         return needsFullRebuild.contains(index);
