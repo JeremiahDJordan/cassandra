@@ -24,6 +24,7 @@ import java.util.Map;
 import org.apache.cassandra.tools.NodeProbe;
 
 import picocli.CommandLine.Command;
+import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
 
 @Command(name = "accord",
@@ -31,7 +32,8 @@ import picocli.CommandLine.Parameters;
          subcommands = {
              AccordAdmin.Describe.class,
              AccordAdmin.MarkStale.class,
-             AccordAdmin.MarkRejoining.class
+             AccordAdmin.MarkRejoining.class,
+             AccordAdmin.MarkHardRemoved.class
          })
 public class AccordAdmin extends AbstractCommand
 {
@@ -80,6 +82,27 @@ public class AccordAdmin extends AbstractCommand
         protected void execute(NodeProbe probe)
         {
             probe.getAccordOperationsProxy().accordMarkRejoining(nodeIds);
+        }
+    }
+
+    @Command(name = "mark_hard_removed", description = "Continue without a dead replica that is being replaced or removed. " +
+                                                       "This cannot be undone, and the node must never start again")
+    public static class MarkHardRemoved extends AbstractCommand
+    {
+        @Option(names = "--accept-data-loss", description = "Mark the nodes even if the nodes that are marked can have acknowledged transactions " +
+                                                            "that the remaining replicas do not know. Such transactions are lost, " +
+                                                            "or leave the remaining replicas with different data. " +
+                                                            "Do not use this if one of these nodes can be started again")
+        public boolean acceptDataLoss = false;
+
+        @Parameters(arity = "1..*", description = "One or more IDs of dead nodes, to be marked together")
+        public List<String> nodeIds;
+
+        @Override
+        protected void execute(NodeProbe probe)
+        {
+            probe.getAccordOperationsProxy().accordMarkHardRemoved(nodeIds, acceptDataLoss);
+            output.out.printf("Accord continues without nodes %s. This cannot be undone. Never start these nodes again.%n", nodeIds);
         }
     }
 }
