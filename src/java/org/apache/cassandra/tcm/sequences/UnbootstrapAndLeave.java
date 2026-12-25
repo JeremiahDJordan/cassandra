@@ -23,8 +23,10 @@ import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -189,6 +191,9 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
                 }
                 break;
             case MID_LEAVE:
+                if (isCancelled())
+                    return error(new IllegalStateException("The operation was cancelled"));
+
                 try
                 {
                     streams.execute(startLeave.nodeId(),
@@ -209,6 +214,12 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
                 {
                     logger.warn("Exception committing midLeave, will retry", t);
                     JVMStabilityInspector.inspectThrowable(t);
+                    // Each attempt of a removal starts all streams again, and a node that has restarted may not see its
+                    // sources as alive yet
+                    if (kind() == MultiStepOperation.Kind.REMOVE && !isSuperseded())
+                        Uninterruptibles.sleepUninterruptibly(StorageService.RING_DELAY_MILLIS, TimeUnit.MILLISECONDS);
+                    if (isCancelled())
+                        return error(new IllegalStateException("The operation was cancelled"));
                     return continuable();
                 }
                 break;
@@ -230,6 +241,16 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
         }
 
         return continuable();
+    }
+
+    /**
+     * The metadata can have another operation for the same node by now. A lock key belongs to one operation and stays the
+     * same in all of its steps.
+     */
+    private boolean isCancelled()
+    {
+        MultiStepOperation<?> current = ClusterMetadata.current().inProgressSequences.get(startLeave.nodeId());
+        return !(current instanceof UnbootstrapAndLeave) || !lockKey.equals(((UnbootstrapAndLeave) current).lockKey);
     }
 
     @Override
