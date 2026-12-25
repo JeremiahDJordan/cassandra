@@ -39,6 +39,7 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Duration;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
@@ -50,6 +51,7 @@ import org.apache.cassandra.utils.JsonUtils;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public class JsonTest extends CQLTester
@@ -1492,6 +1494,25 @@ public class JsonTest extends CQLTester
         assertRows(execute("SELECT JSON a FROM %s WHERE a IN (20, 100) ORDER BY b DESC"),
                    row("{\"a\": 100}"),
                    row("{\"a\": 20}"));
+
+        // Check ordering with wildcard
+        assertRows(execute("SELECT JSON * FROM %s WHERE a IN (20, 100) ORDER BY b"),
+                   row("{\"a\": 20, \"b\": 30}"),
+                   row("{\"a\": 100, \"b\": 200}"));
+
+        assertRows(execute("SELECT JSON * FROM %s WHERE a IN (20, 100) ORDER BY b DESC"),
+                   row("{\"a\": 100, \"b\": 200}"),
+                   row("{\"a\": 20, \"b\": 30}"));
+
+        assertRows(execute("SELECT JSON * FROM %s WHERE a IN (20, 100) ORDER BY b LIMIT 1"),
+                   row("{\"a\": 20, \"b\": 30}"));
+
+        assertRows(execute("SELECT JSON * FROM %s WHERE a IN (20, 100) ORDER BY b DESC LIMIT 1"),
+                   row("{\"a\": 100, \"b\": 200}"));
+
+        // the ordering column must not turn the wildcard into a list of columns
+        for (SinglePartitionReadCommand command : parseReadCommandGroupQueries("SELECT JSON * FROM %s WHERE a IN (20, 100) ORDER BY b"))
+            assertTrue(command.columnFilter().isWildcard());
 
         // Check ordering with alias
         assertRows(execute("SELECT JSON a, b as c FROM %s WHERE a IN (20, 100) ORDER BY b"),
