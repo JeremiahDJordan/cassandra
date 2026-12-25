@@ -392,6 +392,7 @@ public class PartitionUpdate extends AbstractBTreePartition
         for (Row row : this)
         {
             maxTimestamp = Math.max(maxTimestamp, row.primaryKeyLivenessInfo().timestamp());
+            maxTimestamp = Math.max(maxTimestamp, row.deletion().time().markedForDeleteAt());
             for (ColumnData cd : row)
             {
                 if (cd.column().isSimple())
