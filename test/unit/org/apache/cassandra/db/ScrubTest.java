@@ -33,6 +33,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.cassandra.io.util.File;
@@ -340,6 +341,31 @@ public class ScrubTest
 
         // check data is still there
         assertOrderedAll(cfs, 10);
+    }
+
+    @Test(timeout = 120000)
+    public void testScrubCorruptedChunkNoIndex() throws Throwable
+    {
+        CompactionManager.instance.disableAutoCompaction();
+        QueryProcessor.process(String.format("CREATE TABLE \"%s\".test_corrupted_chunk (k int PRIMARY KEY, v blob) WITH compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 4}", ksName), ConsistencyLevel.ONE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore("test_corrupted_chunk");
+        byte[] value = new byte[1024];
+        for (int i = 0; i < 100; i++)
+        {
+            ThreadLocalRandom.current().nextBytes(value);
+            QueryProcessor.executeInternal(String.format("INSERT INTO \"%s\".test_corrupted_chunk (k, v) VALUES (?, ?)", ksName), i, ByteBuffer.wrap(value));
+        }
+        Util.flush(cfs);
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        assertTrue(new File(sstable.descriptor.filenameFor(Component.PRIMARY_INDEX)).tryDelete());
+        long middle = sstable.onDiskLength() / 2;
+        overrideWithGarbage(sstable, middle, middle + 1024);
+
+        CompactionManager.instance.performScrub(cfs, true, true, false, 1);
+
+        int partitions = Util.getAll(Util.cmd(cfs).build()).size();
+        assertTrue("Expected the partitions before the corrupted chunk, got " + partitions, partitions > 0 && partitions < 100);
     }
 
     @Test

@@ -291,8 +291,15 @@ public class Scrubber implements Closeable
                         outputHandler.warn("Partition starting at position " + dataStart + " is unreadable; skipping to next");
                         badPartitions++;
                         if (currentIndexKey != null)
+                        {
                             if (!seekToNextPartition())
                                 break;
+                        }
+                        else if (dataFile.getFilePointer() <= partitionStart)
+                        {
+                            outputHandler.warn("Can't read the data file at position " + partitionStart + " and the index has no later partition; skipping the rest");
+                            break;
+                        }
                     }
                 }
             }
