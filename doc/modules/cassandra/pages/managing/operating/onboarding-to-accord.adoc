@@ -156,15 +156,17 @@ safely read them.
 
 === Second phase
 
-In the second phase all reads and writes execute through Accord
-(assuming `transactional++_++mode="full"`). Before an operation can execute on
+In the second phase all writes and `SERIAL` reads execute through Accord
+(assuming `transactional++_++mode="full"`). Non-SERIAL reads only do so once the
+range has completed the migration. Writes wait for the requested consistency
+level until the whole table has completed it. Before an operation can execute on
 Accord it is necessary to run a Paxos key repair in order to ensure that
 any uncommitted Paxos transactions are committed and this check will
 take at least one extra WAN RTT. Additionally Accord has to read at `QUORUM`
 (where it would normally only read from a single replica in `transactional++_++mode="full"` and migration completed) because
 Paxos writes are only visible at `QUORUM`.
 
-All reads and CAS operations in the range should start showing up in the
+`SERIAL` reads and CAS operations in the range should start showing up in the
 Accord metrics and not the existing metrics.
 
 Once a key has been repaired, the repaired state of the key is stored in
