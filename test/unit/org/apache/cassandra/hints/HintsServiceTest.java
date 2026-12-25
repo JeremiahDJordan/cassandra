@@ -22,6 +22,7 @@ import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -36,7 +37,9 @@ import com.datastax.driver.core.utils.MoreFutures;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.Uninterruptibles;
 
+import org.awaitility.Awaitility;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -78,7 +81,9 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.MockFailureDetector;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.Util.spinAssertEquals;
 import static org.apache.cassandra.config.CassandraRelevantProperties.HINT_DISPATCH_INTERVAL_MS;
 import static org.apache.cassandra.hints.HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID;
@@ -87,9 +92,12 @@ import static org.apache.cassandra.hints.HintsTestUtil.sendHintsWithRetryDiffere
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.notNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
@@ -430,5 +438,36 @@ public class HintsServiceTest
 
         // Hints that are rehinted are treated as succeeding immediately for the ACCORD_HINT_ENDPOINT
         assertEquals(startDelays + 3, HintsServiceMetrics.getDelayCount(HintsServiceMetrics.ACCORD_HINT_ENDPOINT));
+    }
+
+    @Test
+    public void testHintsNeedingRehintingWaitForLocalWrite() throws Throwable
+    {
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(metadata.id);
+        long startWrites = cfs.metric.writeLatency.latency.getCount();
+        long startFailures = HintsServiceMetrics.hintsFailed.getCount();
+        HintsService.instance = spy(HintsService.instance);
+        long writeTimeout = DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS);
+        CountDownLatch mutationStageBlocked = new CountDownLatch(1);
+        try
+        {
+            DatabaseDescriptor.setWriteRpcTimeout(200);
+            for (int i = 0; i < Stage.MUTATION.executor().getMaximumPoolSize(); i++)
+                Stage.MUTATION.execute(() -> Uninterruptibles.awaitUninterruptibly(mutationStageBlocked));
+
+            sendHintsWithRetryDifferentSystemUUID(metadata);
+            Awaitility.waitAtMost(20, SECONDS).until(() -> HintsServiceMetrics.hintsFailed.getCount() > startFailures);
+            verify(HintsService.instance, never()).writeForAllReplicas(any());
+        }
+        finally
+        {
+            mutationStageBlocked.countDown();
+            DatabaseDescriptor.setWriteRpcTimeout(writeTimeout);
+        }
+
+        // the hints are dispatched again
+        verify(HintsService.instance, timeout(20000).times(3)).writeForAllReplicas(notNull());
+        spinAssertEquals(0, () -> Stage.MUTATION.executor().getPendingTaskCount() + Stage.MUTATION.executor().getActiveTaskCount(), 10);
+        assertTrue(cfs.metric.writeLatency.latency.getCount() >= startWrites + 3);
     }
 }
