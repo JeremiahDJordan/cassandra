@@ -129,6 +129,24 @@ public interface Mutator
     throws UnavailableException, OverloadedException, WriteTimeoutException;
 
     /**
+     * Used for handling the given {@code mutations} as a logged batch. If all of them execute on Accord, {@code accordTimestamps}
+     * says whether their timestamps are replaced. The default implementation ignores it and keeps them, so that a batch from a
+     * client whose clock is behind can lose against earlier writes. Implementations that write on Accord should override it.
+     * {@link StorageProxy.DefaultMutator} implements it, so a subclass has to override this method and not the one without it.
+     */
+    default void mutateAtomically(Collection<Mutation> mutations,
+                                  ConsistencyLevel consistencyLevel,
+                                  boolean requireQuorumForRemove,
+                                  Dispatcher.RequestTime requestTime,
+                                  ClientRequestsMetrics metrics,
+                                  ClientState clientState,
+                                  AccordTimestamps accordTimestamps)
+    throws UnavailableException, OverloadedException, WriteTimeoutException
+    {
+        mutateAtomically(mutations, consistencyLevel, requireQuorumForRemove, requestTime, metrics, clientState);
+    }
+
+    /**
      * Used for handling counter mutations on the coordinator level:
      * - if coordinator is a replica, it will apply the counter mutation locally and forward the applied mutation to other counter replica
      * - if coordinator is not a replica, it will forward the counter mutation to a counter leader which is a replica

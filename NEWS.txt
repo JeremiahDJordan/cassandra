@@ -472,6 +472,14 @@ Upgrading
     - If there are tables with Accord transactions, nodetool abortbootstrap also marks the aborted node like nodetool accord
       mark_hard_removed does. If the node can't be marked, the command fails although the bootstrap has been aborted, and
       says what to do. Repeating it fails, as the node is not a member any more.
+    - A logged BATCH on tables with Accord transactions gets the timestamp of its transaction, unless it
+      uses USING TIMESTAMP or some of its partitions are not on Accord. In that last case it keeps the
+      timestamp of the request, which drivers take from the clock of the client. If the BATCH deletes a
+      partition or a range of rows and also writes to it, these writes are now kept, also if the DELETE
+      comes last, as in an unlogged BATCH (not with a trie memtable, where the DELETE still wins). A logged
+      BATCH with a partition on Accord that mixes statements with and without USING TIMESTAMP is rejected by
+      default, as an unlogged one is, see accord.mixed_time_source_handling. All of this also applies to
+      single statements and unlogged batches on tables with materialized views or triggers.
     - In clusters with tables that use Accord transactions, nodetool decommission waits before its last step until the
       other nodes no longer need the node for Accord. This needs a response from every replica of these tables. The
       decommission is refused if one of them is down, and fails if one goes down meanwhile. It can then be resumed or
