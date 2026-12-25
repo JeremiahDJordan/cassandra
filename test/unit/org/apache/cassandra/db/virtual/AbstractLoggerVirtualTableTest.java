@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.virtual;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.LinkedList;
@@ -102,6 +103,21 @@ public abstract class AbstractLoggerVirtualTableTest<U> extends CQLTester
         Row row = all.get(all.size() - 1);
         Date timestamp = row.getTimestamp(0);
         assertEquals(loggingEvents.get(900).getTimeStamp(), timestamp.getTime());
+    }
+
+    @Test
+    public void testPaging()
+    {
+        registerTable();
+        getLoggingEvents(100).forEach(table::add);
+
+        List<Date> timestamps = new ArrayList<>();
+        executeNet(query("select timestamp from %s")).forEach(row -> timestamps.add(row.getTimestamp(0)));
+        assertEquals(100, timestamps.size());
+
+        List<Date> paged = new ArrayList<>();
+        executeNetWithPaging(query("select timestamp from %s"), 7).forEach(row -> paged.add(row.getTimestamp(0)));
+        assertEquals(timestamps, paged);
     }
 
     protected abstract void registerTable(int maxSize);

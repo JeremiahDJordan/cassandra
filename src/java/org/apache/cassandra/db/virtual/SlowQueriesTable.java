@@ -30,11 +30,11 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.TimestampType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.monitoring.MonitoringTask.Operation;
@@ -78,7 +78,7 @@ public class SlowQueriesTable extends AbstractLoggerVirtualTable<Operation>
         super(TableMetadata.builder(keyspace, TABLE_NAME)
                            .comment(TABLE_COMMENT)
                            .kind(TableMetadata.Kind.VIRTUAL)
-                           .partitioner(new LocalPartitioner(UTF8Type.instance))
+                           .partitioner(new LocalPartitioner(ReversedType.getInstance(UTF8Type.instance)))
                            .addPartitionKeyColumn(KEYSPACE_COLUMN_NAME, UTF8Type.instance)
                            .addClusteringColumn(TABLE_COLUMN_NAME, UTF8Type.instance)
                            .addClusteringColumn(TIMESTAMP_COLUMN_NAME, TimestampType.instance)
@@ -114,7 +114,7 @@ public class SlowQueriesTable extends AbstractLoggerVirtualTable<Operation>
     @Override
     public DataSet data()
     {
-        SimpleDataSet result = new SimpleDataSet(metadata(), DecoratedKey.comparator.reversed());
+        SimpleDataSet result = new SimpleDataSet(metadata());
 
         synchronized (buffer)
         {
