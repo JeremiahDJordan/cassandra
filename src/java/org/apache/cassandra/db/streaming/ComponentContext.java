@@ -20,9 +20,11 @@ package org.apache.cassandra.db.streaming;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -52,10 +54,20 @@ public class ComponentContext implements AutoCloseable
         this.manifest = manifest;
     }
 
+    @VisibleForTesting
     public static ComponentContext create(SSTable sstable)
     {
+        return create(sstable, ComponentManifest.create(sstable).components());
+    }
+
+    /**
+     * @throws IllegalStateException if the SSTable no longer has one of the components
+     */
+    public static ComponentContext create(SSTable sstable, Collection<Component> components)
+    {
+        ComponentManifest manifest = ComponentManifest.create(sstable, components);
         if (!DatabaseDescriptor.supportsHardlinksForEntireSSTableStreaming())
-            return new ComponentContext(Collections.emptyMap(), ComponentManifest.create(sstable));
+            return new ComponentContext(Collections.emptyMap(), manifest);
 
         Descriptor descriptor = sstable.descriptor;
         Map<Component, File> hardLinks = new HashMap<>(1);
@@ -71,7 +83,7 @@ public class ComponentContext implements AutoCloseable
             hardLinks.put(component, hardlink);
         }
 
-        return new ComponentContext(hardLinks, ComponentManifest.create(sstable));
+        return new ComponentContext(hardLinks, manifest);
     }
 
     public ComponentManifest manifest()
