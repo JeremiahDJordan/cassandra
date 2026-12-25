@@ -97,6 +97,32 @@ public class AccordElementSelectionTest extends CQLTester
         }
     }
 
+    @Test
+    public void testPreparedStatementsWithIndexOrKey()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, l list<int>, m map<int, int>) WITH transactional_mode = 'full'");
+        exec(new SimpleStatement(formatQuery("INSERT INTO %s (k, v, l, m) VALUES (0, 9, [1, 2], {1 : 10})")));
+        String let = "LET x = (SELECT * FROM %1$s WHERE k = 0); ";
+
+        assertRowsNet(execPrepared(let + "SELECT x.l[?], x.m[?];", 1, 1), row(2, 10));
+
+        execPrepared(let + "UPDATE %1$s SET l[?] = x.v, m[?] = x.v WHERE k = ?;", 0, 5, 0);
+        assertRowsNet(exec(new SimpleStatement(formatQuery("SELECT l, m FROM %s"))), row(list(9, 2), map(1, 10, 5, 9)));
+
+        execPrepared(let + "UPDATE %1$s SET v = x.m[?] WHERE k = ?;", 1, 0);
+        assertRowsNet(exec(new SimpleStatement(formatQuery("SELECT v FROM %s"))), row(10));
+
+        execPrepared(let + "UPDATE %1$s SET v = x.l[?] WHERE k = ?;", 1, 0);
+        assertRowsNet(exec(new SimpleStatement(formatQuery("SELECT v FROM %s"))), row(2));
+
+        assertInvalidIndexOrKey(transaction(let + "UPDATE %1$s SET m[?] = x.v WHERE k = 0;"), "null", "unset");
+    }
+
+    private ResultSet execPrepared(String statement, Object... values)
+    {
+        return exec(sessionNet().prepare(formatQuery(transaction(statement))).bind(values));
+    }
+
     private void assertInvalidIndexOrKey(String statement, String... values)
     {
         for (String value : values)
