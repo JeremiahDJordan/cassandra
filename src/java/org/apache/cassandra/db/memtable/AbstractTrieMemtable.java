@@ -536,13 +536,15 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
                 }
                 finally
                 {
-                    indexer.commit();
                     updateMinTimestamp(update.stats().minTimestamp);
                     updateLiveDataSize(updater.dataSize);
                     updateCurrentOperations(update.operationCount());
 
                     columns = columns.mergeTo(update.columns());
                     stats = stats.mergeWith(update.stats());
+
+                    // The indexes write their entries on commit, when the update can be read
+                    indexer.commit();
                 }
             }
             finally
