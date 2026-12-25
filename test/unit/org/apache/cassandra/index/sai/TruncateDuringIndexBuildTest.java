@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai;
 
+import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -94,6 +95,35 @@ public class TruncateDuringIndexBuildTest extends SAITester
         assertThat(rows()).isEqualTo(ROWS_PER_SSTABLE);
     }
 
+    @Test
+    public void testTruncateWhileRebuildTakesItsSSTables() throws Throwable
+    {
+        ColumnFamilyStore cfs = createTableWithSSTables();
+        String index = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForTableIndexesQueryable();
+
+        // The truncate has picked its time, before which it removes sstables
+        Injections.Barrier holdTruncate = hold("hold_truncate", ColumnFamilyStore.class, "runWithCompactionsDisabled");
+        CompletableFuture<Void> truncate = CompletableFuture.runAsync(cfs::truncateBlockingWithoutSnapshot);
+        waitUntilHeld(holdTruncate);
+        writeSSTable(2);
+
+        Injections.Barrier holdRebuild = hold("hold_rebuild", StorageAttachedIndex.class.getName() + "$StorageAttachedIndexBuildingSupport", "prepareSSTablesToBuild");
+        CompletableFuture<Void> rebuild = rebuild(cfs, index);
+        waitUntilHeld(holdRebuild);
+        release(holdTruncate);
+        truncate.get(60, TimeUnit.SECONDS);
+        assertThat(cfs.getLiveSSTables()).hasSize(1);
+
+        Injections.Barrier holdBuild = hold("hold_build", StorageAttachedIndexWriter.class, "startPartition");
+        release(holdRebuild);
+        waitUntilHeld(holdBuild);
+        assertThat(cfs.indexManager.isIndexQueryable(index)).isFalse();
+        release(holdBuild);
+        rebuild.get(60, TimeUnit.SECONDS);
+        assertThat(rows()).isEqualTo(ROWS_PER_SSTABLE);
+    }
+
     private ColumnFamilyStore createTableWithSSTables()
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
@@ -115,10 +145,20 @@ public class TruncateDuringIndexBuildTest extends SAITester
         return execute("SELECT k FROM %s WHERE v = 0").size();
     }
 
+    private static CompletableFuture<Void> rebuild(ColumnFamilyStore cfs, String index)
+    {
+        return CompletableFuture.runAsync(() -> cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(index)));
+    }
+
     private static Injections.Barrier hold(String name, Class<?> clazz, String method) throws Throwable
     {
+        return hold(name, clazz.getName(), method);
+    }
+
+    private static Injections.Barrier hold(String name, String className, String method) throws Throwable
+    {
         Injections.Barrier barrier = Injections.newBarrier(name, 2, false)
-                                               .add(InvokePointBuilder.newInvokePoint().onClass(clazz).onMethod(method))
+                                               .add(InvokePointBuilder.newInvokePoint().onClass(className).onMethod(method))
                                                .build();
         Injections.inject(barrier);
         return barrier;
