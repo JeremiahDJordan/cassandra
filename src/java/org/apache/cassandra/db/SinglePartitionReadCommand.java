@@ -536,7 +536,8 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                                                 rowFilter(),
                                                 limits,
                                                 partitionKey(),
-                                                lastReturned == null ? clusteringIndexFilter() : clusteringIndexFilter.forPaging(metadata().comparator, lastReturned, false));
+                                                lastReturned == null ? clusteringIndexFilter() : clusteringIndexFilter.forPaging(metadata().comparator, lastReturned, false),
+                                                potentialTxnConflicts());
         if (isTrackingWarnings())
             cmd.trackWarnings();
         return cmd;

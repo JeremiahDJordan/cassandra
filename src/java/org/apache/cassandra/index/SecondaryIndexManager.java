@@ -76,6 +76,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.MutableDeletionInfo;
 import org.apache.cassandra.db.RangeTombstone;
+import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
@@ -1510,7 +1511,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                                                                RowFilter.none(),
                                                                                DataLimits.NONE,
                                                                                key,
-                                                                               new ClusteringIndexSliceFilter(Slices.ALL, false));
+                                                                               new ClusteringIndexSliceFilter(Slices.ALL, false),
+                                                                               PotentialTxnConflicts.ALLOW);
 
             long nowInSec = cmd.nowInSec();
             boolean readStatic = false;
