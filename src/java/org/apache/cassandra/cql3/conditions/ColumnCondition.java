@@ -620,10 +620,13 @@ public abstract class ColumnCondition
 
         private <V> ByteBuffer getCellBuffer(Cell<V> cell, UserType userType)
         {
-            return cell == null
-                      ? null
-                      : ByteBufferAccessor.instance.convert(userType.split(cell.accessor(), cell.value())[userType.fieldPosition(field)],
-                                                            cell.accessor());
+            if (cell == null)
+                return null;
+
+            // a value written before the field was added to the type doesn't have it
+            V[] fields = userType.split(cell.accessor(), cell.value());
+            int position = userType.fieldPosition(field);
+            return position < fields.length ? ByteBufferAccessor.instance.convert(fields[position], cell.accessor()) : null;
         }
 
         private boolean isSatisfiedBy(ByteBuffer rowValue)
