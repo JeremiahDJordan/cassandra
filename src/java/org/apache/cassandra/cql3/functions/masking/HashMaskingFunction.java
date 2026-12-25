@@ -21,12 +21,14 @@ package org.apache.cassandra.cql3.functions.masking;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+
+import io.netty.util.concurrent.FastThreadLocal;
 
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.functions.ArgumentDeserializer;
@@ -56,10 +58,18 @@ public class HashMaskingFunction extends MaskingFunction
     public static final ByteBuffer DEFAULT_ALGORITHM = UTF8Type.instance.decompose("SHA-256");
 
     /**
-     * All the created digests that we use to generate the hash, so we don't need to get them on every call.
+     * The digests that the thread uses to generate the hash, so we don't need to get them on every call. A digest has state,
+     * so threads can't share it.
      * We use the serialized algorithm as key, so we don't have to deserialize it for getting a cache hit.
      */
-    private static final Map<ByteBuffer, MessageDigest> DIGESTS = new ConcurrentHashMap<>();
+    private static final FastThreadLocal<Map<ByteBuffer, MessageDigest>> DIGESTS = new FastThreadLocal<>()
+    {
+        @Override
+        protected Map<ByteBuffer, MessageDigest> initialValue()
+        {
+            return new HashMap<>();
+        }
+    };
 
     private static final AbstractType<?>[] DEFAULT_ARGUMENTS = {};
     private static final AbstractType<?>[] ARGUMENTS_WITH_ALGORITHM = new AbstractType<?>[]{ UTF8Type.instance };
@@ -74,7 +84,16 @@ public class HashMaskingFunction extends MaskingFunction
     {
         return new FunctionArguments(version,
                                      ArgumentDeserializer.NOOP_DESERIALIZER, // the value to be masked
-                                     (v, b) -> messageDigest(b)); // the algorithm, if any
+                                     HashMaskingFunction::validateAlgorithm); // the algorithm, if any
+    }
+
+    /**
+     * The arguments keep the algorithm and not its digest, as they can be used by another thread than the one that sets them.
+     */
+    private static ByteBuffer validateAlgorithm(ProtocolVersion version, ByteBuffer algorithm)
+    {
+        messageDigest(algorithm);
+        return algorithm;
     }
 
     @Override
@@ -84,11 +103,8 @@ public class HashMaskingFunction extends MaskingFunction
         if (value == null)
             return null;
 
-        MessageDigest digest = arguments.get(1);
-        if (digest == null)
-            digest = messageDigest(DEFAULT_ALGORITHM);
-
-        return HashMaskingFunction.hash(digest, value);
+        ByteBuffer algorithm = arguments.get(1);
+        return HashMaskingFunction.hash(messageDigest(algorithm), value);
     }
 
     @VisibleForTesting
@@ -98,6 +114,7 @@ public class HashMaskingFunction extends MaskingFunction
         if (value == null)
             return null;
 
+        digest.reset();
         byte[] hash = digest.digest(ByteBufferUtil.getArray(value));
         return BytesType.instance.compose(ByteBuffer.wrap(hash));
     }
@@ -106,11 +123,12 @@ public class HashMaskingFunction extends MaskingFunction
     static MessageDigest messageDigest(@Nullable ByteBuffer algorithm)
     {
         ByteBuffer cacheKey = algorithm == null ? DEFAULT_ALGORITHM : algorithm;
-        MessageDigest digest = DIGESTS.get(cacheKey);
+        Map<ByteBuffer, MessageDigest> digests = DIGESTS.get();
+        MessageDigest digest = digests.get(cacheKey);
         if (digest == null)
         {
             digest = messageDigest(UTF8Type.instance.compose(cacheKey));
-            DIGESTS.put(cacheKey.duplicate(), digest);
+            digests.put(ByteBufferUtil.clone(cacheKey), digest);
         }
         return digest;
     }
