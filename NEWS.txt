@@ -483,6 +483,8 @@ Upgrading
       BATCH with a partition on Accord that mixes statements with and without USING TIMESTAMP is rejected by
       default, as an unlogged one is, see accord.mixed_time_source_handling. All of this also applies to
       single statements and unlogged batches on tables with materialized views or triggers.
+    - While a table migrates away from Accord, a read of a key that has not been migrated yet waits until a quorum has
+      applied the Accord transactions of the key, also at consistency level ONE, and times out without a quorum.
     - In clusters with tables that use Accord transactions, nodetool decommission waits before its last step until the
       other nodes no longer need the node for Accord. This needs a response from every replica of these tables. The
       decommission is refused if one of them is down, and fails if one goes down meanwhile. It can then be resumed or

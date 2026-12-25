@@ -38,7 +38,6 @@ import org.apache.cassandra.sensors.SensorsCustomParams;
 import org.apache.cassandra.sensors.SensorsFactory;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.ReplicaWarnings;
-import org.apache.cassandra.service.consensus.migration.ConsensusKeyMigrationState.KeyMigrationState;
 import org.apache.cassandra.service.paxos.Commit.Agreed;
 import org.apache.cassandra.service.paxos.PaxosPrepare.Rejected;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -47,8 +46,8 @@ import org.apache.cassandra.tracing.Tracing;
 
 import static org.apache.cassandra.exceptions.RequestFailureReason.UNKNOWN;
 import static org.apache.cassandra.net.Verb.PAXOS2_COMMIT_AND_PREPARE_REQ;
-import static org.apache.cassandra.service.consensus.migration.ConsensusKeyMigrationState.getKeyMigrationState;
 import static org.apache.cassandra.service.paxos.Paxos.newBallot;
+import static org.apache.cassandra.service.paxos.PaxosPrepare.afterKeyMigration;
 import static org.apache.cassandra.service.paxos.PaxosPrepare.start;
 
 public class PaxosCommitAndPrepare
@@ -88,6 +87,12 @@ public class PaxosCommitAndPrepare
         Request withoutRead()
         {
             return new Request(commit, ballot, electorate, partitionKey, table, isForWrite, isForRecovery);
+        }
+
+        @Override
+        boolean needsKeyMigration()
+        {
+            return true;
         }
 
         public String toString()
@@ -136,7 +141,12 @@ public class PaxosCommitAndPrepare
         public void doVerb(Message<Request> message)
         {
             ClusterMetadataService.instance().fetchLogFromPeerOrCMS(ClusterMetadata.current(), message.from(), message.epoch());
+            afterKeyMigration(message, maxHLC -> process(message, maxHLC),
+                              failure -> MessagingService.instance().respondWithFailure(failure.reason, message));
+        }
 
+        private static void process(Message<Request> message, long maxHLC)
+        {
             // Initialize the sensor and set ExecutorLocals.
             // This handler performs a commit (user-table write) followed by a prepare (system.paxos write
             // with optional user-table precondition read), so it combines the sensor sets of both
@@ -155,7 +165,7 @@ public class PaxosCommitAndPrepare
             sensors.incrementSensor(context, Type.INTERNODE_BYTES, message.payloadSize(MessagingService.current_version));
             RequestTracker.instance.set(sensors);
 
-            PaxosPrepare.Response response = execute(message.payload, message.from());
+            PaxosPrepare.Response response = execute(message.payload, maxHLC, message.from());
 
             // calculate outbound internode bytes before adding the sensor to the response
             if (response != null)
@@ -173,7 +183,7 @@ public class PaxosCommitAndPrepare
             }
         }
 
-        private static PaxosPrepare.Response execute(Request request, InetAddressAndPort from)
+        private static PaxosPrepare.Response execute(Request request, long maxHLC, InetAddressAndPort from)
         {
             Agreed commit = request.commit;
             if (!Paxos.isInRangeAndShouldProcess(from, commit.update.partitionKey(), commit.update.metadata(), request.read != null))
@@ -181,13 +191,6 @@ public class PaxosCommitAndPrepare
 
             // This can be done outside the lock
             ClusterMetadata cm = ClusterMetadata.current();
-            KeyMigrationState keyMigrationState = getKeyMigrationState(cm, commit.update.metadata().id, commit.update.partitionKey());
-            // Make sure the operation is safe and there is no Accord state that needs application
-            // Also need to know max HLC in order to accept this ballot
-            long maxHLC = keyMigrationState.maybePerformAccordToPaxosKeyMigration(true);
-            if (maxHLC >= commit.ballot.unixMicros())
-                return new Rejected(Ballot.atUnixMicrosWithLsb(maxHLC + 1, 0, commit.ballot.flag()));
-
             try (PaxosState state = PaxosState.get(commit))
             {
                 // The next round's coordinator is where this apply came from -- possibly another datacenter.
@@ -201,6 +204,9 @@ public class PaxosCommitAndPrepare
                 {
                     ReplicaWarnings.restore(previousWarnings);
                 }
+                // Accord has no state left that needs application, but its max HLC is needed to accept this ballot
+                if (maxHLC >= request.ballot.unixMicros())
+                    return new Rejected(Ballot.atUnixMicrosWithLsb(maxHLC + 1, 0, request.ballot.flag()));
                 return PaxosPrepare.RequestHandler.execute(request, state, cm);
             }
         }
