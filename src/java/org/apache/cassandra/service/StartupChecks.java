@@ -994,10 +994,13 @@ public class StartupChecks
             if (configuration.isDisabled(name()))
                 return;
             // check the system keyspace to keep user from shooting self in foot by changing partitioner, cluster name, etc.
-            // we do a one-off scrub of the system keyspace first; we can't load the list of the rest of the keyspaces,
+            // we do a one-off scrub of the local system keyspaces first; we can't load the list of the rest of the keyspaces,
             // until system keyspace is opened.
 
             for (TableMetadata cfm : Schema.instance.getTablesAndViews(SchemaConstants.SYSTEM_KEYSPACE_NAME))
+                ColumnFamilyStore.scrubDataDirectories(cfm);
+
+            for (TableMetadata cfm : Schema.instance.getTablesAndViews(SchemaConstants.SCHEMA_KEYSPACE_NAME))
                 ColumnFamilyStore.scrubDataDirectories(cfm);
 
             if (DatabaseDescriptor.getAccordTransactionsEnabled())

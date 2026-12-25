@@ -1948,6 +1948,8 @@ Upgrading
       only with -full.
     - Automatic snapshots are also taken on a node that joins with nodetool join. Before, a TRUNCATE failed while such
       a node was joining.
+    - A node doesn't start if a transaction log file in the data directories of system_schema is damaged, as with those
+      of the system keyspace.
     - TRUNCATE fails if a node can't write the automatic snapshot, for example because its disk is full. That node
       keeps its data; the others can have truncated theirs, so run TRUNCATE again. nodetool snapshot, scrub, full
       repairs with --sequential or --dc-parallel and the start after an upgrade also fail if their snapshot can't be
