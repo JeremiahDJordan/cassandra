@@ -883,7 +883,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     public Future<Void> shutdown(boolean graceful)
     {
         inInstancelogger.info("Shutting down instance {} / {}", config.num(), config.broadcastAddress().getHostString());
-        if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean())
+        // a drained node has already flushed every keyspace and shut down its flush executors
+        if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean() && !StorageService.instance.isDrained())
             flush(SchemaKeyspace.metadata().name);
 
         Future<?> future = async((ExecutorService executor) -> {
