@@ -22,23 +22,37 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
+import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
 import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.journal.Journal;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.journal.ReplayMarkers;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 public class AccordJournalIntegrationTest extends TestBaseImpl
 {
@@ -88,6 +102,85 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
                 thread.join();
 
             cluster.coordinator(1).execute("SELECT * FROM " + TABLE + " WHERE k = ?;", ConsistencyLevel.SERIAL, 1);
+        }
+    }
+
+    /**
+     * The journal can't be synced any more, which must not keep the node from draining
+     */
+    @Test
+    public void drainWithoutStopMarkerTest() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withInstanceInitializer(FailFsync::install)
+                                           .withConfig(config -> config.with(NETWORK, GOSSIP))
+                                           .start()))
+        {
+            insertData(cluster, createTable(cluster));
+            cluster.get(1).runOnInstance(() -> {
+                FailFsync.enabled = true;
+                try
+                {
+                    StorageService.instance.drain();
+                }
+                catch (Exception e)
+                {
+                    throw new RuntimeException(e);
+                }
+                Assert.assertTrue(StorageService.instance.isDrained());
+                Assert.assertTrue(ReplayMarkers.readStopMarker() < ReplayMarkers.readStartMarker());
+            });
+        }
+    }
+
+    /**
+     * Neither the marker nor the state of the journal can be written any more
+     */
+    @Test
+    public void drainWithoutJournalDirectoryTest() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                       .set("accord.shutdown_grace_period", "120s"))
+                                           .start()))
+        {
+            insertData(cluster, createTable(cluster));
+            cluster.get(1).runOnInstance(() -> {
+                new File(DatabaseDescriptor.getAccordJournalDirectory()).deleteRecursive();
+                long startedAt = nanoTime();
+                try
+                {
+                    StorageService.instance.drain();
+                }
+                catch (Exception e)
+                {
+                    throw new RuntimeException(e);
+                }
+                Assert.assertTrue(StorageService.instance.isDrained());
+                Assert.assertTrue(nanoTime() - startedAt < SECONDS.toNanos(60));
+            });
+        }
+    }
+
+    public static class FailFsync
+    {
+        static volatile boolean enabled;
+
+        static void install(ClassLoader classLoader, int node)
+        {
+            new ByteBuddy().rebase(Journal.class)
+                           .method(named("fsync"))
+                           .intercept(MethodDelegation.to(FailFsync.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        @SuppressWarnings("unused")
+        public static void fsync(@SuperCall Callable<Void> zuper) throws Exception
+        {
+            if (enabled)
+                throw new IllegalStateException("The journal can't be synced");
+            zuper.call();
         }
     }
 
