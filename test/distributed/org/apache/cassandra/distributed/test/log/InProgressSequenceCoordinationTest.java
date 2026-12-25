@@ -20,6 +20,9 @@ package org.apache.cassandra.distributed.test.log;
 
 import java.util.Random;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 
 import org.junit.After;
@@ -34,6 +37,7 @@ import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessage;
 import org.apache.cassandra.distributed.api.IMessageFilters;
+import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
@@ -46,6 +50,7 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MultiStepOperation;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.sequences.AddToCMS;
 import org.apache.cassandra.tcm.sequences.InProgressSequences;
 import org.apache.cassandra.tcm.sequences.LeaveStreams;
@@ -234,6 +239,137 @@ public class InProgressSequenceCoordinationTest extends FuzzTestBase
                 releaseAndJoin(leavingInstance, t);
             }
         }
+    }
+
+    @Test
+    public void blockedDecommissionTest() throws Throwable
+    {
+        try (Cluster cluster = startWithShortTimeouts())
+        {
+            dropAcknowledgements(cluster, 4);
+            cluster.get(4).nodetoolResult("decommission", "--force").asserts().failure().errorContains("Resume with nodetool decommission");
+            assertState(cluster.get(4), StorageService.Mode.DECOMMISSION_FAILED, NodeState.JOINED);
+
+            // it can still be aborted after a restart
+            cluster.filters().reset();
+            cluster.get(4).shutdown().get(1, TimeUnit.MINUTES);
+            cluster.get(4).startup();
+            assertState(cluster.get(4), StorageService.Mode.DECOMMISSION_FAILED, NodeState.JOINED);
+            cluster.get(4).nodetoolResult("abortdecommission").asserts().success();
+            assertState(cluster.get(4), StorageService.Mode.NORMAL, NodeState.JOINED);
+
+            dropAcknowledgements(cluster, 4);
+            cluster.get(4).nodetoolResult("decommission", "--force").asserts().failure().errorContains("Resume with nodetool decommission");
+            cluster.filters().reset();
+            cluster.get(4).nodetoolResult("decommission", "--force").asserts().success();
+            assertState(cluster.get(4), StorageService.Mode.DECOMMISSIONED, NodeState.LEFT);
+        }
+    }
+
+    @Test
+    public void blockedMoveTest() throws Throwable
+    {
+        try (Cluster cluster = startWithShortTimeouts())
+        {
+            dropAcknowledgements(cluster, 4);
+            cluster.get(4).nodetoolResult("move", "1234").asserts().failure().errorContains("Resume with nodetool move --resume");
+            assertState(cluster.get(4), StorageService.Mode.MOVE_FAILED, NodeState.MOVING);
+            cluster.get(4).nodetoolResult("move", "--resume").asserts().failure().errorContains("Resume with nodetool move --resume");
+
+            // an abort that could not be committed can be repeated
+            cluster.filters().verbs(Verb.TCM_COMMIT_REQ.id).from(4).drop();
+            cluster.get(4).nodetoolResult("abortmove").asserts().failure();
+            assertState(cluster.get(4), StorageService.Mode.MOVE_FAILED, NodeState.MOVING);
+            cluster.filters().reset();
+            cluster.get(4).nodetoolResult("abortmove").asserts().success();
+            assertState(cluster.get(4), StorageService.Mode.NORMAL, NodeState.JOINED);
+
+            dropAcknowledgements(cluster, 4);
+            cluster.get(4).nodetoolResult("move", "1234").asserts().failure().errorContains("Resume with nodetool move --resume");
+            cluster.filters().reset();
+            cluster.get(4).nodetoolResult("move", "--resume").asserts().success();
+            assertState(cluster.get(4), StorageService.Mode.NORMAL, NodeState.JOINED);
+        }
+    }
+
+    @Test
+    public void cancelledWhileBlockedTest() throws Throwable
+    {
+        try (Cluster cluster = startWithShortTimeouts())
+        {
+            cancelWhileBlocked(cluster, "move", "1234");
+            cancelWhileBlocked(cluster, "decommission", "--force");
+        }
+    }
+
+    private static void cancelWhileBlocked(Cluster cluster, String... command) throws Throwable
+    {
+        CountDownLatch blocked = new CountDownLatch(1);
+        IMessageFilters.Filter filter = cluster.filters().verbs(TCM_CURRENT_EPOCH_REQ.id).from(4).to(2, 3).messagesMatching((from, to, message) -> {
+            blocked.countDown();
+            return true;
+        }).drop();
+        CompletableFuture<NodeToolResult> result = CompletableFuture.supplyAsync(() -> cluster.get(4).nodetoolResult(command));
+        Assert.assertTrue(blocked.await(1, TimeUnit.MINUTES));
+        Assert.assertTrue(ClusterUtils.cancelInProgressSequences(ClusterUtils.getNodeId(cluster.get(4)), cluster.get(1)));
+        result.get(1, TimeUnit.MINUTES).asserts().failure().errorContains("was cancelled");
+        assertState(cluster.get(4), StorageService.Mode.NORMAL, NodeState.JOINED);
+        filter.off();
+    }
+
+    @Test
+    public void blockedRemoveNodeTest() throws Throwable
+    {
+        try (Cluster cluster = startWithShortTimeouts())
+        {
+            int id = ClusterUtils.getNodeId(cluster.get(4)).id();
+            String idString = Integer.toString(id);
+            cluster.get(4).shutdown().get(1, TimeUnit.MINUTES);
+            ClusterUtils.awaitRingStatus(cluster.get(1), cluster.get(4), "Down");
+
+            dropAcknowledgements(cluster, 1);
+            cluster.get(1).nodetoolResult("removenode", idString, "--force").asserts().failure().errorContains("nodetool abortremovenode --node " + id);
+            cluster.filters().reset();
+            cluster.get(1).nodetoolResult("abortremovenode", "--node", idString).asserts().success();
+
+            // blocked after the first step, and aborted on the node itself once it is up again
+            cluster.filters().verbs(TCM_CURRENT_EPOCH_REQ.id).from(1).to(2, 3).messagesMatching((from, to, message) -> {
+                return cluster.get(1).callOnInstance(() -> ClusterMetadata.current().directory.peerState(new NodeId(id)) == NodeState.LEAVING);
+            }).drop();
+            cluster.get(1).nodetoolResult("removenode", idString, "--force").asserts().failure().errorContains("nodetool abortremovenode --node " + id);
+            cluster.filters().reset();
+            cluster.get(4).startup();
+            assertState(cluster.get(4), StorageService.Mode.DECOMMISSION_FAILED, NodeState.LEAVING);
+            cluster.get(4).nodetoolResult("abortremovenode", "--node", idString).asserts().success();
+            assertState(cluster.get(4), StorageService.Mode.NORMAL, NodeState.JOINED);
+        }
+    }
+
+    // nodes 2 & 3 do not acknowledge any step to the given node
+    private static void dropAcknowledgements(Cluster cluster, int node)
+    {
+        cluster.filters().verbs(TCM_CURRENT_EPOCH_REQ.id).from(node).to(2, 3).drop();
+    }
+
+    private Cluster startWithShortTimeouts() throws Throwable
+    {
+        return builder().withNodes(4)
+                        .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(4))
+                        .appendConfig(cfg -> cfg.set("progress_barrier_timeout", "5000ms")
+                                                .set("request_timeout", "5000ms")
+                                                .set("progress_barrier_backoff", "100ms")
+                                                .set("cms_commit_timeout", "20s")
+                                                .with(Feature.NETWORK, Feature.GOSSIP))
+                        .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(4, "dc0", "rack0"))
+                        .start();
+    }
+
+    private static void assertState(IInvokableInstance instance, StorageService.Mode mode, NodeState state)
+    {
+        instance.runOnInstance(() -> {
+            Assert.assertEquals(mode, StorageService.instance.operationMode());
+            Assert.assertEquals(state, ClusterMetadata.current().myNodeState());
+        });
     }
 
     @Test

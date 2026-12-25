@@ -464,6 +464,9 @@ New features
 
 Upgrading
 ---------
+    - nodetool decommission, move and removenode now fail if a step is blocked because replicas did not acknowledge the
+      previous one in time, or if the operation was cancelled meanwhile. They reported success before. A blocked
+      decommission or move can be resumed or aborted, a blocked removenode has to be aborted and run again.
     - New clusters: set storage_compatibility_mode: NONE in cassandra.yaml before the first start of a new cluster's
       nodes (the shipped cassandra.yaml sets HCD_2, the mode of an upgrade from HCD 2). A new cluster whose nodes start
       in NONE forms the cluster metadata service as it comes up: one node elects itself its first member, and nodes that
