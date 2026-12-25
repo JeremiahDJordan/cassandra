@@ -207,7 +207,8 @@ public abstract class AggregationSpecification
     private static final class AggregateByPkPrefixWithSelector extends AggregateByPkPrefix
     {
         /**
-         * The selector.
+         * The selector. It keeps state while it computes a value, and the reads of a request can run in several threads,
+         * so each <code>GroupMaker</code> uses its own copy.
          */
         private final Selector selector;
 
@@ -229,7 +230,7 @@ public abstract class AggregationSpecification
         @Override
         public GroupMaker newGroupMaker(GroupingState state)
         {
-            return GroupMaker.newSelectorGroupMaker(comparator, clusteringPrefixSize, selector, columns, state);
+            return GroupMaker.newSelectorGroupMaker(comparator, clusteringPrefixSize, selector.copy(), columns, state);
         }
     }
 
