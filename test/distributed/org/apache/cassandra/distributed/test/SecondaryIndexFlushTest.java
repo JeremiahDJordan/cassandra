@@ -120,7 +120,8 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
     {
         try (Cluster cluster = init(Cluster.build(1)
                                            .withConfig(c -> c.with(GOSSIP)
-                                                             .set("commit_failure_policy", "stop"))
+                                                             .set("commit_failure_policy", "stop")
+                                                             .set("commitlog_sync_period_in_ms", 600000))
                                            .withInstanceInitializer(CommitLogSyncFailure::install)
                                            .start()))
         {
@@ -128,9 +129,11 @@ public class SecondaryIndexFlushTest extends TestBaseImpl
             cluster.schemaChange(withKeyspace("CREATE INDEX tbl_v_idx ON %s.tbl (v) USING 'legacy_local_table'"));
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 10)"), ConsistencyLevel.ALL);
 
-            cluster.get(1).runOnInstance(() -> CommitLogSyncFailure.enabled = true);
+            cluster.get(1).runOnInstance(() -> CommitLogSyncFailure.isLogThreadFailing = CommitLogSyncFailure.enabled = true);
             cluster.get(1).nodetoolResult("drain").asserts().success();
             assertTrue(cluster.get(1).callOnInstance(() -> CommitLogSyncFailure.failed));
+            Awaitility.await().atMost(1, TimeUnit.MINUTES)
+                      .until(() -> !cluster.get(1).callOnInstance(() -> CommitLogSyncFailure.logThread.isAlive()));
             assertEquals(1, (int) cluster.get(1).callOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl").getLiveSSTables().size()));
         }
     }
