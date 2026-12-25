@@ -162,6 +162,49 @@ public class AccordConditionalUpdateTest extends CQLTester
         assertConditionalUpdate(contents(STATIC, ROW_1), batch, row(false, KEY, null, 1, null), row(1, 1, 1));
     }
 
+    @Test
+    public void testUpdateOfCurrentValue()
+    {
+        createTables();
+
+        // the row isn't the first of the partition
+        String update = "UPDATE %1$s SET v += 1 WHERE k = %2$d AND c = 2 IF s = 1";
+        assertConditionalUpdate(contents(STATIC, ROW_1, ROW_2), update, row(true), row(1, 1, 1), row(2, 1, 2));
+        assertConditionalUpdate(contents(STATIC, ROW_1), update, row(true), row(1, 1, 1));
+
+        // a refused update of a missing row doesn't answer with another row
+        assertConditionalUpdate(contents(ROW_1), update, row(false), row(1, null, 1));
+        update = "BEGIN BATCH UPDATE %1$s SET v += 1 WHERE k = %2$d AND c = 2 IF s = 5; APPLY BATCH";
+        assertConditionalUpdate(contents(STATIC, ROW_1), update, row(false, KEY, null, 1), row(1, 1, 1));
+
+        // the static column has a value, but the row doesn't exist
+        update = "UPDATE %1$s SET s += 1, v = 9 WHERE k = %2$d AND c = 2 IF v = null";
+        assertConditionalUpdate(contents(STATIC, ROW_1), update, row(true), row(1, 2, 1), row(2, 2, 9));
+
+        // the only condition on a row is on another one
+        String batch = "BEGIN BATCH UPDATE %1$s SET v = 9 WHERE k = %2$d AND c = 1 IF v = 1; UPDATE %1$s SET v += 1 WHERE k = %2$d AND c = 2 IF s = 1; APPLY BATCH";
+        assertConditionalUpdate(contents(STATIC, ROW_1, ROW_2), batch, row(true), row(1, 1, 9), row(2, 1, 2));
+        // the answer only has the row with the condition
+        batch = "BEGIN BATCH UPDATE %1$s SET v = 9 WHERE k = %2$d AND c = 2 IF v = 5; UPDATE %1$s SET v += 1 WHERE k = %2$d AND c = 1 IF s = 1; APPLY BATCH";
+        assertConditionalUpdate(contents(STATIC, ROW_1, ROW_2), batch, row(false, KEY, 2, 1, 1), row(1, 1, 1), row(2, 1, 1));
+    }
+
+    @Test
+    public void testExistenceNextToUpdateOfCurrentValue()
+    {
+        createTables(", l list<int>");
+        String batch = "BEGIN BATCH UPDATE %1$s SET v = 9 WHERE k = %2$d AND c = 1 IF EXISTS; UPDATE %1$s SET l = l - [1] WHERE k = %2$d AND c = 2; APPLY BATCH";
+        assertConditionalUpdate(contents(ROW_2), batch, row(false), row(2, null, 1));
+
+        // the answer doesn't have the static column that only the update needs
+        createTables(", l list<int> static");
+        String list = "INSERT INTO %1$s (k, s, l) VALUES (%2$d, 1, [1])";
+        batch = "BEGIN BATCH UPDATE %1$s SET v = 9 WHERE k = %2$d AND c = 1 IF %3$s; UPDATE %1$s SET l = l - [1] WHERE k = %2$d; APPLY BATCH";
+        for (String condition : new String[]{ "EXISTS", "v = 1" })
+            assertConditionalUpdate(contents(list), batch.replace("%3$s", condition), row(false), row(null, 1, null));
+        assertConditionalUpdate(contents(list, ROW_1), batch.replace("%3$s", "v = 5"), row(false, KEY, 1, 1), row(1, 1, 1));
+    }
+
     private static final Object KEY = new Object();
     private String[] tables;
     private int key;
