@@ -17,8 +17,10 @@
 package org.apache.cassandra.index.sai.functional;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -35,6 +37,7 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SSTableContext;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
@@ -242,6 +245,82 @@ public class IndexLoadFailureTest extends SAITester
         }
         build.get(1, TimeUnit.MINUTES);
         assertEquals(2, execute("SELECT id1 FROM %s WHERE v1 >= 0").size());
+    }
+
+    /**
+     * The index of an SSTable flushed during a rebuild, which the rebuild doesn't build, fails to load.
+     */
+    @Test
+    public void testFlushedSSTableThatFailsToLoadFailsRunningRebuild() throws Throwable
+    {
+        createTableWithOneSSTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String v = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForIndexQueryable(v);
+
+        Injections.Barrier holdBuild = hold(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndexBuilder.class).onMethod("build"));
+        CompletableFuture<Void> rebuild = CompletableFuture.runAsync(() -> cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(v)));
+        waitForAssert(() -> assertEquals(1, holdBuild.getCount()), 1, TimeUnit.MINUTES);
+        flushSSTableThatFailsToLoad();
+        holdBuild.countDown();
+
+        assertThatThrownBy(() -> rebuild.get(1, TimeUnit.MINUTES)).hasStackTraceContaining("lost data while it was being built");
+        assertFalse(cfs.indexManager.isIndexQueryable(v));
+
+        holdBuild.disable();
+        cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(v));
+        assertEquals(2, execute("SELECT k FROM %s WHERE v = 0").size());
+    }
+
+    /**
+     * The index of an SSTable flushed at the end of the initial build, after it has looked for missed SSTables, fails to
+     * load.
+     */
+    @Test
+    public void testFlushedSSTableThatFailsToLoadFailsInitialBuild() throws Throwable
+    {
+        createTableWithOneSSTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Injections.Barrier holdBuild = hold(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndex.class).onMethod("buildSSTablesMissedByInitialBuild").atExit());
+        String v = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForAssert(() -> assertEquals(1, holdBuild.getCount()), 1, TimeUnit.MINUTES);
+        flushSSTableThatFailsToLoad();
+        holdBuild.countDown();
+
+        waitForIndexBuilds(v);
+        assertFalse(cfs.indexManager.isIndexQueryable(v));
+
+        cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(v));
+        assertEquals(2, execute("SELECT k FROM %s WHERE v = 0").size());
+    }
+
+    // One SSTable, so that a build of the index has a single builder
+    private void createTableWithOneSSTable()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        disableCompaction();
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+        flush();
+    }
+
+    private void flushSSTableThatFailsToLoad() throws Throwable
+    {
+        Injections.Counter loadFailures = Injections.newCounter("failed_loads")
+                                                    .add(InvokePointBuilder.newInvokePoint().onClass(SSTableIndex.class).onMethod("createSearchableIndex"))
+                                                    .withLastActionBuilder(action -> action.actions().doThrow(RuntimeException.class, quote("Injected load failure")))
+                                                    .build();
+        Injections.inject(loadFailures);
+        execute("INSERT INTO %s (k, v) VALUES (1, 0)");
+        flush();
+        assertTrue(loadFailures.get() > 0);
+        loadFailures.disable();
+    }
+
+    private static Injections.Barrier hold(InvokePointBuilder invokePoint) throws Throwable
+    {
+        Injections.Barrier barrier = Injections.newBarrier("hold_build", 2, false).add(invokePoint).build();
+        Injections.inject(barrier);
+        return barrier;
     }
 
     private StorageAttachedIndex index(String name)
