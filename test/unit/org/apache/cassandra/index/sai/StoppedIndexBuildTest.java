@@ -186,6 +186,38 @@ public class StoppedIndexBuildTest extends SAITester
         assertEquals(1, execute("SELECT id1 FROM %s WHERE v1 >= 0").size());
     }
 
+    /**
+     * A truncate makes the index queryable just before a rebuild takes its SSTables, one of which the truncate has kept.
+     */
+    @Test
+    public void testTruncateWhileRebuildTakesItsSSTables() throws Throwable
+    {
+        String index = createTableWithIndexAndSSTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        // the truncate has picked its time, before which it removes SSTables
+        Injections.Barrier truncateHeld = hold("truncateHeld", ColumnFamilyStore.class.getName(), "runWithCompactionsDisabled");
+        CompletableFuture<Void> truncate = CompletableFuture.runAsync(cfs::truncateBlockingWithoutSnapshot);
+        waitForAssert(() -> assertEquals(1, truncateHeld.getCount()), 60, TimeUnit.SECONDS);
+        execute("INSERT INTO %s (id1, v1, v2) VALUES ('kept', 1, '0')");
+        flush();
+
+        Injections.Barrier prepareHeld = hold("prepareHeld", StorageAttachedIndex.class.getName() + "$StorageAttachedIndexBuildingSupport", "prepareSSTablesToBuild");
+        CompletableFuture<Void> rebuild = CompletableFuture.runAsync(() -> rebuildIndexes(index));
+        waitForAssert(() -> assertEquals(1, prepareHeld.getCount()), 60, TimeUnit.SECONDS);
+        release(truncateHeld);
+        truncate.get(60, TimeUnit.SECONDS);
+        assertThat(cfs.getLiveSSTables()).hasSize(1);
+
+        Injections.Barrier buildHeld = hold("buildHeld", StorageAttachedIndexWriter.class.getName(), "startPartition");
+        release(prepareHeld);
+        waitForAssert(() -> assertEquals(1, buildHeld.getCount()), 60, TimeUnit.SECONDS);
+        assertFalse(cfs.indexManager.isIndexQueryable(index));
+        release(buildHeld);
+        rebuild.get(60, TimeUnit.SECONDS);
+        assertEquals(1, execute("SELECT id1 FROM %s WHERE v1 >= 0").size());
+    }
+
     private Injections.Barrier hold(String name, String className, String method) throws Throwable
     {
         Injections.Barrier barrier = Injections.newBarrier(name, 2, false)
