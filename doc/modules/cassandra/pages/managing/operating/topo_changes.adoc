@@ -200,13 +200,17 @@ again.
 With a replication factor of 3 this isn't needed, as the other two
 replicas are a quorum.
 
-If the replacement is aborted with `nodetool abortbootstrap`, mark the
-aborted node with `nodetool accord mark_hard_removed` as well, with any
-replication factor. Accord counts it as a replica from the time of the
-replacement, and the next replacement could wait for it. Transactions on
-the ranges of the replaced node can time out for some minutes after the
-abort. A dead node that was marked can't return after the abort. Replace it
-with another node.
+If the replacement is aborted with `nodetool abortbootstrap`, the aborted
+node is marked as well, with any replication factor. Accord counts it as a
+replica from the time of the replacement, and the next replacement could
+wait for it. If the aborted node can't be marked, the command fails after
+the abort and says what to do. If the command was interrupted, repeat it if
+the node is still registered. Otherwise, or if the bootstrap was aborted
+with the offline tool, run `nodetool accord mark_hard_removed` with the id
+of the aborted node, which is in the log. If it says that the node already
+is marked, nothing is left to do. Transactions on the ranges of the
+replaced node can time out for some minutes after the abort. A dead node
+that was marked can't return after the abort. Replace it with another node.
 
 Stale replicas of the range have to rejoin first, with
 `nodetool accord mark_rejoining`, if Accord can't do without them as well.
@@ -221,13 +225,15 @@ with 5 or 6 for the third. Restart one of the nodes if that is possible.
 the remaining replicas can end up with different data.
 
 After an aborted replacement with a replication factor of 2 or 3, the dead
-and the aborted node together can be too many. The next replacement then
-needs both to be marked, and the option is needed if the command is refused
-without it. Nothing is lost by it if these are the only marked nodes, and
-the dead one was down before the first replacement was started and all the
-time since. Each transaction then needed the replicas that are left. This
-doesn't hold if the dead node was the only replica of a range, as with a
-replication factor of 1, or one that was raised recently.
+and the aborted node together can be too many. The abort then fails if it
+can't mark the aborted node, and the next replacement logs an error if the
+dead one has to be marked. Use the option if the command is refused because
+the replicas that are left could miss a transaction. Nothing is lost by it
+if these are the only marked nodes, and the dead one was down before the
+first replacement was started and all the time since. Each transaction then
+needed the replicas that are left. This doesn't hold if the dead node was
+the only replica of a range, as with a replication factor of 1, or one that
+was raised recently.
 
 [NOTE]
 ====

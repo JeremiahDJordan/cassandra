@@ -52,6 +52,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.IAccordService;
+import org.apache.cassandra.service.accord.api.AccordAgent;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
@@ -394,6 +395,7 @@ public class BootstrapAndJoin extends MultiStepOperation<Epoch>
             }
 
             logger.info("Accord metadata is ready, continuing with bootstrap");
+            AccordAgent.warnIfReplacedNodeIsNeeded();
             bootstraps.add(service.epochReadyFor(metadata, EpochReady::reads));
 
             Node node = service.node();

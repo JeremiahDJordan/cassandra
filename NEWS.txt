@@ -170,6 +170,9 @@ New features
       an error that says so. It can't be undone, and the dead node must never start again.
 Upgrading
 ---------
+    - If there are tables with Accord transactions, nodetool abortbootstrap also marks the aborted node like nodetool accord
+      mark_hard_removed does. If the node can't be marked, the command fails although the bootstrap has been aborted, and
+      says what to do. Repeating it fails, as the node is not a member any more.
     - In clusters with tables that use Accord transactions, nodetool decommission waits before its last step until the
       other nodes no longer need the node for Accord. This needs a response from every replica of these tables. The
       decommission is refused if one of them is down, and fails if one goes down meanwhile. It can then be resumed or
