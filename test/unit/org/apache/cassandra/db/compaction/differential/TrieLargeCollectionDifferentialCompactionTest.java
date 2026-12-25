@@ -33,16 +33,23 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.LiveSummary;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Compacts large multi-cell collections.
@@ -246,6 +253,147 @@ public class TrieLargeCollectionDifferentialCompactionTest extends TrieDifferent
             long later = FBUtilities.nowInSeconds() + seconds;
             assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskWithFixedNow(later), cfs.gcBefore(later));
         }
+    }
+
+    /** Large collections that later sstables change few elements of, or as many elements again with other times. */
+    @Test
+    public void sparseUpdatesOfLargeCollections() throws Exception
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, m map<text, text>, n map<int, int>, s set<text>, v text, sm map<int, text> static, " +
+                    "PRIMARY KEY (pk, ck)) WITH gc_grace_seconds = 864000");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        String[] ttls = { "", " AND TTL 100000", " AND TTL 1000" };
+        for (int pk = 0; pk < 7; pk++)
+        {
+            for (int ck = 0; ck < 4; ck++)
+            {
+                Map<Integer, Integer> n = new LinkedHashMap<>();
+                Set<String> s = new LinkedHashSet<>();
+                for (int i = 0; i < 900; i++)
+                {
+                    n.put(i * 37, i);
+                    s.add("e" + i * 7);
+                }
+                String using = " USING TIMESTAMP 1000" + ttls[ck % 3];
+                if (pk % 3 == 0)
+                {
+                    // without deletions of the collections
+                    execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, 'v')" + using, pk, ck);
+                    execute("UPDATE %s" + using + " SET m = m + ?, n = n + ?, s = s + ? WHERE pk = ? AND ck = ?", stringMap(1500, 1, "v"), n, s, pk, ck);
+                }
+                else
+                {
+                    execute("INSERT INTO %s (pk, ck, m, n, s, v) VALUES (?, ?, ?, ?, ?, 'v')" + using, pk, ck, stringMap(1500, 1, "v"), n, s);
+                }
+                // in the same sstable, but with other times than the row
+                if (ck == 3)
+                    execute("UPDATE %s USING TIMESTAMP 1100 SET m['k77'] = 'other', n[370] = 0, s = s + {'e7x'} WHERE pk = ? AND ck = 3", pk);
+            }
+            execute("UPDATE %s USING TIMESTAMP 1000 SET sm = ? WHERE pk = ?", textMap(700, 0), pk);
+        }
+        flush();
+
+        for (int ck = 0; ck < 4; ck++)
+        {
+            execute("UPDATE %s USING TIMESTAMP 2000 SET m['k5'] = 'x', m['k500x'] = 'y', m['a'] = '', m['z'] = 'z', n[1] = 1, s = s + {'e', 'f'} WHERE pk = 0 AND ck = ?", ck);
+            execute("DELETE m['k6'], m['k1499'], m['k9x'], n[0], n[33263], s['e6293'] FROM %s USING TIMESTAMP 2000 WHERE pk = 1 AND ck = ?", ck);
+            // older than what they are for
+            execute("UPDATE %s USING TIMESTAMP 900 SET m['k5'] = 'x', m['k7x'] = 'y', n[37] = 5 WHERE pk = 2 AND ck = ?", ck);
+            execute("DELETE m['k6'], m['k7x'], n[74] FROM %s USING TIMESTAMP 900 WHERE pk = 2 AND ck = ?", ck);
+            execute("UPDATE %s USING TIMESTAMP 2000 SET m = m + ?, n = {1 : 2} WHERE pk = 3 AND ck = ?", stringMap(1000, 3, "w"), ck);
+            execute("INSERT INTO %s (pk, ck, m) VALUES (4, ?, ?) USING TIMESTAMP 2000", ck, stringMap(600, 2, "w"));
+            execute("INSERT INTO %s (pk, ck, v) VALUES (5, ?, 'later') USING TIMESTAMP 2000", ck);
+            // the collections after the first one are as they were
+            execute("UPDATE %s USING TIMESTAMP 2000 SET m['k5'] = 'x' WHERE pk = 6 AND ck = ?", ck);
+        }
+        execute("DELETE sm[1], sm[699] FROM %s USING TIMESTAMP 2000 WHERE pk = 1");
+        execute("UPDATE %s USING TIMESTAMP 2000 SET sm[350] = 'new' WHERE pk = 2");
+        flush();
+
+        for (int pk = 0; pk < 7; pk++)
+        {
+            execute("DELETE m['k6'], m['k150'], n[111], s['e7'] FROM %s USING TIMESTAMP 3000 WHERE pk = ? AND ck = 1", pk);
+            execute("DELETE m, s FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = 2", pk % 2 == 0 ? 500L : 1000L, pk);
+            execute("UPDATE %s USING TIMESTAMP 3000 SET m['k1400'] = 'last' WHERE pk = ? AND ck = 3", pk);
+        }
+        execute("DELETE FROM %s USING TIMESTAMP 500 WHERE pk = 0 AND ck >= 0");
+        // Only sstables with the same columns are copied from.
+        execute("UPDATE %s USING TIMESTAMP 3000 SET v = 'last', sm[2] = 'last' WHERE pk = 4 AND ck = 3");
+        flush();
+
+        assertTrieMatchesBtiAcrossGenerations(cfs);
+        long later = FBUtilities.nowInSeconds() + 2000;
+        assertTrieMatchesBti(cfs, cfs.getLiveSSTables(), taskWithFixedNow(later), cfs.gcBefore(later));
+    }
+
+    /** The statistics of large collections that are updated in several sstables and have nothing deleted, which are compared exactly. */
+    @Test
+    public void updatesOfLargeLiveCollections() throws Exception
+    {
+        selectSSTableFormat(TrieTableFormat.NAME);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, m map<text, text>, n map<int, int>, v text, PRIMARY KEY (pk, ck))");
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            cfs.disableAutoCompaction();
+
+            Map<Integer, Integer> n = new LinkedHashMap<>();
+            for (int i = 0; i < 900; i++)
+                n.put(i * 37, i);
+            for (int pk = 0; pk < 4; pk++)
+            {
+                for (int ck = 0; ck < 4; ck++)
+                {
+                    // in a batch, for the row and its elements to expire at the same time
+                    String using = " USING TIMESTAMP 1000" + (ck % 2 == 0 ? " " : " AND TTL 100000 ");
+                    execute("BEGIN UNLOGGED BATCH " +
+                            "INSERT INTO %1$s (pk, ck, v) VALUES (?, ?, 'v')" + using + "; " +
+                            "UPDATE %1$s" + using + "SET m = m + ?, n = n + ? WHERE pk = ? AND ck = ?; " +
+                            "APPLY BATCH",
+                            pk, ck, stringMap(1500, 1, "v"), n, pk, ck);
+                }
+            }
+            flush();
+            for (int ck = 0; ck < 4; ck++)
+            {
+                execute("UPDATE %s USING TIMESTAMP 2000 SET m['k5'] = 'x', m['k500x'] = '', m['a'] = 'a', m['z'] = 'z' WHERE pk = 0 AND ck = ?", ck);
+                execute("UPDATE %s USING TIMESTAMP 2000 AND TTL 50000 SET m['k1400'] = 'x', n[1] = 1, n[33300] = 5 WHERE pk = 1 AND ck = ?", ck);
+                execute("UPDATE %s USING TIMESTAMP 2000 SET m = m + ? WHERE pk = 2 AND ck = ?", stringMap(1000, 3, "w"), ck);
+            }
+            // Only sstables with the same columns are copied from.
+            execute("UPDATE %s USING TIMESTAMP 2000 SET v = 'w' WHERE pk = 2 AND ck = 0");
+            flush();
+
+            assertTrieMatchesBtiAcrossGenerations(cfs);
+            assertFalse(cfs.getLiveSSTables().isEmpty());
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+            {
+                Map<DecoratedKey, LiveSummary> summaries = liveSummaries((TrieTableReader) sstable);
+                assertEquals(4, summaries.size());
+                for (LiveSummary summary : summaries.values())
+                {
+                    assertNotNull(summary);
+                    assertEquals(4, summary.rowCount);
+                    assertEquals(12, summary.columnCount);
+                    assertTrue(summary.hasExpiring());
+                }
+                assertEquals(16 * (1500 + 900 + 1) + 4 * (3 + 2 + 500), summaries.values().stream().mapToLong(summary -> summary.cellCount).sum());
+            }
+        }
+        finally
+        {
+            restoreSelectedFormat();
+        }
+    }
+
+    private static Map<String, String> stringMap(int size, int step, String value)
+    {
+        Map<String, String> m = new LinkedHashMap<>();
+        for (int i = 0; i < size; i++)
+            m.put("k" + i * step, value + i);
+        return m;
     }
 
     /** Deletions of whole collections, which the trie format has at the nodes of the columns. */

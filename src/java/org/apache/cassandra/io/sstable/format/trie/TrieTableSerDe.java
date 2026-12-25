@@ -277,6 +277,9 @@ public final class TrieTableSerDe
         private LivenessInfo rowTimes;
         @Nullable
         private PackedCellsBuilder reencodedCells;
+        /// Where the content starts that a [LiveRowCopy] could not copy with the row being read, or -1 if there is none or it has
+        /// been read since.
+        long uncopiedPosition = -1;
 
         public ContentSerDe(SerializationHeader header)
         {
@@ -485,12 +488,21 @@ public final class TrieTableSerDe
         /// Reads the rest of a payload that starts with the unsigned byte `first` at the position `start`.
         Object deserialize(int first, DataInputPlus in, long start, int length) throws IOException
         {
+            if (start == uncopiedPosition)
+                uncopiedPosition = -1;
             Object content = deserializeContent(first, in, start + length);
             // The value of a cell is all that is left of its payload. The root of a partition is found through the index, which has
             // no checksums.
             if (!(content instanceof CellData) && (content instanceof TrieTablePartitionData || !OnDiskCursor.isCrcVerified(in)))
                 checkReadToEnd(in, start, length);
             return content;
+        }
+
+        /// The times that the cells of the row being read can have in common, or null if there are none.
+        @Nullable
+        LivenessInfo rowTimes()
+        {
+            return rowTimes;
         }
 
         /// The one to read what is after the row whose cells this reads.

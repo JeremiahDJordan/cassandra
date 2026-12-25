@@ -66,6 +66,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.LiveRowCopy;
+import org.apache.cassandra.io.sstable.format.trie.LiveSummary;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionData;
 import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitions;
@@ -807,6 +808,8 @@ public final class TrieCompactionMerger implements AutoCloseable
                 Object content = BasicCursor.content(rootCursor, pos);
                 if (content != null && !Cursor.isOnReturnPath(pos))
                     isCopied = live.add(content, rootCursor);
+                else if (content == null)
+                    isCopied = live.copyElements(rootCursor);
 
                 long next = isCopied ? rootCursor.followBranchSource()
                                      : live.branchDeletion != null ? rootCursor.advanceUnderDeletion(live.branchDeletion, path)
@@ -887,6 +890,8 @@ public final class TrieCompactionMerger implements AutoCloseable
         private boolean isStaticRow;
         private LivenessInfo rowLiveness = LivenessInfo.EMPTY;
         private boolean isRowEmitted;
+        /// Whether elements that have the times of the current row can be copied.
+        private boolean canCopyElements;
         /// Whether the deletions of cells of simple columns that are kept have the markers of the current row.
         private boolean isRowMarked;
 
@@ -963,6 +968,7 @@ public final class TrieCompactionMerger implements AutoCloseable
             isRowMarked = false;
             isStaticRow = TrieBackedPartition.isExactStaticClusteringPath(path.keyBytes, 0, path.keyPos);
             isRowEmitted = false;
+            canCopyElements = false;
 
             if (validateDeletions && info.isExpiring()
                 && (info.ttl() < 0 || info.localExpirationTime() < 0 || info.localExpirationTime() > CellData.MAX_DELETION_TIME))
@@ -992,6 +998,7 @@ public final class TrieCompactionMerger implements AutoCloseable
             else
                 out.emitRow(path.keyBytes, path.keyPos, info);
             isRowEmitted = true;
+            canCopyElements = canCopyRows && !isExpired && LiveSummary.isLiveOrExpiring(info);
             if (info.isExpiring())
                 addExpiring(info.timestamp());
             return isCopied;
@@ -1192,6 +1199,33 @@ public final class TrieCompactionMerger implements AutoCloseable
                 nextPackedCell();
             if (isDeleted)
                 nextDeletedElement();
+        }
+
+        /// Copies the elements of the current column below [#path], where `cursor` is, if only one source has any there and all of
+        /// them have the times of the row. Returns whether it did.
+        boolean copyElements(DeletionAwareCursor<Object, TrieTombstoneMarker> cursor)
+        {
+            // The writer only has the current column once that is emitted.
+            if (!canCopyElements
+                || !isColumnEmitted
+                || !complexColumnPath.isProperPrefixOf(path)
+                || !out.writer.canAddCompactedElements()
+                || columnDeletion.deletes(rowLiveness.timestamp())
+                || !rowCopy.isAtElements(cursor, rowLiveness))
+                return false;
+            addElementsBefore(path);
+            if (packedCell != null && isBelowPath(packedCellPath) || deletedElement != null && isBelowPath(deletions.path))
+                return false;
+            if (!rowCopy.moveOverElements(path.keyPos - complexColumnPath.length))
+                return false;
+            out.writer.addCompactedElements(path.keyBytes, path.keyPos, rowCopy);
+            return true;
+        }
+
+        private boolean isBelowPath(TriePathReconstructor elementPath)
+        {
+            return elementPath.keyPos >= path.keyPos
+                   && Arrays.equals(elementPath.keyBytes, 0, path.keyPos, path.keyBytes, 0, path.keyPos);
         }
 
         /// Adds the elements of the current column that are packed or deleted in the deletion branch and come before the one at

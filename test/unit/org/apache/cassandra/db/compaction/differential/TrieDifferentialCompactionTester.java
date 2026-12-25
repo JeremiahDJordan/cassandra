@@ -707,7 +707,7 @@ public abstract class TrieDifferentialCompactionTester extends DifferentialCorpu
     }
 
     /** The summary of each partition, or null for one that has none. */
-    private static Map<DecoratedKey, LiveSummary> liveSummaries(TrieTableReader sstable)
+    protected static Map<DecoratedKey, LiveSummary> liveSummaries(TrieTableReader sstable)
     {
         Map<DecoratedKey, LiveSummary> summaries = new HashMap<>();
         try (TrieTableReader.Scan scan = sstable.openVerifyingScan();

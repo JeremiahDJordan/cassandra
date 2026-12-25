@@ -713,6 +713,15 @@ public class TrieTableWriter extends SSTableWriter
                 recordMaxDeletionOrExpiringTimestamp(cell.timestamp());
         }
 
+        /// Adds elements that have the times of their row.
+        void addElements(LiveRowCopy cells)
+        {
+            if (!hasElement)
+                ++rowColumns;
+            hasElement = true;
+            metadataCollector.updateCells(cells.times(), cells.cellCount());
+        }
+
         private void addColumnDeletion(DeletionTime deletion)
         {
             if (deletion.isLive())
@@ -927,6 +936,13 @@ public class TrieTableWriter extends SSTableWriter
         }
 
         @Override
+        public void addElements(LiveRowCopy cells)
+        {
+            liveStats.addElements(cells);
+            liveSummary.addElements(cells);
+        }
+
+        @Override
         public void addPackedCells(PackedCells cells)
         {
             liveStats.addPackedCells(cells);
@@ -1034,6 +1050,26 @@ public class TrieTableWriter extends SSTableWriter
         try
         {
             partitionWriter.addElement(path, length, cell);
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, getFilename());
+        }
+    }
+
+    /// Whether elements can be added to the last column with [#addCompactedElements].
+    public boolean canAddCompactedElements()
+    {
+        return partitionWriter.canAddElements();
+    }
+
+    /// Adds the elements that `cells` copies from an sstable that passes [#canCopyPartitionsOf], which are all those below
+    /// `path[0, length)`.
+    public void addCompactedElements(byte[] path, int length, LiveRowCopy cells)
+    {
+        try
+        {
+            partitionWriter.addElements(path, length, cells);
         }
         catch (IOException e)
         {

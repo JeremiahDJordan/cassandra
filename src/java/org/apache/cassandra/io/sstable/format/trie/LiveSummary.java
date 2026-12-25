@@ -113,7 +113,7 @@ public final class LiveSummary
 
     /// Whether a row can have `liveness` where only live data is expected. Neither the expired liveness of a view row nor one
     /// with an invalid expiration time can be.
-    static boolean isLiveOrExpiring(LivenessInfo liveness)
+    public static boolean isLiveOrExpiring(LivenessInfo liveness)
     {
         return !liveness.isExpiring()
                || (liveness.ttl() > 0
@@ -284,6 +284,16 @@ public final class LiveSummary
                 ++columnCount;
             hasElement = true;
             addCell(cell);
+        }
+
+        /// Adds elements that have the times of their row, with the size of their paths.
+        void addElements(LiveRowCopy cells)
+        {
+            if (!hasElement)
+                ++columnCount;
+            hasElement = true;
+            cellCount += cells.cellCount();
+            rowDataSize += cells.cellDataSize();
         }
 
         private void addCell(CellData<?, ?> cell)

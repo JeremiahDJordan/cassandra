@@ -37,11 +37,12 @@ import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 
-/// Copies the cells of a row of a merge that only one sstable has, if all of them are live and have the times of the row.
-/// Such cells don't depend on the [org.apache.cassandra.db.rows.EncodingStats] of the partition, and the pointers of the
-/// trie are distances, so that what is below the row is the same in another partition. Not for counters.
+/// Copies the cells of a row of a merge that only one sstable has, or of a branch of a complex column, if all of them are
+/// live and have the times of the row. Such cells don't depend on the [org.apache.cassandra.db.rows.EncodingStats] of the
+/// partition, and the pointers of the trie are distances, so that what is below the row is the same in another partition. Not
+/// for counters.
 ///
-/// It can be used for one row after the other.
+/// It can be used for one row or branch after the other.
 public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>, OnDiskCursor.BranchVisitor<Object>, ForwardOnDiskTrieWriter.BranchWriter
 {
     /// The size of the timestamp, TTL and local deletion time of a cell, see [org.apache.cassandra.db.rows.CellData#dataSize].
@@ -57,10 +58,12 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
     private long start;
     private long end;
     private LivenessInfo liveness;
+    /// Where the last content that was walked starts.
+    private long contentStart;
     private int maxValueLength;
     private int valueLength;
     private PackedCells packedCells;
-    /// The depth of the complex column whose cells are walked, or 0 if none.
+    /// The depth of the complex column whose cells are walked, or 0 if none. It is negative if a branch of the column is copied.
     private int complexColumnDepth;
     /// Whether a cell of that column has been walked.
     private boolean hasElement;
@@ -104,11 +107,64 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
         cellCount = 0;
         columnCount = 0;
         cellDataSize = 0;
-        if (!source.leaveBranch(this, this))
+        if (!leaveBranch())
             return false;
         if (source.contentDeserializer() == this)
             source.setContentDeserializer(rowSerDe.partition());
         return true;
+    }
+
+    /// Whether `cursor`, which must be below the node of a complex column in a row that is written with the given liveness, is at a
+    /// branch with several cells that can have the times of that. If so, [#moveOverElements] can be called, for which this sets
+    /// `source`, `rowSerDe`, `end` and `liveness`.
+    @SuppressWarnings("unchecked")
+    public boolean isAtElements(DeletionAwareCursor<Object, ?> cursor, LivenessInfo liveness)
+    {
+        DeletionAwareCursor<Object, ?> branchSource = cursor.branchSource();
+        if (!(branchSource instanceof OnDiskCursor))
+            return false;
+
+        source = (OnDiskCursor<Object>) branchSource;
+        rowSerDe = (TrieTableSerDe.ContentSerDe) source.contentDeserializer();
+        if (!source.isAtFork() || !liveness.equals(rowSerDe.rowTimes()))
+            return false;
+        end = source.currentNodePosition();
+        // Only the nodes that lead to the last cell of a partition are written after its deletions, which are below them then.
+        long deletions = source.rootAlternateBranch();
+        if (deletions != OnDiskCursor.NO_CHILD && deletions < end)
+            return false;
+        // A branch with content that could not be copied is not walked again. The branches of collections are in the file in
+        // the order of their paths, so content that is before the end of this one and still to be read is in it.
+        if (rowSerDe.uncopiedPosition >= 0 && rowSerDe.uncopiedPosition < end)
+            return false;
+        this.liveness = liveness;
+        return true;
+    }
+
+    /// Moves the cursor that was given to [#isAtElements], which is `depthInColumn` below the node of the column, after the branch it
+    /// is at if the cells there can be copied. Otherwise it leaves it where it is and returns false.
+    public boolean moveOverElements(int depthInColumn)
+    {
+        start = end;
+        maxValueLength = DatabaseDescriptor.getMaxValueSize();
+        complexColumnDepth = -depthInColumn;
+        cellCount = 0;
+        columnCount = 0;
+        cellDataSize = 0;
+        if (!leaveBranch())
+            return false;
+        source.setContentDeserializer(rowSerDe);
+        source.reloadContent();
+        return true;
+    }
+
+    private boolean leaveBranch()
+    {
+        if (source.leaveBranch(this, this))
+            return true;
+        // not that of rowSerDe, as going back to a row reads it again, which replaces the deserializer
+        ((TrieTableSerDe.ContentSerDe) source.contentDeserializer()).uncopiedPosition = contentStart;
+        return false;
     }
 
     @Override
@@ -120,7 +176,10 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
     @Override
     public Object deserialize(int first, DataInputPlus in, int length) throws IOException
     {
-        start = Math.min(start, OnDiskCursor.position(in));
+        long position = OnDiskCursor.position(in);
+        // where the byte would be that was left out, as for ContentSerDe
+        contentStart = position - 1;
+        start = Math.min(start, position);
         valueLength = length;
         return isLiveCell(first);
     }
@@ -134,8 +193,13 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
     public Object deserialize(DataInputPlus in, int length) throws IOException
     {
         long position = OnDiskCursor.position(in);
+        contentStart = position;
         int first = in.readUnsignedByte();
-        switch (TrieCellCodec.type(first))
+        int type = TrieCellCodec.type(first);
+        // Only cells are copied with a branch of a column. What comes after it is read again by the caller.
+        if (complexColumnDepth < 0 && type != TrieCellCodec.TYPE_CELL)
+            return OTHER_CELL;
+        switch (type)
         {
             case TrieCellCodec.TYPE_CELL:
                 start = Math.min(start, position);
@@ -157,10 +221,12 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
     @Override
     public boolean visit(@Nullable Object content, int depth)
     {
-        if (depth <= complexColumnDepth)
+        if (complexColumnDepth > 0 && depth <= complexColumnDepth)
             complexColumnDepth = 0;
         if (content == null)
             return true;
+        if (complexColumnDepth < 0 && content != CELL)
+            return false;
 
         if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)
         {
@@ -195,12 +261,18 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
 
         ++cellCount;
         cellDataSize += CELL_TIMES_SIZE + valueLength;
-        if (complexColumnDepth > 0)
+        if (complexColumnDepth != 0)
             cellDataSize += depth - complexColumnDepth;
         if (complexColumnDepth == 0 || !hasElement)
             ++columnCount;
         hasElement = true;
         return true;
+    }
+
+    /// The times of the cells.
+    LivenessInfo times()
+    {
+        return liveness;
     }
 
     public List<DeletionTime> columnDeletions()

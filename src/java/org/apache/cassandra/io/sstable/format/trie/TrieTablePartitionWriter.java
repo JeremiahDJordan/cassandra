@@ -130,6 +130,9 @@ final class TrieTablePartitionWriter implements AutoCloseable
         /// Adds an element of the last column, without the size of its path.
         void addElement(CellData<?, ?> cell);
 
+        /// Adds elements of the last column that have the times of their row.
+        void addElements(LiveRowCopy cells);
+
         void addPackedCells(PackedCells cells);
     }
 
@@ -421,6 +424,21 @@ final class TrieTablePartitionWriter implements AutoCloseable
             stats.addElement(cell);
         liveSummary.addPathSize(length - column.length, isStaticRow);
         live.addLeaf(path, length, cell);
+    }
+
+    /// Whether the elements of the current column are written below it, so that a branch with some of them can be added.
+    boolean canAddElements()
+    {
+        return column != null && column.isUnpacked;
+    }
+
+    /// Adds the elements that `cells` copies, which are all those below `path[0, length)` in the trie.
+    void addElements(byte[] path, int length, LiveRowCopy cells) throws IOException
+    {
+        writeHeldRow();
+        writeNode(column);
+        stats.addElements(cells);
+        live.addBranch(path, length, cells);
     }
 
     /// Writes the node of a column whose elements are below it.

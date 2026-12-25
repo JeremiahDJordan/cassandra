@@ -1408,6 +1408,12 @@ enum OnDiskReadNodeType
         return OnDiskCursor.NO_CHILD;
     }
 
+    /// Whether this is a node that has several children and nothing else.
+    boolean isFork()
+    {
+        return this == SPARSE || this == DENSE || this == BITMAP || this == SIZED_SPARSE;
+    }
+
     /// Used by readNearestContent in range tries; reads the content preceding the node in the given direction.
     public <T> T getContent(OnDiskCursor<T> state, Direction direction, int nodeCode, long postCodePos)
     {

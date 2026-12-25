@@ -672,6 +672,19 @@ public class OnDiskCursor<T> implements Cursor<T>
         }
     };
 
+    /// Whether the current node has several children and no content.
+    public boolean isAtFork()
+    {
+        return content == null && currentImpl.isFork();
+    }
+
+    /// Reads the content of the current position again, with the deserializer that the cursor has now.
+    public void reloadContent()
+    {
+        if (content != null)
+            descendInto(currentEncodedPosition, currentFullNodePostCodePos, currentFullNodeCode);
+    }
+
     /// The deserializer that the content of the next position is read with.
     public DataDeserializer<T> contentDeserializer()
     {
