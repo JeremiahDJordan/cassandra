@@ -75,6 +75,15 @@ public class UnfilteredSerializerTest
                                .withMessageMatching("EOF after \\d+ bytes out of 50");
     }
 
+    @Test
+    public void testRowFlagsCorruptedToEndOfPartition()
+    {
+        assertThatIOException().isThrownBy(() -> testRowBodySerDe(10, buf -> {
+            buf.put(buf.position(), (byte) (buf.get(buf.position()) | 0x01));
+            return buf;
+        })).withMessageContaining("Corrupt flags value for unfiltered partition");
+    }
+
     public static void testRowBodySerDe(int cellSize, Function<ByteBuffer, ByteBuffer> transform) throws IOException
     {
         Random random = new Random();
