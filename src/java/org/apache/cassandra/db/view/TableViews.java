@@ -174,9 +174,10 @@ public class TableViews extends AbstractCollection<View>
      *
      * @param update an update on the base table represented by this object.
      * @param writeCommitLog whether we should write the commit log for the view updates.
+     * @param fromAccord whether Accord applies the update, see {@link StorageProxy#mutateMV}.
      * @param baseComplete time from epoch in ms that the local base mutation was (or will be) completed
      */
-    public void pushViewReplicaUpdates(PartitionUpdate update, boolean writeCommitLog, AtomicLong baseComplete)
+    public void pushViewReplicaUpdates(PartitionUpdate update, boolean writeCommitLog, boolean fromAccord, AtomicLong baseComplete)
     {
         assert update.metadata().id.equals(baseTableMetadata.id);
 
@@ -203,7 +204,7 @@ public class TableViews extends AbstractCollection<View>
         Keyspace.openAndGetStore(update.metadata()).metric.viewReadTime.update(nanoTime() - start, TimeUnit.NANOSECONDS);
 
         if (!mutations.isEmpty())
-            StorageProxy.mutateMV(update.partitionKey().getKey(), mutations, writeCommitLog, baseComplete, requestTime);
+            StorageProxy.mutateMV(update.partitionKey().getKey(), mutations, writeCommitLog, fromAccord, baseComplete, requestTime);
     }
 
 
