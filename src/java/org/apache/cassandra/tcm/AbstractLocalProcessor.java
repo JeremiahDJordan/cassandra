@@ -104,7 +104,8 @@ public abstract class AbstractLocalProcessor implements Processor
                 }
                 else
                 {
-                    result = executeStrictly(previous, transform);
+                    String rejected = transform.checkCommit(previous);
+                    result = rejected == null ? executeStrictly(previous, transform) : new Transformation.Rejected(INVALID, rejected);
                 }
                 Version previousVersion = previous.directory.commonSerializationVersion;
                 if (result.isSuccess())

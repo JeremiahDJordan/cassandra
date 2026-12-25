@@ -461,6 +461,9 @@ New features
       Clusters upgraded from DSE keep DSE's DESCRIBE grants.
     - nodetool compatstatus prints the node's storage_compatibility_mode, the DSE nodes it knows of and the requests it
       refused because of an upgrade from DSE, by reason.
+    - nodetool accord mark_hard_removed lets Accord continue without a dead node that is being replaced or removed. The
+      replacement of a node that has tables with Accord transactions and a replication factor of 2 needs it, and logs
+      an error that says so. It can't be undone, and the dead node must never start again.
 
 Upgrading
 ---------

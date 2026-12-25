@@ -173,6 +173,62 @@ node that is being replaced. ( See https://issues.apache.org/jira/browse/CASSAND
 
 Once the bootstrapping is complete the node will be marked "UP".
 
+If there are tables that use Accord transactions, the replacement needs a
+quorum of their replicas from before the node died. With a replication
+factor of 2 this includes the dead node, so the new node can't complete
+its bootstrap. It logs an error with the ranges and the id of the dead
+node. Run `nodetool accord mark_hard_removed <node_id>` on any node then,
+and the bootstrap goes on by itself.
+
+This is a promise that the dead node never starts again, and it can't be
+undone. Make sure that the node is really gone, and not only cut off from
+the others. No acknowledged transaction is lost, as with a replication
+factor of 2 each of them is known to both replicas. The command is refused
+if the node is up, or if it is not being replaced or removed. The node
+refuses to start once it has learned that it is marked. The mark only
+concerns Accord. If the node is running, reads and writes that don't use
+Accord can still include it.
+
+Until the replacement has finished, the other replica acknowledges
+transactions alone. If it is lost in that time, so are they. The dead node
+must be replaced by one with another address, as Accord doesn't support a
+replacement that keeps it.
+
+If the new node has given up before the dead one was marked, start it
+again.
+
+With a replication factor of 3 this isn't needed, as the other two
+replicas are a quorum.
+
+If the replacement is aborted with `nodetool abortbootstrap`, mark the
+aborted node with `nodetool accord mark_hard_removed` as well, with any
+replication factor. Accord counts it as a replica from the time of the
+replacement, and the next replacement could wait for it. Transactions on
+the ranges of the replaced node can time out for some minutes after the
+abort. A dead node that was marked can't return after the abort. Replace it
+with another node.
+
+Stale replicas of the range have to rejoin first, with
+`nodetool accord mark_rejoining`, if Accord can't do without them as well.
+If they will never start again, or have left the cluster, mark all of these
+nodes together. The command takes several ids.
+
+The command is refused if the marked nodes could have acknowledged a
+transaction that the replicas that are left can't find. With a replication
+factor of 3 or 4 this is the case for the second dead replica of a range,
+with 5 or 6 for the third. Restart one of the nodes if that is possible.
+`--accept-data-loss` marks the node anyway. Such transactions are lost, or
+the remaining replicas can end up with different data.
+
+After an aborted replacement with a replication factor of 2 or 3, the dead
+and the aborted node together can be too many. The next replacement then
+needs both to be marked, and the option is needed if the command is refused
+without it. Nothing is lost by it if these are the only marked nodes, and
+the dead one was down before the first replacement was started and all the
+time since. Each transaction then needed the replicas that are left. This
+doesn't hold if the dead node was the only replica of a range, as with a
+replication factor of 1, or one that was raised recently.
+
 [NOTE]
 ====
 If any of the following cases apply, you *MUST* run repair to make the
