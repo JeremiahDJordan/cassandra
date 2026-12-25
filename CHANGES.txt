@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Keep every read of an Accord transaction when its parts are merged or read by several ranges (CASSANDRA-XXXXX)
  * Check the condition on a row next to one on a static column in conditional updates with Accord (CASSANDRA-XXXXX)
  * Count a batchlog hint as delivered only once this node has applied it (CASSANDRA-XXXXX)
  * Keep the hints rejected for the other transaction system until they are delivered (CASSANDRA-XXXXX)
