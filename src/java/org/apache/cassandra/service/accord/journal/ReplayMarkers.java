@@ -24,7 +24,7 @@ import java.io.UncheckedIOException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
-import org.apache.cassandra.utils.NativeLibrary;
+import org.apache.cassandra.utils.SyncUtil;
 
 import static org.apache.cassandra.config.DatabaseDescriptor.getAccordJournalDirectory;
 
@@ -43,15 +43,22 @@ public class ReplayMarkers
     // TODO (required): add checksummed version and default to this (but support unchecksummed for manual editing)
     static void writeMarker(File file, long timestamp)
     {
-        try (FileOutputStreamPlus out = new FileOutputStreamPlus(file))
+        File directory = file.parent();
+        File tmpFile = new File(directory, file.name() + ".tmp");
+        try (FileOutputStreamPlus out = new FileOutputStreamPlus(tmpFile))
         {
             out.writeBytes(Long.toString(timestamp));
+            out.flush();
+            out.sync();
         }
         catch (IOException e)
         {
             throw new UncheckedIOException(e);
         }
-        trySyncJournalDirectory();
+        // new segment files have to be durable before a stop marker is
+        SyncUtil.trySyncDir(directory);
+        tmpFile.move(file);
+        SyncUtil.trySyncDir(directory);
     }
 
     public static long readStartMarker()
@@ -80,17 +87,6 @@ public class ReplayMarkers
         {
             throw new UncheckedIOException(e);
         }
-    }
-
-    private static void trySyncJournalDirectory()
-    {
-        trySyncDirectory(getAccordJournalDirectory());
-    }
-
-    private static void trySyncDirectory(String path)
-    {
-        int fd = NativeLibrary.tryOpenDirectory(path);
-        NativeLibrary.trySync(fd);
     }
 
     public static File saveDirectory()
