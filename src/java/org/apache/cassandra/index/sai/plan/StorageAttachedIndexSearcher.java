@@ -48,8 +48,10 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.FloatType;
@@ -98,6 +100,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     private final QueryController controller;
     private final QueryContext queryContext;
     private final TableQueryMetrics tableQueryMetrics;
+    // The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send them
+    @Nullable
+    private final ReplicatedRanges replicatedRanges;
     private Plan plan;
 
     private static final FastThreadLocal<List<PrimaryKey>> nextKeys = new FastThreadLocal<>()
@@ -119,6 +124,22 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         this.queryContext = new QueryContext(command);
         this.controller = new QueryController(cfs, command, orderer, indexFeatureSet, queryContext, tableQueryMetrics);
         this.tableQueryMetrics = tableQueryMetrics;
+        this.replicatedRanges = command instanceof PartitionRangeReadCommand
+                                ? ((PartitionRangeReadCommand) command).replicatedRanges()
+                                : null;
+    }
+
+    private boolean isReplicated(DecoratedKey key)
+    {
+        return replicatedRanges == null || replicatedRanges.contains(key.getToken());
+    }
+
+    private static boolean isInRanges(DecoratedKey key, List<AbstractBounds<PartitionPosition>> ranges)
+    {
+        for (AbstractBounds<PartitionPosition> range : ranges)
+            if (range.contains(key))
+                return true;
+        return false;
     }
 
     @Override
@@ -432,12 +453,22 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 if (firstKey == null)
                     return Collections.emptyList();
             }
-            while (!controller.selects(firstKey) || isEqualToLastKey(firstKey));
+            while (!controller.selects(firstKey) || isEqualToLastKey(firstKey) || skipsUnreplicated(firstKey));
 
             lastKey = firstKey;
             threadLocalNextKeys.add(firstKey);
             fillNextSelectedKeysInPartition(firstKey.partitionKey(), threadLocalNextKeys);
             return threadLocalNextKeys;
+        }
+
+        private boolean skipsUnreplicated(PrimaryKey key)
+        {
+            if (isReplicated(key.partitionKey()))
+                return false;
+
+            // Skipped keys aren't read, so nothing else checks the timeout.
+            queryContext.checkpoint();
+            return true;
         }
 
         /**
@@ -768,21 +799,15 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
 
         /**
-         * Determine if the key is in one of the queried key ranges. We do not iterate through results in
-         * {@link PrimaryKey} order, so we have to check each range.
+         * Determine if the key is in one of the queried key ranges, and in one that this node replicates. We do not
+         * iterate through results in {@link PrimaryKey} order, so we have to check each range.
          *
          * @param key a partition key
-         * @return true if the key is in one of the queried key ranges
+         * @return true if the key is in one of the queried key ranges, and in one that this node replicates
          */
         private boolean isInRange(DecoratedKey key)
         {
-            if (coversFullRing)
-                return true;
-
-            for (AbstractBounds<PartitionPosition> range : keyRanges)
-                if (range.contains(key))
-                    return true;
-            return false;
+            return (coversFullRing || isInRanges(key, keyRanges)) && isReplicated(key);
         }
 
         /**
