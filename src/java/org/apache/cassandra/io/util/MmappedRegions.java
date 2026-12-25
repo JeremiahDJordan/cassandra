@@ -167,7 +167,8 @@ public class MmappedRegions extends SharedCloseableImpl
             return false;
 
         int initialRegions = state.last;
-        if (compressionMetadata.compressedFileLength - state.length <= MAX_SEGMENT_SIZE)
+        // More than one region by length could split a compressed chunk, as the size of such a region is a multiple of chunkSize
+        if (compressionMetadata.compressedFileLength - state.length <= (long) (MAX_SEGMENT_SIZE / chunkSize) * chunkSize)
             updateState(compressionMetadata.compressedFileLength, chunkSize);
         else
             updateState(compressionMetadata, uncompressedSliceOffset);
