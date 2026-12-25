@@ -1578,13 +1578,21 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
                 metric.memtableSwitchCount.inc();
 
-                boolean first = true;
-                // Flush "data" memtable with non-cf 2i first;
+                // Flush the 2i tables first. Commit log replay skips the data that has been flushed, so if we crash with
+                // only the "data" memtable flushed, its rows have no index entries. Sync the commit log before, as the 2i
+                // tables must not have deletions of entries for writes that a crash can still lose.
+                // If that fails, flush anyway, as sstables keep the data that the commit log may not have.
+                if (!truncate && has2iDataToFlush())
+                    CommitLog.instance.syncAndHandleErrors();
+
                 for (Map.Entry<ColumnFamilyStore, Memtable> entry : memtables.entrySet())
                 {
-                    flushMemtable(entry.getKey(), entry.getValue(), first);
-                    first = false;
+                    if (entry.getKey() != ColumnFamilyStore.this)
+                        flushMemtable(entry.getKey(), entry.getValue(), false);
                 }
+
+                // Flush "data" memtable with non-cf 2i
+                flushMemtable(ColumnFamilyStore.this, memtables.get(ColumnFamilyStore.this), true);
             }
             catch (Throwable t)
             {
@@ -1608,6 +1616,16 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                         logger.trace("Flush task task {}@{} finished successfully", hashCode(), name);
                 }
             }
+        }
+
+        private boolean has2iDataToFlush()
+        {
+            for (Map.Entry<ColumnFamilyStore, Memtable> entry : memtables.entrySet())
+            {
+                if (entry.getKey() != ColumnFamilyStore.this && !entry.getValue().isClean())
+                    return true;
+            }
+            return false;
         }
 
         public Collection<SSTableReader> flushMemtable(ColumnFamilyStore cfs, Memtable memtable, boolean flushNonCf2i)
