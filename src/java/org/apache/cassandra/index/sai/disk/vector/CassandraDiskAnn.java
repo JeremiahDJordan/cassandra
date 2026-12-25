@@ -19,7 +19,9 @@
 package org.apache.cassandra.index.sai.disk.vector;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import java.util.function.IntConsumer;
 import javax.annotation.Nullable;
@@ -42,6 +44,7 @@ import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.ExplicitThreadLocal;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
@@ -91,6 +94,7 @@ public class CassandraDiskAnn
     // the live values can grow while the graph is open (e.g. the compressed vectors' ramBytesUsed() counts PQ
     // scoring tables once a search creates them).
     private final long metricsQuantizationBytes;
+    private final long metricsMappedQuantizationBytes;
     private final long metricsOrdinalsMapBytes;
     private final long metricsVectorsLoaded;
 
@@ -103,78 +107,105 @@ public class CassandraDiskAnn
 
         similarityFunction = context.getIndexWriterConfig().getSimilarityFunction();
 
-        SegmentMetadata.ComponentMetadata termsMetadata = this.componentMetadatas.get(IndexComponentType.TERMS_DATA);
-        graphHandle = indexFiles.termsData();
-        var rawGraph = OnDiskGraphIndex.load(graphHandle::createReader, termsMetadata.offset, false);
-        features = rawGraph.getFeatureSet();
-        graph = rawGraph;
-        usesNVQ = features.contains(FeatureId.NVQ_VECTORS);
-
-        // This is helpful for understanding what features are enabled for a given index. Features is an EnumSet
-        // so the toString() method will print all the enabled features.
-        logger.debug("Opened graph for {} for sstable row id offset {} with {} features", source, segmentMetadata.segmentRowIdOffset, features);
-
-        long pqSegmentOffset = this.componentMetadatas.get(IndexComponentType.PQ).offset;
-        try (var pqFile = indexFiles.pq();
-             var reader = pqFile.createReader())
+        // closed if the segment can't be opened
+        List<AutoCloseable> opened = new ArrayList<>();
+        try
         {
-            reader.seek(pqSegmentOffset);
-            var version = PQVersion.V0;
-            if (reader.readInt() == PQ_MAGIC)
-            {
-                version = PQVersion.values()[reader.readInt()];
-                assert PQVersion.V1.compareTo(version) >= 0 : String.format("Old PQ version %s written with PQ_MAGIC!?", version);
-                pqUnitVectors = reader.readBoolean();
-            }
-            else
-            {
-                pqUnitVectors = true;
-                reader.seek(pqSegmentOffset);
-            }
+            SegmentMetadata.ComponentMetadata termsMetadata = this.componentMetadatas.get(IndexComponentType.TERMS_DATA);
+            graphHandle = indexFiles.termsData();
+            opened.add(graphHandle);
+            var rawGraph = OnDiskGraphIndex.load(graphHandle::createReader, termsMetadata.offset, false);
+            features = rawGraph.getFeatureSet();
+            graph = rawGraph;
+            usesNVQ = features.contains(FeatureId.NVQ_VECTORS);
 
-            VectorCompression.CompressionType compressionType = VectorCompression.CompressionType.values()[reader.readByte()];
-            if (features.contains(FeatureId.FUSED_PQ))
+            // This is helpful for understanding what features are enabled for a given index. Features is an EnumSet
+            // so the toString() method will print all the enabled features.
+            logger.debug("Opened graph for {} for sstable row id offset {} with {} features", source, segmentMetadata.segmentRowIdOffset, features);
+
+            SegmentMetadata.ComponentMetadata pqMetadata = this.componentMetadatas.get(IndexComponentType.PQ);
+            long pqSegmentOffset = pqMetadata.offset;
+            try (var pqFile = indexFiles.pq();
+                 var reader = pqFile.createReader())
             {
-                assert compressionType == VectorCompression.CompressionType.PRODUCT_QUANTIZATION;
-                compressedVectors = null;
-                // don't load full PQVectors, all we need is the metadata from the PQ at the start
-                pq = ProductQuantization.load(reader);
-                compression = new VectorCompression(VectorCompression.CompressionType.PRODUCT_QUANTIZATION,
-                                                    graph.getDimension() * Float.BYTES,
-                                                    pq.compressedVectorSize());
-            }
-            else
-            {
-                if (compressionType == VectorCompression.CompressionType.PRODUCT_QUANTIZATION)
+                reader.seek(pqSegmentOffset);
+                var version = PQVersion.V0;
+                if (reader.readInt() == PQ_MAGIC)
                 {
-                    compressedVectors = PQVectors.load(reader, reader.getFilePointer());
-                    pq = ((PQVectors) compressedVectors).getCompressor();
-                    compression = new VectorCompression(compressionType,
-                                                        compressedVectors.getOriginalSize(),
-                                                        compressedVectors.getCompressedSize());
+                    version = PQVersion.values()[reader.readInt()];
+                    assert PQVersion.V1.compareTo(version) >= 0 : String.format("Old PQ version %s written with PQ_MAGIC!?", version);
+                    pqUnitVectors = reader.readBoolean();
                 }
                 else
                 {
+                    pqUnitVectors = true;
+                    reader.seek(pqSegmentOffset);
+                }
+
+                VectorCompression.CompressionType compressionType = VectorCompression.CompressionType.values()[reader.readByte()];
+                if (features.contains(FeatureId.FUSED_PQ))
+                {
+                    assert compressionType == VectorCompression.CompressionType.PRODUCT_QUANTIZATION;
                     compressedVectors = null;
-                    pq = null;
-                    compression = VectorCompression.NO_COMPRESSION;
+                    // don't load full PQVectors, all we need is the metadata from the PQ at the start
+                    pq = ProductQuantization.load(reader);
+                    compression = new VectorCompression(VectorCompression.CompressionType.PRODUCT_QUANTIZATION,
+                                                        graph.getDimension() * Float.BYTES,
+                                                        pq.compressedVectorSize());
+                }
+                else
+                {
+                    if (compressionType == VectorCompression.CompressionType.PRODUCT_QUANTIZATION)
+                    {
+                        if (CassandraRelevantProperties.SAI_VECTOR_MMAP_QUANTIZED_VECTORS.getBoolean())
+                        {
+                            OnDiskPQVectors onDiskVectors = new OnDiskPQVectors(indexFiles.pq(), reader.getFilePointer(), pqMetadata.offset + pqMetadata.length);
+                            opened.add(onDiskVectors);
+                            compressedVectors = onDiskVectors;
+                        }
+                        else
+                        {
+                            compressedVectors = PQVectors.load(reader, reader.getFilePointer());
+                        }
+                        pq = (ProductQuantization) compressedVectors.getCompressor();
+                        compression = new VectorCompression(compressionType,
+                                                            compressedVectors.getOriginalSize(),
+                                                            compressedVectors.getCompressedSize());
+                    }
+                    else
+                    {
+                        compressedVectors = null;
+                        pq = null;
+                        compression = VectorCompression.NO_COMPRESSION;
+                    }
                 }
             }
-        }
 
-        SegmentMetadata.ComponentMetadata postingListsMetadata = this.componentMetadatas.get(IndexComponentType.POSTING_LISTS);
-        ordinalsMap = omFactory.create(indexFiles.postingLists(), postingListsMetadata.offset, postingListsMetadata.length);
-        if (ordinalsMap.getStructure() == Structure.ZERO_OR_ONE_TO_MANY)
-            logger.warn("Index {} has structure ZERO_OR_ONE_TO_MANY, which requires on reading the on disk row id" +
-                        " to ordinal mapping for each search. This will be slower.", source);
+            SegmentMetadata.ComponentMetadata postingListsMetadata = this.componentMetadatas.get(IndexComponentType.POSTING_LISTS);
+            FileHandle postingLists = indexFiles.postingLists();
+            opened.add(postingLists);
+            ordinalsMap = omFactory.create(postingLists, postingListsMetadata.offset, postingListsMetadata.length);
+            if (ordinalsMap.getStructure() == Structure.ZERO_OR_ONE_TO_MANY)
+                logger.warn("Index {} has structure ZERO_OR_ONE_TO_MANY, which requires on reading the on disk row id" +
+                            " to ordinal mapping for each search. This will be slower.", source);
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(opened);
+            throw t;
+        }
 
         searchers = ExplicitThreadLocal.withInitial(() -> new GraphSearcherAccessManager(new GraphSearcher(graph)));
 
         // Record metrics for this graph
         metricsQuantizationBytes = compressedVectors == null ? 0 : compressedVectors.ramBytesUsed();
+        metricsMappedQuantizationBytes = compressedVectors instanceof OnDiskPQVectors ? ((OnDiskPQVectors) compressedVectors).bytesOnDisk() : 0;
         metricsOrdinalsMapBytes = ordinalsMap.cachedBytesUsed();
         metricsVectorsLoaded = graph.size(0);
         columnQueryMetrics.onGraphLoaded(metricsQuantizationBytes, metricsOrdinalsMapBytes, metricsVectorsLoaded);
+        columnQueryMetrics.quantizationMappedBytes.add(metricsMappedQuantizationBytes);
+        if (compressedVectors instanceof OnDiskPQVectors)
+            ((OnDiskPQVectors) compressedVectors).readAhead();
     }
 
     public Structure getPostingsStructure()
@@ -331,8 +362,16 @@ public class CassandraDiskAnn
 
     public void close() throws IOException
     {
-        FileUtils.close(ordinalsMap, searchers, graph, graphHandle);
-        columnQueryMetrics.onGraphClosed(metricsQuantizationBytes, metricsOrdinalsMapBytes, metricsVectorsLoaded);
+        try
+        {
+            // the searchers come first, as an open search reads the quantized vectors
+            FileUtils.close(ordinalsMap, searchers, graph, graphHandle, compressedVectors instanceof OnDiskPQVectors ? (OnDiskPQVectors) compressedVectors : null);
+        }
+        finally
+        {
+            columnQueryMetrics.onGraphClosed(metricsQuantizationBytes, metricsOrdinalsMapBytes, metricsVectorsLoaded);
+            columnQueryMetrics.quantizationMappedBytes.add(-metricsMappedQuantizationBytes);
+        }
     }
 
     public OrdinalsView getOrdinalsView()

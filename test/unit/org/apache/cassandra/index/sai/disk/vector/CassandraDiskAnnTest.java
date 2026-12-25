@@ -43,9 +43,13 @@ import io.github.jbellis.jvector.util.ExplicitThreadLocal;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
+import org.apache.cassandra.Util;
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.cql.VectorTester;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
@@ -53,11 +57,13 @@ import org.apache.cassandra.index.sai.disk.v2.V2OnDiskOrdinalsMap;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v5.V5OnDiskOrdinalsMap;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorIndexSearcher;
+import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.RebufferingInputStream;
 import org.apache.cassandra.index.sai.utils.RowIdWithScore;
 import org.apache.cassandra.utils.CloseableIterator;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -245,19 +251,51 @@ public class CassandraDiskAnnTest extends VectorTester
     }
 
     /**
+     * Fails to open a graph at the last of its files, and then closes the index. Its other files have to be closed with it.
+     */
+    @Test
+    public void testFailedOpening() throws Exception
+    {
+        for (boolean isMapped : new boolean[]{ false, true })
+        {
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.SAI_VECTOR_MMAP_QUANTIZED_VECTORS, isMapped))
+            {
+                createIndexedTable();
+                PerIndexFiles[] files = new PerIndexFiles[1];
+                List<FileHandle> handles = new ArrayList<>();
+                assertThatThrownBy(() -> openSecondGraph((handle, offset, length) -> {
+                    handles.add(handle); // if nothing refers to it, the leak detector closes it
+                    throw new IllegalStateException("damaged");
+                }, files)).hasMessageContaining("damaged");
+                for (IndexComponentType type : List.of(IndexComponentType.TERMS_DATA, IndexComponentType.PQ, IndexComponentType.POSTING_LISTS))
+                    handles.add(files[0].getFile(type));
+                dropTable("DROP TABLE %s");
+                for (FileHandle handle : handles)
+                    Util.spinAssertEquals(true, handle::isCleanedUp, 30);
+            }
+        }
+    }
+
+    /**
      * Opens a second CassandraDiskAnn, owned by the test, on the flushed segment: it shares the segment's files (through
      * shared copies of their handles), so the test can close it without touching the index's own.
      */
     private CassandraDiskAnn openSecondGraph() throws Exception
+    {
+        return openSecondGraph(null, new PerIndexFiles[1]);
+    }
+
+    private CassandraDiskAnn openSecondGraph(CassandraDiskAnn.OrdinalsMapFactory ordinalsMaps, PerIndexFiles[] files) throws Exception
     {
         var index = (StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(indexName);
         Segment segment = index.getIndexContext().getView().iterator().next().getSegments().get(0);
         var searcher = segment.getIndexSearcher();
         Field indexFiles = IndexSearcher.class.getDeclaredField("indexFiles");
         indexFiles.setAccessible(true);
-        return new CassandraDiskAnn(segment.sstableContext, segment.metadata, (PerIndexFiles) indexFiles.get(searcher),
-                                    index.getIndexContext(),
-                                    searcher instanceof V5VectorIndexSearcher ? V5OnDiskOrdinalsMap::new : V2OnDiskOrdinalsMap::new);
+        files[0] = (PerIndexFiles) indexFiles.get(searcher);
+        if (ordinalsMaps == null)
+            ordinalsMaps = searcher instanceof V5VectorIndexSearcher ? V5OnDiskOrdinalsMap::new : V2OnDiskOrdinalsMap::new;
+        return new CassandraDiskAnn(segment.sstableContext, segment.metadata, files[0], index.getIndexContext(), ordinalsMaps);
     }
 
     /** The file reader of the view of each thread's searcher on this graph. */

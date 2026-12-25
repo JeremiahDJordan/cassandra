@@ -1045,6 +1045,11 @@ public enum CassandraRelevantProperties
     // Use non-positive value to disable it. When num of rows in SAI vector memtable index reaches the threshold, it triggers flush
     SAI_VECTOR_FLUSH_THRESHOLD_MAX_ROWS("cassandra.sai.vector_flush_threshold_max_rows", "-1"),
 
+    // Whether searches read the PQ vectors of an index from its memory mapped file instead of loading them on heap when the
+    // index is opened. It saves the compressed size of every vector on heap. Searches need these vectors in the page cache
+    // instead, so they are read in the background when an index is opened. Indexes whose graph has fused PQ aren't affected.
+    SAI_VECTOR_MMAP_QUANTIZED_VECTORS("cassandra.sai.vector.mmap_quantized_vectors", "false"),
+
     // NVQ number of subvectors. This isn't really expected to change much so we're only exposing
     // it as a global variable in case it's needed.
     SAI_VECTOR_NVQ_NUM_SUB_VECTORS("cassandra.sai.vector.nvq_num_sub_vectors", "2"),
