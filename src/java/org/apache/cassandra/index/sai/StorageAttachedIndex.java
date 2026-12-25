@@ -690,10 +690,12 @@ public class StorageAttachedIndex implements Index
             dropped = true;
 
             // in case of dropping table, SSTable indexes should already been removed by SSTableListChangedNotification.
+            Map<Descriptor, SSTableReader> canonical = StorageAttachedIndexGroup.canonicalSSTables(baseCfs);
             for (SSTableIndex sstableIndex : indexContext.getView().getIndexes())
             {
                 var components = sstableIndex.usedPerIndexComponents();
-                sstableIndex.getSSTable().unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
+                SSTableReader sstable = sstableIndex.getSSTable();
+                canonical.getOrDefault(sstable.descriptor, sstable).unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
             }
 
             indexContext.invalidate(true);
