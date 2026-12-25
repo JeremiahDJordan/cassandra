@@ -71,6 +71,29 @@ public class LogMessagesTableTest extends AbstractLoggerVirtualTableTest<Logging
     }
 
     @Test
+    public void testPagingWithTokenRestriction()
+    {
+        registerTable();
+        List<LoggingEvent> loggingEvents = getLoggingEvents(10);
+        loggingEvents.forEach(table::add);
+
+        // the latest messages come first in both directions
+        long timestamp = loggingEvents.get(4).getTimeStamp();
+        assertRowsNet(executeNetWithPaging(query("select timestamp from %s where token(timestamp) > token(" + timestamp + ")"), 2),
+                      timestampRows(loggingEvents, 9, 8, 7, 6, 5));
+        assertRowsNet(executeNetWithPaging(query("select timestamp from %s where token(timestamp) < token(" + timestamp + ")"), 2),
+                      timestampRows(loggingEvents, 3, 2, 1, 0));
+    }
+
+    private static Object[][] timestampRows(List<LoggingEvent> loggingEvents, int... indexes)
+    {
+        Object[][] rows = new Object[indexes.length][];
+        for (int i = 0; i < indexes.length; i++)
+            rows[i] = new Object[]{ new Date(loggingEvents.get(indexes[i]).getTimeStamp()) };
+        return rows;
+    }
+
+    @Test
     public void testResolvingBufferSize()
     {
         LOGS_VIRTUAL_TABLE_MAX_ROWS.setInt(-1);
