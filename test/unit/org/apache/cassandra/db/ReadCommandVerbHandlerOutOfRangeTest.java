@@ -146,6 +146,20 @@ public class ReadCommandVerbHandlerOutOfRangeTest
         // we automatically send a failure response if doVerb above throws
     }
 
+    @Test(expected = InvalidRoutingException.class)
+    public void rejectTopKPartitionReadForTokenOutOfRange()
+    {
+        ReadCommand command = new StubReadCommand(200, metadata_nonreplicated)
+        {
+            @Override
+            public boolean isTopK()
+            {
+                return true;
+            }
+        };
+        handler.doVerb(Message.builder(READ_REQ, command).from(node1).withId(randomInt()).build());
+    }
+
     @Test
     public void acceptRangeReadForNaturalEndpoint() throws Exception
     {
