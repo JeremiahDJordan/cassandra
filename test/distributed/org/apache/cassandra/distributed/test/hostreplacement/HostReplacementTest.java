@@ -58,6 +58,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
 import org.assertj.core.api.Assertions;
 
@@ -170,6 +171,30 @@ public class HostReplacementTest extends TestBaseImpl
             props.set(BOOTSTRAP_SKIP_SCHEMA_CHECK, true);
             fn.accept(props);
         });
+    }
+
+    /**
+     * The replacement can't pull the schema, as when only nodes of another major version are up
+     */
+    @Test
+    public void replaceDownedHostWithoutSchema() throws IOException
+    {
+        TokenSupplier even = TokenSupplier.evenlyDistributedTokens(2);
+        try (Cluster cluster = Cluster.build(2)
+                                      .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)
+                                                        .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
+                                      .withTokenSupplier(node -> even.token(node == 3 ? 2 : node))
+                                      .start())
+        {
+            IInvokableInstance nodeToRemove = cluster.get(2);
+            setupCluster(cluster);
+            stopUnchecked(nodeToRemove);
+
+            cluster.filters().verbs(Verb.SCHEMA_PULL_REQ.id).drop();
+            assertThatExceptionOfType(IllegalStateException.class)
+            .isThrownBy(() -> replaceHostAndStart(cluster, nodeToRemove, props -> props.set(BOOTSTRAP_SKIP_SCHEMA_CHECK, true)))
+            .withMessageContaining("Could not get the schema in time");
+        }
     }
 
     /**
