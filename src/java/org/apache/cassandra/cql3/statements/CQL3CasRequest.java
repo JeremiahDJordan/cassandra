@@ -24,8 +24,10 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 import org.apache.commons.lang3.builder.ToStringBuilder;
 import org.apache.commons.lang3.builder.ToStringStyle;
@@ -62,6 +64,9 @@ import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.db.rows.Rows;
+import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -237,7 +242,7 @@ public class CQL3CasRequest implements CASRequest
         }
     }
 
-    private RegularAndStaticColumns columnsToRead()
+    private RegularAndStaticColumns columnsForConditions()
     {
         RegularAndStaticColumns allColumns = metadata.regularAndStaticColumns();
 
@@ -251,6 +256,20 @@ public class CQL3CasRequest implements CASRequest
         return new RegularAndStaticColumns(statics, regulars);
     }
 
+    /**
+     * The columns for the conditions, and those that an update without a condition needs the current values of.
+     */
+    private RegularAndStaticColumns columnsToRead()
+    {
+        RegularAndStaticColumns columns = columnsForConditions();
+        for (RowUpdate update : updates)
+        {
+            if (update.stmt.requiresRead())
+                columns = columns.mergeTo(update.stmt.columnsRequiringRead());
+        }
+        return columns;
+    }
+
     public SinglePartitionReadCommand readCommand(long nowInSec)
     {
         assert staticConditions != null || !conditions.isEmpty();
@@ -260,7 +279,8 @@ public class CQL3CasRequest implements CASRequest
 
         // With only a static condition, we still want to make the distinction between a non-existing partition and one
         // that exists (has some live data) but has not static content. So we query the first live row of the partition.
-        if (conditions.isEmpty())
+        NavigableSet<Clustering<?>> rows = rowsToRead();
+        if (rows.isEmpty())
             return SinglePartitionReadCommand.create(metadata,
                                                      nowInSec,
                                                      columnFilter,
@@ -270,8 +290,51 @@ public class CQL3CasRequest implements CASRequest
                                                      new ClusteringIndexSliceFilter(Slices.ALL, false),
                                                      PotentialTxnConflicts.ALLOW);
 
-        ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(conditions.navigableKeySet(), false);
+        ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(rows, false);
         return SinglePartitionReadCommand.create(metadata, nowInSec, key, columnFilter, filter);
+    }
+
+    /**
+     * The rows with conditions, and those with an update that needs their current values, such as {@code v = v + 1}.
+     */
+    private NavigableSet<Clustering<?>> rowsToRead()
+    {
+        NavigableSet<Clustering<?>> rows = new TreeSet<>(metadata.comparator);
+        rows.addAll(conditions.keySet());
+        for (RowUpdate update : updates)
+        {
+            if (!update.stmt.columnsRequiringRead().regulars.isEmpty())
+                rows.add(update.clustering);
+        }
+        return rows;
+    }
+
+    /**
+     * Leaves the rows and static columns that were only read for the updates out of the result of a request whose
+     * conditions aren't met.
+     */
+    public RowIterator withoutDataReadForUpdates(RowIterator partition)
+    {
+        ColumnFilter columns = ColumnFilter.selection(columnsForConditions());
+        return Transformation.apply(partition, new Transformation<RowIterator>()
+        {
+            private boolean hasRow;
+
+            @Override
+            protected Row applyToStatic(Row row)
+            {
+                Row filtered = row.filter(columns, metadata);
+                return filtered == null ? Rows.EMPTY_STATIC_ROW : filtered;
+            }
+
+            @Override
+            protected Row applyToRow(Row row)
+            {
+                boolean isResult = conditions.isEmpty() ? !hasRow : conditions.containsKey(row.clustering());
+                hasRow = true;
+                return isResult ? row : null;
+            }
+        });
     }
 
     /**
@@ -284,8 +347,9 @@ public class CQL3CasRequest implements CASRequest
         Map<Integer, SinglePartitionReadCommand> commands = new LinkedHashMap<>();
         commands.put(txnDataName(CAS_READ), readCommand(nowInSec));
 
+        NavigableSet<Clustering<?>> rows = rowsToRead();
         RegularAndStaticColumns columns = columnsToRead();
-        if (!columns.statics.isEmpty() && !conditions.isEmpty())
+        if (!columns.statics.isEmpty() && !rows.isEmpty())
         {
             ColumnFilter statics = ColumnFilter.selection(new RegularAndStaticColumns(columns.statics, Columns.NONE));
             ClusteringIndexNamesFilter noRows = new ClusteringIndexNamesFilter(BTreeSet.empty(metadata.comparator), false);
@@ -296,7 +360,7 @@ public class CQL3CasRequest implements CASRequest
         int index = 0;
         for (RowCondition condition : conditions.values())
         {
-            if (hasOwnRead(condition))
+            if (hasOwnRead(condition, rows.size()))
             {
                 ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(FBUtilities.singleton(condition.clustering, metadata.comparator), false);
                 commands.put(casRowReadName(index++), SinglePartitionReadCommand.create(metadata, nowInSec, key, regulars, filter));
@@ -305,9 +369,9 @@ public class CQL3CasRequest implements CASRequest
         return commands;
     }
 
-    private boolean hasOwnRead(RowCondition condition)
+    private static boolean hasOwnRead(RowCondition condition, int rowsToRead)
     {
-        return conditions.size() > 1 && !(condition instanceof ColumnsConditions);
+        return !(condition instanceof ColumnsConditions) && rowsToRead > 1;
     }
 
     /**
@@ -615,9 +679,10 @@ public class CQL3CasRequest implements CASRequest
         {
             txnConditions.add(staticConditions.asTxnCondition(txnDataName(CAS_READ)));
         }
+        int rowsToRead = rowsToRead().size();
         int index = 0;
         for (RowCondition condition : conditions.values())
-            txnConditions.add(condition.asTxnCondition(hasOwnRead(condition) ? casRowReadName(index++) : txnDataName(CAS_READ)));
+            txnConditions.add(condition.asTxnCondition(hasOwnRead(condition, rowsToRead) ? casRowReadName(index++) : txnDataName(CAS_READ)));
         // CAS forbids empty conditions
         checkState(!txnConditions.isEmpty());
         return txnConditions.size() == 1 ? txnConditions.get(0) : new TxnCondition.BooleanGroup(TxnCondition.Kind.AND, txnConditions);

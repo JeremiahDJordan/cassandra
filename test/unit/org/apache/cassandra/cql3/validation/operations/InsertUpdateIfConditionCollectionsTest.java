@@ -77,6 +77,32 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
     }
 
     @Test
+    public void testListOfRowWithoutCondition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, s int static, sl list<int> static, l list<int>, PRIMARY KEY (k, c))");
+        execute("INSERT INTO %s (k, c, s, sl, l) VALUES (0, 0, 1, [1, 2], [1, 2])");
+        execute("INSERT INTO %s (k, c, l) VALUES (0, 1, [1, 2])");
+
+        assertRows(execute("UPDATE %s SET l = l - [1] WHERE k = 0 AND c = 1 IF s = 1"), row(true));
+        assertRows(execute("SELECT c, l FROM %s"), row(0, list(1, 2)), row(1, list(2)));
+
+        assertRows(execute("UPDATE %s SET l[0] = 3 WHERE k = 0 AND c = 1 IF s = 1"), row(true));
+        assertRows(execute("SELECT c, l FROM %s"), row(0, list(1, 2)), row(1, list(3)));
+
+        assertRows(execute("BEGIN BATCH " +
+                           "UPDATE %1$s SET l = [5] WHERE k = 0 AND c = 0 IF l = [1, 2]; " +
+                           "UPDATE %1$s SET l = l - [3] WHERE k = 0 AND c = 1; " +
+                           "APPLY BATCH"), row(true));
+        assertRows(execute("SELECT c, l FROM %s"), row(0, list(5)), row(1, null));
+
+        assertRows(execute("BEGIN BATCH " +
+                           "UPDATE %1$s SET l = [6] WHERE k = 0 AND c = 0 IF l = [5]; " +
+                           "UPDATE %1$s SET sl = sl - [1] WHERE k = 0; " +
+                           "APPLY BATCH"), row(true));
+        assertRows(execute("SELECT c, sl, l FROM %s"), row(0, list(2), list(6)), row(1, list(2), null));
+    }
+
+    @Test
     public void testWholeUDT() throws Throwable
     {
         String typename = createType("CREATE TYPE %s (a int, b text)");
