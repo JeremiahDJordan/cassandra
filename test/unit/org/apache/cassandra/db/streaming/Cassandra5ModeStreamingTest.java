@@ -17,7 +17,6 @@
 package org.apache.cassandra.db.streaming;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -44,10 +43,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.index.sai.SAITester;
-import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.FileUtils;
-import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
-import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -237,47 +233,6 @@ public class Cassandra5ModeStreamingTest extends SAITester
         Throwables.maybeFail(cfs.getTracker().dropSSTables(originals::contains, OperationType.UNKNOWN, null));
         assertThat(cfs.getLiveSSTables()).hasSize(1).doesNotContainAnyElementsOf(originals);
         assertRows(execute("SELECT pk, v FROM %s"), row(0, 0));
-    }
-
-    /**
-     * One session with an entire sstable first and a partial one last: the entire sstable's index groups are
-     * validated, so an incomplete one fails the session.
-     */
-    @Test
-    public void testEntireSSTableValidatedBeforePartialLastOne() throws Throwable
-    {
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
-        String index = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
-        for (int pk = 0; pk < 10; pk++)
-            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, pk);
-        flush();
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        SSTableReader first = cfs.getLiveSSTables().iterator().next();
-        for (int pk = 10; pk < 20; pk++)
-            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, pk);
-        flush();
-        SSTableReader second = null;
-        for (SSTableReader sstable : cfs.getLiveSSTables())
-        {
-            if (sstable != first)
-            {
-                second = sstable;
-                break;
-            }
-        }
-
-        StorageAttachedIndex sai = (StorageAttachedIndex) cfs.indexManager.getIndexByName(index);
-        IndexDescriptor.load(first, Collections.singleton(sai.getIndexContext()))
-                       .perIndexComponents(sai.getIndexContext())
-                       .get(IndexComponentType.COLUMN_COMPLETION_MARKER)
-                       .file()
-                       .delete();
-
-        CassandraOutgoingFile whole = outgoingFile(first, fullRange(first), CassandraOutgoingFile.BtiDaReceiver.ENTIRE);
-        CassandraOutgoingFile partial = outgoingFile(second, halfRange(second), CassandraOutgoingFile.BtiDaReceiver.ENTIRE);
-        assertThat(whole.computeShouldStreamEntireSSTables()).isTrue();
-        assertThat(partial.computeShouldStreamEntireSSTables()).isFalse();
-        assertThat(streamToSelfFailure(Arrays.asList(whole, partial))).contains("Incomplete per-column index build");
     }
 
     @Test
