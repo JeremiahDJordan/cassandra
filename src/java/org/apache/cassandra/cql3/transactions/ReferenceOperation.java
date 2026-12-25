@@ -36,9 +36,11 @@ import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.accord.txn.TxnReferenceOperation;
+import org.apache.cassandra.service.accord.txn.TxnReferenceValue;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
+import static org.apache.cassandra.cql3.transactions.RowDataReference.checkIndexOrKey;
 import static org.apache.cassandra.db.marshal.CollectionType.Kind.MAP;
 import static org.apache.cassandra.schema.TableMetadata.UNDEFINED_COLUMN_NAME_MESSAGE;
 
@@ -102,11 +104,16 @@ public class ReferenceOperation
 
     public TxnReferenceOperation bindAndGet(QueryOptions options)
     {
+        TxnReferenceValue boundValue = value.bindAndGet(options);
+        // the value of this operation is the index
+        if (kind == TxnReferenceOperation.Kind.ListDiscarderByIndex)
+            checkIndexOrKey(((TxnReferenceValue.Constant) boundValue).getValue(), receiver);
+
         return new TxnReferenceOperation(kind,
                                          receiver, table,
-                                         key != null ? key.bindAndGet(options) : null,
+                                         key != null ? checkIndexOrKey(key.bindAndGet(options), receiver) : null,
                                          field != null ? field.bytes : null,
-                                         value.bindAndGet(options));
+                                         boundValue);
     }
 
     public static class Raw
