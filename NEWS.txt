@@ -97,6 +97,9 @@ New features
 
 Upgrading
 ---------
+    - A counter update that isn't coordinated by one of its replicas fails if its result doesn't reach the consistency
+      level. Before, the client was told that it had succeeded. As with any counter update that fails, it may have been
+      counted, so repeating it can count it twice. (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
