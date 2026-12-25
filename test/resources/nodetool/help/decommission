@@ -6,6 +6,7 @@ SYNOPSIS
                 [(-pw <password> | --password <password>)]
                 [(-pwf <passwordFilePath> | --password-file <passwordFilePath>)]
                 [(-u <username> | --username <username>)] decommission [(-f | --force)]
+                [--skip-accord-wait]
 
 OPTIONS
         -f, --force
@@ -23,6 +24,10 @@ OPTIONS
 
         -pwf <passwordFilePath>, --password-file <passwordFilePath>
             Path to the JMX password file
+
+        --skip-accord-wait
+            Leave without waiting until Accord no longer needs this node.
+            Accord transactions can fail afterwards
 
         -u <username>, --username <username>
             Remote jmx agent username

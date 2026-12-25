@@ -110,6 +110,46 @@ No data is removed automatically from the node being decommissioned, so
 if you want to put the node back into service at a different token on
 the ring, it should be removed manually.
 
+If there are tables that use Accord transactions, `nodetool decommission`
+waits before its last step until the remaining nodes no longer need the
+node for them. This needs a response from every replica of these tables.
+If one of them is down, the decommission is refused. If one goes down
+during the wait, the decommission fails, usually after one or two times
+`accord.range_syncpoint_timeout`. Restart the replica and run
+`nodetool decommission` again to resume, or run
+`nodetool abortdecommission`.
+
+The same goes for a node that has left without this wait, through
+`nodetool removenode`, `nodetool assassinate` or `--skip-accord-wait`. It
+can't respond any more, but the epochs from before still need it.
+
+A node that doesn't return can be marked stale with `nodetool accord
+mark_stale`, and is then not waited for. This is not possible if fewer
+than a quorum of the replicas would be left in one of these epochs,
+which is always the case with a replication factor of 2. Then the epochs
+can't be completed any more, and further nodes can only leave with
+`--skip-accord-wait`. This stays so if the node is unregistered. If a
+node has just restarted, it can take a minute until it knows which
+epochs are still needed. The error of the decommission names the nodes
+and says whether they can be marked.
+
+If all replicas are up but don't catch up, the wait goes on. To stop it,
+restart the node that leaves, then resume or abort the decommission. With
+`--skip-accord-wait` the node leaves without waiting, and transactions can
+fail afterwards.
+
+Once the node has left, it marks itself stale, as it is still needed for
+the last epochs otherwise. If that fails, it logs a warning with the
+reason. This can also be a keyspace without Accord tables with a
+replication factor of 1, if another node is marked stale.
+
+The decommission is refused if the node could not be marked, because too
+few other replicas would remain. This is the case with a replication
+factor of 1, or of 3 if another replica of the same ranges is already
+stale. It fails before its last step if such a replica is marked during
+the wait. With `--skip-accord-wait` the node can leave anyway, but
+transactions on the keys of these ranges time out afterwards.
+
 == Moving nodes
 
 When `num_tokens: 1` it's possible to move the node position in the ring

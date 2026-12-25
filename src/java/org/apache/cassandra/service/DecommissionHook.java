@@ -69,7 +69,8 @@ package org.apache.cassandra.service;
  * {@code nodetool decommission} is rejected rather than making a second pass. A decommission that
  * fails <i>before</i> the leave sequence finishes never reaches the hooks at all, so a later retry
  * runs them for the first time. That is not an across-restarts guarantee: if the process is killed
- * while a hook is still working, a later run may start every hook again. A hook that cannot
+ * while a hook is still working, a cluster with a metadata log refuses the node at its next start, so
+ * the hook never completes. Without one a later run may start every hook again. A hook that cannot
  * tolerate that must make itself idempotent.
  *
  * If a hook fails, the remaining hooks still run and the decommission still completes -- by this

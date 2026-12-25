@@ -464,6 +464,16 @@ New features
 
 Upgrading
 ---------
+    - In clusters with tables that use Accord transactions, nodetool decommission waits before its last step until the
+      other nodes no longer need the node for Accord. This needs a response from every replica of these tables. The
+      decommission is refused if one of them is down, and fails if one goes down meanwhile. It can then be resumed or
+      aborted. A replica marked with nodetool accord mark_stale is not waited for. A node that left through removenode,
+      assassinate or --skip-accord-wait has to be marked as well before the next decommission. With a replication factor
+      of 2 this is not possible, and further nodes can only leave with --skip-accord-wait. The decommission is also
+      refused if too few other replicas would remain, which is the case with a replication factor of 1, and of 3 if
+      another replica is marked stale. The new option --skip-accord-wait leaves without waiting and without these
+      checks, and transactions on the keys that the node owned can time out afterwards. Once the node has left, it marks
+      itself stale.
     - nodetool decommission, move and removenode now fail if a step is blocked because replicas did not acknowledge the
       previous one in time, or if the operation was cancelled meanwhile. They reported success before. A blocked
       decommission or move can be resumed or aborted, a blocked removenode has to be aborted and run again.
