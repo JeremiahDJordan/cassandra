@@ -64,6 +64,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.discovery.Discovery;
 import org.apache.cassandra.tcm.discovery.SurveyRequest;
 import org.apache.cassandra.tcm.discovery.SurveyResponse;
@@ -83,6 +84,7 @@ import org.apache.cassandra.tcm.sequences.InProgressSequences;
 import org.apache.cassandra.tcm.sequences.ReconfigureCMS;
 import org.apache.cassandra.tcm.sequences.ReplaceSameAddress;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.AccordUnmarkStale;
 import org.apache.cassandra.tcm.transformations.PrepareJoin;
 import org.apache.cassandra.tcm.transformations.PrepareReplace;
 import org.apache.cassandra.tcm.transformations.UnsafeJoin;
@@ -666,9 +668,14 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 if (isReplacing)
                     ReconfigureCMS.maybeReconfigureCMS(metadata, DatabaseDescriptor.getReplaceAddress());
 
+                Transformation transformation = initialTransformation.get();
+                // a node that left was marked stale for Accord, and can return with the same id
+                if (metadata.accordNodeInfos.stale().contains(AccordTopology.tcmIdToAccord(self)))
+                    ClusterMetadataService.instance().commit(new AccordUnmarkStale(Collections.singleton(self)));
+
                 // if this throws startup is aborted and operator needs to restart, in that case the IPS is resumed if
                 // it was successfully committed
-                ClusterMetadataService.instance().commit(initialTransformation.get());
+                ClusterMetadataService.instance().commit(transformation);
                 // When Accord starts up it needs to check for any historic epochs that it needs to know about (in order
                 // to handle pending transactions), in order to know what nodes to check with it needs to know what the
                 // settled placement is (so it knows what peers to reach out to).

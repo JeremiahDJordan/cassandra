@@ -31,6 +31,10 @@ public class Decommission extends AbstractCommand
             description = "Force decommission of this node even when it reduces the number of replicas to below configured RF")
     private boolean force = false;
 
+    @Option(names = { "--skip-accord-wait" },
+            description = "Leave without waiting until Accord no longer needs this node. Accord transactions can fail afterwards")
+    private boolean skipAccordWait = false;
+
     @Override
     public void execute(NodeProbe probe)
     {
@@ -46,7 +50,10 @@ public class Decommission extends AbstractCommand
                 probe.output().out.println("Node was already decommissioned.");
                 return;
             }
-            probe.decommission(force);
+            if (skipAccordWait)
+                probe.decommission(force, true);
+            else
+                probe.decommission(force);
         } catch (InterruptedException e)
         {
             throw new RuntimeException("Error decommissioning node", e);

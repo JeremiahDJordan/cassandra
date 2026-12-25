@@ -541,6 +541,13 @@ public interface StorageServiceMBean extends NotificationEmitter
      * @param force Decommission even if this will reduce N to be less than RF.
      */
     public void decommission(boolean force) throws InterruptedException;
+
+    /**
+     * transfer this node's data to other machines and remove it from service.
+     * @param force Decommission even if this will reduce N to be less than RF.
+     * @param skipAccordWait Leave without waiting until Accord no longer needs this node.
+     */
+    public void decommission(boolean force, boolean skipAccordWait) throws InterruptedException;
     public void abortDecommission(String nodeId);
     /**
      * Returns whether a node has failed to decommission.

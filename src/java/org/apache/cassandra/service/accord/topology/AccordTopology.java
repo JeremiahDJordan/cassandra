@@ -65,6 +65,7 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.DataPlacements;
 import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
@@ -329,13 +330,17 @@ public class AccordTopology
     public static AccordEndpointInfos directoryToMapping(long epoch, Directory directory, AccordNodeInfos nodeInfos)
     {
         AccordEndpointInfos.Builder builder = AccordEndpointInfos.builder(epoch, directory.peerIds().size() + directory.removedNodes().size(), nodeInfos);
-        for (NodeId id : directory.peerIds())
-            builder.add(directory.endpoint(id), tcmIdToAccord(id));
-
         // There are cases where nodes are removed from the cluster (host replacement, decom, etc.), but inflight events
         // may still be happening; keep the ids around so pending events do not fail with a mapping error
         for (Directory.RemovedNode removedNode : directory.removedNodes())
             builder.removed(removedNode.endpoint, tcmIdToAccord(removedNode.id));
+
+        for (NodeId id : directory.peerIds())
+        {
+            // a node that has left does not respond, though it is not marked down until gossip notices
+            if (directory.peerState(id) == NodeState.LEFT) builder.removed(directory.endpoint(id), tcmIdToAccord(id));
+            else builder.add(directory.endpoint(id), tcmIdToAccord(id));
+        }
         return builder.build();
     }
 

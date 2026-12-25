@@ -114,7 +114,7 @@ public class HintedHandoffAddRemoveNodesTest extends TestBaseImpl
     {
         // only the transfer dispatches the hint
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.HINT_DISPATCH_INTERVAL_MS, TimeUnit.HOURS.toMillis(1));
-             Cluster cluster = builder().withNodes(2)
+             Cluster cluster = builder().withNodes(3)
                                         .withConfig(config -> config.with(NETWORK, GOSSIP)
                                                                     // Just to make test pass faster
                                                                     .set("progress_barrier_min_consistency_level", NODE_LOCAL)
@@ -122,7 +122,7 @@ public class HintedHandoffAddRemoveNodesTest extends TestBaseImpl
                                         .withoutVNodes()
                                         .start())
         {
-            cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"));
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.decom_accord_hint_test (key int PRIMARY KEY, value int) WITH " + TransactionalMode.full.asCqlParam()));
             ClusterUtils.awaitAccordEpochReady(cluster, ClusterUtils.getCurrentEpoch(cluster.get(1)).getEpoch());
 
