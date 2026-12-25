@@ -3573,6 +3573,12 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         SingleNodeSequences.decommission(true, force);
     }
 
+    @Override
+    public void decommission(boolean force, boolean skipAccordWait)
+    {
+        SingleNodeSequences.decommission(true, force, skipAccordWait);
+    }
+
     public void abortDecommission(String nodeId)
     {
         SingleNodeSequences.abortDecommission(nodeId);

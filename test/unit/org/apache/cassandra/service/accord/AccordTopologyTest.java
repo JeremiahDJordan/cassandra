@@ -28,10 +28,12 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import accord.api.TopologySorter;
 import accord.local.Node;
 import accord.local.Node.Id;
 import accord.topology.Shard;
 import accord.topology.Topology;
+import accord.utils.SortedArrays.SortedArrayList;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.IPartitioner;
@@ -44,10 +46,15 @@ import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
+import org.apache.cassandra.service.accord.topology.AccordEndpointInfos;
 import org.apache.cassandra.service.accord.topology.AccordNodeInfos;
 import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.membership.NodeAddresses;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.membership.NodeVersion;
 
 import static org.apache.cassandra.cql3.statements.schema.CreateTableStatement.parse;
 import static org.apache.cassandra.service.accord.AccordTopologyUtils.NODE_LIST;
@@ -91,6 +98,41 @@ public class AccordTopologyTest
                                          Shard.create(AccordTopology.fullRange(tableId, partitioner), NODE_LIST, NODE_SET));
 
         Assert.assertEquals(expected, topology);
+    }
+
+    @Test
+    public void nodeThatLeftIsUnavailable()
+    {
+        List<Range<Token>> ranges = ImmutableList.of(range(-100, 0),
+                                                     range(0, 100),
+                                                     range(100, -100));
+        ClusterMetadata metadata = configureCluster(ranges, Keyspaces.of(keyspace)).transformer()
+                                                                                   .withNodeState(new NodeId(1), NodeState.LEFT)
+                                                                                   .withNodeState(new NodeId(2), NodeState.LEFT)
+                                                                                   .markStaleReplicas(new SortedArrayList<>(new Id[] { new Id(2) }))
+                                                                                   .build().metadata;
+        AccordEndpointInfos mapping = AccordTopology.directoryToMapping(1, metadata.directory, metadata.accordNodeInfos);
+        for (int i = 1; i <= 2; i++)
+            Assert.assertEquals(TopologySorter.NodeStatus.UNAVAILABLE, mapping.nodeStatus(new Id(i)).accordStatus);
+    }
+
+    @Test
+    public void nodeThatLeftKeepsReusedAddress()
+    {
+        List<Range<Token>> ranges = ImmutableList.of(range(-100, 0),
+                                                     range(0, 100),
+                                                     range(100, -100));
+        ClusterMetadata metadata = configureCluster(ranges, Keyspaces.of(keyspace));
+        NodeId first = new NodeId(1);
+        NodeAddresses addresses = metadata.directory.getNodeAddresses(first);
+        metadata = metadata.transformer().unregister(first).register(addresses, metadata.directory.location(first), NodeVersion.CURRENT).build().metadata;
+        NodeId second = metadata.directory.peerId(addresses.broadcastAddress);
+        Assert.assertNotEquals(first, second);
+
+        metadata = metadata.transformer().withNodeState(second, NodeState.LEFT).build().metadata;
+        AccordEndpointInfos mapping = AccordTopology.directoryToMapping(1, metadata.directory, metadata.accordNodeInfos);
+        Assert.assertEquals(AccordTopology.tcmIdToAccord(second), mapping.mappedIdOrNull(addresses.broadcastAddress));
+        Assert.assertEquals(addresses.broadcastAddress, mapping.mappedEndpointOrNull(AccordTopology.tcmIdToAccord(first)));
     }
 
     @Test
