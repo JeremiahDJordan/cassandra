@@ -378,6 +378,9 @@ Upgrading
     - ALTER TABLE ... WITH transactional_mode is refused if it starts a migration and the node that gets the statement
       has paxos_variant: v1, the default. Set v2 on all nodes first. Before, the migration started, and conditional
       writes and SERIAL reads of the table failed until all nodes had been restarted with v2. (CASSANDRA-XXXXX)
+    - A node that starts with a new address waits until it finds a majority of the CMS members. Before, the start
+      failed after five rounds of discovery_timeout. The log says once a minute at most which members it knows
+      and has found. (CASSANDRA-XXXXX)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first

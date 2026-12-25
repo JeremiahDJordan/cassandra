@@ -78,11 +78,26 @@ public abstract class CMSRediscoveryTestBase extends TestBaseImpl
     @Test
     public void testNewCMSDiscovery() throws IOException, ExecutionException, InterruptedException
     {
+        testNewCMSDiscovery(0);
+    }
+
+    /**
+     * The last node goes on searching until enough CMS members are up.
+     */
+    @Test
+    public void testNewCMSDiscoveryWithLateMembers() throws IOException, ExecutionException, InterruptedException
+    {
+        testNewCMSDiscovery(30);
+    }
+
+    private void testNewCMSDiscovery(int delaySeconds) throws IOException, ExecutionException, InterruptedException
+    {
         int clusterSize = clusterSize();
         int cmsSize = cmsSize();
         try (Cluster cluster = builder().withNodes(clusterSize)
                                         .withConfig(config -> config.with(NETWORK, GOSSIP)
-                                                                    .set("progress_barrier_backoff", "50ms"))
+                                                                    .set("progress_barrier_backoff", "50ms")
+                                                                    .set("discovery_timeout", "1s"))
                                         .createWithoutStarting())
         {
             ExecutorService executor = Executors.newFixedThreadPool(clusterSize);
@@ -148,13 +163,15 @@ public abstract class CMSRediscoveryTestBase extends TestBaseImpl
             for (IInvokableInstance inst : cluster)
             {
                 Future<Boolean> f = executor.submit(() -> {
+                    if (inst.config().num() < clusterSize)
+                        TimeUnit.SECONDS.sleep(delaySeconds);
                     inst.startup();
                     return true;
                 });
                 startups.add(f);
             }
 
-            FBUtilities.waitOnFutures(startups, 60, TimeUnit.SECONDS);
+            FBUtilities.waitOnFutures(startups, 60 + delaySeconds, TimeUnit.SECONDS);
             ClusterUtils.waitForCMSToQuiesce(cluster, n1);
 
             // wait until each node's STARTUP transformation has been enacted by all nodes
