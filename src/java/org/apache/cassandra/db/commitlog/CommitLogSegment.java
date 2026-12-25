@@ -199,8 +199,10 @@ public abstract class CommitLogSegment
                 return null;
             }
 
+            // Note the last byte of the entry. A flush marks its range clean including both bounds, and the start of
+            // the entry can be the upper bound of one flush, its end the lower bound of the next.
             for (PartitionUpdate update : mutation.getPartitionUpdates())
-                coverInMap(tableDirty, update.metadata().id, position);
+                coverInMap(tableDirty, update.metadata().id, position + size - 1);
 
             return new Allocation(this, opGroup, position, (ByteBuffer) buffer.duplicate().position(position).limit(position + size));
         }
