@@ -410,8 +410,8 @@ public abstract class SSTable
         {
             Set<Component> registered = componentsInTOC();
             componentsToRemove.retainAll(registered);
-            registered.removeAll(componentsToRemove);
-            TOCComponent.rewriteTOC(descriptor, registered);
+            if (registered.removeAll(componentsToRemove))
+                TOCComponent.rewriteTOC(descriptor, registered);
         }
         finally
         {
