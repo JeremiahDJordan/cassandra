@@ -1834,6 +1834,48 @@ public abstract class AccordCQLTestBase extends AccordTestBase
     }
 
     @Test
+    public void testNullMultiCellListElementConditions() throws Exception
+    {
+        testNullListElementConditions("list<int>");
+    }
+
+    @Test
+    public void testNullFrozenListElementConditions() throws Exception
+    {
+        testNullListElementConditions("frozen<list<int>>");
+    }
+
+    private void testNullListElementConditions(String type) throws Exception
+    {
+        test("CREATE TABLE " + qualifiedAccordTableName + " (k int PRIMARY KEY, v int, int_list " + type + ") WITH transactional_mode='" + transactionalMode + "'",
+             cluster ->
+             {
+                 cluster.coordinator(1).execute("INSERT INTO " + qualifiedAccordTableName + " (k, v) VALUES (0, 0);", ConsistencyLevel.ALL);
+                 cluster.coordinator(1).execute("INSERT INTO " + qualifiedAccordTableName + " (k, v, int_list) VALUES (1, 0, [1, 2]);", ConsistencyLevel.ALL);
+
+                 String update = "BEGIN TRANSACTION\n" +
+                                 "  LET row1 = (SELECT * FROM " + qualifiedAccordTableName + " WHERE k = ?);\n" +
+                                 "  SELECT row1.v;\n" +
+                                 "  IF row1.int_list[?] IS NULL THEN\n" +
+                                 "    UPDATE " + qualifiedAccordTableName + " SET v = 1 WHERE k = ?;\n" +
+                                 "  END IF\n" +
+                                 "COMMIT TRANSACTION";
+                 String check = "SELECT v FROM " + qualifiedAccordTableName + " WHERE k = ";
+
+                 // no list
+                 assertRowEqualsWithPreemptedRetry(cluster, new Object[] { 0 }, update, 0, 0, 0);
+                 assertRowSerial(cluster, check + 0, row(1));
+
+                 assertRowEqualsWithPreemptedRetry(cluster, new Object[] { 0 }, update, 1, 1, 1);
+                 assertRowSerial(cluster, check + 1, row(0));
+                 // past the end of the list
+                 assertRowEqualsWithPreemptedRetry(cluster, new Object[] { 0 }, update, 1, 2, 1);
+                 assertRowSerial(cluster, check + 1, row(1));
+             }
+        );
+    }
+
+    @Test
     public void testNullMultiCellSetConditions() throws Exception
     {
         testNullSetConditions("CREATE TABLE " + qualifiedAccordTableName + " (k int PRIMARY KEY, int_set set<int>) WITH transactional_mode='" + transactionalMode + "'");

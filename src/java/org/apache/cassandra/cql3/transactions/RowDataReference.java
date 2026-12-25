@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.cql3.transactions;
 
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 
@@ -50,7 +51,9 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.accord.txn.TxnReference;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.apache.cassandra.cql3.statements.RequestValidations.checkBindValueSet;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkNotNull;
+import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
 
 public class RowDataReference extends Term.NonTerminal
 {
@@ -179,7 +182,23 @@ public class RowDataReference extends Term.NonTerminal
         if (fieldPath != null)
             return fieldPath;
 
-        return elementPath != null ? CellPath.create(elementPath.bindAndGet(context)) : null;
+        return elementPath != null ? CellPath.create(checkIndexOrKey(elementPath.bindAndGet(context), column)) : null;
+    }
+
+    /**
+     * Refuses an index or key of a collection element that would fail the transaction each time it is executed.
+     */
+    static ByteBuffer checkIndexOrKey(ByteBuffer indexOrKey, ColumnMetadata column)
+    {
+        checkNotNull(indexOrKey, "Invalid null value for element selection on %s", column.name);
+        checkBindValueSet(indexOrKey, "Invalid unset value for element selection on %s", column.name);
+        if (column.type instanceof ListType)
+        {
+            checkTrue(indexOrKey.hasRemaining(), "Invalid empty value for element selection on %s", column.name);
+            int index = ByteBufferUtil.toInt(indexOrKey);
+            checkTrue(index >= 0, "Invalid negative list index %d", index);
+        }
+        return indexOrKey;
     }
 
     public TxnReference toTxnReference(FunctionContext context)

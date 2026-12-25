@@ -684,6 +684,15 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             checkTrue(returningSelect.select.getLimit(options) == DataLimits.NO_LIMIT, NO_PARTITION_IN_CLAUSE_WITH_LIMIT, "SELECT", returningSelect.select.source);
         }
 
+        // bound before the transaction starts, so that it isn't executed if an element is invalid
+        List<TxnReference> returning = null;
+        if (returningReferences != null)
+        {
+            returning = new ArrayList<>(returningReferences.size());
+            for (RowDataReference reference : returningReferences)
+                returning.add(reference.toTxnReference(options));
+        }
+
         Txn txn = createTxn(state.getClientState(), options);
         if (txn == null)
             return new ResultMessage.Void();
@@ -743,9 +752,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
 
             for (int i = 0; i < returningReferences.size(); i++)
             {
-                RowDataReference reference = returningReferences.get(i);
-                TxnReference txnReference = reference.toTxnReference(options);
-                ByteBuffer buffer = txnReference.asColumn().toByteBuffer(data, resultType.get(i));
+                ByteBuffer buffer = returning.get(i).asColumn().toByteBuffer(data, resultType.get(i));
                 result.add(buffer);
             }
 
