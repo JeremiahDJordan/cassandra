@@ -43,7 +43,9 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 
@@ -196,10 +198,10 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             synchronized (contextsLock)
             {
                 contexts = new ArrayList<>(contextManager.allContexts());
-                Map<Descriptor, SSTableReader> canonical = canonicalSSTables(baseCfs);
+                ListMultimap<Descriptor, SSTableReader> readers = currentReaders(baseCfs);
                 contexts.forEach(context -> {
                     var components = context.usedPerSSTableComponents();
-                    canonical.getOrDefault(context.descriptor(), context.sstable).unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
+                    unregisterComponents(readers, context.sstable, components.allAsCustomComponents(), baseCfs.getTracker());
                 });
 
                 contextManager.clear();
@@ -212,16 +214,35 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     }
 
     /**
-     * The readers to unregister the components of dropped indexes from. The indexes can have an older reader of an SSTable,
-     * and a running compaction puts another one in the live set. The canonical reader must not keep components whose files
-     * are gone, as a compaction of the SSTable records how many files it has.
+     * The readers to unregister the components of dropped indexes from: the canonical reader of each SSTable and, if a
+     * running compaction has moved its start, the one in the live set. The compaction and later ones record how many files
+     * these readers have, so they must not keep components whose files are gone.
      */
-    static Map<Descriptor, SSTableReader> canonicalSSTables(ColumnFamilyStore cfs)
+    static ListMultimap<Descriptor, SSTableReader> currentReaders(ColumnFamilyStore cfs)
     {
-        Map<Descriptor, SSTableReader> canonical = new HashMap<>();
+        ListMultimap<Descriptor, SSTableReader> readers = ArrayListMultimap.create();
         for (SSTableReader sstable : cfs.getSSTables(SSTableSet.CANONICAL))
-            canonical.put(sstable.descriptor, sstable);
-        return canonical;
+            readers.put(sstable.descriptor, sstable);
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+        {
+            List<SSTableReader> canonical = readers.get(sstable.descriptor);
+            if (canonical.isEmpty() || canonical.get(0) != sstable)
+                readers.put(sstable.descriptor, sstable);
+        }
+        return readers;
+    }
+
+    /**
+     * Unregisters the components with the {@link #currentReaders} of the SSTable, or with the provided reader, which an
+     * index still has, if there are none.
+     */
+    static void unregisterComponents(ListMultimap<Descriptor, SSTableReader> readers, SSTableReader indexed, Collection<Component> components, Tracker tracker)
+    {
+        List<SSTableReader> current = readers.get(indexed.descriptor);
+        if (current.isEmpty())
+            indexed.unregisterComponents(components, tracker);
+        for (SSTableReader sstable : current)
+            sstable.unregisterComponents(components, tracker);
     }
 
     @Override
@@ -903,10 +924,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
      */
     static void removeApacheIndexComponents(ColumnFamilyStore cfs, String indexName)
     {
-        // The canonical readers first, see canonicalSSTables
-        Set<SSTableReader> sstables = Sets.newHashSet(cfs.getSSTables(SSTableSet.CANONICAL));
-        sstables.addAll(cfs.getLiveSSTables());
-        for (SSTableReader sstable : sstables)
+        for (SSTableReader sstable : currentReaders(cfs).values())
         {
             Set<Component> components = apacheIndexComponents(sstable, indexName);
             if (components.isEmpty())
