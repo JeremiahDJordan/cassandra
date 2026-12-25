@@ -33,6 +33,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
 import org.apache.cassandra.gms.IFailureDetectionEventListener;
 import org.apache.cassandra.gms.VersionedValue;
@@ -126,6 +127,8 @@ public class PaxosCleanupSession extends AsyncFuture<Void> implements Runnable,
     public void run()
     {
         setSession(this);
+        Gossiper.instance.register(this);
+        addListener(() -> Gossiper.instance.unregister(this));
         startNextOrFinish();
         if (!isDone())
             timeout = TimeoutTask.schedule(this);
@@ -141,6 +144,9 @@ public class PaxosCleanupSession extends AsyncFuture<Void> implements Runnable,
 
     private synchronized void startNextOrFinish()
     {
+        if (isDone())
+            return;
+
         InetAddressAndPort endpoint = pendingCleanups.poll();
 
         if (endpoint == null)
@@ -175,6 +181,10 @@ public class PaxosCleanupSession extends AsyncFuture<Void> implements Runnable,
 
     private synchronized void finish(InetAddressAndPort from, PaxosCleanupResponse finished)
     {
+        // the session can fail while a response is on its way
+        if (isDone())
+            return;
+
         Preconditions.checkArgument(from.equals(inProgress), "Received unexpected cleanup complete response from %s for session %s. Expected %s", from, session, inProgress);
         inProgress = null;
 
@@ -199,7 +209,7 @@ public class PaxosCleanupSession extends AsyncFuture<Void> implements Runnable,
     {
         // don't fail if we've already completed the cleanup for the unavailable endpoint,
         // if it's something that affects availability, the ongoing sessions will fail themselves
-        if (!pendingCleanups.contains(unavailable))
+        if (!pendingCleanups.contains(unavailable) && !unavailable.equals(inProgress))
             return;
 
         fail(String.format("Paxos cleanup session %s failed after %s %s", session, unavailable, reason));
