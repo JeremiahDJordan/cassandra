@@ -216,6 +216,10 @@ class ViewBuilder
 
     private void finish()
     {
+        // Nothing builds the view again once it is marked, so its rows have to be on disk before. Those that aren't applied
+        // here yet, or are for other replicas, are in the batchlog. It comes first, as a batch is only deleted once applied.
+        SystemKeyspace.forceBlockingFlush(SystemKeyspace.BATCHES);
+        baseCfs.keyspace.getColumnFamilyStore(view.name).forceBlockingFlush(ColumnFamilyStore.FlushReason.VIEW_BUILD_COMPLETED);
         logger.debug("Marking view({}.{}) as built after covering {} keys ", ksName, view.name, keysBuilt);
         SystemKeyspace.finishViewBuildStatus(ksName, view.name);
         updateDistributed();
