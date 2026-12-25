@@ -422,7 +422,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             if (keyspace.name.equals(SchemaConstants.SYSTEM_KEYSPACE_NAME) || keyspace.name.equals(SchemaConstants.ACCORD_KEYSPACE_NAME))
                 continue;
 
-            for (TableMetadata cfm : keyspace.tables)
+            for (TableMetadata cfm : keyspace.tablesAndViews())
             {
                 ColumnFamilyStore.scrubDataDirectories(cfm);
             }
