@@ -21,7 +21,6 @@
 
 package org.apache.cassandra.index.sai;
 
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -384,7 +383,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         // there is nothing to commit. Close() effectively abort the transaction.
         txn.close();
 
-        Set<StorageAttachedIndex> incomplete = group.onSSTableChanged(Collections.emptyList(), Collections.singleton(sstable), existing, false);
+        Set<StorageAttachedIndex> incomplete = group.onSSTableBuilt(sstable, existing, false);
         if (!incomplete.isEmpty())
         {
             // If this occurs during an initial index build, there is only one index in play, and
