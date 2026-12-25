@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Replay the commit log before messaging listens (CASSANDRA-XXXXX)
  * Don't wait forever for a node that restarts while it streams for removenode (CASSANDRA-XXXXX)
  * Apply the writes of Accord transactions if a materialized view can't be updated (CASSANDRA-XXXXX)
  * Say which tables nodetool rebuild leaves out because they use Accord (CASSANDRA-XXXXX)

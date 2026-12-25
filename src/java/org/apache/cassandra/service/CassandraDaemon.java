@@ -82,6 +82,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Locator;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.DefaultNameFactory;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.StartupClusterConnectivityChecker;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -278,17 +279,17 @@ public class CassandraDaemon
         try
         {
             disableAutoCompaction(Schema.instance.localKeyspaces().names());
-            Startup.initialize(DatabaseDescriptor.getSeeds());
+            Startup.initialize(DatabaseDescriptor.getSeeds(),
+                               p -> p,
+                               beforeFlush -> {
+                                   snapshotSystemKeyspaces();
+                                   replayCommitLog(beforeFlush);
+                               },
+                               () -> MessagingService.instance().waitUntilListeningUnchecked());
             disableAutoCompaction(Schema.instance.distributedKeyspaces().names());
             CMSOperations.initJmx();
             AccordOperations.initJmx();
-            NodeState nodeStateForLocalAddress = ClusterMetadata.current().myNodeState();
-            // If another node with the same address was previously a member and was decommissioned, it can be
-            // present in ClusterMetadata with a LEFT state. That should not trigger _this_ node to update
-            // RegistrationStatus. During the startup process the old node will be expunged and this node
-            // will register, prompting another call to onRegistration.
-            if (nodeStateForLocalAddress != null && nodeStateForLocalAddress != NodeState.LEFT)
-                RegistrationStatus.instance.onRegistration();
+            maybeSetRegistered();
         }
         catch (InterruptedException | ExecutionException | IOException e)
         {
@@ -299,27 +300,7 @@ public class CassandraDaemon
             exitOrFail(e.returnCode, e.getMessage(), e.getCause());
         }
 
-        // SnapshotManager is started after Startup.initialize so that ClusterMetadata is available,
-        // allowing SnapshotLoader to resolve tableId for pre-2.1 tables via ColumnFamilyStore.
-        // This means ephemeral/expired snapshot cleanup now runs later in startup than before
-        // CASSANDRA-21173. No default StartupChecks depend on snapshot state, but custom
-        // StartupCheck implementations that check disk space may observe stale snapshots.
-        SnapshotManager.instance.start(false);
-        SnapshotManager.instance.clearExpiredSnapshots();
-        SnapshotManager.instance.clearEphemeralSnapshots();
-        SnapshotManager.instance.resumeSnapshotCleanup();
-        SnapshotManager.instance.registerMBean();
-
         QueryProcessor.registerStatementInvalidatingListener();
-
-        try
-        {
-            SystemKeyspace.snapshotOnVersionChange();
-        }
-        catch (Throwable e)
-        {
-            exitOrFail(StartupException.ERR_WRONG_DISK_STATE, e.getMessage(), e.getCause());
-        }
 
         // We need to persist this as soon as possible after startup checks.
         // This should be the first write to SystemKeyspace (CASSANDRA-11742)
@@ -353,30 +334,9 @@ public class CassandraDaemon
             }
         }
 
-        // Replay any CommitLogSegments found on disk
-        PaxosState.initializeTrackers();
-
-        // replay the log if necessary
-        try
-        {
-            CommitLog.instance.recoverSegmentsOnDisk();
-            NodeId self = ClusterMetadata.current().myNodeId();
-            if (self != NodeId.UNREGISTERED)
-                AccordService.localStartup(self);
-        }
-        catch (IOException e)
-        {
-            throw new RuntimeException(e);
-        }
-
-        try
-        {
-            PaxosState.maybeRebuildUncommittedState();
-        }
-        catch (IOException e)
-        {
-            throw new RuntimeException(e);
-        }
+        NodeId self = ClusterMetadata.current().myNodeId();
+        if (self != NodeId.UNREGISTERED)
+            AccordService.localStartup(self);
 
         // Clean up system.size_estimates entries left lying around from missed keyspace drops (CASSANDRA-14905)
         SystemKeyspace.clearAllEstimates();
@@ -455,6 +415,62 @@ public class CassandraDaemon
 
         PaxosState.startAutoRepairs();
         completeSetup();
+    }
+
+    private void snapshotSystemKeyspaces()
+    {
+        // SnapshotManager is started once Startup.initialize has made ClusterMetadata available,
+        // allowing SnapshotLoader to resolve tableId for pre-2.1 tables via ColumnFamilyStore.
+        // This means ephemeral/expired snapshot cleanup now runs later in startup than before
+        // CASSANDRA-21173. No default StartupChecks depend on snapshot state, but custom
+        // StartupCheck implementations that check disk space may observe stale snapshots.
+        SnapshotManager.instance.start(false);
+        SnapshotManager.instance.clearExpiredSnapshots();
+        SnapshotManager.instance.clearEphemeralSnapshots();
+        SnapshotManager.instance.resumeSnapshotCleanup();
+        SnapshotManager.instance.registerMBean();
+
+        try
+        {
+            SystemKeyspace.snapshotOnVersionChange();
+        }
+        catch (Throwable e)
+        {
+            exitOrFail(StartupException.ERR_WRONG_DISK_STATE, e.getMessage(), e.getCause());
+        }
+    }
+
+    /**
+     * Applies the writes of the commit log. This has to be done before messaging listens, as a peer could otherwise
+     * read from this node, or have it update a counter, without those writes.
+     *
+     * @param beforeFlush runs once the writes are applied, before the replayed tables are flushed
+     */
+    public static void replayCommitLog(Runnable beforeFlush)
+    {
+        disableAutoCompaction(Schema.instance.distributedKeyspaces().names());
+        maybeSetRegistered();
+        PaxosState.initializeTrackers();
+        try
+        {
+            CommitLog.instance.recoverSegmentsOnDisk(beforeFlush);
+            PaxosState.maybeRebuildUncommittedState();
+        }
+        catch (IOException e)
+        {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static void maybeSetRegistered()
+    {
+        NodeState nodeStateForLocalAddress = ClusterMetadata.current().myNodeState();
+        // If another node with the same address was previously a member and was decommissioned, it can be
+        // present in ClusterMetadata with a LEFT state. That should not trigger _this_ node to update
+        // RegistrationStatus. During the startup process the old node will be expunged and this node
+        // will register, prompting another call to onRegistration.
+        if (nodeStateForLocalAddress != null && nodeStateForLocalAddress != NodeState.LEFT)
+            RegistrationStatus.instance.onRegistration();
     }
 
     public void runStartupChecks()

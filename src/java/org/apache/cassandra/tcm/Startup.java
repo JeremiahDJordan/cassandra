@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -44,7 +45,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SystemKeyspace;
-import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.ApplicationState;
@@ -108,24 +108,26 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
     private static final Logger logger = LoggerFactory.getLogger(Startup.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
-    public static void initialize(Set<InetAddressAndPort> seeds) throws InterruptedException, ExecutionException, IOException, StartupException
-    {
-        initialize(seeds,
-                   p -> p,
-                   () -> MessagingService.instance().waitUntilListeningUnchecked());
-    }
-
+    /**
+     * @param replayCommitLog replays the commit log and runs its argument before it flushes the replayed tables. It is
+     *                        called before messaging starts, when the node has the schema that it knew before it stopped.
+     */
     public static void initialize(Set<InetAddressAndPort> seeds,
                                   Function<Processor, Processor> wrapProcessor,
+                                  Consumer<Runnable> replayCommitLog,
                                   Runnable initMessaging) throws InterruptedException, ExecutionException, IOException, StartupException
     {
+        Runnable replayAndInitMessaging = () -> {
+            replayCommitLog.accept(() -> {});
+            initMessaging.run();
+        };
         switch (StartupMode.get(seeds))
         {
             case FIRST_CMS:
                 logger.info("Initializing as first CMS node in a new cluster");
                 initializeAsNonCmsNode(wrapProcessor);
                 initializeAsFirstCMSNode();
-                initMessaging.run();
+                replayAndInitMessaging.run();
                 break;
             case NORMAL:
                 logger.info("Initializing as non CMS node");
@@ -135,7 +137,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 // If null, this node has not yet registered so there will be more nothing to do here
                 if (localHostId == null)
                 {
-                    initMessaging.run();
+                    replayAndInitMessaging.run();
                 }
                 else
                 {
@@ -148,7 +150,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                         // Build temporary mappings for addressing CMS nodes who's addresses have been
                         // changed but not yet committed via the CMS or not yet been enacted locally.
                         ClusterMetadataService.instance().log().pause();
-                        initMessaging.run();
+                        replayAndInitMessaging.run();
                         while (initializeCMSLookup(nodeId, replayed) == null)
                         {
                             if (Thread.interrupted())
@@ -169,23 +171,23 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                     else
                     {
                         // nothing more to do, so just initialize messaging
-                        initMessaging.run();
+                        replayAndInitMessaging.run();
                     }
                 }
                 break;
             case VOTE:
                 logger.info("Initializing for discovery");
                 initializeAsNonCmsNode(wrapProcessor);
-                initializeForDiscovery(initMessaging);
+                initializeForDiscovery(replayAndInitMessaging);
                 break;
             case UPGRADE:
                 logger.info("Initializing from gossip");
-                initializeFromGossip(wrapProcessor, initMessaging);
+                initializeFromGossip(wrapProcessor, replayCommitLog, initMessaging);
                 break;
             case BOOT_WITH_CLUSTERMETADATA:
                 String fileName = CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA.getString();
                 logger.warn("Initializing with cluster metadata from: {}", fileName);
-                reinitializeWithClusterMetadata(fileName, wrapProcessor, initMessaging);
+                reinitializeWithClusterMetadata(fileName, wrapProcessor, replayAndInitMessaging);
                 break;
         }
     }
@@ -440,9 +442,9 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
      * it is aware of. After discovery, the node with a smallest ip address will move to propose itself as
      * a CMS initiator, and attempt to establish a CMS in via two-phase commit protocol.
      */
-    public static void initializeForDiscovery(Runnable initMessaging)
+    public static void initializeForDiscovery(Runnable replayAndInitMessaging)
     {
-        initMessaging.run();
+        replayAndInitMessaging.run();
         logger.debug("Discovering other nodes in the system");
         Discovery.DiscoveredNodes candidates = Discovery.instance.discover();
         if (candidates.kind() == Discovery.DiscoveredNodes.Kind.KNOWN_PEERS)
@@ -506,7 +508,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
     /**
      * This should only be called during startup.
      */
-    public static void initializeFromGossip(Function<Processor, Processor> wrapProcessor, Runnable initMessaging) throws StartupException
+    public static void initializeFromGossip(Function<Processor, Processor> wrapProcessor, Consumer<Runnable> replayCommitLog, Runnable initMessaging) throws StartupException
     {
         updateSystemSchemaTables();
         ClusterMetadata emptyFromSystemTables = emptyWithSchemaFromSystemTables();
@@ -523,17 +525,12 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                                                                       logSpec));
 
         ClusterMetadataService.instance().log().ready();
-        initMessaging.run();
-        try
-        {
-            // the shadow round can fall back to the stored peers the replay restores, and the replayed tables are
-            // flushed once the cluster metadata has the tokens that set the disk boundaries
-            CommitLog.instance.recoverSegmentsOnDisk(() -> initializeFromEndpointStates(emptyFromSystemTables));
-        }
-        catch (IOException e)
-        {
-            throw new RuntimeException(e);
-        }
+        // the shadow round needs messaging and can fall back to the stored peers the replay restores, and the replayed
+        // tables are flushed once the cluster metadata has the tokens that set the disk boundaries
+        replayCommitLog.accept(() -> {
+            initMessaging.run();
+            initializeFromEndpointStates(emptyFromSystemTables);
+        });
     }
 
     private static void initializeFromEndpointStates(ClusterMetadata emptyFromSystemTables)
@@ -604,7 +601,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         }
     }
 
-    public static void reinitializeWithClusterMetadata(String fileName, Function<Processor, Processor> wrapProcessor, Runnable initMessaging) throws IOException, StartupException
+    public static void reinitializeWithClusterMetadata(String fileName, Function<Processor, Processor> wrapProcessor, Runnable replayAndInitMessaging) throws IOException, StartupException
     {
         ClusterMetadata prev = ClusterMetadata.currentNullable();
         // First set a minimal ClusterMetadata as some deserialization depends
@@ -641,7 +638,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                                                                       logSpec));
 
         ClusterMetadataService.instance().log().ready();
-        initMessaging.run();
+        replayAndInitMessaging.run();
         ClusterMetadataService.instance().forceSnapshot(metadata.forceEpoch(metadata.nextEpoch()));
         ClusterMetadataService.instance().triggerSnapshot();
         CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA.reset();
