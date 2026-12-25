@@ -46,6 +46,7 @@ import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
@@ -647,6 +648,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private final ColumnFamilyStore.ViewFragment view;
         private final List<AbstractBounds<PartitionPosition>> keyRanges;
         private final boolean coversFullRing;
+        // The ranges that this node replicates according to the coordinator, or null if it didn't send them
+        @Nullable
+        private final List<AbstractBounds<PartitionPosition>> replicatedRanges;
         private final CloseableIterator<PrimaryKeyWithScore> scoredPrimaryKeyIterator;
 
         private final boolean isVectorColumnStatic;
@@ -669,6 +673,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.view = queryExpressionView.computeViewFragment();
             this.keyRanges = queryController.dataRanges().stream().map(DataRange::keyRange).collect(Collectors.toList());
             this.coversFullRing = keyRanges.size() == 1 && RangeUtil.coversFullRing(keyRanges.get(0));
+            this.replicatedRanges = command instanceof PartitionRangeReadCommand
+                                    ? ((PartitionRangeReadCommand) command).replicatedRanges()
+                                    : null;
 
             this.scoredPrimaryKeyIterator = Operation.buildIteratorForOrder(queryController, queryExpressionView);
 
@@ -746,17 +753,20 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
 
         /**
-         * Determine if the key is in one of the queried key ranges. We do not iterate through results in
-         * {@link PrimaryKey} order, so we have to check each range.
+         * Determine if the key is in one of the queried key ranges, and in one that this node replicates. We do not
+         * iterate through results in {@link PrimaryKey} order, so we have to check each range.
          * @param key the key to test
-         * @return true if the key is in one of the queried key ranges
+         * @return true if the key is in one of the queried key ranges, and in one that this node replicates
          */
         private boolean isInRange(DecoratedKey key)
         {
-            if (coversFullRing)
-                return true;
+            return (coversFullRing || isInRange(key, keyRanges))
+                   && (replicatedRanges == null || isInRange(key, replicatedRanges));
+        }
 
-            for (AbstractBounds<PartitionPosition> range : keyRanges)
+        private boolean isInRange(DecoratedKey key, List<AbstractBounds<PartitionPosition>> ranges)
+        {
+            for (AbstractBounds<PartitionPosition> range : ranges)
                 if (range.contains(key))
                     return true;
             return false;
@@ -774,6 +784,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 PrimaryKeyWithScore key = scoredPrimaryKeyIterator.next();
                 if (isInRange(key.primaryKey().partitionKey()) && !queryController.doesNotSelect(key.primaryKey()))
                     return key;
+                // skipped keys aren't read, so nothing else checks the timeout
+                queryContext.checkpoint();
             }
             return null;
         }
