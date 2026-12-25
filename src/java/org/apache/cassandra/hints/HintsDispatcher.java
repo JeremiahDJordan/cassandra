@@ -66,6 +66,7 @@ import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.Condition;
+import org.apache.cassandra.utils.concurrent.Future;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -235,6 +236,13 @@ final class HintsDispatcher implements AutoCloseable
             else throw new IllegalStateException("Unhandled outcome: " + outcome);
         }
 
+        if (failures + timeouts + retryDifferentSystem == 0)
+        {
+            long notApplied = applyLocally();
+            success -= notApplied;
+            failures += notApplied;
+        }
+
         updateMetrics(success, failures, timeouts, retryDifferentSystem);
 
         // If the only errors were retryDifferentSystem and we aren't already filtering the hints then retry
@@ -271,17 +279,37 @@ final class HintsDispatcher implements AutoCloseable
         Hint hint;
         while ((hint = hintsNeedingRehinting.poll()) != null)
         {
+            // dropped after the hint was read
+            if (cm.schema.maybeGetKeyspaceMetadata(hint.mutation.getKeyspaceName()).isEmpty())
+                continue;
+
             HintsService.instance.writeForAllReplicas(hint);
+        }
+    }
+
+    /**
+     * Applies the hints that need rehinting on this node if it is a replica, because it's possible that they are from the
+     * batchlog and we never applied them locally. No hints are written for this node.
+     *
+     * @return the number of hints that weren't applied, counted from the first one that failed or didn't finish in time
+     */
+    private long applyLocally()
+    {
+        ClusterMetadata cm = ClusterMetadata.current();
+        List<Future<?>> writes = new ArrayList<>();
+        for (Hint hint : hintsNeedingRehinting)
+        {
+            // dropped after the hint was read
+            if (cm.schema.maybeGetKeyspaceMetadata(hint.mutation.getKeyspaceName()).isEmpty())
+                continue;
+
             Mutation mutation = hint.mutation;
-            // Also may need to apply locally because it's possible this is from the batchlog
-            // and we never applied it locally
-            // TODO (review): Additional error handling necessary? Hints are lossy
             DataPlacement dataPlacement = cm.placement(cm.schema.getKeyspace(mutation.getKeyspaceName()).getMetadata().params.replication);
             VersionedEndpoints.ForToken forToken = dataPlacement.writes.forToken(mutation.key().getToken());
             Replica self = forToken.get().selfIfPresent();
             if (self != null)
             {
-                Stage.MUTATION.maybeExecuteImmediately(new RunnableDebuggableTask()
+                writes.add(Stage.MUTATION.submit(new RunnableDebuggableTask()
                 {
                     private final long approxCreationTimeNanos = MonotonicClock.Global.approxTime.now();
                     private volatile long approxStartTimeNanos;
@@ -310,10 +338,21 @@ final class HintsDispatcher implements AutoCloseable
                     {
                         return "HintsService rehinting Accord txn";
                     }
-                });
+                }));
             }
         }
 
+        for (int i = 0; i < writes.size(); i++)
+        {
+            Future<?> write = writes.get(i);
+            // each write has its own deadline, so that a page with many of them can complete on a slow node
+            if (write.awaitUntilThrowUncheckedOnInterrupt(HINT_REQ.expiresAtNanos(approxTime.now())) && write.isSuccess())
+                continue;
+
+            noSpamLogger.warn("Failed to apply a hint from the batchlog locally, it will be dispatched again", write.cause());
+            return writes.size() - i;
+        }
+        return 0;
     }
 
     private void updateMetrics(long success, long failures, long timeouts, long retryDifferentSystem)
