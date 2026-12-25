@@ -47,6 +47,7 @@ import org.apache.cassandra.distributed.api.IInstance;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
 import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
@@ -200,6 +201,36 @@ public class SSTableIdGenerationTest extends TestBaseImpl
                 // verify the number of rows
                 checkRowsNumber(cluster.get(1), KEYSPACE, tableName, 9);
             }
+        }
+    }
+
+    /**
+     * This test verifies that an SAI index can be rebuilt on a mix of sstables with sequential ids and with uuids.
+     */
+    @Test
+    public void testRebuildSAIIndexWithMixedSSTables() throws IOException
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withDataDirCount(1)
+                                           .withConfig(config -> config.with(Feature.GOSSIP, Feature.NETWORK)
+                                                                       .set(ENABLE_UUID_FIELD_NAME, false)
+                                                                       .set("concurrent_compactors", 1))
+                                           .start()))
+        {
+            cluster.schemaChange(createTableStmt(KEYSPACE, "tbl", null));
+            cluster.schemaChange(format("CREATE CUSTOM INDEX tbl_idx ON %s.tbl(v) USING 'StorageAttachedIndex'", KEYSPACE));
+            SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE);
+            createSSTables(cluster.get(1), KEYSPACE, "tbl", 1, 2);
+
+            restartNode(cluster, 1, true);
+
+            SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE);
+            createSSTables(cluster.get(1), KEYSPACE, "tbl", 3, 4);
+            assertSSTablesCount(cluster.get(1), 2, 2, KEYSPACE, "tbl");
+
+            cluster.get(1).nodetoolResult("rebuild_index", KEYSPACE, "tbl", "tbl_idx").asserts().success();
+
+            assertThat(cluster.get(1).executeInternal(format("SELECT * FROM %s.tbl WHERE v >= 0", KEYSPACE))).hasNumberOfRows(9);
         }
     }
 
