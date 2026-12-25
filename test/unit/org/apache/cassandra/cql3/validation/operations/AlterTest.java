@@ -967,4 +967,38 @@ public class AlterTest extends CQLTester
 
         assertInvalidThrow(InvalidRequestException.class, "ALTER KEYSPACE ks1 WITH replication= { 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
     }
+
+    @Test
+    public void testAlterNumberOfFullReplicasWithTransientReplicas() throws Throwable
+    {
+        TokenMetadata metadata = StorageService.instance.getTokenMetadata();
+        metadata.clearUnsafe();
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        InetAddressAndPort remote = InetAddressAndPort.getByName("127.0.0.4");
+        metadata.updateHostId(UUID.randomUUID(), local);
+        metadata.updateHostId(UUID.randomUUID(), remote);
+        boolean enabled = DatabaseDescriptor.isTransientReplicationEnabled();
+        DatabaseDescriptor.setTransientReplicationEnabledUnsafe(true);
+        try
+        {
+            String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '4/1'}");
+
+            assertInvalidThrowMessage("Can't add or remove full replicas if there are any transient replicas", ConfigurationException.class,
+                                      "ALTER KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '5/1'}");
+            assertInvalidThrowMessage("Can't add or remove full replicas if there are any transient replicas", ConfigurationException.class,
+                                      "ALTER KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '2'}");
+
+            schemaChange("ALTER KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '4/2'}");
+
+            keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'NetworkTopologyStrategy', '" + DATA_CENTER + "': '3/1'}");
+            schemaChange("ALTER KEYSPACE " + keyspace + " WITH replication = {'class': 'NetworkTopologyStrategy', '" + DATA_CENTER + "': '3/1', '" + DATA_CENTER_REMOTE + "': '3'}");
+            assertInvalidThrowMessage("Can't add or remove full replicas if there are any transient replicas", ConfigurationException.class,
+                                      "ALTER KEYSPACE " + keyspace + " WITH replication = {'class': 'NetworkTopologyStrategy', '" + DATA_CENTER + "': '4/1', '" + DATA_CENTER_REMOTE + "': '2'}");
+        }
+        finally
+        {
+            DatabaseDescriptor.setTransientReplicationEnabledUnsafe(enabled);
+            metadata.clearUnsafe();
+        }
+    }
 }
