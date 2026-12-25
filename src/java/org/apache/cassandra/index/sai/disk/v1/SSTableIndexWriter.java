@@ -169,9 +169,8 @@ public class SSTableIndexWriter implements PerIndexWriter
         if (maybeAbort())
             return;
 
-        boolean emptySegment = currentBuilder == null || currentBuilder.isEmpty();
-        logger.debug("Flushing index {} with {}buffered data on sstable writer switched...", indexContext.getIndexName(), emptySegment ? "no " : "");
-        if (!emptySegment)
+        logger.debug("Flushing index {} with {}buffered data on sstable writer switched...", indexContext.getIndexName(), currentBuilder == null ? "no " : "");
+        if (currentBuilder != null)
             flushSegment();
     }
 
@@ -188,13 +187,12 @@ public class SSTableIndexWriter implements PerIndexWriter
         long start = stopwatch.elapsed(TimeUnit.MILLISECONDS);
         long elapsed;
 
-        boolean emptySegment = currentBuilder == null || currentBuilder.isEmpty();
-        logger.debug("Completing index flush with {}buffered data...", emptySegment ? "no " : "");
+        logger.debug("Completing index flush with {}buffered data...", currentBuilder == null ? "no " : "");
 
         try
         {
             // parts are present but there is something still in memory, let's flush that inline
-            if (!emptySegment)
+            if (currentBuilder != null)
             {
                 flushSegment();
                 elapsed = stopwatch.elapsed(TimeUnit.MILLISECONDS);
@@ -202,15 +200,6 @@ public class SSTableIndexWriter implements PerIndexWriter
                              perIndexComponents.descriptor(),
                              elapsed - start,
                              elapsed);
-            }
-
-            // Even an empty segment may carry some fixed memory, so remove it:
-            if (currentBuilder != null)
-            {
-                long bytesAllocated = currentBuilder.totalBytesAllocated();
-                long globalBytesUsed = currentBuilder.release(indexContext);
-                logger.debug("Flushing final segment for SSTable {} released {}. Global segment memory usage now at {}",
-                             perIndexComponents.descriptor(), FBUtilities.prettyPrintMemory(bytesAllocated), FBUtilities.prettyPrintMemory(globalBytesUsed));
             }
 
             writeSegmentsMetadata();
@@ -356,7 +345,8 @@ public class SSTableIndexWriter implements PerIndexWriter
         try
         {
             long bytesAllocated = currentBuilder.totalBytesAllocated();
-            SegmentMetadata segmentMetadata = currentBuilder.flush();
+            // only known once the queued additions are done, as a vector that can't be indexed is skipped
+            SegmentMetadata segmentMetadata = currentBuilder.isEmpty() ? null : currentBuilder.flush();
             long flushMillis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(nanoTime() - start));
 
             if (segmentMetadata != null)
