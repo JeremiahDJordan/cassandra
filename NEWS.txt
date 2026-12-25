@@ -515,6 +515,12 @@ Upgrading
       node that coordinated one, of all ranges that they covered. Do it before the tombstones in them reach
       gc_grace_seconds if possible, as deleted data can come back otherwise. Until all nodes are upgraded, use --push
       only with -full.
+    - A node that bootstraps, also to replace another node, fails to start if it still has no schema after waiting for
+      one, whatever -Dcassandra.skip_schema_check, -Dcassandra.skip_schema_check_for_endpoints and
+      -Dcassandra.skip_schema_check_for_versions are set to. Before, these let it join without streaming any table, and
+      its tables stayed empty until a repair. A 4.0 node doesn't get the schema from nodes of another major version, so
+      during an upgrade to 5.0 or a rollback a new 4.0 node needs another 4.0 node that is up, and can need one of these
+      properties to skip the 5.0 nodes. If no 4.0 node is up, bootstrap or replace with a 5.0 node.
 
 4.0.20
 ======
