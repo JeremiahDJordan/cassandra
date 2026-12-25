@@ -253,10 +253,17 @@ Upgrading
         partition instead of the row an index identified; the query now reads the row the index identified.
       - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
         or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
-    - The initial build of a storage-attached index (CREATE INDEX) now also asks a running major compaction of the table
-      to stop, on every node, and waits for it. nodetool compact can then fail with a CompactionInterruptedException, and
-      the unfinished work of the compaction is discarded. If the compaction doesn't stop within 2 minutes, the initial
-      build fails on that node. Run nodetool rebuild_index there once the compaction has ended.
+    - The initial build of a storage-attached index (CREATE INDEX) now also asks a running major compaction or cleanup of
+      the table to stop, on every node, and waits for it. nodetool compact or nodetool cleanup can then fail with a
+      CompactionInterruptedException, and the unfinished work is discarded. nodetool cleanup doesn't go on to the remaining
+      tables either, so run it again. If the operation doesn't stop within 2 minutes, the initial build fails on that
+      node. Run nodetool rebuild_index there once the operation has ended.
+    - A running nodetool cleanup counts as an active operation of its table, as in Apache Cassandra:
+      nodetool compactionstats lists it, nodetool stop CLEANUP stops it, and so do TRUNCATE and DROP TABLE. While it runs,
+      nodetool compact of the table fails (UnifiedCompactionStrategy leaves out the sstable being cleaned up instead, as
+      before), nodetool scrub, upgradesstables, garbagecollect or another cleanup of the same sstables doesn't start, and
+      the prepare phase of an incremental repair fails. Earlier releases waited up to a minute for the cleanup in these
+      cases first.
 
 5.0.7
 ======
