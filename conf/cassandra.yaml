@@ -1954,6 +1954,10 @@ transparent_data_encryption_options:
 # Adjust the thresholds here if you understand the dangers and want to
 # scan more tombstones anyway.  These thresholds may also be adjusted at runtime
 # using the StorageService mbean.
+# Reads on the trie read path (trie_read_path_enabled) can skip deletions, for
+# example those they only return a summary of because there are more than
+# trie_read_exact_tombstone_budget. Skipped deletions do not count towards these
+# thresholds.
 tombstone_warn_threshold: 1000
 tombstone_failure_threshold: 100000
 
