@@ -153,12 +153,13 @@ public abstract class Selection
 
     public static Selection wildcard(TableMetadata table, Set<ColumnMetadata> orderingColumns, boolean isJson, boolean returnStaticContentOnPartitionWithNoRows)
     {
-        // Add all table columns, but skip orderingColumns:
+        // Add all table columns, but skip orderingColumns. A JSON row only has those that are added to it:
         List<ColumnMetadata> all = new ArrayList<>(table.columns().size());
         Iterators.addAll(all, table.allColumnsInSelectOrder());
 
         Set<ColumnMetadata> newOrderingColumns = new HashSet<>(orderingColumns);
-        all.forEach(newOrderingColumns::remove);
+        if (!isJson)
+            all.forEach(newOrderingColumns::remove);
 
         return new SimpleSelection(table, all, newOrderingColumns, true, isJson, returnStaticContentOnPartitionWithNoRows);
     }
