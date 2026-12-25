@@ -305,7 +305,7 @@ public class Memtable implements Comparable<Memtable>
 
     /**
      * Put variant for writes performed inside an already-started mutation on the same
-     * thread (legacy 2i applying to its index table's memtable from indexer.onInserted()).
+     * thread (legacy 2i applying to its index table's memtable from indexer.commit()).
      * Must not wait for pool room: the enclosing mutation was gated when it started, and
      * waiting here would hold its locks (CASSANDRA-21019).
      */
@@ -332,11 +332,12 @@ public class Memtable implements Comparable<Memtable>
             }
         }
 
-        long[] pair = previous.addAllWithSizeDelta(update, cloner, opGroup, indexer);
-        minTimestamp = Math.min(minTimestamp, previous.stats().minTimestamp);
-        liveDataSize.addAndGet(initialSize + pair[0]);
+        // before the merge, as an index can fail when the update is in the memtable already
         columnsCollector.update(update.columns());
         statsCollector.update(update.stats());
+        minTimestamp = Math.min(minTimestamp, update.stats().minTimestamp);
+        long[] pair = previous.addAllWithSizeDelta(update, cloner, opGroup, indexer);
+        liveDataSize.addAndGet(initialSize + pair[0]);
         currentOperations.addAndGet(update.operationCount());
         return pair[1];
     }
