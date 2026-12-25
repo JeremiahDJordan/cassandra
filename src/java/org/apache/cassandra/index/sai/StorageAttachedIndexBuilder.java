@@ -377,9 +377,8 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
         for (StorageAttachedIndex index : existing)
         {
-            // The update skips an SSTable without completion markers. Look at the view first, as an SSTable is marked
-            // compacted, and a dropped index invalid, before the view loses it.
-            if (!index.view().containsSSTable(sstable) && !sstable.isMarkedCompacted() && index.isIndexValid().getAsBoolean())
+            // The update skips an SSTable without completion markers
+            if (index.isMissingFromView(sstable))
                 incomplete.add(index);
         }
 
