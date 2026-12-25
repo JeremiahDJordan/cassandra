@@ -57,7 +57,7 @@ class AccordResponseVerbHandler<T extends Reply> implements IVerbHandler<T>
     public void doVerb(Message message)
     {
         Node.Id from = endpointMapper.mappedIdOrNull(message.from(), message);
-        if (from == null)
+        if (from == null || endpointMapper.isHardRemoved(from))
         {
             dropping.debug(message.verb(), message.from());
             return;

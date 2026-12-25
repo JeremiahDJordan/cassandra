@@ -81,6 +81,12 @@ public class AccordEndpointInfos implements AccordEndpointMap
         }
 
         @Override
+        public boolean isHardRemoved(Node.Id id)
+        {
+            return mapping.isHardRemoved(id);
+        }
+
+        @Override
         public synchronized void updateMapping(ClusterMetadata metadata)
         {
             if (needsUpdate(metadata.epoch) && (needsUpdate(metadata.directory.lastModified()) || needsUpdate(metadata.accordNodeInfos.lastModified())))
@@ -183,6 +189,13 @@ public class AccordEndpointInfos implements AccordEndpointMap
             return NodeStatus.UNKNOWN;
 
         return epState.isAlive() ? NodeStatus.HEALTHY : NodeStatus.UNAVAILABLE;
+    }
+
+    @Override
+    public boolean isHardRemoved(Node.Id id)
+    {
+        AccordEndpointInfo info = byId.get(id.id);
+        return info != null && info.status() == Status.HARD_REMOVED;
     }
 
     public static class Builder
