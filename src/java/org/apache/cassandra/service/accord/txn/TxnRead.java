@@ -20,7 +20,6 @@ package org.apache.cassandra.service.accord.txn;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 
 import javax.annotation.Nonnull;
@@ -83,7 +82,6 @@ public class TxnRead extends AbstractKeySorted<TxnNamedRead> implements Read
     private static final TxnRead EMPTY_KEY = new TxnRead(TableMetadatas.none(), Domain.Key);
     private static final TxnRead EMPTY_RANGE = new TxnRead(TableMetadatas.none(), Domain.Range);
     private static final long EMPTY_SIZE = ObjectSizes.measure(EMPTY_KEY);
-    private static final Comparator<TxnNamedRead> TXN_NAMED_READ_KEY_COMPARATOR = Comparator.comparing(a -> ((PartitionKey) a.key()));
     private static final byte TYPE_EMPTY_KEY = 0;
     private static final byte TYPE_EMPTY_RANGE = 1;
     private static final byte TYPE_NOT_EMPTY = 2;
@@ -140,17 +138,10 @@ public class TxnRead extends AbstractKeySorted<TxnNamedRead> implements Read
         require(domain == Domain.Key || ((Ranges)keys()).mergeTouching() == keys());
     }
 
-    private static void sortReads(List<TxnNamedRead> reads)
-    {
-        if (reads.size() > 1)
-            reads.sort(TXN_NAMED_READ_KEY_COMPARATOR);
-    }
-
     public static TxnRead createTxnRead(TableMetadatas tables, @Nonnull List<TxnNamedRead> items, @Nullable ConsistencyLevel consistencyLevel, Domain domain)
     {
         if (items.isEmpty())
             return empty(domain);
-        sortReads(items);
         return new TxnRead(tables, items, consistencyLevel);
     }
 
@@ -162,7 +153,6 @@ public class TxnRead extends AbstractKeySorted<TxnNamedRead> implements Read
             SinglePartitionReadCommand readCommand = readCommands.get(i);
             reads.add(new TxnNamedRead(txnDataName(USER, i), keyCollector.collect(readCommand.metadata(), readCommand.partitionKey()), readCommand, keyCollector.tables));
         }
-        sortReads(reads);
         return new TxnRead(keyCollector.tables, reads, consistencyLevel);
     }
 
@@ -281,8 +271,9 @@ public class TxnRead extends AbstractKeySorted<TxnNamedRead> implements Read
                     else if (c > 0) ++j;
                     else
                     {
-                        reads.add(read.slice(range));
-                        ++j;
+                        // a read can have several of the selected ranges, but none of them is in two reads
+                        addOrMergeTouching(reads, read.slice(range));
+                        ++i;
                     }
                 }
                 break;
@@ -298,81 +289,52 @@ public class TxnRead extends AbstractKeySorted<TxnNamedRead> implements Read
     public Read merge(Read read)
     {
         TxnRead that = (TxnRead)read;
-        List<TxnNamedRead> reads = new ArrayList<>(items.length);
+        // an empty read has no tables or consistency level
+        if (that.items.length == 0)
+            return this;
+        if (items.length == 0)
+            return that;
 
+        List<TxnNamedRead> reads = new ArrayList<>(items.length + that.items.length);
+        int i = 0, j = 0;
         switch (domain)
         {
             default: throw new UnhandledEnum(domain);
             case Key:
             {
-                int i = 0, j = 0;
-                while (i < items.length && j < that.items.length)
+                while (i < items.length || j < that.items.length)
                 {
-                    TxnNamedRead r1 = this.items[i], r2 = that.items[j];
-                    int c = compareKey(r1, r2);
-                    if (c <= 0)
-                    {
-                        reads.add(r1);
-                        ++i;
-                        if (c == 0)
-                            ++j;
-                    }
-                    else
-                    {
-                        reads.add(r2);
-                        ++j;
-                    }
+                    int c = i == items.length ? 1 : j == that.items.length ? -1 : compareKey(items[i], that.items[j]);
+                    reads.add(c <= 0 ? items[i] : that.items[j]);
+                    if (c <= 0) ++i;
+                    if (c >= 0) ++j;
                 }
                 break;
             }
             case Range:
             {
-                int i = 0, j = 0;
-                TxnNamedRead pending = null;
-                while (i < items.length && j < that.items.length)
+                while (i < items.length || j < that.items.length)
                 {
-                    TxnNamedRead r1 = this.items[i], r2 = that.items[j];
-                    int c = compareRange(r1, r2);
-                    TxnNamedRead add;
-                    if (c == 0)
-                    {
-                        add = r1.merge(r2);
-                        ++i;
-                        ++j;
-                    }
-                    else if (c < 0)
-                    {
-                        add = r1;
-                        ++i;
-                    }
-                    else
-                    {
-                        add = r2;
-                        ++j;
-                    }
-
-                    if (pending == null) pending = add;
-                    else
-                    {
-                        c = compareRange(pending, add);
-                        if (c < 0)
-                        {
-                            reads.add(pending);
-                            pending = add;
-                        }
-                        else
-                        {
-                            require(c == 0);
-                            pending = pending.merge(add);
-                        }
-                    }
+                    int c = i == items.length ? 1 : j == that.items.length ? -1 : compareRange(items[i], that.items[j]);
+                    addOrMergeTouching(reads, c <= 0 ? items[i++] : that.items[j++]);
                 }
-                if (pending != null)
-                    reads.add(pending);
                 break;
             }
         }
         return createTxnRead(tables, reads, cassandraConsistencyLevel, that.domain);
+    }
+
+    /**
+     * Adds a range read that doesn't start before the last of {@code reads}. If they touch they are parts of the same
+     * read, see the constructor.
+     */
+    private static void addOrMergeTouching(List<TxnNamedRead> reads, TxnNamedRead add)
+    {
+        int last = reads.size() - 1;
+        if (last >= 0 && ((Range) reads.get(last).key()).compareTouching((Range) add.key()) == 0)
+            reads.set(last, reads.get(last).merge(add));
+        else
+            reads.add(add);
     }
 
     public void unmemoize()

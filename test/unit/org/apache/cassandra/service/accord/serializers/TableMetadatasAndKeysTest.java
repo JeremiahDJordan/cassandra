@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import org.junit.Test;
 
 import accord.primitives.Keys;
+import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.Routable;
 import accord.primitives.Seekable;
@@ -91,6 +92,16 @@ public class TableMetadatasAndKeysTest
                 Serializers.testSerde(output, serializer, s);
                 if (s instanceof PartitionKey)
                     Serializers.testSerde(output, partitionSerializer, (PartitionKey) s);
+            }
+            if (keysOrRanges.domain() == Routable.Domain.Range)
+            {
+                // a range over two of the ranges isn't one of them
+                for (int i = 1; i < keysOrRanges.size(); i++)
+                {
+                    Range left = (Range) keysOrRanges.get(i - 1), right = (Range) keysOrRanges.get(i);
+                    if (left.prefix().equals(right.prefix()))
+                        Serializers.testSerde(output, serializer, left.newRange(left.start(), right.end()));
+                }
             }
         });
     }
