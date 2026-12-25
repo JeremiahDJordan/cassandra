@@ -24,7 +24,9 @@ import org.apache.cassandra.db.DeletionPurger;
 import org.apache.cassandra.db.IDataSize;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.marshal.ValueAccessor;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.CassandraUInt;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.memory.ByteBufferCloner;
@@ -55,10 +57,20 @@ public interface CellData<V, C extends CellData<?, ?>> extends IDataSize
 
     public static long getVersionedMaxDeletiontionTime()
     {
-        // Nodes in HCD_1 and CASSANDRA_4 advertise the messaging version of UPGRADING, so the cluster version can't tell
-        // whether a peer still writes formats limited to 2038.
+        // Nodes of this release in HCD_1 and CASSANDRA_4 advertise the messaging version of UPGRADING, so in UPGRADING
+        // only a node that comes from CASSANDRA_5, beside peers from Apache Cassandra 5.0, can go by the cluster version.
         // Tools and clients, which run with the storage mode NONE, take the limit of the mode they write as.
-        return StorageCompatibilityMode.onDisk().disabled() ? MAX_DELETION_TIME : MAX_DELETION_TIME_2038_LEGACY_CAP;
+        StorageCompatibilityMode mode = StorageCompatibilityMode.onDisk();
+        if (mode.isBefore(5) || (mode == StorageCompatibilityMode.UPGRADING && !ApacheUpgradePath.isUpgradingAfterCassandra5()))
+            return MAX_DELETION_TIME_2038_LEGACY_CAP;
+
+        if (StorageCompatibilityMode.current().disabled())
+            // The whole cluster is 2016, we're out of the 2038/2106 mixed cluster scenario. Shortcut to avoid the 'minClusterVersion' volatile read
+            return MAX_DELETION_TIME;
+        else
+            return MessagingService.Version.supportsExtendedDeletionTime(MessagingService.instance().versions.minClusterVersion)
+                   ? MAX_DELETION_TIME
+                   : MAX_DELETION_TIME_2038_LEGACY_CAP;
     }
 
     /**

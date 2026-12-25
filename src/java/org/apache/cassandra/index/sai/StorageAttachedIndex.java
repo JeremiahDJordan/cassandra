@@ -42,6 +42,7 @@ import java.util.stream.Collectors;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -64,6 +65,7 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -74,6 +76,7 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.OrderPreservingPartitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexBuildDecider;
@@ -257,6 +260,14 @@ public class StorageAttachedIndex implements Index
 
     // Used to build indexes on newly added SSTables:
     private static final StorageAttachedIndexBuildingSupport INDEX_BUILDER_SUPPORT = new StorageAttachedIndexBuildingSupport();
+
+    /**
+     * Serializes the discarding of the components of an index name ({@link #onAddedToExistingTable}) with the deletion
+     * of the files of a dropped index under its stream/rebuild reservation
+     * ({@link StorageAttachedIndexGroup#deleteFilesWhenNotStreamed}): both go by file names, which an index created
+     * again with the same name reuses in storage_compatibility_mode CASSANDRA_5.
+     */
+    public static final Object SAME_NAME_FILES_LOCK = new Object();
 
     private static final Set<String> VALID_OPTIONS = ImmutableSet.of(NonTokenizingOptions.CASE_SENSITIVE,
                                                                      NonTokenizingOptions.NORMALIZE,
@@ -502,6 +513,54 @@ public class StorageAttachedIndex implements Index
         return false;
     }
 
+    private static boolean isStorageAttachedIndexClass(String className)
+    {
+        // Subclasses run StorageAttachedIndex#onAddedToExistingTable too. Not finding the class only means deleting
+        // the files of the dropped index.
+        try
+        {
+            FBUtilities.classForNameWithoutInitialization(className, "Index", StorageAttachedIndex.class);
+            return true;
+        }
+        catch (ConfigurationException | LinkageError e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Whether the table has a storage-attached index of the provided name.
+     */
+    static boolean hasStorageAttachedIndexNamed(TableMetadata metadata, String name)
+    {
+        return metadata.indexes.get(name)
+                               .map(index -> isStorageAttachedIndexClass(index.getIndexClassName()))
+                               .orElse(false);
+    }
+
+    /**
+     * Discards the components Apache Cassandra wrote for an index of this name on the table's SSTables: nothing says
+     * they were written for this index (e.g. they were left by a dropped index of the same name), so it must be built
+     * from the data (see {@link StorageAttachedIndexGroup#discardApacheIndexComponents}).
+     */
+    @Override
+    public void onAddedToExistingTable()
+    {
+        synchronized (SAME_NAME_FILES_LOCK)
+        {
+            indexContext.setUsesApacheComponents(false);
+            // The live SSTables, and the sources a running compaction has written out of the live set: it restores them
+            // if it is stopped.
+            Set<SSTableReader> sstables = Sets.newHashSet(baseCfs.getSSTables(SSTableSet.CANONICAL));
+            sstables.addAll(baseCfs.getLiveSSTables());
+            boolean discarded = StorageAttachedIndexGroup.discardApacheIndexComponents(baseCfs, indexContext.getIndexName(), sstables);
+            // Those of an index of the same name are gone: the components in Apache Cassandra's format that flushes and
+            // builds write from now on in storage_compatibility_mode CASSANDRA_5 are this index's
+            if (discarded && Version.writesApacheFormat())
+                indexContext.setUsesApacheComponents(true);
+        }
+    }
+
     @Override
     public Callable<?> getInitializationTask()
     {
@@ -509,7 +568,17 @@ public class StorageAttachedIndex implements Index
         // New storage-attached indexes will be available for queries after on disk index data are built.
         // Memtable data will be indexed via flushing triggered by schema change
         // We only want to validate the index files if we are starting up
-        return () -> startInitialBuild(baseCfs, StorageService.instance.isStarting(), decision.skipped()).get();
+        return () -> {
+            try
+            {
+                return startInitialBuild(baseCfs, StorageService.instance.isStarting(), decision.skipped()).get();
+            }
+            finally
+            {
+                // The components written by Apache Cassandra of the SSTables that arrive from now on are this index's.
+                indexContext.setUsesApacheComponents(true);
+            }
+        };
     }
 
     private Future<?> startInitialBuild(ColumnFamilyStore baseCfs, boolean validate, boolean skipIndexBuild)
@@ -693,6 +762,9 @@ public class StorageAttachedIndex implements Index
                 var components = sstableIndex.usedPerIndexComponents();
                 sstableIndex.getSSTable().unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
             }
+            // The SSTables not in the view may still have this index's Apache Cassandra components (e.g. while it is
+            // rebuilt, or after a failed build): they must not be left for an index created later with the same name.
+            StorageAttachedIndexGroup.removeApacheIndexComponents(baseCfs, indexContext.getIndexName());
 
             indexContext.invalidate(true);
             return null;

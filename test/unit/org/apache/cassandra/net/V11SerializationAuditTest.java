@@ -1114,8 +1114,8 @@ public class V11SerializationAuditTest extends CQLTester
      * collection of the row. DSE 6 reads a deletion time as a timestamp and a 32-bit local deletion time, and takes it
      * for LIVE only when that time is {@code Integer.MAX_VALUE}: at 10 and 11 the LIVE one is encoded as Cassandra 3.0
      * encodes it, so that a DSE 6 replica stores no deletion for the appended collection, and so are the sstables the
-     * mode writes. From 4.0 on and with the mode off the bytes are unchanged: the local deletion time of LIVE is
-     * written as the header's minimum.
+     * mode writes. At the versions with extended deletion times the local deletion time of LIVE is written as the
+     * header's minimum; at the others it is encoded for a 32-bit reader in every mode.
      */
     @Test
     public void liveComplexDeletionIsLiveForA32BitReader() throws Throwable
@@ -1194,9 +1194,9 @@ public class V11SerializationAuditTest extends CQLTester
         }
         roundTrip(Message.out(Verb.MUTATION_REQ, mutation), Verb.MUTATION_REQ.id);
 
-        // The 4.0 layout encodes LIVE with a zero delta from the header minimum, in the other modes at every version
-        // from 4.0 on, in the DSE modes at the versions with extended deletion times; at the others (12: the rows of
-        // system.paxos and system.batches) the DSE modes encode it in the form of a 32-bit reader
+        // The 4.0 layout encodes LIVE with a zero delta from the header minimum at the versions with extended deletion
+        // times; at the others (12: the rows of system.paxos and system.batches) every mode encodes it in the form of a
+        // 32-bit reader
         for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ DSE_6_8, StorageCompatibilityMode.DSE_5_1,
                                                                              StorageCompatibilityMode.NONE })
         {
@@ -1207,7 +1207,7 @@ public class V11SerializationAuditTest extends CQLTester
                     continue;
                 DeletionTime32BitReader dse6 = new DeletionTime32BitReader(forMessaging, metadata);
                 assertEquals(row, writeAndRead(row, forMessaging, dse6, metadata, version.value));
-                List<Long> expected = mode.isDse() && !version.supportsExtendedDeletionTime
+                List<Long> expected = !version.supportsExtendedDeletionTime
                                       ? Arrays.asList(0L, Integer.MAX_VALUE - minLocalDeletionTime)
                                       : Arrays.asList(0L, 0L);
                 assertEquals(mode + " " + version + ": " + dse6.deltas, expected, dse6.deltas);
@@ -1273,13 +1273,14 @@ public class V11SerializationAuditTest extends CQLTester
             }
         }
 
-        // With the mode off, versions 10 and 11 keep the default encoding and refuse a read response.
+        // With the mode off, versions 10 and 11 encode LIVE in the form of a 32-bit reader too, and refuse a read
+        // response.
         DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
         UnfilteredPartitionIterator withoutMode = new SingletonUnfilteredPartitionIterator(update.unfilteredIterator());
         ReadResponse responseWithoutMode = ReadResponse.createDataResponse(withoutMode, command,
                                                                            RepairedDataInfo.NO_OP_REPAIRED_DATA_INFO);
-        // and sstables keep the default encoding, at the versions of the nb (VERSION_30) and oa/bti (VERSION_50)
-        // formats
+        // and a header for sstables that isn't bound to an sstable version keeps the default encoding (the versions with
+        // 32-bit deletion times bind it, SerializationHeader#forSSTableVersion)
         for (int version : new int[]{ MessagingService.VERSION_30, MessagingService.VERSION_50 })
         {
             DeletionTime32BitReader dse6 = new DeletionTime32BitReader(forSSTable, metadata);
@@ -1290,7 +1291,8 @@ public class V11SerializationAuditTest extends CQLTester
         {
             DeletionTime32BitReader dse6 = new DeletionTime32BitReader(forMessaging, metadata);
             writeAndRead(row, forMessaging, dse6, metadata, version);
-            assertEquals(version + ": " + dse6.deltas, Arrays.asList(0L, 0L), dse6.deltas);
+            assertEquals(version + ": " + dse6.deltas, Arrays.asList(0L, Integer.MAX_VALUE - minLocalDeletionTime),
+                         dse6.deltas);
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
                 assertThrows(AssertionError.class,
@@ -1522,15 +1524,14 @@ public class V11SerializationAuditTest extends CQLTester
 
     /**
      * The rows of {@code system.paxos} and {@code system.batches}, stored at 12, which DSE reads after a rollback in
-     * place: in the DSE modes the LIVE complex deletion of a row that also has a complex deletion has the form a 32-bit
-     * reader takes for LIVE, in a Paxos proposal and commit and in a batch this node stores. In the DSE 6 modes also in
-     * one it receives at the current version (decoded and encoded again; one received at 12 is kept as it arrived). In
-     * the other modes ({@code DSE_5_1} and {@code HCD_1} here, also at 12) a batch received at the current version is
-     * kept as it arrived and one received at 12 decoded, as before; in {@code HCD_1} the bytes are as before, the zero
-     * delta.
+     * place: the LIVE complex deletion of a row that also has a complex deletion has the form a 32-bit reader takes for
+     * LIVE, in a Paxos proposal and commit and in a batch this node stores. In the DSE 6 modes also in one it receives
+     * at the current version (decoded and encoded again). In the other modes ({@code DSE_5_1} and {@code HCD_1} here) a
+     * batch received at the current version is stored with this mutation, of a table with two complex columns,
+     * serialized again at 12. One received at 12, their storage version, is kept as it arrived.
      */
     @Test
-    public void paxosAndBatchRowsHaveTheLiveFormOfA32BitReaderInTheDseModes() throws Throwable
+    public void paxosAndBatchRowsHaveTheLiveFormOfA32BitReader() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, c int, l1 list<int>, l2 list<int>, PRIMARY KEY (k, c))");
         TableMetadata metadata = currentTableMetadata();
@@ -1539,7 +1540,6 @@ public class V11SerializationAuditTest extends CQLTester
                                                                              StorageCompatibilityMode.HCD_1 })
         {
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
-            boolean dse = mode.isDse();
             boolean dse6 = mode.isDse6();
             int storage = mode.storageMessagingVersion();
             assertEquals(MessagingService.VERSION_40, storage);
@@ -1552,14 +1552,15 @@ public class V11SerializationAuditTest extends CQLTester
                    .appendAll("l2", Collections.singletonList(2));
             Mutation mutation = builder.buildAsMutation();
             PartitionUpdate update = mutation.getPartitionUpdates().iterator().next();
-            List<Integer> expected = Arrays.asList((int) nowInSec, dse ? Integer.MAX_VALUE : (int) nowInSec);
+            List<Integer> expected = Arrays.asList((int) nowInSec, Integer.MAX_VALUE);
 
             // a batch this node stores
             TimeUUID id = TimeUUID.Generator.nextTimeUUID();
             BatchlogManager.store(Batch.createLocal(id, FBUtilities.timestampMicros(), List.of(mutation)));
             assertEquals(mode.name(), expected, storedBatchDeletionTimes(metadata, update, id, storage));
 
-            // a batch received at the current version: decoded and encoded again in the DSE 6 modes only
+            // a batch received at the current version: decoded in the DSE 6 modes, its mutations serialized again one by
+            // one in the others
             Batch received = receivedBatch(mutation, MessagingService.current_version);
             assertEquals(mode.name(), dse6, received.isLocal());
             if (dse6)
@@ -1571,8 +1572,8 @@ public class V11SerializationAuditTest extends CQLTester
                 assertEquals(mode.name(), expected,
                              storedBatchDeletionTimes(metadata, update, receivedId, storage));
             }
-            // one received at 12 is kept as it arrived in the DSE 6 modes, and decoded in the others, as before
-            assertEquals(mode.name(), !dse6, receivedBatch(mutation, storage).isLocal());
+            // one received at 12 is kept as it arrived
+            assertFalse(mode.name(), receivedBatch(mutation, storage).isLocal());
 
             // a Paxos proposal and commit, as PaxosState saves them
             Ballot ballot = Ballot.atUnixMicrosWithLsb(FBUtilities.timestampMicros(), 0, Ballot.Flag.GLOBAL);

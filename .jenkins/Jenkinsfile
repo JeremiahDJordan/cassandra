@@ -167,7 +167,8 @@ def pipelineProfiles() {
     'skinny': ['lint', 'cqlsh-test', 'test', 'jvm-dtest', 'simulator-dtest', 'dtest'],
     'pre-commit': ['artifacts', 'lint', 'debian', 'redhat', 'fqltool-test', 'cqlsh-test', 'test', 'test-latest', 'stress-test', 'test-burn', 'jvm-dtest', 'simulator-dtest', 'dtest', 'dtest-latest', 'microbench-test'],
     'pre-commit w/ upgrades': ['artifacts', 'lint', 'debian', 'redhat', 'fqltool-test', 'cqlsh-test', 'test', 'test-latest', 'stress-test', 'test-burn', 'jvm-dtest', 'jvm-dtest-upgrade', 'simulator-dtest', 'dtest', 'dtest-novnode', 'dtest-latest', 'dtest-upgrade', 'microbench-test'],
-    'post-commit': ['artifacts', 'lint', 'debian', 'redhat', 'fqltool-test', 'cqlsh-test', 'test-cdc', 'test', 'test-latest', 'test-compression', 'stress-test', 'test-burn', 'long-test', 'test-scm-none', 'test-system-keyspace-directory', 'jvm-dtest', 'jvm-dtest-upgrade', 'simulator-dtest', 'dtest', 'dtest-novnode', 'dtest-latest', 'dtest-large', 'dtest-large-novnode', 'dtest-large-latest', 'dtest-upgrade', 'dtest-upgrade-novnode', 'dtest-upgrade-large', 'dtest-upgrade-large-novnode', 'microbench-test'],
+    'post-commit': ['artifacts', 'lint', 'debian', 'redhat', 'fqltool-test', 'cqlsh-test', 'test-cdc', 'test', 'test-latest', 'test-compression', 'stress-test', 'test-burn', 'long-test', 'test-scm-none', 'test-system-keyspace-directory', 'test-bigtable', 'jvm-dtest', 'jvm-dtest-upgrade', 'simulator-dtest', 'dtest', 'dtest-novnode', 'dtest-latest', 'dtest-large', 'dtest-large-novnode', 'dtest-large-latest', 'dtest-upgrade', 'dtest-upgrade-novnode', 'dtest-upgrade-large', 'dtest-upgrade-large-novnode', 'microbench-test'],
+    'release': ['jvm-dtest-apache-5.0.9', 'jvm-dtest-apache-latest', 'jvm-dtest-datastax-4.0'],
     'performance': ['microbench'],
     'custom': []
   ]
@@ -223,9 +224,13 @@ def tasks() {
     'long-test': [splits: 4],
     'test-scm-none': [splits: 16],
     'test-system-keyspace-directory': [splits: 16],
+    'test-bigtable': [splits: 1],
     'jvm-dtest': [splits: 12],
     'jvm-dtest-upgrade': [splits: 6],
-    'simulator-dtest': [splits: 1, size: 'large'],
+    'jvm-dtest-apache-5.0.9': [splits: 1],
+    'jvm-dtest-apache-latest': [splits: 1],
+    'jvm-dtest-datastax-4.0': [splits: 1],
+    'simulator-dtest': [splits: 2, size: 'large'],
     'dtest': [splits: 64, size: 'large'],
     'dtest-novnode': [splits: 64, size: 'large'],
     'dtest-latest': [splits: 64, size: 'large'],
@@ -275,6 +280,11 @@ def tasks() {
     _axes = getTestAxes(matrix_axes, stepsMap, javaVersionDefault, javaVersionPythonDtests)
   }
 
+  if ('release' == params.profile) {
+    def missing = pipelineProfiles()['release'].findAll { step -> !_axes.any { axis -> axis['step'] == step } }
+    if (missing) { error("Profile release needs jdk ${javaVersionDefault} and arch amd64 for ${missing.join(', ')}") }
+  }
+
   def Map tasks = [
     jars: [failFast: true],
     tests: [failFast: true]
@@ -297,7 +307,7 @@ def List getTestAxes(Map matrix_axes, Map stepsMap, javaVersionDefault, javaVers
     !(axis['python'] != pythonDefault && 'cqlsh-test' != axis['step']) && // Use only python 3.8 for all tests but cqlsh-test
     !(axis['cython'] != 'no' && 'cqlsh-test' != axis['step']) && // cython only for cqlsh-test, disable for others
     !(axis['cython'] == 'yes' && (axis['python'] == '3.12' || axis['python'] == '3.13')) && // Skip cython for Python 3.12+ see CASSANDRA-21482
-    !(axis['jdk'] != javaVersionDefault && ('cqlsh-test' == axis['step'] || 'simulator-dtest' == axis['step'] || axis['step'].contains('dtest-upgrade'))) && // run cqlsh-test, simulator-dtest, *dtest-upgrade only with jdk11
+    !(axis['jdk'] != javaVersionDefault && ('cqlsh-test' == axis['step'] || 'simulator-dtest' == axis['step'] || axis['step'].contains('dtest-upgrade') || axis['step'].startsWith('jvm-dtest-apache') || 'jvm-dtest-datastax-4.0' == axis['step'])) && // run cqlsh-test, simulator-dtest, *dtest-upgrade, jvm-dtest-apache-*, jvm-dtest-datastax-4.0 only with jdk11
     !(axis['jdk'] != javaVersionPythonDtests && stepsMap[axis['step']]['python-dtest']) && // python dtests on one jdk, see javaVersionPythonDtests
     (axis['arch'] == 'amd64' || stepsMap[axis['step']].type == 'build')
   }
@@ -472,6 +482,7 @@ def test(command, cell) {
             def script_vars = testScriptVars(command, cell)
             def timer = System.currentTimeMillis()
             def outcome = "ok"
+            def testsFailed = false
             try {
               timeout(time: command.timeout_hours, unit: 'HOURS') { // best throughput with each cell at ~10 minutes
                 try {
@@ -481,7 +492,12 @@ def test(command, cell) {
                   dir("build") {
                     archiveArtifacts artifacts: "${logfile}", fingerprint: true
                   }
-                  if (0 != status) { error("Stage ${cell.step}${cell_suffix} failed with exit status ${status}") }
+                  if (0 != status) {
+                    // the Apache and DataStax 4.0 targets fail on failing tests: their results are published, and the cell isn't retried
+                    testsFailed = (cell.step.startsWith('jvm-dtest-apache') || 'jvm-dtest-datastax-4.0' == cell.step) && 0 == sh(label: "finding test results...", script: "find build/test/output -name 'TEST-*.xml' | grep -q .", returnStatus: true)
+                    if (!testsFailed) { error("Stage ${cell.step}${cell_suffix} failed with exit status ${status}") }
+                    outcome = "failed"
+                  }
                 } catch (exc) {
                   outcome = "failed"
                   if ("org.jenkinsci.plugins.workflow.steps.FlowInterruptedException" == exc.getClass().getName()) {
@@ -507,6 +523,9 @@ def test(command, cell) {
               recordCellTime(cell, cell_suffix, splits, command.timeout_hours, System.currentTimeMillis() - timer, outcome)
             }
             processResults(cell, cell_suffix, logfile, splits)
+            if (testsFailed) {
+              catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') { error("Stage ${cell.step}${cell_suffix} has failing tests") }
+            }
           } finally {
             cleanAgent(cell.step)
           }

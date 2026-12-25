@@ -82,6 +82,7 @@ import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.exceptions.UnknownIndexException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -210,6 +211,14 @@ public abstract class ReadCommand extends AbstractReadQuery
     protected abstract void serializeSelection(DataOutputPlus out, int version) throws IOException;
     protected abstract long selectionSerializedSize(int version);
 
+    /**
+     * Throws if this command can't be sent to nodes on the given messaging version. Checked before the command writes
+     * anything, as a large message may be flushed to the network while it's being serialized.
+     */
+    protected void checkSerializable(int version)
+    {
+    }
+
     public abstract boolean isLimitedToOnePartition();
 
     /**
@@ -308,6 +317,15 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     /**
+     * Whether the replicas filter this read with SAI: they build their index query plan from the index that the read
+     * names (see Serializer#serialize).
+     */
+    public boolean isFilteredBySAI()
+    {
+        return indexQueryPlan != null && indexQueryPlan.getFirst() instanceof StorageAttachedIndex;
+    }
+
+    /**
      * @return {@code true} if this command uses index-based filtering, {@code false} otherwise
      */
     public boolean usesIndexFiltering()
@@ -319,6 +337,18 @@ public abstract class ReadCommand extends AbstractReadQuery
     public boolean isTopK()
     {
         return indexQueryPlan != null && indexQueryPlan.isTopK();
+    }
+
+    /**
+     * The column filter of this command as it is sent to a node on the given messaging version. Nodes below
+     * {@link MessagingService#VERSION_DS_10}, such as Apache Cassandra 5.0 nodes, can't deserialize synthetic columns,
+     * so an ANN command is sent to them without them. The coordinator then computes the scores of their rows from the
+     * vector column, which the filter has for the ANN restriction (see {@code TopKProcessor}). A BM25 score can't be
+     * computed on the coordinator, and those nodes don't know BM25 anyway, so a BM25 command keeps its score.
+     */
+    public ColumnFilter columnFilter(int version)
+    {
+        return version < MessagingService.VERSION_DS_10 && !isBM25() ? columnFilter().withoutSyntheticColumns() : columnFilter();
     }
 
     /**
@@ -1343,6 +1373,8 @@ public abstract class ReadCommand extends AbstractReadQuery
 
         public void serialize(ReadCommand command, DataOutputPlus out, int version) throws IOException
         {
+            command.checkSerializable(version);
+
             out.writeByte(command.kind.ordinal());
             // the pre-4.0 layout has no NEEDS_RECONCILIATION bit (a DSE 6 replica filters strictly, see
             // CASSANDRA-19018: a filtered read above ONE can then miss a row built by partial updates on different
@@ -1358,8 +1390,8 @@ public abstract class ReadCommand extends AbstractReadQuery
                 out.writeUnsignedVInt32(command.digestVersion());
             command.metadata().id.serialize(out);
             out.writeInt(MessagingService.Version.supportsExtendedDeletionTime(version) ? CassandraUInt.fromLong(command.nowInSec()) : (int) command.nowInSec());
-            ColumnFilter.serializer.serialize(command.columnFilter(), out, version);
-            RowFilter.serializer.serialize(command.rowFilter(), out, version);
+            ColumnFilter.serializer.serialize(command.columnFilter(version), out, version);
+            RowFilter.serializer.serialize(command.rowFilter(), out, version, command.isFilteredBySAI());
             DataLimits.serializer.serialize(command.limits(), out, version, command.metadata().comparator);
             // Using the name of one of the indexes in the plan to identify the index group because we want
             // to keep compatibility with legacy nodes. Each replica can create its own different index query plan
@@ -1453,7 +1485,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                    + (command.isDigestQuery() ? TypeSizes.sizeofUnsignedVInt(command.digestVersion()) : 0)
                    + command.metadata().id.serializedSize()
                    + TypeSizes.INT_SIZE // command.nowInSec() is serialized as uint
-                   + ColumnFilter.serializer.serializedSize(command.columnFilter(), version)
+                   + ColumnFilter.serializer.serializedSize(command.columnFilter(version), version)
                    + RowFilter.serializer.serializedSize(command.rowFilter(), version)
                    + DataLimits.serializer.serializedSize(command.limits(), version, command.metadata().comparator)
                    + command.selectionSerializedSize(version)
