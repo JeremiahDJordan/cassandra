@@ -52,6 +52,7 @@ import org.apache.cassandra.service.accord.txn.TxnReference;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkBindValueSet;
+import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkNotNull;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
 
@@ -310,16 +311,21 @@ public class RowDataReference extends Term.NonTerminal
                 return;
             }
 
-            if (column.type.isCollection())
-            {
-                Term.Raw element = (Term.Raw) fieldOrElement;
-                elementPath = element.prepare(column.ksName, specForElementOrSlice(column));
-            }
-            else if (column.type.isUDT())
+            checkFalse(column.isPrimaryKeyColumn(), "Elements and fields of primary key column %s cannot be selected in a transaction", column.name);
+
+            if (fieldOrElement instanceof FieldIdentifier)
             {
                 FieldIdentifier field = (FieldIdentifier) fieldOrElement;
+                checkTrue(column.type.isUDT(), "Invalid field selection: %s of type %s is not a user type", column.name, column.type.asCQL3Type());
                 UserType userType = (UserType) column.type;
+                checkTrue(userType.fieldPosition(field) >= 0, "%s of type %s has no field %s", column.name, column.type.asCQL3Type(), field);
                 fieldPath = userType.cellPathForField(field);
+            }
+            else
+            {
+                checkTrue(column.type.isCollection(), "Invalid element selection: %s of type %s is not a collection", column.name, column.type.asCQL3Type());
+                Term.Raw element = (Term.Raw) fieldOrElement;
+                elementPath = element.prepare(column.ksName, specForElementOrSlice(column));
             }
 
             resolveFinished();
@@ -345,10 +351,15 @@ public class RowDataReference extends Term.NonTerminal
         @Override
         public AssignmentTestable.TestResult testAssignment(String keyspace, ColumnSpecification receiver)
         {
+            return referencedType().testAssignment(receiver.type);
+        }
+
+        private AbstractType<?> referencedType()
+        {
             checkResolved();
-            
+
             AbstractType<?> type = column.type;
-            
+
             if (elementPath != null)
             {
                 CollectionType<?> collectionType = (CollectionType<?>) type;
@@ -358,8 +369,8 @@ public class RowDataReference extends Term.NonTerminal
             {
                 type = RowDataReference.getFieldSelectionType(column, fieldPath);
             }
-            
-            return type.testAssignment(receiver.type);
+
+            return type;
         }
 
         @Override
@@ -381,7 +392,7 @@ public class RowDataReference extends Term.NonTerminal
                                          Term elementPath,
                                          CellPath fieldPath)
         {
-            if (!testAssignment(keyspace, receiver).isAssignable())
+            if (!TxnReference.isAssignable(referencedType(), receiver.type))
                 throw new InvalidRequestException(String.format("Invalid reference type %s (%s) for \"%s\" of type %s",
                                                                 column.type, column.name, receiver.name, receiver.type.asCQL3Type()));
 
