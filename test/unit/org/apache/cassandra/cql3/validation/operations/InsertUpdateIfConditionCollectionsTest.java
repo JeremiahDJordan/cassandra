@@ -466,6 +466,15 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
         }
     }
 
+    @Test
+    public void testFieldOfColumnWithoutFields() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, t frozen<tuple<int, int>>)");
+
+        assertInvalidMessage("Invalid field access syntax for non-UDT column v", "UPDATE %s SET v = 1 WHERE k = 0 IF v.a = 1");
+        assertInvalidMessage("Invalid field access syntax for non-UDT column t", "UPDATE %s SET v = 1 WHERE k = 0 IF t.a = 1");
+    }
+
     void checkAppliesUDT(String condition, Object value) throws Throwable
     {
         // UPDATE statement
