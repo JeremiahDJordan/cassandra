@@ -232,7 +232,7 @@ public class StorageAttachedIndex implements Index
 
             for (List<SSTableReader> group : groups)
             {
-                SortedMap<SSTableReader, Set<StorageAttachedIndex>> current = new TreeMap<>(Comparator.comparing(sstable -> sstable.descriptor.id));
+                SortedMap<SSTableReader, Set<StorageAttachedIndex>> current = new TreeMap<>(SSTableReader.idComparator);
                 group.forEach(sstable -> current.put(sstable, sstables.get(sstable)));
 
                 builders.add(new StorageAttachedIndexBuilder(indexGroup, current, isFullRebuild, false));

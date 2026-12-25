@@ -665,7 +665,19 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         List<ListenableFuture<?>> futures = new ArrayList<>(byType.size());
         byType.forEach((buildingSupport, groupedIndexes) ->
                        {
-                           List<SecondaryIndexBuilder> builders = buildingSupport.getParallelIndexBuildTasks(baseCfs, groupedIndexes, sstables, isFullRebuild);
+                           List<SecondaryIndexBuilder> builders;
+                           try
+                           {
+                               builders = buildingSupport.getParallelIndexBuildTasks(baseCfs, groupedIndexes, sstables, isFullRebuild);
+                           }
+                           catch (Throwable t)
+                           {
+                               // Nothing was submitted, but the indexes are marked as building already
+                               unbuiltIndexes.addAll(groupedIndexes);
+                               logAndMarkIndexesFailed(groupedIndexes, t, false);
+                               futures.add(Futures.immediateFailedFuture(t));
+                               return;
+                           }
                            List<ListenableFuture<?>> builderFutures = builders.stream().map(CompactionManager.instance::submitIndexBuild).collect(Collectors.toList());
                            final SettableFuture build = SettableFuture.create();
                            // Like allAsList(builderFutures), but done only once every builder is: allAsList fails as
