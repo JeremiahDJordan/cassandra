@@ -17,6 +17,9 @@
  */
 package org.apache.cassandra.db;
 
+import java.util.concurrent.TimeUnit;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.assertj.core.api.Assertions;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
@@ -24,10 +27,13 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.exceptions.TruncateException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -95,5 +101,42 @@ public class TruncateBlockingTest extends CQLTester
             assertFalse("rebuildOnFailedScrub should return false when it can't truncate the index",
                     indexCfs.rebuildOnFailedScrub(scrubFailure));
         }
+    }
+
+    /**
+     * A write, a flush and a compaction that come between the flush of a truncate and its stop of the compactions.
+     */
+    @Test
+    @BMRule(name = "Flush and compact before the truncate stops compactions",
+            targetClass = "org.apache.cassandra.db.ColumnFamilyStore",
+            targetMethod = "runWithCompactionsDisabled(java.util.concurrent.Callable, boolean, boolean)",
+            action = "org.apache.cassandra.db.TruncateBlockingTest.runBeforeCompactionsStop()")
+    public void testTruncateWithCompactionOfNewerData() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, v text)");
+        execute("INSERT INTO %s (id, v) VALUES (1, 'a')");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        beforeCompactionsStop = () -> {
+            // the age of an sstable has the resolution of a millisecond
+            Uninterruptibles.sleepUninterruptibly(10, TimeUnit.MILLISECONDS);
+            QueryProcessor.executeInternal(formatQuery("INSERT INTO %s (id, v) VALUES (2, 'b')"));
+            flush();
+            FBUtilities.waitOnFutures(CompactionManager.instance.submitMaximal(cfs, FBUtilities.nowInSeconds(), false));
+        };
+        cfs.truncateBlocking();
+
+        assertEmpty(execute("SELECT * FROM %s WHERE id = 1"));
+    }
+
+    private static Runnable beforeCompactionsStop;
+
+    public static void runBeforeCompactionsStop()
+    {
+        Runnable runnable = beforeCompactionsStop;
+        beforeCompactionsStop = null;
+        if (runnable != null)
+            runnable.run();
     }
 }

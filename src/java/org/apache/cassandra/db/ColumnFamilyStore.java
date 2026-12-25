@@ -2341,7 +2341,6 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
 
         viewManager.stopBuild();
 
-        final long truncatedAt;
         final CommitLogPosition replayAfter;
 
         if (!noSnapshot && (keyspace.getMetadata().params.durableWrites || DatabaseDescriptor.isAutoSnapshot()))
@@ -2363,16 +2362,10 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
             }
         }
 
-        long now = System.currentTimeMillis();
-        // make sure none of our sstables are somehow in the future (clock drift, perhaps)
-        for (ColumnFamilyStore cfs : concatWithIndexes())
-            for (SSTableReader sstable : cfs.getLiveSSTables())
-                now = Math.max(now, sstable.maxDataAge);
-        truncatedAt = now;
         Throwable failure = null;
         try
         {
-            Boolean succeeded = runWithCompactionsDisabled(() -> runTruncate(truncatedAt, noSnapshot, replayAfter),
+            Boolean succeeded = runWithCompactionsDisabled(() -> runTruncate(getTruncationTime(), noSnapshot, replayAfter),
                                                              true, true);
             // null means compactions couldn't be disabled, not failure of the truncate work itself
             if (succeeded == null)
@@ -2397,6 +2390,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
         maybeFail(failure);
 
         logger.info("Truncate of {}.{} is complete", keyspace.getName(), name);
+    }
+
+    /**
+     * Has to be called with compactions disabled. A compaction of data from before and after the truncation time results
+     * in an sstable that is newer than the truncation, which would keep the old data.
+     */
+    private long getTruncationTime()
+    {
+        long now = System.currentTimeMillis();
+        // make sure none of our sstables are somehow in the future (clock drift, perhaps)
+        for (ColumnFamilyStore cfs : concatWithIndexes())
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+                now = Math.max(now, sstable.maxDataAge);
+        return now;
     }
 
     private boolean runTruncate(long truncatedAt, boolean noSnapshot, CommitLogPosition replayAfter)
@@ -2547,7 +2554,6 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
 
         return runWithCompactionsDisabled(callable, false, false);
     }
-
 
     @Override
     public String toString()
