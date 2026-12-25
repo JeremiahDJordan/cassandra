@@ -20,7 +20,11 @@ package org.apache.cassandra.hints;
 import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -30,6 +34,7 @@ import javax.annotation.Nullable;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -65,6 +70,7 @@ import static org.apache.cassandra.net.Verb.HINT_REQ;
 import static org.apache.cassandra.net.Verb.HINT_RSP;
 import static org.apache.cassandra.net.MockMessagingService.verb;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -122,6 +128,33 @@ public class HintsServiceTest
         HintsService.instance = new HintsService(e -> isAlive.get());
 
         HintsService.instance.startDispatch();
+    }
+
+    @Test
+    public void testTransferWaitsForConversion() throws Throwable
+    {
+        MockMessagingSpy spy = MockMessagingService.when(verb(HINT_REQ)).respond(Message.internalResponse(HINT_RSP, NoPayload.noPayload));
+        CountDownLatch release = new CountDownLatch(1);
+        HintsStore store = HintsService.instance.getCatalog().get(UUID.randomUUID());
+        HintsService.instance.dispatchExecutor.convert(store, () -> {
+            Uninterruptibles.awaitUninterruptibly(release);
+            writeHints(StorageService.instance.getLocalHostUUID(), 1);
+        });
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try
+        {
+            Future<?> transfer = executor.submit(() -> HintsService.instance.transferHints(StorageService.instance::getLocalHostUUID).get());
+            assertThatThrownBy(() -> transfer.get(1, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+            release.countDown();
+            transfer.get(1, TimeUnit.MINUTES);
+            assertEquals(1, spy.messagesIntercepted());
+        }
+        finally
+        {
+            release.countDown();
+            executor.shutdown();
+        }
     }
 
     @Test

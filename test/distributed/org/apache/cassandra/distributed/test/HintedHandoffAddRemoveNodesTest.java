@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.time.Duration;
+
 import org.awaitility.Awaitility;
 import org.junit.Test;
 
@@ -27,14 +29,20 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.service.StorageService;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 
 import static org.apache.cassandra.distributed.action.GossipHelper.decommission;
+import static org.apache.cassandra.distributed.action.GossipHelper.bootstrap;
+import static org.apache.cassandra.distributed.action.GossipHelper.disseminateGossipState;
+import static org.apache.cassandra.distributed.action.GossipHelper.statusToBootstrap;
+import static org.apache.cassandra.distributed.action.GossipHelper.withProperty;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -122,6 +130,75 @@ public class HintedHandoffAddRemoveNodesTest extends TestBaseImpl
             verify(cluster, "boot_hint_test", 3, 0, 128, ConsistencyLevel.ONE);
             verify(cluster, "boot_hint_test", 3, 0, 128, ConsistencyLevel.TWO);
         }
+    }
+
+    /**
+     * The leaving node was down for a write and leaves before it gets the hint, so the new owner can't stream the write from it.
+     */
+    @Test
+    public void shouldDeliverHintsOfDecommissionedNodeToNewOwners() throws Exception
+    {
+        try (Cluster cluster = builder().withNodes(3)
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL))
+                                        .withoutVNodes()
+                                        .start())
+        {
+            createTableWithOneReplica(cluster, "decom_missed_test");
+            writeWhileDownAndHoldHints(cluster, "decom_missed_test", 3);
+
+            cluster.run(GossipHelper.decommission(true), 3);
+            cluster.get(2).runOnInstance(() -> HintsService.instance.resumeDispatch());
+
+            await().atMost(60, SECONDS).untilAsserted(() -> verify(cluster, "decom_missed_test", 2, 0, 100, ConsistencyLevel.ONE));
+        }
+    }
+
+    /**
+     * A replica gets the hint after it has streamed its data to a joining node.
+     */
+    @Test
+    public void shouldDeliverHintsToJoiningNode() throws Exception
+    {
+        try (Cluster cluster = builder().withNodes(2)
+                                        .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(3))
+                                        .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(3, "dc0", "rack0"))
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP))
+                                        .start())
+        {
+            createTableWithOneReplica(cluster, "join_missed_test");
+            writeWhileDownAndHoldHints(cluster, "join_missed_test", 1);
+
+            IInvokableInstance joining = cluster.bootstrap(cluster.newInstanceConfig());
+            withProperty("cassandra.join_ring", false, () -> joining.startup(cluster));
+            cluster.forEach(statusToBootstrap(joining));
+            cluster.run(bootstrap(false, Duration.ofSeconds(60), Duration.ofSeconds(60)), joining.config().num());
+
+            cluster.get(2).runOnInstance(() -> HintsService.instance.resumeDispatch());
+            await().atMost(60, SECONDS).untilAsserted(() -> verify(cluster, "join_missed_test", 2, 0, 100, ConsistencyLevel.ONE));
+
+            joining.nodetoolResult("join").asserts().success();
+            cluster.run(disseminateGossipState(joining), 1, 2);
+
+            await().atMost(60, SECONDS).untilAsserted(() -> verify(cluster, "join_missed_test", 2, 0, 100, ConsistencyLevel.ONE));
+        }
+    }
+
+    private void createTableWithOneReplica(Cluster cluster, String table)
+    {
+        cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"));
+        cluster.schemaChange("CREATE TABLE " + KEYSPACE + '.' + table + " (key int PRIMARY KEY, value int)");
+    }
+
+    /**
+     * Write while the given node is down, and start it again without delivering the hints that node 2 has for it.
+     */
+    private void writeWhileDownAndHoldHints(Cluster cluster, String table, int down) throws Exception
+    {
+        cluster.get(down).shutdown().get();
+        cluster.get(2).runOnInstance(() -> HintsService.instance.pauseDispatch());
+        populate(cluster, table, 2, 0, 100, ConsistencyLevel.ANY);
+        assertThat(countTotalHints(cluster.get(2))).isGreaterThan(0);
+        cluster.get(down).startup();
     }
 
     @SuppressWarnings("Convert2MethodRef")
