@@ -512,9 +512,10 @@ final class HintsDispatchExecutor
 
             // A node may acknowledge a hint whose table it doesn't know as one for a dropped table while it is only
             // behind on the table's creation, as Apache nodes and DataStax nodes without the schema check of
-            // HintVerbHandler do, so hints wait until the node has the schema of this node. Not to a DSE peer, which
-            // never has it.
+            // HintVerbHandler do, so hints wait until the node has the schema of this node. Not to a DSE peer or a node
+            // of an Apache or DataStax 4.x version. Those never have it, so the hints would wait until they are upgraded.
             if (!isTransfer && !DseDialectVersions.isPre40(MessagingService.instance().versions, address)
+                && MessagingService.isVersion50OrLater(optVersion.get())
                 && !HintsEndpointProvider.instance.isSameSchemaVersion(hostId))
             {
                 store.offerFirst(descriptor);
