@@ -81,7 +81,7 @@ public class AutoResumingNodeScoreIterator extends AbstractIterator<SearchResult
         this.nodeScores = Arrays.stream(result.getNodes()).iterator();
         this.context = context;
         this.columnQueryMetrics = columnQueryMetrics;
-        this.cumulativeNodesVisited = 0;
+        this.cumulativeNodesVisited = result.getVisitedCount();
         this.nodesVisitedConsumer = nodesVisitedConsumer;
         this.limit = max(1, limit / 2); // we shouldn't need as many results on resume
         this.rerankK = rerankK;
