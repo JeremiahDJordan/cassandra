@@ -20,7 +20,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -38,8 +37,6 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SSTableIndex;
-import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
-import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.KeyIterator;
@@ -51,7 +48,6 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * SSTables streamed while an index is dropped and created again with the same name. The node streams half of an SSTable
@@ -65,8 +61,6 @@ public class StaleSameNameIndexComponentsStreamingTest extends SAITester
     // the table whose addition of streamed SSTables the adding pause holds
     private static volatile ColumnFamilyStore addingTo;
 
-    private static final List<Throwable> validationFailures = new ArrayList<>();
-
     @BeforeClass
     public static void setUpNetwork()
     {
@@ -79,19 +73,6 @@ public class StaleSameNameIndexComponentsStreamingTest extends SAITester
         Injections.deleteAll();
         Injections.Hold.releaseAll();
         addingTo = null;
-        synchronized (validationFailures)
-        {
-            validationFailures.clear();
-        }
-    }
-
-    // called by Byteman
-    public static void validationFailed(Throwable failure)
-    {
-        synchronized (validationFailures)
-        {
-            validationFailures.add(failure);
-        }
     }
 
     // called by Byteman
@@ -152,8 +133,8 @@ public class StaleSameNameIndexComponentsStreamingTest extends SAITester
 
     /**
      * An entire-SSTable stream carrying the components of the stale index is received across DROP INDEX and CREATE
-     * INDEX of the same name on another column: the new index doesn't use them, and the stream fails. A new stream
-     * carries the components of the new index.
+     * INDEX of the same name on another column: the new index doesn't use them, and is built on the SSTable before it is
+     * added.
      */
     @Test
     public void testEntireSSTableStreamReceivedAcrossDropAndCreate() throws Throwable
@@ -166,15 +147,6 @@ public class StaleSameNameIndexComponentsStreamingTest extends SAITester
                                                                       .atEntry())
                                                .build();
         Injections.inject(streamHold);
-        Injections.inject(Injections.newCustom("validation_failed")
-                                    .add(InvokePointBuilder.newInvokePoint()
-                                                           .onClass(StorageAttachedIndexGroup.class)
-                                                           .onMethod("validateSSTableAttachedIndexes")
-                                                           .atExceptionExit())
-                                    .add(ActionBuilder.newActionBuilder()
-                                                      .actions()
-                                                      .doAction(StaleSameNameIndexComponentsStreamingTest.class.getName() + ".validationFailed($^)"))
-                                    .build());
         Future<StreamState> stream = streamEntireSSTableToSelf(cfs);
         try
         {
@@ -183,25 +155,13 @@ public class StaleSameNameIndexComponentsStreamingTest extends SAITester
             createIndex("CREATE INDEX " + INDEX + " ON %s(a) USING 'sai'");
             waitForTableIndexesQueryable();
             streamHold.release();
-            assertThatThrownBy(() -> stream.get(60, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
-            synchronized (validationFailures)
-            {
-                assertThat(validationFailures).singleElement()
-                                              .isInstanceOf(IllegalStateException.class)
-                                              .extracting(Throwable::getMessage)
-                                              .asString()
-                                              .contains("Incomplete per-column index build");
-            }
+            stream.get(60, TimeUnit.SECONDS);
         }
         finally
         {
             Injections.deleteAll();
             Injections.Hold.releaseAll();
         }
-        assertThat(cfs.getLiveSSTables()).hasSize(1);
-        assertIndexCoversLiveSSTables(cfs);
-
-        streamEntireSSTableToSelf(cfs).get(60, TimeUnit.SECONDS);
         assertThat(cfs.getLiveSSTables()).hasSize(2);
         assertIndexCoversLiveSSTables(cfs);
     }
