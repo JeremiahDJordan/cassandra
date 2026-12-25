@@ -288,7 +288,7 @@ public interface CompactionRealm extends SSTableReader.Owner
         Collection<? extends CompactionSSTable> overlaps();
 
         /**
-         * @return the sstables whose span covers the given key.
+         * @return the sstables whose span covers the given key, including those added since the overlaps were collected.
          */
         Collection<? extends CompactionSSTable> overlaps(DecoratedKey key);
 

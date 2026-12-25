@@ -4346,6 +4346,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         final Iterable<SSTableReader> compacting;
         private Refs<SSTableReader> overlappingSSTables;
         private OverlapIterator<PartitionPosition, SSTableReader> overlapIterator;
+        // the live sstables before the overlaps were collected
+        private Set<SSTableReader> collectedLiveSSTables;
+        // Those with the last key that were flushed or streamed since then. They are kept apart because the files of the
+        // overlaps can be in use.
+        private Refs<SSTableReader> newSSTables = Refs.tryRef(Collections.<SSTableReader>emptyList());
 
         OverlapTracker(Iterable<SSTableReader> compacting)
         {
@@ -4362,8 +4367,28 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         @Override
         public Collection<? extends CompactionSSTable> overlaps(DecoratedKey key)
         {
+            collectNewSSTables(key);
             overlapIterator.update(key);
-            return overlapIterator.overlaps();
+            return newSSTables.isEmpty() ? overlapIterator.overlaps()
+                                         : Lists.newArrayList(Iterables.concat(overlapIterator.overlaps(), newSSTables));
+        }
+
+        private void collectNewSSTables(DecoratedKey key)
+        {
+            Refs<SSTableReader> refs;
+            do
+            {
+                View view = data.getView();
+                Iterable<SSTableReader> added = compacting == null || view.liveSSTables() == collectedLiveSSTables
+                                                ? Collections.<SSTableReader>emptyList()
+                                                : Iterables.filter(view.liveSSTablesInBounds(key, key),
+                                                                   sstable -> !Iterables.contains(compacting, sstable) && overlappingSSTables.get(sstable) == null);
+                refs = Refs.tryRef(added);
+            }
+            while (refs == null);
+
+            newSSTables.release();
+            newSSTables = refs;
         }
 
         @Override
@@ -4385,6 +4410,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             overlapIterator = null;
             overlappingSSTables.release();
+            newSSTables.release();
+            newSSTables = Refs.tryRef(Collections.<SSTableReader>emptyList());
         }
 
         @Override
@@ -4411,6 +4438,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         
         private void collectOverlaps()
         {
+            collectedLiveSSTables = data.getView().liveSSTables();
             if (compacting == null)
                 overlappingSSTables = Refs.tryRef(Collections.<SSTableReader>emptyList());
             else
