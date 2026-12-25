@@ -107,6 +107,7 @@ Merged from 6.0:
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Write the SAI column completion marker under a temporary name, so that a starting node does not take the marker of a running index build for corrupt, which left the index without the rows of the SSTable (CASSANDRA-XXXXX)
  * Write the SAI group completion marker after closing the files it stands for, so that a starting node does not delete the files of a running index build, which left the index non-queryable or without the rows of the SSTable (CASSANDRA-XXXXX)
  * Ensure Pessimistic Locking in SkipList memtable locks the correct object (CASSANDRA-21948)
  * ADD IDENTITY validates ALTER permission on the target role (CASSANDRA-21969)

@@ -211,7 +211,6 @@ public class MemtableIndexWriter implements PerColumnIndexWriter
     private void flushVectorIndex(long startTime, Stopwatch stopwatch) throws IOException
     {
         SegmentMetadata.ComponentMetadataMap metadataMap = memtable.writeDirect(indexDescriptor, indexIdentifier, rowMapping::get);
-        completeIndexFlush(rowCount, startTime, stopwatch);
 
         SegmentMetadata metadata = new SegmentMetadata(0,
                                                        rowCount,
@@ -224,6 +223,8 @@ public class MemtableIndexWriter implements PerColumnIndexWriter
         {
             SegmentMetadata.write(writer, Collections.singletonList(metadata));
         }
+
+        completeIndexFlush(rowCount, startTime, stopwatch);
     }
 
     private void completeIndexFlush(long cellCount, long startTime, Stopwatch stopwatch) throws IOException
