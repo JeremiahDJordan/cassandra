@@ -435,6 +435,8 @@ public abstract class Lists
         {
             assert column.type.isMultiCell() : "Attempted to append to a frozen list";
             Term.Terminal value = t.bind(builder);
+            if (value == UNSET_VALUE)
+                return;
             doAppend(value, column, builder);
         }
 

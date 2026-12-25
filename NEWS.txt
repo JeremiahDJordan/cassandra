@@ -1920,6 +1920,8 @@ Upgrading
       one that the type of the column doesn't have, or if it writes a referenced value to a column whose type is only
       compatible with it, such as int to blob. Before, it could fail when it was executed and block its keys, or use a
       wrong value.
+    - An unset value in a comparison of a transaction, such as IF x.v = ?, is refused when the transaction is executed,
+      as in a conditional update. Before, it was compared as an empty value.
     - A repair advances the migration of a table to Accord only if all replicas have the data after it. Previews,
       repairs where -local, -dc or -hosts leaves out a replica of any of their ranges, pull and push repairs and full
       repairs with --sequential or --dc-parallel no longer do. Full repairs through JMX are sequential unless they set
