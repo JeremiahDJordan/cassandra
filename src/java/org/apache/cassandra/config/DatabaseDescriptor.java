@@ -408,6 +408,9 @@ public class DatabaseDescriptor
 
         applyCompressorProviders();
 
+        // commitlog_disk_access_mode, which applySimpleConfig resolves, depends on it
+        applyEncryptionContext();
+
         applySimpleConfig();
 
         applyPartitioner();
@@ -415,8 +418,6 @@ public class DatabaseDescriptor
         applySnitch();
 
         applyFailureDetector();
-
-        applyEncryptionContext();
     }
 
     /**
@@ -590,6 +591,9 @@ public class DatabaseDescriptor
 
         applyCryptoProvider();
 
+        // commitlog_disk_access_mode, which applySimpleConfig resolves, depends on it
+        applyEncryptionContext();
+
         applySimpleConfig();
 
         applyPartitioner();
@@ -603,8 +607,6 @@ public class DatabaseDescriptor
         applyTokensConfig();
 
         applySeedProvider();
-
-        applyEncryptionContext();
 
         applySslContext();
 
