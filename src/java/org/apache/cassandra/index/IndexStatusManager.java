@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.UnaryOperator;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -89,8 +90,9 @@ public class IndexStatusManager
      * @param keyspace to be queried
      * @param indexQueryPlan index query plan used in the read command
      * @param level consistency level of read command
+     * @param sort sorts the queryable endpoints. Those whose indexes aren't all built are moved behind the others after that
      */
-    public <E extends Endpoints<E>> E filterForQuery(E liveEndpoints, Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel level)
+    public <E extends Endpoints<E>> E filterForQuery(E liveEndpoints, Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel level, UnaryOperator<E> sort)
     {
         // UNKNOWN states are transient/rare; only a few replicas should have this state at any time. See CASSANDRA-19400
         Set<Replica> queryableNonSucceeded = new HashSet<>(4);
@@ -117,6 +119,8 @@ public class IndexStatusManager
 
             return true;
         });
+
+        queryableEndpoints = sort.apply(queryableEndpoints);
 
         // deprioritize replicas with queryable but non-succeeded indexes
         if (!queryableNonSucceeded.isEmpty() && queryableNonSucceeded.size() != queryableEndpoints.size())
