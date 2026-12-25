@@ -476,6 +476,17 @@ public class ReplicaPlans
         return new ReplicaPlan.ForWrite(keyspace, replicationStrategy, consistencyLevel, liveAndDown.pending(), liveAndDown.all(), live.all(), contacts);
     }
 
+    /**
+     * A write plan for a view update, without an availability check, so a down view replica is hinted instead of
+     * failing the base write.
+     */
+    public static ReplicaPlan.ForWrite forViewWrite(Keyspace keyspace, ConsistencyLevel consistencyLevel, ReplicaLayout.ForTokenWrite liveAndDown)
+    {
+        ReplicaLayout.ForTokenWrite live = liveAndDown.filter(FailureDetector.isReplicaAlive);
+        EndpointsForToken contacts = writeAll.select(consistencyLevel, liveAndDown, live);
+        return new ReplicaPlan.ForWrite(keyspace, liveAndDown.replicationStrategy(), consistencyLevel, liveAndDown.pending(), liveAndDown.all(), live.all(), contacts);
+    }
+
     public interface Selector
     {
         /**
