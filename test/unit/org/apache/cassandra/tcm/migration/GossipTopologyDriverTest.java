@@ -37,6 +37,7 @@ import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
@@ -49,6 +50,7 @@ import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.AtomicLongBackedProcessor;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -64,6 +66,10 @@ import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.BOOTSTRAP_SCHEMA_DELAY_MS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.BOOTSTRAP_SKIP_SCHEMA_CHECK;
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_ENDPOINTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_VERSIONS;
 import static org.apache.cassandra.tcm.migration.GossipStates.put;
 import static org.apache.cassandra.tcm.migration.GossipStates.t;
 import static org.apache.cassandra.tcm.migration.GossipStates.withStatus;
@@ -378,6 +384,73 @@ public class GossipTopologyDriverTest
     }
 
     @Test
+    public void testSchemaCheckSkipped()
+    {
+        UUID version1 = new UUID(1, 1);
+        UUID version2 = new UUID(1, 2);
+        putWithSchema(peer1, 2, 200, version1);
+        putWithSchema(peer2, 3, 300, version2);
+        String ours = "our version: " + ClusterMetadata.current().schema.getVersion();
+
+        assertThatThrownBy(() -> awaitSchemaAgreement("", "", false))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(ours)
+        .hasMessageContaining(version1 + "=[" + peer1 + ']')
+        .hasMessageContaining(version2 + "=[" + peer2 + ']')
+        .hasMessageContaining("Use -Dcassandra.skip_schema_check=true to ignore this");
+        // only the named nodes or versions are skipped
+        assertThatThrownBy(() -> awaitSchemaAgreement("127.0.0.2", "", false))
+        .hasMessageContaining(version2.toString())
+        .hasMessageNotContaining(version1.toString());
+        assertThatThrownBy(() -> awaitSchemaAgreement("", version1.toString(), false))
+        .hasMessageContaining(version2.toString())
+        .hasMessageNotContaining(version1.toString());
+        assertThatThrownBy(() -> awaitSchemaAgreement("", new UUID(1, 3).toString(), false)).hasMessageContaining(version1.toString());
+
+        awaitSchemaAgreement("127.0.0.2,127.0.0.3", "", false);
+        awaitSchemaAgreement("", version1 + "," + version2, false);
+        awaitSchemaAgreement("127.0.0.2", version2.toString(), false);
+        awaitSchemaAgreement("", "", true);
+    }
+
+    @Test
+    public void testNoJoinWithoutSchema()
+    {
+        putWithSchema(peer1, 2, 200, new UUID(1, 1));
+        putWithSchema(peer2, 3, 300, new UUID(1, 1));
+        setUpMetadata(DistributedSchema.fromSystemTables(Keyspaces.none(), SchemaConstants.emptyVersion));
+
+        for (boolean skip : new boolean[]{ false, true })
+        {
+            for (String endpoints : new String[]{ "", "127.0.0.2,127.0.0.3" })
+                assertThatThrownBy(() -> awaitSchemaAgreement(endpoints, "", skip)).isInstanceOf(IllegalStateException.class)
+                                                                                   .hasMessageContaining("Could not get the schema");
+        }
+        // nor when no other node is up
+        Gossiper.instance.getEndpointStateForEndpoint(peer1).markDead();
+        Gossiper.instance.getEndpointStateForEndpoint(peer2).markDead();
+        assertThatThrownBy(() -> awaitSchemaAgreement("", "", false)).hasMessageContaining("Could not get the schema");
+    }
+
+    private static void putWithSchema(InetAddressAndPort endpoint, long hostId, long token, UUID version)
+    {
+        EndpointState state = normal(1, new UUID(0, hostId), token);
+        state.addApplicationState(ApplicationState.SCHEMA, vvf.schema(version));
+        put(endpoint, state);
+    }
+
+    private static void awaitSchemaAgreement(String skippedEndpoints, String skippedVersions, boolean skip)
+    {
+        try (WithProperties properties = new WithProperties().set(BOOTSTRAP_SCHEMA_DELAY_MS, 0)
+                                                             .set(IGNORED_SCHEMA_CHECK_ENDPOINTS, skippedEndpoints)
+                                                             .set(IGNORED_SCHEMA_CHECK_VERSIONS, skippedVersions)
+                                                             .set(BOOTSTRAP_SKIP_SCHEMA_CHECK, skip))
+        {
+            GossipTopologyDriver.awaitSchemaAgreement(new GossipSchemaCoordinator(MessagingService.instance(), () -> GossipMetadataPublisher.instance, 1));
+        }
+    }
+
+    @Test
     public void testReplacingStatusAsDataStax50()
     {
         Map<ApplicationState, String> states = new EnumMap<>(ApplicationState.class);
@@ -450,6 +523,11 @@ public class GossipTopologyDriverTest
 
     private static void setUpMetadata(Keyspaces keyspaces)
     {
+        setUpMetadata(new DistributedSchema(keyspaces));
+    }
+
+    private static void setUpMetadata(DistributedSchema schema)
+    {
         LocalLog log = LocalLog.logSpec()
                                .withInitialState(new ClusterMetadata(Murmur3Partitioner.instance).forceEpoch(Epoch.UPGRADE_STARTUP))
                                .createLog();
@@ -463,7 +541,7 @@ public class GossipTopologyDriverTest
         log.readyUnchecked();
         ClusterMetadataService.instance().setFromGossip(GossipHelper.fromEndpointStates(Gossiper.instance.getEndpointStates(),
                                                                                         Murmur3Partitioner.instance,
-                                                                                        new DistributedSchema(keyspaces)));
+                                                                                        schema));
     }
 
     private static void annul()

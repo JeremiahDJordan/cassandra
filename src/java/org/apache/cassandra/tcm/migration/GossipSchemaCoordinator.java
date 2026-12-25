@@ -41,6 +41,8 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
@@ -946,10 +948,18 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
         return !info.wasReceived() && !Objects.equals(schemaVersion(), info.version);
     }
 
+    /**
+     * Whether the operator excluded the endpoint or its schema version from the schema check.
+     */
+    boolean isIgnored(InetAddressAndPort endpoint, @Nullable UUID version)
+    {
+        return ignoredEndpoints.contains(endpoint) || (version != null && ignoredVersions.contains(version));
+    }
+
     @VisibleForTesting
     synchronized Future<Void> reportEndpointVersion(InetAddressAndPort endpoint, UUID version)
     {
-        if (ignoredEndpoints.contains(endpoint) || ignoredVersions.contains(version))
+        if (isIgnored(endpoint, version))
         {
             removeEndpointFromVersion(endpoint, endpointVersions.remove(endpoint));
             return FINISHED_FUTURE;

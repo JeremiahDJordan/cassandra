@@ -532,7 +532,13 @@ Upgrading
       and 4.0 nodes don't: pause schema changes while DataStax 4.0 nodes remain. A change made then stays on the nodes
       of the release it was made on until every node runs this release, when the nodes pull it from each other; if any
       was made, check that every node reports the same schema version (nodetool describecluster) once every node runs
-      this release, before the next change.
+      this release, before the next change. A DataStax 4.0 node reports another version for the same schema. To
+      add a node of this release, or replace a node with one, while DataStax 4.0 nodes are up, name these nodes in
+      -Dcassandra.skip_schema_check_for_endpoints, or their schema version in
+      -Dcassandra.skip_schema_check_for_versions. -Dcassandra.skip_schema_check=true, as on DataStax 5.0, also
+      passes over differences between the nodes of this release. The new node gets the schema from the nodes of this
+      release. If none of them is up, it is refused, also with these properties. Remove the property once the
+      DataStax 4.0 nodes are upgraded, as the node doesn't pull schema changes from the skipped nodes.
       Start the nodes added before the initialization in the mode the cluster's nodes first ran this release in (HCD_2
       or HCD_1), set in their cassandra.yaml; they go through the later steps with the other nodes. A new node in
       UPGRADING or NONE is refused ("This node is new to a cluster whose cluster metadata service isn't initialized

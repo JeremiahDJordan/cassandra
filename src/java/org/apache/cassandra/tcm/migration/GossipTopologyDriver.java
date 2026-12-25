@@ -18,6 +18,7 @@ package org.apache.cassandra.tcm.migration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -65,10 +66,12 @@ import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
+import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.service.StorageService;
@@ -101,7 +104,10 @@ import org.apache.cassandra.utils.Pair;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.BOOTSTRAP_SKIP_SCHEMA_CHECK;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONSISTENT_SIMULTANEOUS_MOVES_ALLOW;
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_ENDPOINTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_VERSIONS;
 import static org.apache.cassandra.service.StorageService.Mode.DECOMMISSIONED;
 import static org.apache.cassandra.service.StorageService.Mode.DECOMMISSION_FAILED;
 import static org.apache.cassandra.service.StorageService.Mode.MOVE_FAILED;
@@ -799,7 +805,7 @@ public final class GossipTopologyDriver
             else
                 SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.IN_PROGRESS);
             logger.info("JOINING: waiting for ring information");
-            awaitSchemaAgreement();
+            awaitSchemaAgreement(GossipSchemaCoordinator.instance());
             logger.info("JOINING: schema complete, ready to bootstrap");
         }
         Collection<Token> saved = SystemKeyspace.getSavedTokens();
@@ -878,7 +884,7 @@ public final class GossipTopologyDriver
             logger.warn("Detected previous bootstrap failure; retrying");
         else
             SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.IN_PROGRESS);
-        awaitSchemaAgreement();
+        awaitSchemaAgreement(GossipSchemaCoordinator.instance());
         long sleep = sameAddress ? StorageService.RING_DELAY_MILLIS : Math.max(CassandraRelevantProperties.BROADCAST_INTERVAL_MS.getInt(), StorageService.RING_DELAY_MILLIS * 2L);
         logger.info("Sleeping for {}ms waiting to make sure no new gossip updates happen for {}", sleep, replaced);
         Uninterruptibles.sleepUninterruptibly(sleep, MILLISECONDS);
@@ -1041,39 +1047,61 @@ public final class GossipTopologyDriver
     }
 
     /**
-     * Waits until every live member of the ring gossips this node's schema version, as the gossip-mode schema
-     * coordinator gets it from them.
+     * Waits until this node has a schema and every live member of the ring gossips its version, as the gossip-mode
+     * schema coordinator gets it from them. DataStax 4.0 nodes never do, as they compute another version for the same
+     * schema, so the operator can have members or versions skipped. Without a schema this node would stream no user
+     * table, so it never goes on without one.
      */
-    private static void awaitSchemaAgreement()
+    @VisibleForTesting
+    static void awaitSchemaAgreement(GossipSchemaCoordinator coordinator)
     {
         long timeout = CassandraRelevantProperties.BOOTSTRAP_SCHEMA_DELAY_MS.getLong(SCHEMA_DELAY_MILLIS);
         long deadline = nanoTime() + MILLISECONDS.toNanos(timeout);
         while (true)
         {
-            Set<InetAddressAndPort> disagreeing = schemaDisagreement();
-            if (disagreeing.isEmpty())
+            ClusterMetadata metadata = ClusterMetadata.current();
+            UUID version = metadata.schema.getVersion();
+            boolean hasSchema = !SchemaConstants.emptyVersion.equals(version);
+            Map<String, Set<InetAddressAndPort>> differing = differingSchemaVersions(metadata, coordinator);
+            if (hasSchema && differing.isEmpty())
                 return;
             if (nanoTime() > deadline)
-                throw new IllegalStateException(String.format("Could not achieve schema agreement in %d ms; the schema version differs on %s", timeout, disagreeing));
+            {
+                if (!hasSchema)
+                    throw new IllegalStateException(String.format("Could not get the schema in %d ms. At least one node of this release or 5.0 must be up to supply it, " +
+                                                                  "and not be skipped with -D%s or -D%s; DataStax 4.0 nodes can't supply it",
+                                                                  timeout, IGNORED_SCHEMA_CHECK_ENDPOINTS.getKey(), IGNORED_SCHEMA_CHECK_VERSIONS.getKey()));
+
+                String message = String.format("Could not achieve schema agreement in %d ms; our version: %s, differing versions -> endpoints: %s", timeout, version, differing);
+                if (BOOTSTRAP_SKIP_SCHEMA_CHECK.getBoolean())
+                {
+                    logger.warn("{}. Going on, as -D{}=true is set", message, BOOTSTRAP_SKIP_SCHEMA_CHECK.getKey());
+                    return;
+                }
+                throw new IllegalStateException(String.format("%s. Use -D%s=true to ignore this, -D%s=<ep1[,epN]> to skip specific endpoints, " +
+                                                              "or -D%s=<ver1[,verN]> to skip specific schema versions",
+                                                              message, BOOTSTRAP_SKIP_SCHEMA_CHECK.getKey(),
+                                                              IGNORED_SCHEMA_CHECK_ENDPOINTS.getKey(), IGNORED_SCHEMA_CHECK_VERSIONS.getKey()));
+            }
             Uninterruptibles.sleepUninterruptibly(1, SECONDS);
         }
     }
 
-    private static Set<InetAddressAndPort> schemaDisagreement()
+    private static Map<String, Set<InetAddressAndPort>> differingSchemaVersions(ClusterMetadata metadata, GossipSchemaCoordinator coordinator)
     {
-        ClusterMetadata metadata = ClusterMetadata.current();
         UUID version = metadata.schema.getVersion();
-        Set<InetAddressAndPort> disagreeing = new HashSet<>();
+        Map<String, Set<InetAddressAndPort>> differing = new HashMap<>();
         for (InetAddressAndPort endpoint : metadata.directory.allJoinedEndpoints())
         {
             if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) || !FailureDetector.instance.isAlive(endpoint))
                 continue;
             EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
             VersionedValue schema = state == null ? null : state.getApplicationState(ApplicationState.SCHEMA);
-            if (schema == null || !UUID.fromString(schema.value).equals(version))
-                disagreeing.add(endpoint);
+            UUID peerVersion = schema == null ? null : UUID.fromString(schema.value);
+            if (!version.equals(peerVersion) && !coordinator.isIgnored(endpoint, peerVersion))
+                differing.computeIfAbsent(DistributedSchema.schemaVersionToString(peerVersion), v -> new HashSet<>()).add(endpoint);
         }
-        return disagreeing;
+        return differing;
     }
 
     private static void checkSeenAnySeed()
