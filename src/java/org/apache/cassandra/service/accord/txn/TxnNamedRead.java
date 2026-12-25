@@ -265,6 +265,7 @@ public class TxnNamedRead extends AbstractParameterisedVersionedSerialized<ReadC
     public TxnNamedRead merge(TxnNamedRead with)
     {
         Invariants.require(key.domain().isRange());
+        Invariants.require(name == with.name);
         if (key.equals(with.key))
             return this;
 
