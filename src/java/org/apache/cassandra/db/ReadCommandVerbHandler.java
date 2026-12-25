@@ -122,6 +122,9 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
         if (message.trackWarnings())
             command.trackWarnings();
 
+        if (command.isTopK() && command instanceof PartitionRangeReadCommand)
+            ((PartitionRangeReadCommand) command).setReplicatedRanges(message.header.customParams());
+
         // Replicas return static candidates (see ReadCommand#returnsStaticCandidates) only if the coordinator asks for
         // them, as it then filters the reconciled rows and counts the candidates as the replicas do.
         if (command.rowFilter().canReturnStaticCandidates() && coordinatorAsksForStaticCandidates(message))
