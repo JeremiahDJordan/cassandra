@@ -26,6 +26,8 @@ import org.junit.Test;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -34,10 +36,14 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.StubClusterMetadataService;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.hints.HintsTestUtil.assertHintsEqual;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -151,5 +157,47 @@ public class HintMessageTest
             assertEquals(table.id, deserializedMessage.unknownTableID);
             assertEquals(0, di.available());
         }
+    }
+
+    /**
+     * A node that is upgraded has no epochs until the metadata log is initialized.
+     */
+    @Test
+    public void testSerializerForUnknownTableBeforeInitialization() throws IOException
+    {
+        TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
+        ClusterMetadataService service = ClusterMetadataService.instance();
+        try (DataOutputBuffer withoutEpoch = new DataOutputBuffer();
+             DataOutputBuffer withEpoch = new DataOutputBuffer())
+        {
+            serialize(table.unbuild().epoch(Epoch.EMPTY).build(), withoutEpoch);
+            serialize(table, withEpoch);
+
+            ClusterMetadataService.unsetInstance();
+            ClusterMetadataService.setInstance(StubClusterMetadataService.forTesting());
+
+            // it's unknown whether the table was dropped or is new, so the hint is skipped
+            DataInputBuffer di = new DataInputBuffer(withoutEpoch.buffer(), true);
+            HintMessage message = HintMessage.serializer.deserialize(di, MessagingService.current_version);
+            assertNull(message.hint);
+            assertEquals(table.id, message.unknownTableID);
+            assertEquals(0, di.available());
+
+            // created after an initialization that this node hasn't seen yet
+            assertThatThrownBy(() -> HintMessage.serializer.deserialize(new DataInputBuffer(withEpoch.buffer(), true), MessagingService.current_version))
+                .isInstanceOf(UnknownTableException.class);
+        }
+        finally
+        {
+            ClusterMetadataService.unsetInstance();
+            ClusterMetadataService.setInstance(service);
+        }
+    }
+
+    private static void serialize(TableMetadata table, DataOutputBuffer out) throws IOException
+    {
+        Mutation mutation = new Mutation(PartitionUpdate.emptyUpdate(table, table.partitioner.decorateKey(bytes("key"))));
+        Hint hint = Hint.create(mutation, FBUtilities.timestampMicros() / 1000);
+        HintMessage.serializer.serialize(new HintMessage(UUID.randomUUID(), hint), out, MessagingService.current_version);
     }
 }

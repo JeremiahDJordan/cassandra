@@ -21,15 +21,10 @@ package org.apache.cassandra.hints;
 import java.io.IOException;
 import java.util.UUID;
 
-import com.google.common.primitives.Ints;
-
 import org.apache.cassandra.db.TypeSizes;
-import org.apache.cassandra.exceptions.CoordinatorBehindException;
-import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.io.util.TrackedDataInputPlus;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.utils.UUIDSerializer;
 
@@ -55,20 +50,10 @@ public class DTestSerializer implements IVersionedAsymmetricSerializer<Serializa
         UUID hostId = UUIDSerializer.serializer.deserialize(in, version);
 
         long hintSize = in.readUnsignedVInt();
-        TrackedDataInputPlus countingIn = new TrackedDataInputPlus(in);
         if (hintSize == 0)
-            return new HintMessage(hostId, TableId.deserialize(countingIn));
+            return new HintMessage(hostId, TableId.deserialize(in));
 
-        try
-        {
-            return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, version));
-        }
-        catch (UnknownTableException | CoordinatorBehindException e)
-        {
-            in.skipBytes(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
-            TableId tableId = ((UnknownTableException) (e instanceof CoordinatorBehindException ? e.getCause() : e)).id;
-            return new HintMessage(hostId, tableId);
-        }
+        return HintMessage.Serializer.deserializeHint(hostId, hintSize, in, version);
     }
 
     public long serializedSize(SerializableHintMessage obj, int version)

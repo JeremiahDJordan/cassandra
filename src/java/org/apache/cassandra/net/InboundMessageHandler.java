@@ -401,6 +401,7 @@ public class InboundMessageHandler extends AbstractMessageHandler
             {
                 callbacks.onFailedDeserialize(size, header, e);
                 noSpamLogger.info("{} incompatible schema encountered while deserializing a message", InboundMessageHandler.this, e);
+                ClusterMetadataService.instance().fetchLogFromPeerAsync(header.from, header.epoch);
             }
             catch (CMSIdentifierMismatchException e)
             {
