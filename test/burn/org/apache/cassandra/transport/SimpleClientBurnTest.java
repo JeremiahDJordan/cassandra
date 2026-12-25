@@ -39,7 +39,6 @@ import org.apache.cassandra.auth.AllowAllNetworkAuthorizer;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.metrics.ClientMetrics;
-import org.apache.cassandra.service.NativeTransportService;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.messages.QueryMessage;
 import org.apache.cassandra.transport.messages.ResultMessage;
@@ -93,7 +92,7 @@ public class SimpleClientBurnTest
         int largeMessageFrequency = 1000;
 
         CQLConnectionTest.AllocationObserver allocationObserver = new CQLConnectionTest.AllocationObserver();
-        PipelineConfigurator configurator = new PipelineConfigurator(NativeTransportService.useEpoll(), false, false, UNENCRYPTED)
+        PipelineConfigurator configurator = new PipelineConfigurator(false, false, UNENCRYPTED)
         {
             protected ClientResourceLimits.ResourceProvider resourceProvider(ClientResourceLimits.Allocator allocator)
             {

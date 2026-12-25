@@ -25,6 +25,7 @@ import io.netty.buffer.AbstractByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.buffer.UnpooledUnsafeDirectByteBuf;
+import io.netty.util.internal.CleanableDirectBuffer;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.utils.memory.BufferPool;
 import org.apache.cassandra.utils.memory.BufferPools;
@@ -60,7 +61,7 @@ public abstract class BufferPoolAllocator extends AbstractByteBufAllocator
     @Override
     protected ByteBuf newDirectBuffer(int minCapacity, int maxCapacity)
     {
-        ByteBuf result = new Wrapped(this, getAtLeast(minCapacity), maxCapacity);
+        ByteBuf result = new Wrapped(this, false, getAtLeast(minCapacity), maxCapacity);
         result.clear();
         return result;
     }
@@ -109,9 +110,12 @@ public abstract class BufferPoolAllocator extends AbstractByteBufAllocator
     {
         private ByteBuffer wrapped;
 
-        Wrapped(BufferPoolAllocator allocator, ByteBuffer wrap, int maxCapacity)
+        /**
+         * @param slice whether to work on a slice of the buffer, which is needed unless its position is 0 and nothing else uses it
+         */
+        Wrapped(BufferPoolAllocator allocator, boolean slice, ByteBuffer wrap, int maxCapacity)
         {
-            super(allocator, wrap, max(wrap.capacity(), maxCapacity));
+            super(allocator, slice, wrap, max(wrap.capacity(), maxCapacity));
             wrapped = wrap;
         }
 
@@ -140,18 +144,12 @@ public abstract class BufferPoolAllocator extends AbstractByteBufAllocator
         }
 
         @Override
-        protected ByteBuffer allocateDirect(int initialCapacity)
+        protected CleanableDirectBuffer allocateDirectBuffer(int capacity)
         {
             // The pool must get back this allocation, not a view of it.
-            wrapped = bufferPool.getAtLeast(initialCapacity, BufferType.OFF_HEAP);
-            return wrapped;
-        }
-
-        @Override
-        protected void freeDirect(ByteBuffer buffer)
-        {
-            // noop
-            // buffer is put back into the pool by deallocate()
+            ByteBuffer allocation = bufferPool.getAtLeast(capacity, BufferType.OFF_HEAP);
+            wrapped = allocation;
+            return new PooledDirectBuffer(allocation);
         }
 
         @Override
@@ -170,6 +168,29 @@ public abstract class BufferPoolAllocator extends AbstractByteBufAllocator
             adopt.position(readerIndex()).limit(writerIndex());
             wrapped = null;
             return adopt;
+        }
+    }
+
+    private static final class PooledDirectBuffer implements CleanableDirectBuffer
+    {
+        private final ByteBuffer buffer;
+
+        private PooledDirectBuffer(ByteBuffer buffer)
+        {
+            this.buffer = buffer;
+        }
+
+        @Override
+        public ByteBuffer buffer()
+        {
+            return buffer;
+        }
+
+        @Override
+        public void clean()
+        {
+            // noop
+            // buffer is put back into the pool by Wrapped#capacity or Wrapped#deallocate
         }
     }
 }

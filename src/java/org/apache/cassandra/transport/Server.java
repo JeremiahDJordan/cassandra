@@ -35,12 +35,10 @@ import org.slf4j.LoggerFactory;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.epoll.EpollEventLoopGroup;
 import io.netty.channel.group.ChannelGroup;
 import io.netty.channel.group.ChannelMatcher;
 import io.netty.channel.group.ChannelMatchers;
 import io.netty.channel.group.DefaultChannelGroup;
-import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.util.concurrent.GlobalEventExecutor;
 import io.netty.util.internal.logging.InternalLoggerFactory;
 import io.netty.util.internal.logging.Slf4JLoggerFactory;
@@ -53,6 +51,7 @@ import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.SocketFactory;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaChangeListener;
@@ -71,7 +70,6 @@ public class Server implements CassandraDaemon.Server
     }
 
     private static final Logger logger = LoggerFactory.getLogger(Server.class);
-    private static final boolean useEpoll = NativeTransportService.useEpoll();
 
     private final ConnectionTracker connectionTracker;
 
@@ -99,17 +97,13 @@ public class Server implements CassandraDaemon.Server
         }
         else
         {
-            if (useEpoll)
-                workerGroup = new EpollEventLoopGroup();
-            else
-                workerGroup = new NioEventLoopGroup();
+            workerGroup = SocketFactory.Provider.optimalProvider().makeNativeTransportEventLoopGroup();
         }
 
         dispatcher = new Dispatcher(DatabaseDescriptor.useNativeTransportLegacyFlusher());
         pipelineConfigurator = builder.pipelineConfigurator != null
                                ? builder.pipelineConfigurator
-                               : new PipelineConfigurator(useEpoll,
-                                                          DatabaseDescriptor.getRpcKeepAlive(),
+                               : new PipelineConfigurator(DatabaseDescriptor.getRpcKeepAlive(),
                                                           builder.tlsEncryptionPolicy,
                                                           dispatcher);
 

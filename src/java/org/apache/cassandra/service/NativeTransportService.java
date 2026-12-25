@@ -29,19 +29,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.epoll.Epoll;
-import io.netty.channel.epoll.EpollEventLoopGroup;
-import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.util.Version;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.cql3.SystemKeyspacesFiltering;
 import org.apache.cassandra.metrics.ClientMetrics;
+import org.apache.cassandra.net.SocketFactory;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.Server;
-import org.apache.cassandra.utils.INativeLibrary;
-
-import static org.apache.cassandra.config.CassandraRelevantProperties.NATIVE_EPOLL_ENABLED;
 
 /**
  * Handles native transport server lifecycle and associated resources. Lazily initialized.
@@ -65,16 +60,9 @@ public class NativeTransportService
         if (initialized)
             return;
 
-        if (useEpoll())
-        {
-            workerGroup = new EpollEventLoopGroup();
-            logger.info("Netty using native Epoll event loop");
-        }
-        else
-        {
-            workerGroup = new NioEventLoopGroup();
-            logger.info("Netty using Java NIO event loop");
-        }
+        SocketFactory.Provider provider = SocketFactory.Provider.optimalProvider();
+        workerGroup = provider.makeNativeTransportEventLoopGroup();
+        logger.info("Netty using {} event loop", provider == SocketFactory.Provider.EPOLL ? "native Epoll" : "Java NIO");
 
         int nativePort = DatabaseDescriptor.getNativeTransportPort();
         int nativePortSSL = DatabaseDescriptor.getNativeTransportPortSSL();
@@ -162,19 +150,6 @@ public class NativeTransportService
 
         Dispatcher.shutdown();
         SystemKeyspacesFiltering.shutdownEvents();
-    }
-
-    /**
-     * @return intend to use epoll based event looping
-     */
-    public static boolean useEpoll()
-    {
-        final boolean enableEpoll = NATIVE_EPOLL_ENABLED.getBoolean();
-
-        if (enableEpoll && !Epoll.isAvailable() && INativeLibrary.instance.isOS(INativeLibrary.OSType.LINUX))
-            logger.warn("epoll not available", Epoll.unavailabilityCause());
-
-        return enableEpoll && Epoll.isAvailable();
     }
 
     /**

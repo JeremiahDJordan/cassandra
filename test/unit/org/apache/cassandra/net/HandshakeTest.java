@@ -19,16 +19,20 @@
 package org.apache.cassandra.net;
 
 import java.nio.channels.ClosedChannelException;
+import java.security.cert.CertificateException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import javax.net.ssl.SSLException;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.net.InetAddresses;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -40,16 +44,23 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result.MessagingSuccess;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result.StreamingSuccess;
 import org.apache.cassandra.security.DefaultSslContextFactory;
+import org.apache.cassandra.security.FileBasedSslContextFactory;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 
 import org.junit.AfterClass;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoop;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.ssl.CipherSuiteFilter;
+import io.netty.handler.ssl.OpenSsl;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslProvider;
 import io.netty.util.concurrent.Future;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
@@ -57,6 +68,7 @@ import static org.apache.cassandra.net.MessagingService.current_version;
 import static org.apache.cassandra.net.MessagingService.minimum_version;
 import static org.apache.cassandra.net.ConnectionType.SMALL_MESSAGES;
 import static org.apache.cassandra.net.OutboundConnectionInitiator.*;
+import static org.apache.cassandra.utils.Throwables.getCauseOfType;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -68,6 +80,8 @@ public class HandshakeTest
     private static final SocketFactory factory = new SocketFactory();
     static final InetAddressAndPort TO_ADDR = InetAddressAndPort.getByAddressOverrideDefaults(InetAddresses.forString("127.0.0.2"), 7012);
     static final InetAddressAndPort FROM_ADDR = InetAddressAndPort.getByAddressOverrideDefaults(InetAddresses.forString("127.0.0.1"), 7012);
+    // its certificate is of 127.0.0.1 only, while the one of cassandra_ssl_test.keystore is of TO_ADDR too
+    private static final String OTHER_ADDRESS_KEYSTORE = "test/conf/cassandra_ssl_test_endpoint_verify.keystore";
     private volatile Throwable handshakeEx;
 
     @BeforeClass
@@ -360,6 +374,100 @@ public class HandshakeTest
         finally
         {
             inbound.close().await(10L, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testCertificateOfOtherAddressIsAcceptedWithoutEndpointVerification() throws Exception
+    {
+        assertHandshakeSucceeds(getServerEncryptionOptions(SslFallbackConnectionType.SSL, false).withKeyStore(OTHER_ADDRESS_KEYSTORE));
+    }
+
+    @Test
+    public void testCertificateOfOtherAddressIsAcceptedWithoutEndpointVerificationByCustomJdkContext() throws Exception
+    {
+        testCustomContextWithoutEndpointVerification(SslProvider.JDK);
+    }
+
+    @Test
+    public void testCertificateOfOtherAddressIsAcceptedWithoutEndpointVerificationByCustomOpenSslContext() throws Exception
+    {
+        Assume.assumeTrue(OpenSsl.isAvailable());
+        testCustomContextWithoutEndpointVerification(SslProvider.OPENSSL);
+    }
+
+    private void testCustomContextWithoutEndpointVerification(SslProvider provider) throws Exception
+    {
+        ParameterizedClass contextFactory = new ParameterizedClass(NettyDefaultsSslContextFactory.class.getName(),
+                                                                   ImmutableMap.of("provider", provider.name()));
+        assertHandshakeSucceeds(getServerEncryptionOptions(SslFallbackConnectionType.SSL, false).withKeyStore(OTHER_ADDRESS_KEYSTORE)
+                                                                                               .withSslContextFactory(contextFactory));
+    }
+
+    @Test
+    public void testCertificateOfOtherAddressIsRejectedWithEndpointVerification() throws Exception
+    {
+        try
+        {
+            assertHandshakeSucceeds(getServerEncryptionOptions(SslFallbackConnectionType.SSL, false).withKeyStore(OTHER_ADDRESS_KEYSTORE)
+                                                                                                   .withRequireEndpointVerification(true));
+        }
+        catch (ExecutionException e)
+        {
+            assertTrue(getCauseOfType(e, CertificateException.class).isPresent());
+            return;
+        }
+        Assert.fail("The certificate is of another address");
+    }
+
+    @Test
+    public void testCertificateOfAddressIsAcceptedWithEndpointVerification() throws Exception
+    {
+        assertHandshakeSucceeds(getServerEncryptionOptions(SslFallbackConnectionType.SSL, false).withRequireEndpointVerification(true));
+    }
+
+    private void assertHandshakeSucceeds(ServerEncryptionOptions serverEncryptionOptions) throws Exception
+    {
+        InboundSockets inbound = getInboundSocket(serverEncryptionOptions);
+        try
+        {
+            inbound.open().sync();
+            EventLoop eventLoop = factory.defaultGroup().next();
+            Result<MessagingSuccess> result = initiateMessaging(eventLoop,
+                                                                SMALL_MESSAGES,
+                                                                SslFallbackConnectionType.SERVER_CONFIG,
+                                                                new OutboundConnectionSettings(TO_ADDR).withEncryption(serverEncryptionOptions)
+                                                                                                       .withDefaults(ConnectionCategory.MESSAGING),
+                                                                AsyncPromise.withExecutor(eventLoop)).get(30, TimeUnit.SECONDS);
+            Assert.assertEquals(Result.Outcome.SUCCESS, result.outcome);
+            result.success().channel.close();
+        }
+        finally
+        {
+            inbound.close().await(10L, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * Builds client contexts with the defaults of Netty, which include endpoint verification.
+     */
+    public static class NettyDefaultsSslContextFactory extends FileBasedSslContextFactory
+    {
+        public NettyDefaultsSslContextFactory(Map<String, Object> parameters)
+        {
+            super(parameters);
+        }
+
+        @Override
+        public SslContext createNettySslContext(boolean verifyPeerCertificate, SocketType socketType, CipherSuiteFilter cipherFilter) throws SSLException
+        {
+            if (socketType == SocketType.SERVER)
+                return super.createNettySslContext(verifyPeerCertificate, socketType, cipherFilter);
+
+            return SslContextBuilder.forClient()
+                                    .sslProvider(SslProvider.valueOf(getString("provider")))
+                                    .trustManager(buildTrustManagerFactory())
+                                    .build();
         }
     }
 

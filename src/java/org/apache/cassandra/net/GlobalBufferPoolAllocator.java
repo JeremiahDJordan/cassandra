@@ -36,6 +36,6 @@ public class GlobalBufferPoolAllocator extends BufferPoolAllocator
 
     public static ByteBuf wrap(ByteBuffer buffer)
     {
-        return new Wrapped(instance, buffer, buffer.capacity());
+        return new Wrapped(instance, true, buffer, buffer.capacity());
     }
 }

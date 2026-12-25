@@ -58,7 +58,7 @@ import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
 import io.netty.channel.embedded.EmbeddedChannel;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.handler.codec.MessageToMessageDecoder;
 import io.netty.handler.codec.MessageToMessageEncoder;
 import org.apache.cassandra.auth.AllowAllAuthenticator;
@@ -75,7 +75,6 @@ import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.metrics.ClientMetrics;
 import org.apache.cassandra.net.*;
 import org.apache.cassandra.net.proxy.InboundProxyHandler;
-import org.apache.cassandra.service.NativeTransportService;
 import org.apache.cassandra.transport.CQLMessageHandler.MessageConsumer;
 import org.apache.cassandra.transport.ClientResourceLimits.Overload;
 import org.apache.cassandra.transport.messages.*;
@@ -2033,7 +2032,7 @@ public class CQLConnectionTest
 
         public ServerConfigurator(Builder builder)
         {
-            super(NativeTransportService.useEpoll(), false, false, UNENCRYPTED);
+            super(false, false, UNENCRYPTED);
             this.consumer = builder.consumer;
             this.decoder = builder.decoder;
             this.allocationObserver = builder.observer;
@@ -2382,7 +2381,7 @@ public class CQLConnectionTest
         private void connect(InetAddress address, int port, Map<String, String> options) throws IOException, InterruptedException        {
             final CountDownLatch ready = new CountDownLatch(1);
             Bootstrap bootstrap = new Bootstrap()
-                                    .group(new NioEventLoopGroup(0, new NamedThreadFactory("TEST-CLIENT")))
+                                    .group(new MultiThreadIoEventLoopGroup(1, new NamedThreadFactory("TEST-CLIENT"), NioIoHandler.newFactory()))
                                     .channel(io.netty.channel.socket.nio.NioSocketChannel.class)
                                     .option(ChannelOption.TCP_NODELAY, true)
                                     // a write failing after the server closed the connection doesn't close the

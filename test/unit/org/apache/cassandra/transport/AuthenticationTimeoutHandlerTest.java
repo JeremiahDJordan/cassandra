@@ -181,7 +181,7 @@ public class AuthenticationTimeoutHandlerTest extends CQLTester
     @Test
     public void testHandlerIsInstalledOnlyWhenTimeoutIsEnabled()
     {
-        PipelineConfigurator configurator = new PipelineConfigurator(false, false, false, EncryptionOptions.TlsEncryptionPolicy.UNENCRYPTED);
+        PipelineConfigurator configurator = new PipelineConfigurator(false, false, EncryptionOptions.TlsEncryptionPolicy.UNENCRYPTED);
         // a connection is created on STARTUP only, which is never sent here
         Connection.Factory connectionFactory = (channel, version) -> { throw new AssertionError(); };
 

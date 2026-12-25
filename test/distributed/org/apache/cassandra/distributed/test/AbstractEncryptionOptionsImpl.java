@@ -41,13 +41,15 @@ import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.ByteToMessageDecoder;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.util.concurrent.FutureListener;
 import org.apache.cassandra.config.EncryptionOptions;
+import org.apache.cassandra.net.SocketFactory;
 import org.apache.cassandra.security.ISslContextFactory;
 import org.apache.cassandra.security.SSLFactory;
 
@@ -200,7 +202,7 @@ public class AbstractEncryptionOptionsImpl extends TestBaseImpl
                 encryptionOptions.withAcceptedProtocols(acceptedProtocols).withCipherSuites(cipherSuites),
                 true, ISslContextFactory.SocketType.CLIENT, "test");
 
-            EventLoopGroup workerGroup = new NioEventLoopGroup();
+            EventLoopGroup workerGroup = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
             Bootstrap b = new Bootstrap();
             Condition attemptCompleted = newOneTimeCondition();
 
@@ -294,7 +296,7 @@ public class AbstractEncryptionOptionsImpl extends TestBaseImpl
                 @Override
                 protected void initChannel(Channel channel)
                 {
-                    SslHandler sslHandler = sslContext.newHandler(channel.alloc());
+                    SslHandler sslHandler = SocketFactory.newSslHandler(channel, sslContext, null);
                     channel.pipeline().addFirst(connectHandler, sslHandler, discardHandler);
                 }
             });

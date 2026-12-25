@@ -190,7 +190,8 @@ abstract public class AbstractSslContextFactory implements ISslContextFactory
         else
         {
             KeyManagerFactory kmf = buildOutboundKeyManagerFactory();
-            builder = SslContextBuilder.forClient().keyManager(kmf);
+            // SocketFactory.newSslHandler enables the endpoint verification of the connections that need it
+            builder = SslContextBuilder.forClient().keyManager(kmf).endpointIdentificationAlgorithm(null);
         }
 
         builder.sslProvider(getSslProvider()).protocols(getAcceptedProtocols());

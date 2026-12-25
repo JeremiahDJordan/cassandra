@@ -21,11 +21,12 @@ import java.io.IOException;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.nio.channels.ClosedChannelException;
-import java.nio.channels.spi.SelectorProvider;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
@@ -39,40 +40,43 @@ import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFactory;
-import io.netty.channel.DefaultSelectStrategyFactory;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.IoEventLoop;
+import io.netty.channel.IoEventLoopGroup;
+import io.netty.channel.IoHandlerFactory;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.ServerChannel;
+import io.netty.channel.SingleThreadIoEventLoop;
+import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.EpollChannelOption;
-import io.netty.channel.epoll.EpollEventLoopGroup;
+import io.netty.channel.epoll.EpollIoHandler;
 import io.netty.channel.epoll.EpollServerSocketChannel;
 import io.netty.channel.epoll.EpollSocketChannel;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.channel.unix.Errors;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslClosedEngineException;
-import io.netty.util.concurrent.DefaultEventExecutorChooserFactory;
 import io.netty.util.concurrent.DefaultThreadFactory;
-import io.netty.util.concurrent.RejectedExecutionHandlers;
-import io.netty.util.concurrent.ThreadPerTaskExecutor;
 import io.netty.util.internal.logging.InternalLoggerFactory;
 import io.netty.util.internal.logging.Slf4JLoggerFactory;
 import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.security.SSLFactory;
-import org.apache.cassandra.service.NativeTransportService;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.INativeLibrary;
 
 import static io.netty.channel.unix.Errors.ERRNO_ECONNRESET_NEGATIVE;
 import static io.netty.channel.unix.Errors.ERROR_ECONNREFUSED_NEGATIVE;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.config.CassandraRelevantProperties.INTERNODE_EVENT_THREADS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.NATIVE_EPOLL_ENABLED;
 import static org.apache.cassandra.utils.Throwables.isCausedBy;
 
 /**
@@ -85,8 +89,115 @@ public final class SocketFactory
 
     private static final int EVENT_THREADS = INTERNODE_EVENT_THREADS.getInt(FBUtilities.getAvailableProcessors());
 
+    public enum Provider
+    {
+        NIO(NioIoHandler::newFactory, NioSocketChannel::new, NioServerSocketChannel::new, "nioEventLoopGroup"),
+        EPOLL(EpollIoHandler::newFactory, EpollSocketChannel::new, EpollServerSocketChannel::new, "epollEventLoopGroup");
+
+        private final Supplier<IoHandlerFactory> ioHandlerFactory;
+        private final ChannelFactory<? extends Channel> clientChannelFactory;
+        private final ChannelFactory<? extends ServerChannel> serverChannelFactory;
+        private final String nativeTransportThreadNamePrefix;
+
+        Provider(Supplier<IoHandlerFactory> ioHandlerFactory,
+                 ChannelFactory<? extends Channel> clientChannelFactory,
+                 ChannelFactory<? extends ServerChannel> serverChannelFactory,
+                 String nativeTransportThreadNamePrefix)
+        {
+            this.ioHandlerFactory = ioHandlerFactory;
+            this.clientChannelFactory = clientChannelFactory;
+            this.serverChannelFactory = serverChannelFactory;
+            this.nativeTransportThreadNamePrefix = nativeTransportThreadNamePrefix;
+        }
+
+        EventLoopGroup makeEventLoopGroup(int threadCount, String threadNamePrefix)
+        {
+            logger.debug("using netty {} event loop for pool prefix {}", name(), threadNamePrefix);
+            return new MultiThreadIoEventLoopGroup(threadCount, new DefaultThreadFactory(threadNamePrefix, true), ioHandlerFactory.get())
+            {
+                @Override
+                protected IoEventLoop newChild(Executor executor, IoHandlerFactory ioHandlerFactory, Object... args)
+                {
+                    return new MessagingEventLoop(this, executor, ioHandlerFactory);
+                }
+            };
+        }
+
+        /**
+         * @return event loops for client connections, with Netty's default number of threads and thread names
+         */
+        public EventLoopGroup makeNativeTransportEventLoopGroup()
+        {
+            return new MultiThreadIoEventLoopGroup(new DefaultThreadFactory(nativeTransportThreadNamePrefix, Thread.MAX_PRIORITY), ioHandlerFactory.get())
+            {
+                @Override
+                protected IoEventLoop newChild(Executor executor, IoHandlerFactory ioHandlerFactory, Object... args)
+                {
+                    return new BoundedTasksEventLoop(this, executor, ioHandlerFactory);
+                }
+            };
+        }
+
+        public ChannelFactory<? extends ServerChannel> serverChannelFactory()
+        {
+            return serverChannelFactory;
+        }
+
+        public static Provider optimalProvider()
+        {
+            boolean enableEpoll = NATIVE_EPOLL_ENABLED.getBoolean();
+
+            if (enableEpoll && !Epoll.isAvailable() && INativeLibrary.instance.isOS(INativeLibrary.OSType.LINUX))
+                logger.warn("epoll not available", Epoll.unavailabilityCause());
+
+            return enableEpoll && Epoll.isAvailable() ? EPOLL : NIO;
+        }
+
+        /**
+         * @return the provider of the group's event loops, or the optimal one if there is no group
+         */
+        public static Provider forEventLoopGroup(@Nullable EventLoopGroup group)
+        {
+            if (group == null)
+                return optimalProvider();
+
+            return group instanceof IoEventLoopGroup && ((IoEventLoopGroup) group).isIoType(EpollIoHandler.class) ? EPOLL : NIO;
+        }
+    }
+
     /**
-     * The default task queue used by {@code NioEventLoop} and {@code EpollEventLoop} is {@code MpscUnboundedArrayQueue},
+     * Runs tasks for as long as the I/O of the last poll took before it polls again, and only 64 of them if the poll
+     * found no I/O. Netty's own limit after such an epoll poll is a second whatever the I/O ratio is, which lets tasks
+     * that keep scheduling others, as those of {@link OutboundConnection} do, delay the reads and writes of all channels.
+     */
+    private static class BoundedTasksEventLoop extends SingleThreadIoEventLoop
+    {
+        private boolean handledIo;
+
+        private BoundedTasksEventLoop(IoEventLoopGroup parent, Executor executor, IoHandlerFactory ioHandlerFactory)
+        {
+            super(parent, executor, ioHandlerFactory);
+            setIoRatio(50);
+        }
+
+        @Override
+        protected int runIo()
+        {
+            int handled = super.runIo();
+            handledIo = handled > 0;
+            return handled;
+        }
+
+        @Override
+        protected boolean runAllTasks(long timeoutNanos)
+        {
+            // Netty checks the timeout after every 64 tasks
+            return super.runAllTasks(handledIo ? timeoutNanos : 0);
+        }
+    }
+
+    /**
+     * The default task queue used by {@code SingleThreadIoEventLoop} is {@code MpscUnboundedArrayQueue},
      * provided by JCTools. While efficient, it has an undesirable quality for a queue backing an event loop: it is
      * not non-blocking, and can cause the event loop to busy-spin while waiting for a partially completed task
      * offer, if the producer thread has been suspended mid-offer.
@@ -95,73 +206,17 @@ public final class SocketFactory
      * {@link ManyToOneConcurrentLinkedQueue}, that is non-blocking, and already used throughout the codebase,
      * that we can and do use here as well.
      */
-    enum Provider
+    private static final class MessagingEventLoop extends BoundedTasksEventLoop
     {
-        NIO
+        private MessagingEventLoop(IoEventLoopGroup parent, Executor executor, IoHandlerFactory ioHandlerFactory)
         {
-            @Override
-            NioEventLoopGroup makeEventLoopGroup(int threadCount, ThreadFactory threadFactory)
-            {
-                return new NioEventLoopGroup(threadCount,
-                                             new ThreadPerTaskExecutor(threadFactory),
-                                             DefaultEventExecutorChooserFactory.INSTANCE,
-                                             SelectorProvider.provider(),
-                                             DefaultSelectStrategyFactory.INSTANCE,
-                                             RejectedExecutionHandlers.reject(),
-                                             capacity -> new ManyToOneConcurrentLinkedQueue<>());
-            }
-
-            @Override
-            ChannelFactory<NioSocketChannel> clientChannelFactory()
-            {
-                return NioSocketChannel::new;
-            }
-
-            @Override
-            ChannelFactory<NioServerSocketChannel> serverChannelFactory()
-            {
-                return NioServerSocketChannel::new;
-            }
-        },
-        EPOLL
-        {
-            @Override
-            EpollEventLoopGroup makeEventLoopGroup(int threadCount, ThreadFactory threadFactory)
-            {
-                return new EpollEventLoopGroup(threadCount,
-                                               new ThreadPerTaskExecutor(threadFactory),
-                                               DefaultEventExecutorChooserFactory.INSTANCE,
-                                               DefaultSelectStrategyFactory.INSTANCE,
-                                               RejectedExecutionHandlers.reject(),
-                                               capacity -> new ManyToOneConcurrentLinkedQueue<>());
-            }
-
-            @Override
-            ChannelFactory<EpollSocketChannel> clientChannelFactory()
-            {
-                return EpollSocketChannel::new;
-            }
-
-            @Override
-            ChannelFactory<EpollServerSocketChannel> serverChannelFactory()
-            {
-                return EpollServerSocketChannel::new;
-            }
-        };
-
-        EventLoopGroup makeEventLoopGroup(int threadCount, String threadNamePrefix)
-        {
-            logger.debug("using netty {} event loop for pool prefix {}", name(), threadNamePrefix);
-            return makeEventLoopGroup(threadCount, new DefaultThreadFactory(threadNamePrefix, true));
+            super(parent, executor, ioHandlerFactory);
         }
 
-        abstract EventLoopGroup makeEventLoopGroup(int threadCount, ThreadFactory threadFactory);
-        abstract ChannelFactory<? extends Channel> clientChannelFactory();
-        abstract ChannelFactory<? extends ServerChannel> serverChannelFactory();
-
-        static Provider optimalProvider()
+        @Override
+        protected Queue<Runnable> newTaskQueue(int maxPendingTasks)
         {
-            return NativeTransportService.useEpoll() ? EPOLL : NIO;
+            return new ManyToOneConcurrentLinkedQueue<>();
         }
     }
 
@@ -198,7 +253,7 @@ public final class SocketFactory
         if (eventLoop == null)
             throw new IllegalArgumentException("must provide eventLoop");
 
-        Bootstrap bootstrap = new Bootstrap().group(eventLoop).channelFactory(provider.clientChannelFactory());
+        Bootstrap bootstrap = new Bootstrap().group(eventLoop).channelFactory(provider.clientChannelFactory);
 
         if (provider == Provider.EPOLL)
             bootstrap.option(EpollChannelOption.TCP_USER_TIMEOUT, tcpUserTimeoutInMS);
@@ -208,25 +263,35 @@ public final class SocketFactory
 
     ServerBootstrap newServerBootstrap()
     {
-        return new ServerBootstrap().group(acceptGroup, defaultGroup).channelFactory(provider.serverChannelFactory());
+        return new ServerBootstrap().group(acceptGroup, defaultGroup).channelFactory(provider.serverChannelFactory);
     }
 
     /**
      * Creates a new {@link SslHandler} from provided SslContext.
-     * @param peer enables endpoint verification for remote address when not null
+     * @param peer enables endpoint verification for remote address when not null, and disables it when null
      */
     public static SslHandler newSslHandler(Channel channel, SslContext sslContext, @Nullable InetSocketAddress peer)
     {
         if (peer == null)
-            return sslContext.newHandler(channel.alloc());
+        {
+            SslHandler sslHandler = sslContext.newHandler(channel.alloc());
+            // client contexts verify the endpoint by default; the JDK's engine ignores null here
+            if (sslContext.isClient())
+                setEndpointIdentificationAlgorithm(sslHandler.engine(), "");
+            return sslHandler;
+        }
 
         logger.debug("Creating SSL handler for {}:{}", peer.getHostString(), peer.getPort());
         SslHandler sslHandler = sslContext.newHandler(channel.alloc(), peer.getHostString(), peer.getPort());
-        SSLEngine engine = sslHandler.engine();
-        SSLParameters sslParameters = engine.getSSLParameters();
-        sslParameters.setEndpointIdentificationAlgorithm("HTTPS");
-        engine.setSSLParameters(sslParameters);
+        setEndpointIdentificationAlgorithm(sslHandler.engine(), "HTTPS");
         return sslHandler;
+    }
+
+    private static void setEndpointIdentificationAlgorithm(SSLEngine engine, String algorithm)
+    {
+        SSLParameters sslParameters = engine.getSSLParameters();
+        sslParameters.setEndpointIdentificationAlgorithm(algorithm);
+        engine.setSSLParameters(sslParameters);
     }
 
     /**
