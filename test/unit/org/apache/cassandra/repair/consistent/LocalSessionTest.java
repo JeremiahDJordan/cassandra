@@ -1038,6 +1038,46 @@ public class LocalSessionTest extends AbstractRepairTest
     }
 
     /**
+     * Participants that have all promised to finalize don't keep each other's session from being failed
+     */
+    @Test
+    public void cleanupFailPromised()
+    {
+        Assert.assertEquals(FAILED, stateOfPromisedSessionAfterCleanup(new InstrumentedLocalSessions()));
+    }
+
+    /**
+     * The session may have been finalized on a participant that is down
+     */
+    @Test
+    public void cleanupKeepPromisedWithDeadParticipant()
+    {
+        InstrumentedLocalSessions sessions = new InstrumentedLocalSessions()
+        {
+            @Override
+            protected boolean isAlive(InetAddressAndPort address)
+            {
+                return !address.equals(PARTICIPANT3);
+            }
+        };
+        Assert.assertEquals(FINALIZE_PROMISED, stateOfPromisedSessionAfterCleanup(sessions));
+    }
+
+    private static ConsistentSession.State stateOfPromisedSessionAfterCleanup(LocalSessions sessions)
+    {
+        sessions.start();
+        long time = FBUtilities.nowInSeconds() - LocalSessions.AUTO_FAIL_TIMEOUT - 1;
+        LocalSession session = sessionWithTime(time - 1, time);
+        session.setState(FINALIZE_PROMISED);
+        sessions.putSessionUnsafe(session);
+
+        sessions.handleStatusResponse(PARTICIPANT2, new StatusResponse(session.sessionID, FINALIZE_PROMISED));
+        sessions.cleanup();
+
+        return session.getState();
+    }
+
+    /**
      * Sessions past the auto delete cutoff with no sstables should be deleted
      */
     @Test

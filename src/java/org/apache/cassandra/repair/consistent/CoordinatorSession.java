@@ -34,7 +34,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ImmediateExecutor;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.RepairException;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
+import org.apache.cassandra.gms.IFailureDetectionEventListener;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
@@ -62,7 +66,7 @@ import static org.apache.cassandra.repair.messages.RepairMessage.sendMessageWith
  * there is only one {@code CoordinatorSession} per user repair command, regardless of the number of tables and token
  * ranges involved.
  */
-public class CoordinatorSession extends ConsistentSession
+public class CoordinatorSession extends ConsistentSession implements IEndpointStateChangeSubscriber, IFailureDetectionEventListener
 {
     private static final Logger logger = LoggerFactory.getLogger(CoordinatorSession.class);
 
@@ -74,6 +78,8 @@ public class CoordinatorSession extends ConsistentSession
     private volatile long sessionStart = Long.MIN_VALUE;
     private volatile long repairStart = Long.MIN_VALUE;
     private volatile long finalizeStart = Long.MIN_VALUE;
+
+    private boolean finalizeProposed = false;
 
     private final Consumer<CoordinatorSession> listener;
 
@@ -239,6 +245,10 @@ public class CoordinatorSession extends ConsistentSession
     {
         Preconditions.checkArgument(allStates(State.REPAIRING));
         logger.info("Proposing finalization of repair session {}", sessionID);
+        finalizeProposed = true;
+        if (failIfParticipantIsDown())
+            return finalizeProposeFuture;
+
         FinalizePropose request = new FinalizePropose(sessionID);
         for (final InetAddressAndPort participant : participants)
         {
@@ -325,6 +335,49 @@ public class CoordinatorSession extends ConsistentSession
         prepareFuture.tryFailure(RepairException.warn(exceptionMsg));
     }
 
+    public void onRemove(InetAddressAndPort endpoint)
+    {
+        convict(endpoint, Double.MAX_VALUE);
+    }
+
+    public void onRestart(InetAddressAndPort endpoint, EndpointState state)
+    {
+        convict(endpoint, Double.MAX_VALUE);
+    }
+
+    /**
+     * Fails the session if it waits for an answer of the endpoint. Between the prepare and the finalize phase, the
+     * {@link org.apache.cassandra.repair.RepairSession}s that still run react to a dead endpoint. If none of them has it,
+     * {@link #finalizePropose()} finds it down, as an endpoint is only convicted once.
+     */
+    public synchronized void convict(InetAddressAndPort endpoint, double phi)
+    {
+        // We want a higher confidence in the failure detection than usual because failing a repair wrongly has a high cost.
+        if (phi < 2 * DatabaseDescriptor.getPhiConvictThreshold())
+            return;
+
+        State state = participantStates.get(endpoint);
+        if (state == State.PREPARING || (finalizeProposed && state == State.REPAIRING))
+        {
+            logger.warn("Endpoint {} died, restarted or left, failing incremental repair session {}", endpoint, sessionID);
+            fail();
+        }
+    }
+
+    private synchronized boolean failIfParticipantIsDown()
+    {
+        for (InetAddressAndPort participant : participants)
+        {
+            if (!ctx.failureDetector().isAlive(participant))
+            {
+                logger.warn("Endpoint {} is down, failing incremental repair session {}", participant, sessionID);
+                fail();
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static String formatDuration(long then, long now)
     {
         if (then == Long.MIN_VALUE || now == Long.MIN_VALUE)
@@ -343,7 +396,9 @@ public class CoordinatorSession extends ConsistentSession
         logger.info("Beginning coordination of incremental repair session {}", sessionID);
 
         sessionStart = ctx.clock().currentTimeMillis();
-        Future<Void> prepareResult = prepare();
+        ctx.failureDetector().registerFailureDetectionEventListener(this);
+        ctx.gossiper().register(this);
+        Future<Void> prepareResult = failIfParticipantIsDown() ? prepareFuture : prepare();
 
         // run repair sessions normally
         Future<CoordinatedRepairResult> repairSessionResults = prepareResult.flatMap(ignore -> {
@@ -377,6 +432,8 @@ public class CoordinatorSession extends ConsistentSession
         }));
 
         return proposeFuture.addCallback((ignore, failure) -> {
+            ctx.failureDetector().unregisterFailureDetectionEventListener(this);
+            ctx.gossiper().unregister(this);
             if (failure != null)
             {
                 if (logger.isDebugEnabled())

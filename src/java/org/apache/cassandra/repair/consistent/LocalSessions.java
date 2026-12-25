@@ -1109,9 +1109,17 @@ public class LocalSessions
         }
         else
         {
-            session.setLastUpdate();
+            // Participants that have all promised to finalize would otherwise keep each other's session from timing out.
+            // One that is down may have been told to finalize, so the session has to wait for it.
+            if (session.getState() != FINALIZE_PROMISED || response.state != FINALIZE_PROMISED || !allParticipantsAlive(session))
+                session.setLastUpdate();
             logger.debug("Received StatusResponse for repair session {} with state {}, which is not actionable. Doing nothing.", sessionID, response.state);
         }
+    }
+
+    private boolean allParticipantsAlive(LocalSession session)
+    {
+        return Iterables.all(session.participants, this::isAlive);
     }
 
     /**
