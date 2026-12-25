@@ -29,10 +29,14 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.WAIT_FOR_TRACING_EVENTS_TIMEOUT_SECS;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 public class ReadDigestConsistencyTest extends TestBaseImpl
@@ -89,6 +93,27 @@ public class ReadDigestConsistencyTest extends TestBaseImpl
             Thread.sleep(2000);
             for (int node = 1; node <= 2; node++)
                 checkTraceForDigestMismatch(cluster.coordinator(node), withKeyspace("SELECT v FROM %s.older_data WHERE k = 1 AND c = 1"));
+        }
+    }
+
+    @Test
+    public void testDigestConsistencyWithNotQueriedDataOlderThanRowMarkerOfSliceReads() throws Exception
+    {
+        try (WithProperties properties = new WithProperties().set(WAIT_FOR_TRACING_EVENTS_TIMEOUT_SECS, 1);
+             Cluster cluster = init(builder().withNodes(2).start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.older_not_queried_slice (k int, c int, v int, w int, x int, PRIMARY KEY (k, c)) " +
+                                              "WITH read_repair = 'NONE' AND compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': 'false'}"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.older_not_queried_slice (k, c, v, w) VALUES (1, 1, 1, 1) USING TIMESTAMP 1"), ConsistencyLevel.ALL);
+            // node 1 has the older cells and the newer row marker in separate sstables, node 2 in one
+            cluster.get(1).flush(KEYSPACE);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.older_not_queried_slice (k, c, x) VALUES (1, 1, 1) USING TIMESTAMP 2"), ConsistencyLevel.ALL);
+            cluster.forEach(i -> i.flush(KEYSPACE));
+            for (int node = 1; node <= 2; node++)
+            {
+                checkTraceForDigestMismatch(cluster.coordinator(node), withKeyspace("SELECT v FROM %s.older_not_queried_slice WHERE k = 1"));
+                checkTraceForDigestMismatch(cluster.coordinator(node), withKeyspace("SELECT v FROM %s.older_not_queried_slice WHERE k = 1 AND c >= 1"));
+            }
         }
     }
 
@@ -170,6 +195,30 @@ public class ReadDigestConsistencyTest extends TestBaseImpl
         for (String columns : columnss2)
         {
             checkTraceForDigestMismatch(coordinator, String.format(queryPattern, columns, KEYSPACE, TABLE_NAME, "k = 1"));
+        }
+    }
+
+    @Test
+    public void testSliceReadOfEmptyValueWithNotQueriedDataOlderThanRowMarker() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(2).start()))
+        {
+            // the node holding the empty value is node 1, then node 2, whichever one a coordinator reads data from
+            for (int holder = 1; holder <= 2; holder++)
+            {
+                String table = KEYSPACE + ".empty_value_slice_" + holder;
+                int other = 3 - holder;
+                cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, v text, w text, x text, PRIMARY KEY (k, c)) " +
+                                     "WITH read_repair = 'NONE' AND compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': 'false'}");
+                // one node has an older not queried cell in an sstable and an empty queried value under a newer row marker,
+                // the other the same row marker with a not queried cell at the time of that value
+                cluster.get(holder).executeInternal("INSERT INTO " + table + " (k, c, w) VALUES (1, 1, 'w') USING TIMESTAMP 1");
+                cluster.get(holder).flush(KEYSPACE);
+                cluster.get(holder).executeInternal("INSERT INTO " + table + " (k, c, v) VALUES (1, 1, '') USING TIMESTAMP 2");
+                cluster.get(other).executeInternal("INSERT INTO " + table + " (k, c, x) VALUES (1, 1, 'x') USING TIMESTAMP 2");
+                for (int node = 1; node <= 2; node++)
+                    assertRows(cluster.coordinator(node).execute("SELECT v FROM " + table + " WHERE k = 1", ConsistencyLevel.ALL), row(""));
+            }
         }
     }
 }
