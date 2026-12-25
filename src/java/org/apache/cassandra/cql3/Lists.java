@@ -487,7 +487,8 @@ public abstract class Lists
         {
             assert column.type.isMultiCell() : "Attempted to append to a frozen list";
             Term.Terminal value = t.bind(params.options);
-            doAppend(value, column, params);
+            if (value != UNSET_VALUE)
+                doAppend(value, column, params);
         }
 
         static void doAppend(Term.Terminal value, ColumnMetadata column, UpdateParameters params) throws InvalidRequestException
