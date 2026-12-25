@@ -3419,7 +3419,6 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
         viewManager.stopBuild();
 
-        final long truncatedAt;
         final CommitLogPosition replayAfter;
 
         // This is a no-op on local storage, but on remote storage where compaction runs offline, this
@@ -3444,19 +3443,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             replayAfter = FBUtilities.waitOnFuture(dumpMemtable());
         }
 
-        long now = currentTimeMillis();
-        // make sure none of our sstables are somehow in the future (clock drift, perhaps)
-        for (ColumnFamilyStore cfs : concatWithIndexes())
-            for (SSTableReader sstable : cfs.getLiveSSTables())
-                now = Math.max(now, sstable.maxDataAge);
-        truncatedAt = now;
         Throwable failure = null;
         try
         {
             // run with sstable reloading disabled so that remote storage does not reload sstables we are discarding
             Boolean[] result = new Boolean[1];
             storageHandler.runWithReloadingDisabled(() -> {
-                result[0] = runWithCompactionsDisabled(() -> runTruncate(truncatedAt, noSnapshot, replayAfter), OperationType.P0, true, true, AbstractTableOperation.StopTrigger.TRUNCATE);
+                result[0] = runWithCompactionsDisabled(() -> runTruncate(getTruncationTime(), noSnapshot, replayAfter), OperationType.P0, true, true, AbstractTableOperation.StopTrigger.TRUNCATE);
             });
             Boolean succeeded = result[0];
             // null means compactions couldn't be disabled, not failure of the truncate work itself
@@ -3482,6 +3475,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         maybeFail(failure);
 
         log.log("Truncate of {}.{} is complete", getKeyspaceName(), name);
+    }
+
+    /**
+     * Has to be called with compactions disabled. A compaction of data from before and after the truncation time results
+     * in an sstable that is newer than the truncation, which would keep the old data.
+     */
+    private long getTruncationTime()
+    {
+        long now = currentTimeMillis();
+        // make sure none of our sstables are somehow in the future (clock drift, perhaps)
+        for (ColumnFamilyStore cfs : concatWithIndexes())
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+                now = Math.max(now, sstable.maxDataAge);
+        return now;
     }
 
     private AdaptiveLogger truncateLogger()
