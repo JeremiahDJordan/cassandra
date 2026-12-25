@@ -397,7 +397,7 @@ public final class Relation
 
         // TODO support restrictions on list elements as we do in conditions, then we can probably move below validations
         //  to ElementExpression prepare/validateColumns
-        if (columnsExpression.isMapElementExpression())
+        if (columnsExpression.isCollectionElementExpression())
         {
             ColumnMetadata column = columnsExpression.firstColumn();
             AbstractType<?> baseType = column.type.unwrap();
