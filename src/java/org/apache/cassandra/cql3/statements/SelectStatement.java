@@ -1449,7 +1449,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         ColumnFilter columnFilter = selection.newSelectors(options).getColumnFilter();
         ClusteringIndexFilter filter = makeClusteringIndexFilter(options, state, columnFilter);
         RowFilter rowFilter = getRowFilter(options, state, IndexRegistry.EMPTY);
-        return SinglePartitionReadCommand.create(table, nowInSec, columnFilter, rowFilter, DataLimits.NONE, key, filter, (Index.QueryPlan) null);
+        return SinglePartitionReadCommand.create(table, nowInSec, columnFilter, rowFilter, DataLimits.NONE, key, filter, (Index.QueryPlan) null)
+                                         .withTransactionalSettings(false, nowInSec);
     }
 
     /**
