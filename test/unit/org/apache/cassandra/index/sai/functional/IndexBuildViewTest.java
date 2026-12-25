@@ -21,6 +21,7 @@ package org.apache.cassandra.index.sai.functional;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.google.common.base.Throwables;
 
@@ -53,6 +54,7 @@ import org.apache.cassandra.io.sstable.SSTableWriterTestBase;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummaryManager;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Ref;
 
@@ -237,6 +239,31 @@ public class IndexBuildViewTest extends SAITester
             IndexSummaryManager.instance.redistributeSummaries();
             assertNotSame(sstable, cfs.getLiveSSTables().iterator().next());
         });
+        assertBuilt();
+    }
+
+    @Test
+    public void testImportDuringInitialBuild() throws Throwable
+    {
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        // the import expects a directory of the table
+        File tableDirectory = sstable.descriptor.directory;
+        File keyspaceDirectory = tableDirectory.parent();
+        File directory = new File(keyspaceDirectory.parent().parent(), "import/" + keyspaceDirectory.name() + '/' + tableDirectory.name());
+        directory.tryCreateDirectories();
+        sstable.createLinks(directory.path());
+        truncate(false);
+        execute("INSERT INTO %s (k, v, w) VALUES (?, ?, ?)", SSTableWriterTestBase.random(ROWS, KEY_SIZE), VALUES, VALUES);
+        flush();
+
+        inject(BEFORE_BUILD);
+        AtomicReference<CompletableFuture<Void>> importing = new AtomicReference<>();
+        // the import waits in its index build until the initial build has selected the SSTable of the table and builds it
+        buildMeanwhile(BEFORE_INITIAL_BUILD, () -> {
+            importing.set(CompletableFuture.runAsync(() -> cfs.importNewSSTables(Collections.singleton(directory.path()), false, false, false, false, false, false, false)));
+            waitForAssert(() -> assertEquals(1, BEFORE_BUILD.getCount()), 1, TimeUnit.MINUTES);
+        });
+        importing.get().get(1, TimeUnit.MINUTES);
         assertBuilt();
     }
 
