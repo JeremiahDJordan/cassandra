@@ -51,6 +51,7 @@ import com.google.common.base.Predicate;
 import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Sets;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1345,12 +1346,11 @@ public class StorageAttachedIndex implements Index
             dropped = true;
 
             // in case of dropping table, SSTable indexes should already been removed by SSTableListChangedNotification.
-            Map<Descriptor, SSTableReader> canonical = StorageAttachedIndexGroup.canonicalSSTables(baseCfs);
+            ListMultimap<Descriptor, SSTableReader> readers = StorageAttachedIndexGroup.currentReaders(baseCfs);
             for (SSTableIndex sstableIndex : indexContext.getView().getIndexes())
             {
                 var components = sstableIndex.usedPerIndexComponents();
-                SSTableReader sstable = sstableIndex.getSSTable();
-                canonical.getOrDefault(sstable.descriptor, sstable).unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
+                StorageAttachedIndexGroup.unregisterComponents(readers, sstableIndex.getSSTable(), components.allAsCustomComponents(), baseCfs.getTracker());
             }
             // The SSTables not in the view may still have this index's Apache Cassandra components (e.g. while it is
             // rebuilt, or after a failed build): they must not be left for an index created later with the same name.
