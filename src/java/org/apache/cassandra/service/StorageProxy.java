@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -37,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
@@ -74,6 +76,7 @@ import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.MutationExceededMaxSizeException;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
@@ -94,6 +97,7 @@ import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.view.ViewUtils;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.CDCWriteException;
 import org.apache.cassandra.exceptions.CasWriteTimeoutException;
 import org.apache.cassandra.exceptions.CasWriteUnknownResultException;
 import org.apache.cassandra.exceptions.CoordinatorBehindException;
@@ -1107,10 +1111,11 @@ public class StorageProxy implements StorageProxyMBean
      *
      * @param mutations the mutations to be applied across the replicas
      * @param writeCommitLog if commitlog should be written
+     * @param fromAccord if the base mutation is a write of Accord, see {@link #applyViewUpdates}
      * @param baseComplete time from epoch in ms that the local base mutation was(or will be) completed
      * @param requestTime object holding times when request got enqueued and started execution
      */
-    public static void mutateMV(ByteBuffer dataKey, Collection<Mutation> mutations, boolean writeCommitLog, AtomicLong baseComplete, Dispatcher.RequestTime requestTime)
+    public static void mutateMV(ByteBuffer dataKey, Collection<Mutation> mutations, boolean writeCommitLog, boolean fromAccord, AtomicLong baseComplete, Dispatcher.RequestTime requestTime)
     throws UnavailableException, OverloadedException, WriteTimeoutException
     {
         Tracing.trace("Determining replicas for mutation");
@@ -1127,8 +1132,8 @@ public class StorageProxy implements StorageProxyMBean
 
             if (StorageService.instance.isStarting() || StorageService.instance.isJoining() || StorageService.instance.isMoving())
             {
-                BatchlogManager.store(Batch.createLocal(batchUUID, FBUtilities.timestampMicros(),
-                                                        mutations), writeCommitLog);
+                Batch batch = Batch.createLocal(batchUUID, FBUtilities.timestampMicros(), mutations);
+                applyViewUpdates(durable -> BatchlogManager.store(batch, durable), mutations, writeCommitLog, fromAccord);
             }
             else
             {
@@ -1175,7 +1180,7 @@ public class StorageProxy implements StorageProxyMBean
                     {
                         try
                         {
-                            mutation.apply(writeCommitLog);
+                            applyViewUpdates(mutation::apply, Collections.singleton(mutation), writeCommitLog, fromAccord);
                             nonLocalMutations.remove(mutation);
                             // won't trigger cleanup
                             cleanup.decrement();
@@ -1210,7 +1215,10 @@ public class StorageProxy implements StorageProxyMBean
 
                 // Apply to local batchlog memtable in this thread
                 if (!nonLocalMutations.isEmpty())
-                    BatchlogManager.store(Batch.createLocal(batchUUID, FBUtilities.timestampMicros(), nonLocalMutations), writeCommitLog);
+                {
+                    Batch batch = Batch.createLocal(batchUUID, FBUtilities.timestampMicros(), nonLocalMutations);
+                    applyViewUpdates(durable -> BatchlogManager.store(batch, durable), nonLocalMutations, writeCommitLog, fromAccord);
+                }
 
                 // Perform remote writes
                 if (!wrappers.isEmpty())
@@ -1220,6 +1228,36 @@ public class StorageProxy implements StorageProxyMBean
         finally
         {
             viewWriteMetrics.addNano(nanoTime() - startTime);
+        }
+    }
+
+    /**
+     * Applies view updates with or without the commit log. Accord only replays a base mutation until its table is
+     * flushed, so its view updates need the commit log. As the base mutation can't be refused any more, updates that the
+     * commit log doesn't take are applied without it.
+     */
+    private static void applyViewUpdates(Consumer<Boolean> apply, Collection<Mutation> mutations, boolean writeCommitLog, boolean fromAccord)
+    {
+        if (!fromAccord)
+        {
+            apply.accept(writeCommitLog);
+            return;
+        }
+
+        String keyspaceName = mutations.iterator().next().getKeyspaceName();
+        try
+        {
+            apply.accept(Keyspace.open(keyspaceName).getMetadata().params.durableWrites);
+        }
+        catch (MutationExceededMaxSizeException | CDCWriteException e)
+        {
+            Set<String> views = new HashSet<>();
+            for (Mutation mutation : mutations)
+                for (PartitionUpdate update : mutation.getPartitionUpdates())
+                    views.add(update.metadata().name);
+            logger.warn("Applying updates of materialized views {} in keyspace {} without the commit log, so a crash can lose them: {}",
+                        views, keyspaceName, e.getMessage());
+            apply.accept(false);
         }
     }
 
