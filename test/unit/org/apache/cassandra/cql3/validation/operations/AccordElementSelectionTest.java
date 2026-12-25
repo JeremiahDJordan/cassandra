@@ -119,6 +119,24 @@ public class AccordElementSelectionTest extends CQLTester
     }
 
     @Test
+    public void testEmptyElement() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, l list<text>, fl frozen<list<text>>, m map<int, text>, fm frozen<map<int, text>>, u " + type + ", fu frozen<" + type + ">) WITH transactional_mode = 'full'");
+        exec(new SimpleStatement(formatQuery("INSERT INTO %s (k, l, fl, m, fm, u, fu) VALUES (0, [''], [''], {1 : ''}, {1 : ''}, {a : ''}, {a : ''})")));
+
+        int v = 0;
+        for (String element : new String[]{ "l[0]", "fl[0]", "m[1]", "fm[1]", "u.a", "fu.a" })
+        {
+            for (String condition : new String[]{ " IS NOT NULL", " = ''" })
+            {
+                exec(new SimpleStatement(formatQuery(transaction("LET x = (SELECT * FROM %1$s WHERE k = 0); IF x." + element + condition + " THEN UPDATE %1$s SET v = " + ++v + " WHERE k = 0; END IF"))));
+                assertRowsNet(exec(new SimpleStatement(formatQuery("SELECT v FROM %s WHERE k = 0"))), row(v));
+            }
+        }
+    }
+
+    @Test
     public void testInvalidReferences() throws Throwable
     {
         String type = createType("CREATE TYPE %s (a int)");
