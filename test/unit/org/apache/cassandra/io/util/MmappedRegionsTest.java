@@ -472,6 +472,48 @@ public class MmappedRegionsTest
         }
     }
 
+    @Test
+    public void testExtendDoesNotSplitCompressedChunk() throws Exception
+    {
+        int chunkLength = CompressionParams.DEFAULT_CHUNK_LENGTH;
+        int bufSize = 4096;
+        // the extension by two chunks and their checksums fits a region, but not one of a multiple of bufSize
+        MmappedRegions.MAX_SEGMENT_SIZE = 2 * (chunkLength + 4) + 1;
+
+        ByteBuffer buffer = allocateBuffer(3 * chunkLength);
+        File f = FileUtils.createTempFile("testExtendDoesNotSplitCompressedChunk", "1");
+        f.deleteOnExit();
+        File cf = FileUtils.createTempFile(f.name() + ".metadata", "1");
+        cf.deleteOnExit();
+
+        MetadataCollector sstableMetadataCollector = new MetadataCollector(new ClusteringComparator(BytesType.instance));
+        try (CompressedSequentialWriter writer = new CompressedSequentialWriter(f, cf, null, ChecksumType.CRC32,
+                                                                                SequentialWriterOption.DEFAULT,
+                                                                                CompressionParams.noop(),
+                                                                                sstableMetadataCollector))
+        {
+            writer.write(buffer.duplicate());
+            writer.sync();
+
+            try (ChannelProxy channel = new ChannelProxy(f);
+                 CompressionMetadata firstChunk = writer.open(chunkLength);
+                 CompressionMetadata metadata = writer.open(3 * chunkLength);
+                 MmappedRegions regions = MmappedRegions.map(channel, firstChunk, 0, false))
+            {
+                regions.extend(metadata, bufSize, 0);
+                CompressedChunkReader reader = new CompressedChunkReader.Mmap(channel, metadata, regions, () -> 1.0);
+                for (int position = 0; position < buffer.capacity(); position += chunkLength)
+                {
+                    ByteBuffer chunk = ByteBuffer.allocate(chunkLength);
+                    reader.readChunk(position, chunk);
+                    ByteBuffer expected = buffer.duplicate();
+                    expected.position(position).limit(position + chunkLength);
+                    assertEquals(expected, chunk);
+                }
+            }
+        }
+    }
+
     private void checkExtendOnCompressedChunks(File f, CompressedSequentialWriter writer, MmappedRegions regions, int bufSize)
     {
         int dataOffset;
