@@ -131,7 +131,11 @@ public class VectorMemoryIndex extends MemoryIndex
 
             // make the changes in this order, so we don't have a window where the row is not in the index at all
             if (newRemaining > 0)
+            {
                 bytesUsed += graph.add(newValue, primaryKey, OnHeapGraph.InvalidVectorBehavior.FAIL);
+                // the row may not have had a vector before
+                primaryKeys.add(primaryKey);
+            }
             if (oldRemaining > 0)
                 bytesUsed -= graph.remove(oldValue, primaryKey);
 
