@@ -107,6 +107,7 @@ Merged from 6.0:
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Send only the announced files of an entire SSTable, so that a stream does not hang when an SAI index is built before the SSTable is sent (CASSANDRA-XXXXX)
  * Build the SAI indexes that a streamed entire SSTable lacks, so that sstableloader can load tables with SAI indexes (CASSANDRA-XXXXX)
  * Check the attached indexes of all entire SSTables that a stream receives (CASSANDRA-XXXXX)
  * Ensure Pessimistic Locking in SkipList memtable locks the correct object (CASSANDRA-21948)
