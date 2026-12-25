@@ -300,7 +300,8 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
         if (command.potentialTxnConflicts().allowed)
             return metadata;
 
-        if (command.isTopK())
+        // Top-K range reads are sent once to each node, for all ranges
+        if (command.isTopK() && !(command instanceof SinglePartitionReadCommand))
             return metadata;
 
         if (command instanceof SinglePartitionReadCommand)
