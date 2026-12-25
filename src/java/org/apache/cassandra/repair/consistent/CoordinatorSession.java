@@ -38,6 +38,12 @@ import org.apache.commons.lang3.time.DurationFormatUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.FailureDetector;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
+import org.apache.cassandra.gms.IFailureDetectionEventListener;
 import org.apache.cassandra.exceptions.RepairException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
@@ -59,7 +65,7 @@ import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
  * there is only one {@code CoordinatorSession} per user repair command, regardless of the number of tables and token
  * ranges involved.
  */
-public class CoordinatorSession extends ConsistentSession
+public class CoordinatorSession extends ConsistentSession implements IEndpointStateChangeSubscriber, IFailureDetectionEventListener
 {
     private static final Logger logger = LoggerFactory.getLogger(CoordinatorSession.class);
 
@@ -70,6 +76,8 @@ public class CoordinatorSession extends ConsistentSession
     private volatile long sessionStart = Long.MIN_VALUE;
     private volatile long repairStart = Long.MIN_VALUE;
     private volatile long finalizeStart = Long.MIN_VALUE;
+
+    private boolean finalizeProposed = false;
 
     private final Consumer<CoordinatorSession> listener;
 
@@ -216,6 +224,7 @@ public class CoordinatorSession extends ConsistentSession
     public synchronized Future<Void> finalizePropose()
     {
         Preconditions.checkArgument(allStates(State.REPAIRING));
+        finalizeProposed = true;
         logger.info("Proposing finalization of repair session {}", sessionID);
         Message<RepairMessage> message = Message.out(Verb.FINALIZE_PROPOSE_MSG, new FinalizePropose(sessionID));
         for (final InetAddressAndPort participant : participants)
@@ -293,6 +302,34 @@ public class CoordinatorSession extends ConsistentSession
         prepareFuture.tryFailure(RepairException.warn(exceptionMsg));
     }
 
+    public void onRemove(InetAddressAndPort endpoint)
+    {
+        convict(endpoint, Double.MAX_VALUE);
+    }
+
+    public void onRestart(InetAddressAndPort endpoint, EndpointState state)
+    {
+        convict(endpoint, Double.MAX_VALUE);
+    }
+
+    /**
+     * Fails the session if it waits for an answer of the endpoint. Between the prepare and the finalize phase,
+     * the {@link org.apache.cassandra.repair.RepairSession}s react to a dead endpoint.
+     */
+    public synchronized void convict(InetAddressAndPort endpoint, double phi)
+    {
+        // We want a higher confidence in the failure detection than usual because failing a repair wrongly has a high cost.
+        if (phi < 2 * DatabaseDescriptor.getPhiConvictThreshold())
+            return;
+
+        State state = participantStates.get(endpoint);
+        if (state == State.PREPARING || (finalizeProposed && state == State.REPAIRING))
+        {
+            logger.warn("Endpoint {} died, restarted or left, failing incremental repair session {}", endpoint, sessionID);
+            fail();
+        }
+    }
+
     private static String formatDuration(long then, long now)
     {
         if (then == Long.MIN_VALUE || now == Long.MIN_VALUE)
@@ -311,6 +348,8 @@ public class CoordinatorSession extends ConsistentSession
         logger.info("Beginning coordination of incremental repair session {}", sessionID);
 
         sessionStart = currentTimeMillis();
+        FailureDetector.instance.registerFailureDetectionEventListener(this);
+        Gossiper.instance.register(this);
         Future<Void> prepareResult = prepare();
 
         // run repair sessions normally
@@ -345,6 +384,8 @@ public class CoordinatorSession extends ConsistentSession
         }));
 
         return proposeFuture.addCallback((ignore, failure) -> {
+            FailureDetector.instance.unregisterFailureDetectionEventListener(this);
+            Gossiper.instance.unregister(this);
             if (failure != null)
             {
                 if (logger.isDebugEnabled())
