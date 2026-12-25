@@ -20,6 +20,14 @@ package org.apache.cassandra.cql3.functions.masking;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import com.datastax.driver.core.ColumnDefinitions;
 import com.datastax.driver.core.DataType;
@@ -27,6 +35,7 @@ import com.datastax.driver.core.ResultSet;
 
 import org.junit.Assert;
 import org.junit.BeforeClass;
+import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.db.marshal.DecimalType;
@@ -91,6 +100,33 @@ public class HashMaskingFunctionTest extends MaskingFunctionTester
         Assert.assertEquals(DataType.blob(), definitions.getType(0));
         Assert.assertEquals(format("%s.mask_hash(%s)", SchemaConstants.SYSTEM_KEYSPACE_NAME, name),
                             definitions.getName(0));
+    }
+
+    @Test
+    public void testConcurrentRequests() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
+        Object[][] hashes = new Object[100][];
+        for (int i = 0; i < hashes.length; i++)
+        {
+            execute("INSERT INTO %s (k, c, v) VALUES (0, ?, ?)", i, "value" + i);
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(("value" + i).getBytes(StandardCharsets.UTF_8));
+            hashes[i] = row(ByteBuffer.wrap(hash));
+        }
+
+        ExecutorService executor = Executors.newFixedThreadPool(8);
+        try
+        {
+            List<Future<?>> requests = new ArrayList<>();
+            for (int i = 0; i < 500; i++)
+                requests.add(executor.submit(() -> assertRows(execute("SELECT mask_hash(v) FROM %s"), hashes)));
+            for (Future<?> request : requests)
+                request.get(1, TimeUnit.MINUTES);
+        }
+        finally
+        {
+            executor.shutdownNow();
+        }
     }
 
     private ByteBuffer serializedValue(CQL3Type type, Object value)

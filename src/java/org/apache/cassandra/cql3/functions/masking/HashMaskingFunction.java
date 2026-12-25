@@ -21,9 +21,9 @@ package org.apache.cassandra.cql3.functions.masking;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 import javax.annotation.Nullable;
 
@@ -45,6 +45,8 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import io.netty.util.concurrent.FastThreadLocal;
+
 /**
  * A {@link MaskingFunction} that replaces the specified column value by its hash according to the specified
  * algorithm. The available algorithms are those defined by the registered security {@link java.security.Provider}s.
@@ -58,10 +60,18 @@ public class HashMaskingFunction extends MaskingFunction
     public static final ByteBuffer DEFAULT_ALGORITHM = UTF8Type.instance.decompose("SHA-256");
 
     /**
-     * All the created digests that we use to generate the hash, so we don't need to get them on every call.
+     * The digests that the thread uses to generate the hash, so we don't need to get them on every call. A digest has state,
+     * so threads can't share it.
      * We use the serialized algorithm as key, so we don't have to deserialize it for getting a cache hit.
      */
-    private static final Map<ByteBuffer, MessageDigest> DIGESTS = new ConcurrentHashMap<>();
+    private static final FastThreadLocal<Map<ByteBuffer, MessageDigest>> DIGESTS = new FastThreadLocal<>()
+    {
+        @Override
+        protected Map<ByteBuffer, MessageDigest> initialValue()
+        {
+            return new HashMap<>();
+        }
+    };
 
     private static final AbstractType<?>[] DEFAULT_ARGUMENTS = {};
     private static final AbstractType<?>[] ARGUMENTS_WITH_ALGORITHM = new AbstractType<?>[]{ UTF8Type.instance };
@@ -100,6 +110,7 @@ public class HashMaskingFunction extends MaskingFunction
         if (value == null)
             return null;
 
+        digest.reset();
         byte[] hash = digest.digest(ByteBufferUtil.getArray(value));
         return BytesType.instance.compose(ByteBuffer.wrap(hash));
     }
@@ -108,11 +119,12 @@ public class HashMaskingFunction extends MaskingFunction
     static MessageDigest messageDigest(@Nullable ByteBuffer algorithm)
     {
         ByteBuffer cacheKey = algorithm == null ? DEFAULT_ALGORITHM : algorithm;
-        MessageDigest digest = DIGESTS.get(cacheKey);
+        Map<ByteBuffer, MessageDigest> digests = DIGESTS.get();
+        MessageDigest digest = digests.get(cacheKey);
         if (digest == null)
         {
             digest = messageDigest(UTF8Type.instance.compose(cacheKey));
-            DIGESTS.put(cacheKey.duplicate(), digest);
+            digests.put(ByteBufferUtil.clone(cacheKey), digest);
         }
         return digest;
     }
