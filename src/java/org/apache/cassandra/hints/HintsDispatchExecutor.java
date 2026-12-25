@@ -36,9 +36,12 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.JMXEnabledThreadPoolExecutor;
 import org.apache.cassandra.concurrent.NamedThreadFactory;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.service.StorageProxy;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_REWRITING_HINTS_ON_HOST_LEFT;
 
@@ -114,6 +117,26 @@ final class HintsDispatchExecutor
     Future transfer(HintsCatalog catalog, Supplier<UUID> hostIdSupplier)
     {
         return executor.submit(new TransferHintsTask(catalog, hostIdSupplier));
+    }
+
+    /**
+     * Rewrite the hints for a node that has left the ring as hints for the replicas that own their tokens now.
+     */
+    Future convert(HintsStore store, Runnable onCompletion)
+    {
+        return executor.submit(() -> {
+            try
+            {
+                // not divided by the number of nodes, as the new hints are throttled when they are dispatched
+                double throttleInBytes = DatabaseDescriptor.getHintedHandoffThrottleInKB() * 1024.0;
+                RateLimiter rateLimiter = RateLimiter.create(throttleInBytes == 0 ? Double.MAX_VALUE : throttleInBytes);
+                new DispatchHintsTask(store, store.hostId, rateLimiter).convert();
+            }
+            finally
+            {
+                onCompletion.run();
+            }
+        });
     }
 
     void completeDispatchBlockingly(HintsStore store)
@@ -201,9 +224,14 @@ final class HintsDispatchExecutor
 
         DispatchHintsTask(HintsStore store, UUID hostId)
         {
+            this(store, hostId, HintsRateLimiterFactory.instance.create(hostId));
+        }
+
+        DispatchHintsTask(HintsStore store, UUID hostId, RateLimiter rateLimiter)
+        {
             this.store = store;
             this.hostId = hostId;
-            this.rateLimiter = HintsRateLimiterFactory.instance.create(hostId);
+            this.rateLimiter = rateLimiter;
         }
 
         public void run()
@@ -303,6 +331,28 @@ final class HintsDispatchExecutor
             }
         }
 
+        private void convert()
+        {
+            // the store is deleted with its hints then
+            if (SKIP_REWRITING_HINTS_ON_HOST_LEFT.getBoolean())
+                return;
+
+            HintsDescriptor descriptor;
+            while ((descriptor = store.poll()) != null)
+            {
+                try
+                {
+                    convert(descriptor);
+                }
+                catch (RuntimeException | FSError e)
+                {
+                    logger.error("Failed to convert hints file {}, deleting it", descriptor.fileName(), e);
+                    store.cleanUp(descriptor);
+                    store.delete(descriptor);
+                }
+            }
+        }
+
         // for each hint in the hints file for a node that isn't part of the ring anymore, write RF hints for each replica
         private void convert(HintsDescriptor descriptor)
         {
@@ -310,11 +360,19 @@ final class HintsDispatchExecutor
 
             try (HintsReader reader = HintsReader.open(file, rateLimiter))
             {
-                reader.forEach(page -> page.hintsIterator().forEachRemaining(HintsService.instance::writeForAllReplicas));
+                reader.forEach(page -> page.hintsIterator().forEachRemaining(this::convert));
                 store.delete(descriptor);
                 store.cleanUp(descriptor);
                 logger.info("Finished converting hints file {}", descriptor.fileName());
             }
+        }
+
+        private void convert(Hint hint)
+        {
+            // no hints are written for the local node, which can be one of the replicas now
+            if (StorageProxy.instance.appliesLocally(hint.mutation()))
+                hint.apply();
+            HintsService.instance.writeForAllReplicas(hint);
         }
     }
 
