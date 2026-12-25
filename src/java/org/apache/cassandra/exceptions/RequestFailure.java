@@ -24,6 +24,7 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -129,6 +130,9 @@ public class RequestFailure
 
         if (t instanceof TruncateException)
             return TRUNCATE_FAILED;
+
+        if (t instanceof IndexNotAvailableException)
+            return INDEX_NOT_AVAILABLE;
 
         return new RequestFailure(t);
     }

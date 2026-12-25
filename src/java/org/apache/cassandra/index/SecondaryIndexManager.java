@@ -63,6 +63,7 @@ import org.apache.cassandra.concurrent.FutureTask;
 import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -102,10 +103,13 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index.IndexBuildingSupport;
 import org.apache.cassandra.index.internal.CassandraIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.transactions.CleanupTransaction;
 import org.apache.cassandra.index.transactions.CompactionTransaction;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
+import org.apache.cassandra.io.FSError;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.notifications.INotification;
@@ -114,6 +118,7 @@ import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Indexes;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.SinglePartitionPager;
@@ -121,12 +126,15 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 import org.apache.cassandra.utils.concurrent.Promise;
 import org.apache.cassandra.utils.concurrent.Refs;
 
+import static com.google.common.base.Throwables.getRootCause;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.config.CassandraRelevantProperties.FORCE_DEFAULT_INDEXING_PAGE_SIZE;
 import static org.apache.cassandra.utils.ExecutorUtils.awaitTermination;
@@ -205,6 +213,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     private final Map<String, Index> writableIndexes = Maps.newConcurrentMap();
 
     /**
+     * The indexes of the schema that this node couldn't create, with the reason. They have no instance, nothing writes or
+     * builds them, and their status is {@link Index.Status#BUILD_FAILED}.
+     */
+    private final Map<String, String> unavailableIndexes = Maps.newConcurrentMap();
+
+    /**
      * The groups of all the registered indexes
      */
     private final Map<Index.Group.Key, Index.Group> indexGroups = Maps.newConcurrentMap();
@@ -242,10 +256,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     {
         // figure out what needs to be added and dropped.
         Indexes tableIndexes = baseTable.indexes;
-        indexes.keySet()
-               .stream()
-               .filter(indexName -> !tableIndexes.has(indexName))
-               .forEach(this::removeIndex);
+        synchronized (this)
+        {
+            for (String indexName : Sets.union(indexes.keySet(), unavailableIndexes.keySet()))
+                if (!tableIndexes.has(indexName))
+                    removeIndex(indexName);
+        }
 
         // we call add for every index definition in the collection as
         // some may not have been created here yet, only added to schema
@@ -322,7 +338,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     }
 
     /**
-     * Adds and builds a index
+     * Adds and builds a index. An index that can't be created is unavailable on this node, as the other nodes may have it
+     * and the node has to go on with the schema.
      *
      * @param indexDef the IndexMetadata describing the index
      * @param isNewCF true if the index is added as part of a new table/columnfamily (i.e. loading a CF at startup),
@@ -332,8 +349,151 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     {
         if (indexes.containsKey(indexDef.name))
             return reloadIndex(indexDef);
-        else
-            return createIndex(indexDef, isNewCF);
+
+        try
+        {
+            Future<Void> build = createIndex(indexDef, isNewCF);
+            unavailableIndexes.remove(indexDef.name);
+            return build;
+        }
+        catch (Throwable t)
+        {
+            // an index whose initialization failed is registered and marked as failed
+            boolean isRegistered = needsFullRebuild.contains(indexDef.name);
+            if (isRegistered)
+                unavailableIndexes.remove(indexDef.name);
+
+            // clients, tools and the node's own tables need all indexes, and disk errors are up to the disk failure policy
+            if (!DatabaseDescriptor.isDaemonInitialized() ||
+                SchemaConstants.isLocalSystemKeyspace(baseCfs.getKeyspaceName()) ||
+                Throwables.anyCauseMatches(t, cause -> cause instanceof FSError || cause instanceof CorruptSSTableException))
+            {
+                if (!isRegistered)
+                    undoRegistration(indexDef.name);
+                throw t;
+            }
+
+            JVMStabilityInspector.inspectThrowable(t);
+
+            if (!isRegistered)
+                markIndexUnavailable(indexDef.name, t);
+            return ImmediateFuture.failure(t);
+        }
+    }
+
+    private void markIndexUnavailable(String indexName, Throwable cause)
+    {
+        logger.error("Index [{}] can't be created and isn't available on this node. nodetool rebuild_index, a change of the " +
+                     "table and a restart try to create it again.", indexName, cause);
+
+        unavailableIndexes.put(indexName, getRootCause(cause).toString());
+        undoRegistration(indexName);
+
+        // the index misses the writes from here on, so it has to be built when it can be created
+        if (SystemKeyspace.isIndexBuilt(baseCfs.getKeyspaceName(), indexName))
+            SystemKeyspace.setIndexRemoved(baseCfs.getKeyspaceName(), indexName);
+    }
+
+    /**
+     * Forgets an index that failed after it registered itself. This doesn't write to disk, as that may be what failed.
+     */
+    private void undoRegistration(String indexName)
+    {
+        queryableIndexes.remove(indexName);
+        writableIndexes.remove(indexName);
+        inProgressBuilds.remove(indexName);
+        if (unavailableIndexes.containsKey(indexName))
+            IndexStatusManager.instance.propagateLocalIndexStatus(keyspace.getName(), indexName, Index.Status.BUILD_FAILED);
+
+        Index index = indexes.remove(indexName);
+        if (index != null)
+        {
+            index.unregister(this);
+            executeBlocking(index.getInvalidateTask(), null);
+        }
+    }
+
+    /**
+     * Tries again to create those of the given indexes that this node couldn't create.
+     *
+     * @return the builds of the indexes, and the flush of the rows that they missed in the memtable
+     */
+    public List<Future<?>> createUnavailableIndexes(Set<String> indexNames)
+    {
+        List<Future<?>> builds = new ArrayList<>();
+        try
+        {
+            synchronized (this)
+            {
+                for (IndexMetadata index : baseCfs.metadata().indexes)
+                    if (indexNames.contains(index.name) && unavailableIndexes.containsKey(index.name))
+                        builds.add(addIndex(index, false));
+            }
+        }
+        finally
+        {
+            if (!builds.isEmpty())
+                builds.add(baseCfs.forceFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED));
+        }
+        return builds;
+    }
+
+    public Set<String> getUnavailableIndexes()
+    {
+        return ImmutableSet.copyOf(unavailableIndexes.keySet());
+    }
+
+    /**
+     * @return the plan of a command that another node sent for the given index, or null if this node doesn't use an index
+     */
+    @Nullable
+    public Index.QueryPlan getQueryPlanFor(IndexMetadata commandIndex, RowFilter rowFilter)
+    {
+        String unavailableIndex = findUnavailableIndex(commandIndex, rowFilter);
+        if (unavailableIndex != null)
+            return new UnavailableIndexQueryPlan(commandIndex, unavailableIndex, rowFilter);
+
+        Index.Group indexGroup = getIndexGroup(commandIndex);
+        return indexGroup == null ? null : indexGroup.queryPlanFor(rowFilter);
+    }
+
+    /**
+     * @return the index that this node couldn't create and that a command of another node needs, or null if there is none.
+     * The command only names one of its indexes. Only SAI uses several, so the others are found by their columns.
+     */
+    @Nullable
+    private String findUnavailableIndex(IndexMetadata commandIndex, RowFilter rowFilter)
+    {
+        if (unavailableIndexes.containsKey(commandIndex.name))
+            return commandIndex.name;
+
+        if (!(getIndexGroup(commandIndex) instanceof StorageAttachedIndexGroup))
+            return null;
+
+        for (IndexMetadata index : baseCfs.metadata().indexes)
+        {
+            String target = index.options.get(IndexTarget.TARGET_OPTION_NAME);
+            if (target == null ||
+                !unavailableIndexes.containsKey(index.name) ||
+                !index.getIndexClassName().equals(commandIndex.getIndexClassName()) ||
+                rowFilter.indexHints.excludes(index.name))
+                continue;
+
+            Pair<ColumnMetadata, IndexTarget.Type> parsed = TargetParser.parse(baseCfs.metadata(), target);
+            for (RowFilter.Expression expression : rowFilter)
+                if (parsed != null && !expression.isCustom() && expression.column().equals(parsed.left))
+                    return index.name;
+        }
+        return null;
+    }
+
+    /**
+     * @return why this node couldn't create the index, or null if it isn't unavailable
+     */
+    @Nullable
+    public String getUnavailabilityReason(String indexName)
+    {
+        return unavailableIndexes.get(indexName);
     }
 
     /**
@@ -401,6 +561,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
     public synchronized void removeIndex(String indexName)
     {
+        if (unavailableIndexes.remove(indexName) != null)
+            markIndexRemoved(indexName);
+
         Index removedIndex = indexes.remove(indexName);
 
         if (removedIndex != null)
@@ -431,6 +594,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     public void markAllIndexesRemoved()
     {
         getBuiltIndexNames().forEach(this::markIndexRemoved);
+        unavailableIndexes.keySet().forEach(this::removeIndex);
     }
 
     /**
@@ -440,10 +604,27 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * b) marks existing indexes removed prior to rebuilding
      * c) fails if such marking operation conflicts with any ongoing index builds, as full rebuilds cannot be run
      * concurrently
+     * Indexes that this node couldn't create are created again, which also builds them.
      *
      * @param indexNames the list of indexes to be rebuilt
      */
     public void rebuildIndexesBlocking(Set<String> indexNames)
+    {
+        Set<String> unavailable = getUnavailableIndexes();
+        List<Future<?>> builds = createUnavailableIndexes(indexNames);
+        if (!builds.isEmpty())
+        {
+            FBUtilities.waitOnFutures(builds);
+
+            indexNames = Sets.difference(indexNames, unavailable);
+            if (indexNames.isEmpty())
+                return;
+        }
+
+        rebuildAvailableIndexesBlocking(indexNames);
+    }
+
+    private void rebuildAvailableIndexesBlocking(Set<String> indexNames)
     {
         // Get the set of indexes that require blocking build
         Set<Index> toRebuild = indexes.values()

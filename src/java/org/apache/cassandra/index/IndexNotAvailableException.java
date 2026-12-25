@@ -29,6 +29,11 @@ public final class IndexNotAvailableException extends RuntimeException
      */
     public IndexNotAvailableException(Index index)
     {
-        super(String.format("The secondary index '%s' is not yet available", index.getIndexMetadata().name));
+        this(index.getIndexMetadata().name);
+    }
+
+    public IndexNotAvailableException(String indexName)
+    {
+        super(String.format("The secondary index '%s' is not yet available", indexName));
     }
 }
