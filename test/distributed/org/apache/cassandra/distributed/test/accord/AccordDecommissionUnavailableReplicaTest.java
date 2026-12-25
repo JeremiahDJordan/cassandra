@@ -85,14 +85,44 @@ public class AccordDecommissionUnavailableReplicaTest extends AccordDecommission
         {
             int left = nodeId(cluster, 2);
             cluster.get(2).nodetoolResult("decommission", "--skip-accord-wait").asserts().success();
+            cluster.get(2).shutdown(false).get();
+            awaitAlive(cluster.get(3), cluster.get(2), false);
             cluster.get(3).runOnInstance(() -> spinUntilTrue(() -> ClusterMetadata.current().directory.peerState(new NodeId(left)) == NodeState.LEFT, WAIT_SECONDS));
             assertRefused(cluster, 3, "can't be marked stale");
 
             // the epochs from before still have too few replicas
             cluster.get(3).nodetoolResult("cms", "unregister", Integer.toString(left)).asserts().success();
             assertRefused(cluster, 3, "can't be marked stale");
-            cluster.get(3).nodetoolResult("decommission", "--skip-accord-wait").asserts().success();
+            assertDecommissionAfterMark(cluster, left);
         }
+    }
+
+    @Test
+    public void testDecommissionAfterRemoveNodeWithTwoReplicas() throws Throwable
+    {
+        try (Cluster cluster = start(5, 2))
+        {
+            int removed = nodeId(cluster, 2);
+            cluster.get(2).shutdown(false).get();
+            awaitAlive(cluster.get(1), cluster.get(2), false);
+            awaitAlive(cluster.get(3), cluster.get(2), false);
+            cluster.get(1).nodetoolResult("removenode", Integer.toString(removed), "--force").asserts().success();
+            ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1));
+
+            assertRefused(cluster, 3, "mark_hard_removed");
+            assertDecommissionAfterMark(cluster, removed);
+        }
+    }
+
+    // the other nodes take over the ranges once the node that has left is marked
+    private static void assertDecommissionAfterMark(Cluster cluster, int left) throws Throwable
+    {
+        cluster.get(3).nodetoolResult("accord", "mark_hard_removed", Integer.toString(left)).asserts().success();
+        ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(3));
+        int value = assertReadsAndWrites(cluster, 3, 0);
+        ClusterUtils.awaitAccordEpochReady(cluster, epoch(cluster.get(3)));
+        cluster.get(3).nodetoolResult("decommission").asserts().success();
+        assertReadsAndWrites(cluster, 4, value);
     }
 
     @Test
