@@ -39,6 +39,7 @@ import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget.Type;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.guardrails.Threshold;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -48,6 +49,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.Diff;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
@@ -111,6 +113,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     public static final String INDEX_DUPLICATE_OF_EXISTING = "Index %s is a duplicate of existing index %s";
     public static final String KEYSPACE_DOES_NOT_MATCH_TABLE = "Keyspace name '%s' doesn't match table name '%s'";
     public static final String KEYSPACE_DOES_NOT_MATCH_INDEX = "Keyspace name '%s' doesn't match index name '%s'";
+    public static final String INDEX_UNAVAILABLE = "Index '%s' was added to the schema, but it can't be created on the node that ran the statement: %s";
     public static final String MUST_SPECIFY_INDEX_IMPLEMENTATION = "Must specify index implementation via USING";
 
     private final String indexName;
@@ -364,7 +367,20 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         if (INDEX_UNKNOWN_IGNORE.getBoolean() && isUnknownCustomIndexCreateStatement())
             return ImmutableSet.of(String.format(UNKNOWN_INDEX_WARNING, indexName, attrs.customClass));
 
-        return ImmutableSet.of();
+        ImmutableSet.Builder<String> warnings = ImmutableSet.builder();
+
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(keyspaceName, tableName);
+        for (KeyspaceMetadata.KeyspaceDiff keyspace : diff.altered)
+            for (Diff.Altered<TableMetadata> table : keyspace.tables.altered)
+                for (IndexMetadata index : table.after.indexes)
+                {
+                    String reason = cfs == null || !cfs.metadata.id.equals(table.after.id) || table.before.indexes.has(index.name)
+                                    ? null
+                                    : cfs.indexManager.getUnavailabilityReason(index.name);
+                    if (reason != null)
+                        warnings.add(String.format(INDEX_UNAVAILABLE, index.name, reason));
+                }
+        return warnings.build();
     }
 
     private void validateCustomIndexColumnName(String name)

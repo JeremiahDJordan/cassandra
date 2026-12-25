@@ -119,6 +119,7 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.hints.Hint;
 import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.DynamicEndpointSnitch;
@@ -3583,6 +3584,11 @@ public class StorageProxy implements StorageProxyMBean
                 {
                     handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailure.READ_TOO_MANY_TOMBSTONES);
                     logger.error(t.getMessage());
+                }
+                else if (t instanceof IndexNotAvailableException)
+                {
+                    handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailure.INDEX_NOT_AVAILABLE);
+                    NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, FAILURE_LOGGING_INTERVAL_SECONDS, TimeUnit.SECONDS, t.getMessage());
                 }
                 else
                 {

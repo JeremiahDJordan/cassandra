@@ -30,6 +30,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
@@ -307,6 +308,11 @@ public class CassandraOutgoingFile implements OutgoingStream
         // is streamed by partitions, so the receiver writes the data in its own version
         Version version = ref.get().descriptor.version;
         if (version.version.compareTo(version.format.getLatestVersion().version) > 0)
+            return false;
+
+        // the components of an index that this node couldn't create may be missing
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(ref.get().metadata().id);
+        if (cfs != null && !cfs.indexManager.getUnavailableIndexes().isEmpty())
             return false;
 
         return contained(sections, ref.get());

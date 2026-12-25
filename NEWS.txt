@@ -928,11 +928,27 @@ Upgrading
     - With the cluster metadata service, CREATE CUSTOM INDEX with the simple name of a class in
       -Dcassandra.trusted_index_implementations stores the full name of the class, so the other nodes don't need the
       property.
-    - With the cluster metadata service, a node that doesn't have the class of a custom index starts and receives schema
-      changes, and logs an error. The index isn't available on that node until it starts with the class and builds it.
-      The table can still be altered there, but not the column of the index. This is also the case with
-      -Dcassandra.index.unknown_custom_class.ignore=true, which replaces such an index with one that ignores writes only
-      before the service is initialized.
+    - With the cluster metadata service, a node that can't create an index of the schema starts, receives further
+      schema changes, and logs an error. The index is unavailable on that node. Writes succeed there. Coordinators send
+      queries that use the index to other replicas if they know its status and the index heeds it, which custom indexes
+      don't do by default. The node refuses the queries it still gets, so they fail if too few replicas have the index.
+      It also refuses queries that use another storage-attached index and restrict the column of a storage-attached one
+      that is unavailable. If an index on the column has an analyzer, the node also refuses queries that don't use an
+      index, such as those with a full primary key or ALLOW FILTERING, if they restrict the column with =, !=, [NOT]
+      CONTAINS or [NOT] CONTAINS KEY, even if the analyzer turns out to be unnecessary. As coordinator it refuses them
+      too, and those with [NOT] IN, even if other nodes would read the rows. A query that is waiting on the node while
+      the index is created again may still compare without the analyzer. CREATE INDEX succeeds although nodes may be
+      unable to create the index. The client gets a warning if that is the case on the node that ran the statement, and
+      the status of the index in gossip is BUILD_FAILED. nodetool rebuild_index, a change of the table and a restart
+      try to create the index again. If an index is dropped while it is unavailable on a node, use another name for a
+      new one, or run nodetool rebuild_index for the new one there. The node may still have the files of the dropped
+      index, and those of legacy indexes and of storage-attached indexes from before the upgrade don't tell which index
+      they belong to. Disk errors and corrupt SSTables are still handled by disk_failure_policy.
+      This is also the case for a custom index whose class the node doesn't have, until it starts with the class. The
+      table can still be altered there, but not the column of the index.
+      -Dcassandra.index.unknown_custom_class.ignore=true replaces such an index with one that ignores writes only
+      before the service is initialized. Until then, a node without the property doesn't start and refuses the schema
+      change, as before.
     - With the cluster metadata service, a node with user_defined_functions_enabled: false starts and receives schema
       changes although the schema has user-defined functions, which can be dropped but not run there.
     - ZstdDictionaryCompressor is refused in schema changes until the cluster metadata service is initialized, as

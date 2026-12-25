@@ -91,6 +91,7 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.SecondaryIndexManager;
+import org.apache.cassandra.index.UnavailableIndexQueryPlan;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -234,14 +235,6 @@ public abstract class ReadCommand extends AbstractReadQuery
      * {@link ReadCommandVerbHandler} finds that their coordinator asks for them.
      */
     private boolean staticCandidatesWithheld;
-
-    /**
-     * Whether this node is missing an index that this command was built with: the index the command names, an index its
-     * hints include, or an index for an expression of its row filter that only an index can evaluate (see
-     * {@link RowFilter#hasIndexOnlyOperator()}).
-     * This isn't serialized: {@link Serializer#deserialize} sets it.
-     */
-    private boolean missingIndex;
 
     protected final DataRange dataRange;
 
@@ -539,6 +532,8 @@ public abstract class ReadCommand extends AbstractReadQuery
      */
     public boolean isFilteredBySAI()
     {
+        if (indexQueryPlan instanceof UnavailableIndexQueryPlan)
+            return ((UnavailableIndexQueryPlan) indexQueryPlan).isSAI();
         return indexQueryPlan != null && indexQueryPlan.getFirst() instanceof StorageAttachedIndex;
     }
 
@@ -760,9 +755,20 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     long indexSerializedSize(int version)
     {
-        return null != indexQueryPlan
-             ? IndexMetadata.serializer.serializedSize(indexQueryPlan.getFirst().getIndexMetadata(), version)
+        IndexMetadata index = indexMetadata();
+        return null != index
+             ? IndexMetadata.serializer.serializedSize(index, version)
              : 0;
+    }
+
+    /**
+     * @return the index that identifies the index query plan to other nodes, or null if there is no plan or this node
+     * doesn't know the index
+     */
+    @Nullable
+    private IndexMetadata indexMetadata()
+    {
+        return indexQueryPlan == null ? null : indexQueryPlan.getIndexMetadata();
     }
 
     public Index getIndex(ColumnFamilyStore cfs)
@@ -822,6 +828,11 @@ public abstract class ReadCommand extends AbstractReadQuery
             if (!potentialTxnConflicts.allowed)
                 ConsensusRequestRouter.validateSafeToReadNonTransactionally(this, cm);
 
+            // the row filter would compare raw values, see IndexContext#supports for the operators that use an analyzer
+            String unavailableAnalyzer = cfs.indexManager.findUnavailableAnalyzer(rowFilter(), false);
+            if (unavailableAnalyzer != null)
+                throw new IndexNotAvailableException(unavailableAnalyzer);
+
             Index.Searcher searcher = null;
 
             if (indexQueryPlan != null)
@@ -839,8 +850,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                                             .collect(Collectors.joining(",")));
             }
             // a read must use all its included indexes, and other indexes may evaluate it differently
-            else if (rowFilter().indexHints.includesUnknownIndex
-                     || (missingIndex ? rowFilter().hasIndexOnlyOperator() : rowFilter().requiresIndex()))
+            else if (rowFilter().indexHints.includesUnknownIndex || rowFilter().requiresIndex())
             {
                 throw new IndexNotAvailableException(metadata());
             }
@@ -1994,7 +2004,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             boolean pre40 = DseCompat.isPre40Layout(version);
             out.writeByte(
             digestFlag(command.isDigestQuery())
-            | indexFlag(null != command.indexQueryPlan())
+            | indexFlag(null != command.indexMetadata())
             | acceptsTransientFlag(!pre40 && command.acceptsTransient())
             | needsReconciliationFlag(!pre40 && command.rowFilter().needsReconciliation())
             | (pre40 ? 0 : potentialTxnConflicts(command.potentialTxnConflicts))
@@ -2009,8 +2019,9 @@ public abstract class ReadCommand extends AbstractReadQuery
             // Using the name of one of the indexes in the plan to identify the index group because we want
             // to keep compatibility with legacy nodes. Each replica can create its own different index query plan
             // from the index name.
-            if (null != command.indexQueryPlan)
-                IndexMetadata.serializer.serialize(command.indexQueryPlan.getFirst().getIndexMetadata(), out, version);
+            IndexMetadata index = command.indexMetadata();
+            if (null != index)
+                IndexMetadata.serializer.serialize(index, out, version);
         }
 
         public void serialize(ReadCommand command, DataOutputPlus out, int version) throws IOException
@@ -2065,27 +2076,30 @@ public abstract class ReadCommand extends AbstractReadQuery
 
             Index.QueryPlan indexQueryPlan = null;
             IndexMetadata index = hasIndex ? deserializeIndexMetadata(in, version, metadata) : null;
-            boolean missingIndex = rowFilter.indexHints.includesUnknownIndex;
-            if (hasIndex && !missingIndex)
+            if (hasIndex && !rowFilter.indexHints.includesUnknownIndex)
             {
                 SecondaryIndexManager indexManager = Keyspace.openAndGetStore(metadata).indexManager;
-                Index.Group indexGroup = index == null ? null : indexManager.getIndexGroup(index);
-                // a plan without the index of an expression that only an index can evaluate would drop the expression,
-                // or fail to order by it
-                boolean hasIndexOnlyOperator = rowFilter.hasIndexOnlyOperator();
-                if (indexGroup == null || (hasIndexOnlyOperator && !hasIndexesForIndexOnlyExpressions(rowFilter, indexManager, indexGroup)))
+                String unavailableIndex = index == null ? null : indexManager.findUnavailableIndex(index, rowFilter);
+                boolean isRefused = unavailableIndex != null;
+                if (!isRefused)
                 {
-                    missingIndex = true;
-                }
-                else
-                {
-                    indexQueryPlan = indexGroup.queryPlanFor(rowFilter);
-                    if (indexQueryPlan != null && hasIndexOnlyOperator && !evaluatesIndexOnlyExpressions(indexQueryPlan, rowFilter, indexGroup))
+                    Index.Group indexGroup = index == null ? null : indexManager.getIndexGroup(index);
+                    // a plan without the index of an expression that only an index can evaluate would drop the expression,
+                    // or fail to order by it
+                    boolean hasIndexOnlyOperator = rowFilter.hasIndexOnlyOperator();
+                    if (indexGroup == null || (hasIndexOnlyOperator && !hasIndexesForIndexOnlyExpressions(rowFilter, indexManager, indexGroup)))
                     {
-                        indexQueryPlan = null;
-                        missingIndex = true;
+                        isRefused = hasIndexOnlyOperator;
+                    }
+                    else
+                    {
+                        indexQueryPlan = indexGroup.queryPlanFor(rowFilter);
+                        isRefused = indexQueryPlan != null && hasIndexOnlyOperator && !evaluatesIndexOnlyExpressions(indexQueryPlan, rowFilter, indexGroup);
                     }
                 }
+
+                if (isRefused)
+                    indexQueryPlan = new UnavailableIndexQueryPlan(metadata, index, unavailableIndex, rowFilter);
             }
 
             ReadCommand command = deserializer.deserialize(in, version, schemaVersion, isDigest, digestVersion,
@@ -2095,7 +2109,6 @@ public abstract class ReadCommand extends AbstractReadQuery
             command.requireStrictFiltering();
             command.receivedAtVersion = version;
             command.withholdStaticCandidates();
-            command.missingIndex = missingIndex;
             return command;
         }
 

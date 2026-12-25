@@ -18,6 +18,7 @@
 package org.apache.cassandra.index;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.net.SocketException;
 import java.util.ArrayList;
@@ -52,30 +53,43 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
+import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.index.internal.CustomCassandraIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.transactions.IndexTransaction;
+import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.SerializationUtils;
+import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.ClassLoadingTestNonAssignable;
 import org.apache.cassandra.utils.ClassLoadingTestSupport;
@@ -85,10 +99,12 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
 import org.apache.cassandra.utils.concurrent.Refs;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -116,6 +132,9 @@ public class SecondaryIndexManagerTest extends CQLTester
         BlockingBuildIndex.clear();
         FailingSecondBuilderIndex.clear();
         ThrowingWhenBuiltIndex.shouldThrow = false;
+        UncreatableIndex.failure = null;
+        UncreatableIndex.initializationFailure = null;
+        ClientWarn.instance.resetWarnings();
     }
 
     @Test
@@ -1210,6 +1229,265 @@ public class SecondaryIndexManagerTest extends CQLTester
         assertMarkedAsBuilt(indexName);
     }
 
+    @Test
+    public void indexThatCantBeCreatedIsUnavailable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        execute("INSERT INTO %s (k, v) VALUES (1, 1)");
+
+        ClientWarn.instance.captureWarnings();
+        String indexName = createUnavailableIndex();
+        assertThat(ClientWarn.instance.getWarnings()).hasSize(1).allMatch(w -> w.contains(indexName) && w.contains("no index today"));
+
+        // the node goes on with the schema and with writes
+        alterTable("ALTER TABLE %s ADD w int");
+        execute("INSERT INTO %s (k, v, w) VALUES (2, 1, 1)");
+
+        assertUnavailable(indexName);
+        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE, "SELECT k FROM %s WHERE v = 1");
+        assertInvalidMessage(String.format(IndexRestrictions.UNAVAILABLE_INDEX, indexName), "SELECT k FROM %s WHERE expr(" + indexName + ", 1)");
+        assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v = 1 ALLOW FILTERING"), row(1), row(2));
+    }
+
+    @Test
+    public void rebuildCreatesUnavailableIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        execute("INSERT INTO %s (k, v) VALUES (1, 1)");
+        String indexName = createUnavailableIndex();
+        execute("INSERT INTO %s (k, v) VALUES (2, 1)");
+
+        SecondaryIndexManager manager = getCurrentColumnFamilyStore().indexManager;
+        assertThatThrownBy(() -> manager.rebuildIndexesBlocking(Collections.singleton(indexName))).hasStackTraceContaining("no index today");
+        assertUnavailable(indexName);
+
+        UncreatableIndex.failure = new FSWriteError(new IOException("no space today"), new File("somewhere"));
+        assertThatThrownBy(() -> manager.rebuildIndexesBlocking(Collections.singleton(indexName))).hasRootCauseMessage("no space today");
+        assertUnavailable(indexName);
+
+        UncreatableIndex.failure = null;
+        manager.rebuildIndexesBlocking(Collections.singleton(indexName));
+        assertAvailable(indexName);
+        assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v = 1"), row(1), row(2));
+    }
+
+    @Test
+    public void rebuildOfUnavailableIndexIndexesMemtable()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        UncreatableIndex.failure = new IllegalStateException("no index today");
+        String indexName = createIndexAsync("CREATE CUSTOM INDEX ON %s(v) USING '" + UncreatableCassandraIndex.class.getName() + '\'');
+        execute("INSERT INTO %s (k, v) VALUES (1, 1)");
+
+        UncreatableIndex.failure = null;
+        getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(Collections.singleton(indexName));
+        assertRows(execute("SELECT k FROM %s WHERE v = 1"), row(1));
+    }
+
+    @Test
+    public void unavailableIndexWithFailedInitialization() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        String indexName = createUnavailableIndex();
+        SecondaryIndexManager manager = getCurrentColumnFamilyStore().indexManager;
+
+        // the index can be created, but not built
+        UncreatableIndex.failure = null;
+        UncreatableIndex.initializationFailure = new IllegalStateException("no build today");
+        assertThatThrownBy(() -> manager.rebuildIndexesBlocking(Collections.singleton(indexName))).hasStackTraceContaining("no build today");
+        assertNull(manager.getUnavailabilityReason(indexName));
+        assertFalse(isQueryable(indexName));
+
+        dropIndex("DROP INDEX %s." + indexName);
+        assertNull(manager.getIndexByName(indexName));
+        assertThat(manager.listIndexGroups()).isEmpty();
+    }
+
+    @Test
+    public void alterTableCreatesUnavailableIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        String indexName = createUnavailableIndex();
+        execute("INSERT INTO %s (k, v) VALUES (1, 1)");
+        flush();
+
+        UncreatableIndex.failure = null;
+        alterTable("ALTER TABLE %s ADD w int");
+        waitForIndexQueryable(indexName);
+        assertAvailable(indexName);
+        assertRows(execute("SELECT k FROM %s WHERE v = 1"), row(1));
+    }
+
+    @Test
+    public void indexOnColumnAddedInSameStep()
+    {
+        IndexMetadata index = createIndexWithColumn();
+
+        waitForIndexQueryable(index.name);
+        assertAvailable(index.name);
+        execute("UPDATE %s SET v = 1 WHERE k = 1");
+        assertRows(execute("SELECT k FROM %s WHERE v = 1"), row(1));
+    }
+
+    private IndexMetadata createIndexWithColumn()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY)");
+        execute("INSERT INTO %s (k) VALUES (1)");
+        IndexMetadata index = failingIndex("v");
+
+        // a node that catches up from a metadata snapshot gets both changes at once
+        SchemaTestUtil.submit(metadata -> {
+            KeyspaceMetadata keyspace = metadata.schema.getKeyspaces().getNullable(KEYSPACE);
+            TableMetadata table = keyspace.getTableOrViewNullable(currentTable());
+            TableMetadata changed = table.unbuild().addRegularColumn("v", Int32Type.instance).indexes(table.indexes.with(index)).build();
+            return metadata.schema.getKeyspaces().withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(changed)));
+        });
+        return index;
+    }
+
+    @Test
+    public void statementPreparedWhileIndexIsUnavailable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        execute("INSERT INTO %s (k, v) VALUES (1, 'ABC')");
+        UncreatableIndex.failure = new IllegalStateException("no index today");
+        String indexName = createIndexAsync("CREATE CUSTOM INDEX ON %s(v) USING '" + UncreatableIndex.class.getName() + "' WITH OPTIONS = { 'case_sensitive' : false }");
+
+        String query = "SELECT k FROM %s WHERE k = 1 AND v IN ? ALLOW FILTERING";
+        assertInvalidMessage(String.format(IndexRestrictions.UNAVAILABLE_INDEX, indexName), query, list("abc", "x"));
+
+        UncreatableIndex.failure = null;
+        getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(Collections.singleton(indexName));
+        assertRows(execute(query, list("abc", "x")), row(1));
+    }
+
+    /**
+     * A read is refused for each expression that would get the analyzer of the unavailable index, and not for the
+     * expressions that always compare raw values.
+     */
+    @Test
+    public void everyUseOfAnAnalyzerIsRecognized() throws Throwable
+    {
+        int recognized = 0;
+        Set<Operator> rawOperators = Set.of(Operator.LT, Operator.LTE, Operator.GT, Operator.GTE, Operator.BETWEEN, Operator.IN, Operator.NOT_IN,
+                                            Operator.LIKE, Operator.LIKE_PREFIX, Operator.LIKE_SUFFIX, Operator.LIKE_CONTAINS, Operator.LIKE_MATCHES,
+                                            Operator.NOT_LIKE, Operator.NOT_LIKE_PREFIX, Operator.NOT_LIKE_SUFFIX, Operator.NOT_LIKE_CONTAINS, Operator.NOT_LIKE_MATCHES);
+        for (String behaviour : new String[]{ "match", "unsupported" })
+        {
+            for (String target : new String[]{ "v", "values(s)", "values(l)", "keys(m)", "values(m)" })
+            {
+                createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, s set<text>, l list<text>, m map<text, text>)");
+                String indexName = createIndex("CREATE CUSTOM INDEX ON %s(" + target + ") USING 'StorageAttachedIndex' " +
+                                               "WITH OPTIONS = { 'case_sensitive' : false, 'equals_behaviour_when_analyzed' : '" + behaviour + "' }");
+                SecondaryIndexManager manager = getCurrentColumnFamilyStore().indexManager;
+                IndexMetadata index = manager.getIndexByName(indexName).getIndexMetadata();
+                ColumnMetadata column = TargetParser.parse(currentTableMetadata(), index).left;
+                for (Operator operator : Operator.values())
+                {
+                    String description = target + ' ' + behaviour + ' ' + operator;
+                    // RowFilter gives no analyzer to an IN
+                    if (operator != Operator.IN && manager.getAnalyzerFor(column, operator, ByteBufferUtil.bytes("a"), IndexHints.NONE).isPresent())
+                    {
+                        assertTrue(description, SecondaryIndexManager.mayUseAnalyzer(operator, index.options, false));
+                        assertTrue(description, SecondaryIndexManager.mayUseAnalyzer(operator, index.options, true));
+                        recognized++;
+                    }
+                    else if (rawOperators.contains(operator))
+                    {
+                        assertFalse(description, SecondaryIndexManager.mayUseAnalyzer(operator, index.options, false));
+                    }
+                }
+
+                boolean matches = behaviour.equals("match");
+                for (Operator operator : new Operator[]{ Operator.EQ, Operator.NEQ, Operator.IN, Operator.NOT_IN })
+                    assertEquals(matches, SecondaryIndexManager.mayUseAnalyzer(operator, index.options, true));
+            }
+        }
+        assertTrue(recognized > 0);
+
+        Map<String, String> unknownBehaviour = Map.of("case_sensitive", "false", "equals_behaviour_when_analyzed", "unknown");
+        assertTrue(SecondaryIndexManager.mayUseAnalyzer(Operator.EQ, unknownBehaviour, false));
+    }
+
+    @Test
+    public void unavailableIndexCanBeDropped() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        String indexName = createUnavailableIndex();
+
+        dropIndex("DROP INDEX %s." + indexName);
+        assertNull(getCurrentColumnFamilyStore().indexManager.getUnavailabilityReason(indexName));
+        assertEquals(Index.Status.UNKNOWN, localIndexStatus(indexName));
+
+        UncreatableIndex.failure = null;
+        createIndex("CREATE CUSTOM INDEX " + indexName + " ON %s(v) USING '" + UncreatableIndex.class.getName() + '\'');
+        execute("INSERT INTO %s (k, v) VALUES (1, 1)");
+        assertRows(execute("SELECT k FROM %s WHERE v = 1"), row(1));
+    }
+
+    @Test
+    public void diskErrorDoesntMakeIndexUnavailable()
+    {
+        assertDiskErrorIsThrown(new FSWriteError(new IOException("no space today"), new File("somewhere")));
+        assertDiskErrorIsThrown(new CorruptSSTableException(new IOException("no space today"), "somewhere"));
+    }
+
+    private void assertDiskErrorIsThrown(Throwable failure)
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        SecondaryIndexManager manager = getCurrentColumnFamilyStore().indexManager;
+        IndexMetadata index = failingIndex("v");
+
+        UncreatableIndex.failure = failure;
+        assertThatThrownBy(() -> manager.addIndex(index, false)).hasRootCauseMessage("no space today");
+        assertNull(manager.getUnavailabilityReason(index.name));
+    }
+
+    @Test
+    public void indexOfLocalSystemTableHasToBeCreated()
+    {
+        SecondaryIndexManager manager = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.LOCAL).indexManager;
+        IndexMetadata index = failingIndex("cluster_name");
+
+        UncreatableIndex.failure = new IllegalStateException("no index today");
+        assertThatThrownBy(() -> manager.addIndex(index, false)).hasRootCauseMessage("no index today");
+        assertNull(manager.getUnavailabilityReason(index.name));
+    }
+
+    private static IndexMetadata failingIndex(String column)
+    {
+        return IndexMetadata.fromSchemaMetadata("failing_idx", IndexMetadata.Kind.CUSTOM,
+                                                Map.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, UncreatableIndex.class.getName(),
+                                                       IndexTarget.TARGET_OPTION_NAME, column));
+    }
+
+    private String createUnavailableIndex()
+    {
+        UncreatableIndex.failure = new IllegalStateException("no index today");
+        return createIndexAsync("CREATE CUSTOM INDEX ON %s(v) USING '" + UncreatableIndex.class.getName() + '\'');
+    }
+
+    private void assertUnavailable(String indexName)
+    {
+        SecondaryIndexManager manager = getCurrentColumnFamilyStore().indexManager;
+        assertThat(manager.getUnavailabilityReason(indexName)).contains("no index today");
+        assertNull(manager.getIndexByName(indexName));
+        assertNotMarkedAsBuilt(indexName);
+        assertEquals(Index.Status.BUILD_FAILED, localIndexStatus(indexName));
+    }
+
+    private void assertAvailable(String indexName)
+    {
+        assertNull(getCurrentColumnFamilyStore().indexManager.getUnavailabilityReason(indexName));
+        assertTrue(isQueryable(indexName));
+        assertEquals(Index.Status.BUILD_SUCCEEDED, localIndexStatus(indexName));
+    }
+
+    private static Index.Status localIndexStatus(String indexName)
+    {
+        return IndexStatusManager.instance.getIndexStatus(FBUtilities.getBroadcastAddressAndPort(), KEYSPACE, indexName);
+    }
+
     private static void assertMarkedAsBuilt(String indexName)
     {
         List<String> indexes = SystemKeyspace.getBuiltIndexes(KEYSPACE, Collections.singleton(indexName));
@@ -1373,6 +1651,52 @@ public class SecondaryIndexManagerTest extends CQLTester
         {
             if (method.equals(failingMethod))
                 throw new RuntimeException(FAILURE);
+        }
+    }
+
+    /**
+     * A storage-attached index that can't be created while {@link #failure} is set.
+     */
+    public static class UncreatableIndex extends StorageAttachedIndex
+    {
+        static volatile Throwable failure;
+        static volatile RuntimeException initializationFailure;
+
+        public UncreatableIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+            maybeFail();
+        }
+
+        static void maybeFail()
+        {
+            if (failure != null)
+                throw org.apache.cassandra.utils.Throwables.unchecked(failure);
+        }
+
+        @Override
+        public Callable<?> getInitializationTask()
+        {
+            if (initializationFailure != null)
+                throw initializationFailure;
+            return super.getInitializationTask();
+        }
+    }
+
+    /**
+     * An index with a hidden table that can't be created while {@link UncreatableIndex#failure} is set.
+     */
+    public static class UncreatableCassandraIndex extends CustomCassandraIndex
+    {
+        public UncreatableCassandraIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, checked(metadata));
+        }
+
+        private static IndexMetadata checked(IndexMetadata metadata)
+        {
+            UncreatableIndex.maybeFail();
+            return metadata;
         }
     }
 

@@ -1152,6 +1152,14 @@ public class QueryProcessor implements QueryHandler
         Schema.instance.registerListener(new StatementInvalidatingListener());
     }
 
+    /**
+     * Removes the prepared statements of a table, which clients then prepare again.
+     */
+    public static void invalidatePreparedStatements(String ksName, String cfName)
+    {
+        StatementInvalidatingListener.removeInvalidPreparedStatements(ksName, cfName);
+    }
+
     private static class StatementInvalidatingListener implements SchemaChangeListener
     {
         private static void removeInvalidPreparedStatements(String ksName, String cfName)

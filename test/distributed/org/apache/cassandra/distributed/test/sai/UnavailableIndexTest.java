@@ -71,14 +71,15 @@ public class UnavailableIndexTest extends TestBaseImpl
     {
         try (Cluster cluster = init(Cluster.build(2).withConfig(config -> config.with(GOSSIP, NETWORK)).start()))
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (pk int PRIMARY KEY, s set<int>)"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (pk int PRIMARY KEY, s set<int>, v int)"));
+            cluster.schemaChange(withKeyspace("CREATE INDEX v_idx ON %s.t (v) USING 'sai'"));
             String index = withKeyspace("CREATE INDEX s_idx ON %s.t(FULL(s)) USING 'sai'");
             String keyspace = KEYSPACE;
             cluster.get(2).runOnInstance(() -> {
                 SchemaTransformation transformation = (SchemaTransformation) QueryProcessor.getStatement(index, ClientState.forInternalCalls(keyspace));
                 ClusterMetadataService.instance().commit(new AlterSchema(transformation));
             });
-            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (pk, s) VALUES (0, {1})"), ConsistencyLevel.ALL);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (pk, s, v) VALUES (0, {1}, 1)"), ConsistencyLevel.ALL);
             assertUnavailable(cluster);
 
             for (IInvokableInstance instance : cluster)
@@ -89,6 +90,10 @@ public class UnavailableIndexTest extends TestBaseImpl
             assertUnavailable(cluster);
             cluster.forEach(instance -> instance.flush(KEYSPACE));
             assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT pk FROM %s.t WHERE s CONTAINS 1 ALLOW FILTERING"),
+                                                      ConsistencyLevel.ALL),
+                       row(0));
+            SAIUtil.waitForIndexQueryable(cluster, KEYSPACE, "v_idx", 1);
+            assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT pk FROM %s.t WHERE v = 1 AND s CONTAINS 1 ALLOW FILTERING"),
                                                       ConsistencyLevel.ALL),
                        row(0));
         }
@@ -126,6 +131,7 @@ public class UnavailableIndexTest extends TestBaseImpl
                        row(0));
             assertThatThrownBy(() -> cluster.coordinator(1).execute(withKeyspace("SELECT pk FROM %s.t WHERE s CONTAINS 1"), ConsistencyLevel.ALL))
             .hasMessageContaining("ALLOW FILTERING");
+            cluster.get(1).nodetoolResult("rebuild_index", KEYSPACE, "t", "s_idx").asserts().failure().errorContains("Index s_idx isn't available on this node");
 
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.t ADD w int"));
             cluster.schemaChange(withKeyspace("ALTER TABLE %s.t ALTER v CHECK v > 0"));

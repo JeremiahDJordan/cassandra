@@ -959,7 +959,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
      * SSTable's stream/rebuild reservation (see {@link #deleteFilesWhenNotStreamed}). DROP INDEX only cleans up the
      * SSTables in the index's view, which misses them while the index is rebuilt or after a failed build.
      */
-    static void removeApacheIndexComponents(ColumnFamilyStore cfs, String indexName)
+    public static void removeApacheIndexComponents(ColumnFamilyStore cfs, String indexName)
     {
         for (SSTableReader sstable : cfs.getLiveSSTables())
         {

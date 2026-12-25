@@ -38,6 +38,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.StubIndex;
+import org.apache.cassandra.index.UnavailableIndexQueryPlan;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -50,6 +51,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Tests that a replica which does not know the index a read command was built with answers the read without the
@@ -326,7 +328,7 @@ public class ReadCommandUnknownIndexTest extends CQLTester
         try (DataInputBuffer in = new DataInputBuffer(serialized))
         {
             ReadCommand deserialized = ReadCommand.serializer.deserialize(in, MessagingService.current_version);
-            assertNull(deserialized.indexQueryPlan());
+            assertTrue(deserialized.indexQueryPlan() == null || deserialized.indexQueryPlan() instanceof UnavailableIndexQueryPlan);
             return deserialized;
         }
     }
@@ -372,9 +374,10 @@ public class ReadCommandUnknownIndexTest extends CQLTester
         }
     }
 
-    private static void assertIndexNotAvailable(ReadCommand command)
+    private static void assertIndexNotAvailable(ReadCommand command) throws IOException
     {
         assertThatThrownBy(() -> Util.getAll(command)).isInstanceOf(IndexNotAvailableException.class);
+        assertThatThrownBy(() -> Util.getAll(command.copy())).isInstanceOf(IndexNotAvailableException.class);
     }
 
     /**

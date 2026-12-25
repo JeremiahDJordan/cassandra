@@ -71,6 +71,7 @@ import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
+import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.selection.RawSelector;
@@ -133,6 +134,7 @@ import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
@@ -735,6 +737,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     {
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
         RowFilter rowFilter = SystemKeyspacesFiltering.filter(restrictions.getRowFilter(indexRegistry, options, state, selectOptions), table, state);
+        checkUnavailableAnalyzers(rowFilter, indexRegistry);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 
         // A top-K read is downgraded to a consistency level without reconciliation below. If its filter is strict, it
@@ -831,6 +834,20 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         if (query.limits().bytes() == DataLimits.NO_LIMIT)
             return data;
         return query.limits().filter(data, query.nowInSec(), query.selectsFullPartition(), query.metadata().enforceStrictLiveness());
+    }
+
+    /**
+     * Refuses a query whose row filter may lack the analyzer of an index that this node goes without. The replicas that
+     * have the index would also evaluate an IN on raw values then, and this node the rows it reconciles.
+     */
+    private static void checkUnavailableAnalyzers(RowFilter rowFilter, IndexRegistry indexRegistry)
+    {
+        if (!(indexRegistry instanceof SecondaryIndexManager))
+            return;
+
+        String unavailableIndex = ((SecondaryIndexManager) indexRegistry).findUnavailableAnalyzer(rowFilter, true);
+        if (unavailableIndex != null)
+            throw invalidRequest(IndexRestrictions.UNAVAILABLE_INDEX, unavailableIndex);
     }
 
     /**

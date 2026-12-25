@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.net.UnknownHostException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.Assume;
 import org.junit.BeforeClass;
@@ -29,6 +30,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
@@ -41,6 +43,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.CachingParams;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.streaming.StreamOperation;
@@ -195,6 +198,37 @@ public class CassandraOutgoingFileTest
                                                               requestedRanges, sstable.estimatedKeys());
 
         assertTrue(cof.contained(sections, sstable));
+    }
+
+    @Test
+    public void unavailableIndexPreventsEntireSSTableStreaming()
+    {
+        assertTrue(numStreamedFiles() > 1);
+
+        IndexMetadata index = IndexMetadata.fromSchemaMetadata("unavailable_idx", IndexMetadata.Kind.CUSTOM,
+                                                               Map.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, "NoSuchIndex",
+                                                                      IndexTarget.TARGET_OPTION_NAME, "val"));
+        store.indexManager.addIndex(index, false);
+        try
+        {
+            assertEquals(1, numStreamedFiles());
+        }
+        finally
+        {
+            store.indexManager.removeIndex(index.name);
+        }
+        assertTrue(numStreamedFiles() > 1);
+    }
+
+    private static int numStreamedFiles()
+    {
+        List<Range<Token>> requestedRanges = Arrays.asList(new Range<>(store.getPartitioner().getMinimumToken(), sstable.getLast().getToken()));
+        CassandraOutgoingFile cof = new CassandraOutgoingFile(StreamOperation.BOOTSTRAP, sstable.ref(),
+                                                              sstable.getPositionsForRanges(requestedRanges),
+                                                              requestedRanges, sstable.estimatedKeys());
+        int numFiles = cof.getNumFiles();
+        cof.finish();
+        return numFiles;
     }
 
     private DecoratedKey getKeyAtIndex(int i) throws IOException
