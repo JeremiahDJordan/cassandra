@@ -107,10 +107,11 @@ public class AccordUpdateParameters
                 switch (TxnData.txnDataNameKind(name))
                 {
                     case CAS_READ:
-                        // the other reads of a CAS are only for its conditions
-                        if (name == TxnData.txnDataName(TxnData.TxnDataNameKind.CAS_READ))
-                            return ImmutableMap.of(dk, value);
-                        break;
+                        // if none of the rows exists, only the read for the static row can have a result
+                        TxnDataValue casRead = data.get(TxnData.txnDataName(TxnData.TxnDataNameKind.CAS_READ));
+                        if (casRead == null)
+                            casRead = data.get(TxnData.casStaticReadName());
+                        return casRead == null ? Collections.emptyMap() : ImmutableMap.of(dk, (TxnDataKeyValue)casRead);
                     case AUTO_READ:
                         if (TxnData.txnDataNameIndex(name) == index)
                             return ImmutableMap.of(dk, value);
