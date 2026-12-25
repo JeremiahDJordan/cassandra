@@ -43,6 +43,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableTxnSingleStreamWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.AsyncStreamingOutputPlus;
@@ -185,8 +186,15 @@ public class CassandraEntireSSTableStreamWriterTest
             SSTableTxnSingleStreamWriter sstableWriter = (SSTableTxnSingleStreamWriter) reader.read(new DataInputBuffer(serializedFile.nioBuffer(), false));
             StreamingLifecycleTransaction stt = new StreamingLifecycleTransaction();
             Collection<SSTableReader> newSstables = sstableWriter.transferOwnershipTo(stt);
+            stt.update(newSstables);
             assertEquals(1, newSstables.size());
+
+            SSTableReader streamed = newSstables.iterator().next();
+            assertTrue(streamed.getComponents().contains(Components.DATA));
+            assertEquals(streamed.getComponents(), TOCComponent.loadTOC(streamed.descriptor));
+
             stt.abort();
+            Util.spinAssertEquals(Collections.emptySet(), streamed.descriptor::discoverComponents, 10);
         }
     }
 

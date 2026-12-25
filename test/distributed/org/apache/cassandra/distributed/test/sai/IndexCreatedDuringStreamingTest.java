@@ -23,15 +23,17 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
-import org.junit.AfterClass;
-import org.junit.BeforeClass;
-import org.junit.Test;
-
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.FieldValue;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
+
+import org.awaitility.core.ConditionTimeoutException;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
@@ -48,7 +50,6 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
-import org.awaitility.core.ConditionTimeoutException;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -117,17 +118,7 @@ public class IndexCreatedDuringStreamingTest extends TestBaseImpl
     {
         String table = "entire_sstable";
         createTable(table, false);
-
-        // The streamed SSTables are validated against all the indexes of the table, so the stream fails, and the
-        // received SSTables are removed...
-        NodeToolResult result = streamWhileCreatingIndex(table, true);
-        result.asserts().failure();
-        assertThat(result.getError()).hasStackTraceContaining("Incomplete per-SSTable index build");
-        assertThat(receiver.executeInternal(withKeyspace("SELECT * FROM %s." + table))).isEmpty();
-        assertThat(receiver.callOnInstance(() -> dataFiles(table))).isZero();
-
-        // ...and a new stream carries the components of the new index.
-        repair(table).asserts().success();
+        streamWhileCreatingIndex(table, true).asserts().success();
         assertRowsThroughIndex(table, "v", ROWS);
     }
 

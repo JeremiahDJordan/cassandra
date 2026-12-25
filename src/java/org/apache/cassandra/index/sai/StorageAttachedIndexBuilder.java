@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 
 import org.slf4j.Logger;
@@ -39,7 +40,9 @@ import org.apache.cassandra.db.compaction.CompactionInfo;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.Tracker;
+import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
@@ -355,14 +358,19 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             return;
         }
 
+        // An SSTable that is streamed or imported isn't live yet. Adding it to the table tracks its size and adds it to
+        // the index views. One that is being compacted can leave the live set before the compaction ends.
+        View view = tracker.getView();
+        boolean isLive = view.liveSSTables().contains(sstable) || Iterables.contains(view.select(SSTableSet.CANONICAL), sstable);
+
+        if (!isLive)
+        {
+            sstable.addComponents(StorageAttachedIndexGroup.getLiveComponents(sstable, existing));
+            return;
+        }
+
         // register custom index components into existing sstables
         sstable.registerComponents(StorageAttachedIndexGroup.getLiveComponents(sstable, existing), tracker);
-
-        // An SSTable that isn't live, e.g. a streamed or imported one built before it is added to the table, joins the
-        // index views when it is added, so they don't keep it if it never is
-        if (!tracker.getView().liveSSTables().contains(sstable))
-            return;
-
         Set<StorageAttachedIndex> incomplete = group.onSSTableChanged(Collections.emptyList(), Collections.singleton(sstable), existing, IndexValidation.NONE);
 
         if (!incomplete.isEmpty())

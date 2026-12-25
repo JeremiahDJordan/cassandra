@@ -22,10 +22,13 @@ import java.nio.file.Files;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 
+import org.apache.lucene.index.CorruptIndexException;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -33,11 +36,16 @@ import org.mockito.ArgumentMatchers;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.CQLSSTableWriter;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableTxnSingleStreamWriter;
@@ -47,6 +55,7 @@ import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamSession;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -88,6 +97,12 @@ public class CassandraStreamReceiverTest extends CQLTester
         QueryProcessor.executeInternal(String.format("CREATE TABLE IF NOT EXISTS  %s.%s (pk int PRIMARY KEY, v int) WITH cdc=true", KEYSPACE, CDC_MV_TABLE));
         QueryProcessor.executeInternal(String.format("CREATE MATERIALIZED VIEW IF NOT EXISTS  %s.mv2 AS SELECT * FROM %s.%s WHERE pk IS NOT NULL PRIMARY KEY (pk)", KEYSPACE, KEYSPACE, CDC_MV_TABLE));
         QueryProcessor.executeInternal(String.format("CREATE TABLE IF NOT EXISTS  %s.%s (pk int PRIMARY KEY, v int) WITH cdc=false", KEYSPACE, NO_CDC_MV_TABLE));
+    }
+
+    @After
+    public void deleteInjections()
+    {
+        Injections.deleteAll();
     }
 
     @Test
@@ -209,33 +224,101 @@ public class CassandraStreamReceiverTest extends CQLTester
     @Test
     public void testValidatesIndexesOfEntireSSTableWhenPartialOneArrivesLast() throws Exception
     {
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
-        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        when(session.streamOperation()).thenReturn(StreamOperation.REPAIR);
+        ColumnFamilyStore cfs = createIndexedTable();
+        CassandraStreamReceiver receiver = new CassandraStreamReceiver(cfs, session, Collections.emptyList(), 2);
+
+        receiver.received(incomingFile(true, Collections.singletonList(writeSSTableWithCorruptIndex(cfs))));
+        receiver.received(incomingFile(false, Collections.emptyList()));
+
+        assertThatThrownBy(receiver::finished).hasRootCauseInstanceOf(CorruptIndexException.class);
+        assertTrue(cfs.getLiveSSTables().isEmpty());
+        receiver.abort();
+    }
+
+    @Test
+    public void testBuildsMissingIndexesOfEntireSSTable() throws Exception
+    {
+        ColumnFamilyStore cfs = createIndexedTable();
         CassandraStreamReceiver receiver = new CassandraStreamReceiver(cfs, session, Collections.emptyList(), 2);
 
         receiver.received(incomingFile(true, Collections.singletonList(writeSSTableWithoutIndexes(cfs))));
         receiver.received(incomingFile(false, Collections.emptyList()));
+        receiver.finished();
 
-        assertThatThrownBy(receiver::finished).hasMessageContaining("Incomplete per-SSTable index build");
-        assertTrue(cfs.getLiveSSTables().isEmpty());
-        receiver.abort();
+        assertRows(execute("SELECT * FROM %s WHERE v = 1"), row(1, 1, null));
+        assertEquals(Iterables.getOnlyElement(cfs.getLiveSSTables()).bytesOnDisk(), cfs.metric.liveDiskSpaceUsed.getCount());
+    }
+
+    @Test
+    public void testIndexCreatedDuringIndexBuildIsBuilt() throws Throwable
+    {
+        ColumnFamilyStore cfs = createIndexedTable();
+        CassandraStreamReceiver receiver = new CassandraStreamReceiver(cfs, session, Collections.emptyList(), 1);
+        receiver.received(incomingFile(true, Collections.singletonList(writeSSTableWithoutIndexes(cfs))));
+
+        Injections.Barrier holdBuild = Injections.newBarrier("hold_build", 2, false)
+                                                 .add(InvokePointBuilder.newInvokePoint()
+                                                                        .onClass(StorageAttachedIndexBuilder.class)
+                                                                        .onMethod("indexSSTable"))
+                                                 .build();
+        Injections.inject(holdBuild);
+        CompletableFuture<Void> finished = CompletableFuture.runAsync(receiver::finished);
+        Util.spinAssertEquals(1L, holdBuild::getCount, 30);
+        createIndex("CREATE INDEX ON %s(w) USING 'sai'");
+        holdBuild.countDown();
+
+        finished.join();
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertTrue(cfs.indexManager.validateSSTableAttachedIndexes(cfs.getLiveSSTables(), true, true));
+        assertRows(execute("SELECT * FROM %s WHERE v = 1"), row(1, 1, null));
+    }
+
+    private ColumnFamilyStore createIndexedTable()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int, w int)");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        when(session.streamOperation()).thenReturn(StreamOperation.REPAIR);
+        return getCurrentColumnFamilyStore();
+    }
+
+    private SSTableReader writeSSTableWithCorruptIndex(ColumnFamilyStore cfs) throws Exception
+    {
+        execute("INSERT INTO %s (pk, v) VALUES (1, 1)");
+        flush();
+        File directory = temporaryDirectory(cfs);
+        for (File file : Iterables.getOnlyElement(cfs.getLiveSSTables()).descriptor.directory.tryList(f -> f.isFile()))
+            Files.copy(file.toPath(), directory.toPath().resolve(file.name()));
+        cfs.truncateBlocking();
+
+        for (File file : directory.tryList(f -> f.name().contains("SAI") && !f.name().contains("Complete")))
+            SAITester.CorruptionType.TRUNCATED_FOOTER.corrupt(file);
+        return open(cfs, directory);
     }
 
     private static SSTableReader writeSSTableWithoutIndexes(ColumnFamilyStore cfs) throws Exception
     {
         String table = cfs.getKeyspaceName() + '.' + cfs.getTableName();
-        File directory = new File(Files.createTempDirectory("stream").resolve(cfs.getKeyspaceName()).resolve(cfs.getTableName()));
-        directory.tryCreateDirectories();
+        File directory = temporaryDirectory(cfs);
         try (CQLSSTableWriter writer = CQLSSTableWriter.builder()
                                                        .inDirectory(directory)
-                                                       .forTable("CREATE TABLE " + table + " (pk int PRIMARY KEY, v int)")
+                                                       .forTable("CREATE TABLE " + table + " (pk int PRIMARY KEY, v int, w int)")
                                                        .using("INSERT INTO " + table + " (pk, v) VALUES (?, ?)")
                                                        .build())
         {
             writer.addRow(1, 1);
         }
+        return open(cfs, directory);
+    }
+
+    private static File temporaryDirectory(ColumnFamilyStore cfs) throws Exception
+    {
+        File directory = new File(Files.createTempDirectory("stream").resolve(cfs.getKeyspaceName()).resolve(cfs.getTableName()));
+        directory.tryCreateDirectories();
+        return directory;
+    }
+
+    private static SSTableReader open(ColumnFamilyStore cfs, File directory)
+    {
         Descriptor descriptor = Descriptor.fromFile(directory.tryList(file -> file.name().endsWith("Data.db"))[0]);
         return SSTableReader.openNoValidation(cfs, descriptor, cfs.metadata);
     }

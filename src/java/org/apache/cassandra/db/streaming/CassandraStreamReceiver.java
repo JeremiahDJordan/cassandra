@@ -313,15 +313,14 @@ public class CassandraStreamReceiver implements StreamReceiver
             }
             else
             {
-                // Validate SSTable-attached indexes that should have streamed in an already complete state. When we
-                // don't stream the entire SSTable, the indexes have just been written via the SSTable flush
-                // observer, and an error there would have aborted the streaming transaction. However, the observer
-                // only writes the indexes that existed when the SSTable writer was created, so build any index
-                // created since then before the SSTables become live (see CASSANDRA-18670 for import). Any
-                // exception thrown doing so will also fail the stream.
+                // Validate SSTable-attached indexes that streamed in with entire SSTables, and build the missing ones, as
+                // sstableloader doesn't send any. When we don't stream the entire SSTable, the indexes have just been
+                // written via the SSTable flush observer, and an error there would have aborted the streaming
+                // transaction. However, the observer only writes the indexes that existed when the SSTable writer was
+                // created, so build any index created since then before the SSTables become live (see CASSANDRA-18670
+                // for import). Any exception thrown doing so will also fail the stream.
                 Lock addLock = cfs.indexManager.buildSSTableAttachedIndexesBeforeAdding(readers,
                                                                                        receivedEntireSSTable ? Collections.emptySet() : sstableAttachedIndexesAtStart,
-                                                                                       receivedEntireSSTable,
                                                                                        receivedEntireSSTable);
                 try
                 {
