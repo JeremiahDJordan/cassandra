@@ -88,6 +88,9 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
         if (message.trackWarnings())
             command.trackWarnings();
 
+        if (command.isTopK() && command instanceof PartitionRangeReadCommand)
+            ((PartitionRangeReadCommand) command).setReplicatedRanges(message.header.customParams());
+
         ReadResponse response;
         try (ReadExecutionController controller = command.executionController(message.trackRepairedData());
              UnfilteredPartitionIterator iterator = command.executeLocally(controller))
