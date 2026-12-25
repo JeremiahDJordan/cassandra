@@ -490,6 +490,8 @@ public class StorageAttachedIndex implements Index
         int builds = 0;
         while (true)
         {
+            // What the index has lost so far is missing from its view, and built below
+            baseCfs.indexManager.forgetRunningBuildInvalidations(this);
             // Usually, every sstable is in the view, so don't reload the index on all of them to find that out.
             View view = indexContext.getView();
             boolean anyMissing = false;
@@ -1196,6 +1198,8 @@ public class StorageAttachedIndex implements Index
      */
     public void makeIndexNonQueryable()
     {
+        // A full build that is running can have looked for the SSTables to build before the index lost this data
+        baseCfs.indexManager.invalidateRunningBuilds(this);
         baseCfs.indexManager.makeIndexNonQueryable(this, Status.BUILD_FAILED);
         logger.warn(indexContext.logMessage("Storage-attached index is no longer queryable. Please restart this node to repair it."));
     }
