@@ -66,6 +66,7 @@ import accord.primitives.TxnId;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -130,6 +131,7 @@ import org.apache.cassandra.utils.MockFailureDetector;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Future;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.Util.dk;
@@ -151,9 +153,12 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.notNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
@@ -1466,5 +1471,36 @@ public class HintsServiceTest
         Awaitility.await().atMost(30, TimeUnit.SECONDS)
                   .until(() -> StorageMetrics.totalHintsInProgress.getCount() == inProgress);
         return handler;
+    }
+
+    @Test
+    public void testHintsNeedingRehintingWaitForLocalWrite() throws Throwable
+    {
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(metadata.id);
+        long startWrites = cfs.metric.writeLatency.tableOrKeyspaceMetric().latency.getCount();
+        long startFailures = HintsServiceMetrics.hintsFailed.getCount();
+        HintsService.instance = spy(HintsService.instance);
+        long writeTimeout = DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS);
+        CountDownLatch mutationStageBlocked = new CountDownLatch(1);
+        try
+        {
+            DatabaseDescriptor.setWriteRpcTimeout(200);
+            for (int i = 0; i < Stage.MUTATION.executor().getMaximumPoolSize(); i++)
+                Stage.MUTATION.execute(() -> Uninterruptibles.awaitUninterruptibly(mutationStageBlocked));
+
+            sendHintsWithRetryDifferentSystemUUID(metadata);
+            Awaitility.waitAtMost(20, SECONDS).until(() -> HintsServiceMetrics.hintsFailed.getCount() > startFailures);
+            verify(HintsService.instance, never()).writeForAllReplicas(any());
+        }
+        finally
+        {
+            mutationStageBlocked.countDown();
+            DatabaseDescriptor.setWriteRpcTimeout(writeTimeout);
+        }
+
+        // the hints are dispatched again
+        verify(HintsService.instance, timeout(20000).times(3)).writeForAllReplicas(notNull());
+        spinAssertEquals(0, () -> Stage.MUTATION.executor().getPendingTaskCount() + Stage.MUTATION.executor().getActiveTaskCount(), 10);
+        assertTrue(cfs.metric.writeLatency.tableOrKeyspaceMetric().latency.getCount() >= startWrites + 3);
     }
 }
