@@ -973,6 +973,16 @@ public interface Index
         }
 
         /**
+         * Returns the definition of the first index in this plan, which identifies the {@link Group} to other nodes.
+         *
+         * @return the definition of the first index
+         */
+        default IndexMetadata getIndexMetadata()
+        {
+            return getFirst().getIndexMetadata();
+        }
+
+        /**
          * Return an estimate of the number of results this plan is expected to return for any given {@link ReadCommand}
          * that it can be used to answer. Used by  {@link SecondaryIndexManager#getBestIndexQueryPlanFor(RowFilter)}
          * to determine the {@link Group} with the most selective plan for a given {@link RowFilter}.

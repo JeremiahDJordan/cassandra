@@ -535,7 +535,7 @@ public abstract class ReadCommand extends AbstractReadQuery
     long indexSerializedSize(int version)
     {
         return null != indexQueryPlan
-             ? IndexMetadata.serializer.serializedSize(indexQueryPlan.getFirst().getIndexMetadata(), version)
+             ? IndexMetadata.serializer.serializedSize(indexQueryPlan.getIndexMetadata(), version)
              : 0;
     }
 
@@ -1636,7 +1636,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             // to keep compatibility with legacy nodes. Each replica can create its own different index query plan
             // from the index name.
             if (null != command.indexQueryPlan)
-                IndexMetadata.serializer.serialize(command.indexQueryPlan.getFirst().getIndexMetadata(), out, version);
+                IndexMetadata.serializer.serialize(command.indexQueryPlan.getIndexMetadata(), out, version);
         }
 
         public void serialize(ReadCommand command, DataOutputPlus out, int version) throws IOException
@@ -1677,11 +1677,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             {
                 IndexMetadata index = deserializeIndexMetadata(in, version, tableMetadata);
                 if (index != null)
-                {
-                    Index.Group indexGroup = Keyspace.openAndGetStore(tableMetadata).indexManager.getIndexGroup(index);
-                    if (indexGroup != null)
-                        indexQueryPlan = indexGroup.queryPlanFor(rowFilter);
-                }
+                    indexQueryPlan = Keyspace.openAndGetStore(tableMetadata).indexManager.getQueryPlanFor(index, rowFilter);
             }
 
             return deserializer.deserialize(in, version, schemaVersion, isDigest, digestVersion, acceptsTransient, potentialTxnConflicts, tableMetadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan);
