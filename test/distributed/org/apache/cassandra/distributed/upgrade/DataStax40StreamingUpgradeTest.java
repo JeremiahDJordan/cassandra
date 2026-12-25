@@ -31,7 +31,8 @@ import static org.junit.Assert.assertEquals;
 
 /**
  * Streaming between a DataStax 4.0 node and a node of this release in HCD_1, as they share a cluster during the
- * upgrade, in both directions, by entire sstables and by sections of uncompressed sstables.
+ * upgrade, in both directions, by entire sstables and by sections of uncompressed sstables. DataStax 4.0 sends entire
+ * sstables without their index files.
  */
 public class DataStax40StreamingUpgradeTest extends DataStaxUpgradeTestBase
 {
@@ -73,6 +74,7 @@ public class DataStax40StreamingUpgradeTest extends DataStaxUpgradeTestBase
             String compression = uncompressed ? " AND compression = {'enabled': 'false'}" : "";
             cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.cf (k text PRIMARY KEY, c1 text, c2 text) WITH compaction = {'class': 'LeveledCompactionStrategy'}" + compression));
+            cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX cf_c1 ON %s.cf (c1) USING 'StorageAttachedIndex'"));
             restart(cluster, 2, CURRENT_VERSION, "HCD_1");
             cluster.forEach(ClusterUtils::awaitRingHealthy);
 
@@ -95,6 +97,7 @@ public class DataStax40StreamingUpgradeTest extends DataStaxUpgradeTestBase
             Arrays.sort(rows, Comparator.comparingInt(row -> Integer.parseInt((String) row[0])));
             for (int i = 0; i < ROWS; i++)
                 assertEquals(Arrays.asList(Integer.toString(i), "value1", "value2"), Arrays.asList(rows[i]));
+            assertEquals(ROWS, target.executeInternal(withKeyspace("SELECT k FROM %s.cf WHERE c1 = 'value1'")).length);
         }
     }
 }
