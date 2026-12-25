@@ -32,8 +32,6 @@ import org.slf4j.LoggerFactory;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.*;
-import io.netty.channel.epoll.EpollServerSocketChannel;
-import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.ByteToMessageDecoder;
 import io.netty.handler.logging.LogLevel;
 import io.netty.handler.logging.LoggingHandler;
@@ -95,19 +93,19 @@ public class PipelineConfigurator
     private static final String FRAME_ENCODER               = "frameEncoder";
     private static final String MESSAGE_PROCESSOR           = "cqlProcessor";
 
-    private final boolean epoll;
+    private final SocketFactory.Provider provider;
     private final boolean keepAlive;
     private final EncryptionOptions.TlsEncryptionPolicy tlsEncryptionPolicy;
     private final Dispatcher dispatcher;
     // Shared between pre-v5 and CQLMessage handlers
     private final QueueBackpressure queueBackpressure;
 
-    public PipelineConfigurator(boolean epoll,
+    public PipelineConfigurator(SocketFactory.Provider provider,
                                 boolean keepAlive,
                                 EncryptionOptions.TlsEncryptionPolicy encryptionPolicy,
                                 Dispatcher dispatcher)
     {
-        this.epoll               = epoll;
+        this.provider            = provider;
         this.keepAlive           = keepAlive;
         this.tlsEncryptionPolicy = encryptionPolicy;
         this.dispatcher          = dispatcher;
@@ -115,12 +113,12 @@ public class PipelineConfigurator
     }
 
     @VisibleForTesting
-    public PipelineConfigurator(boolean epoll,
+    public PipelineConfigurator(SocketFactory.Provider provider,
                                 boolean keepAlive,
                                 boolean useLegacyFlusher,
                                 EncryptionOptions.TlsEncryptionPolicy encryptionPolicy)
     {
-        this.epoll               = epoll;
+        this.provider            = provider;
         this.keepAlive           = keepAlive;
         this.tlsEncryptionPolicy = encryptionPolicy;
         this.dispatcher          = new Dispatcher(useLegacyFlusher);
@@ -132,7 +130,7 @@ public class PipelineConfigurator
                                            final Connection.Factory connectionFactory)
     {
         ServerBootstrap bootstrap = new ServerBootstrap()
-                                    .channel(epoll ? EpollServerSocketChannel.class : NioServerSocketChannel.class)
+                                    .channelFactory(provider.serverChannelFactory())
                                     .childOption(ChannelOption.TCP_NODELAY, true)
                                     .childOption(ChannelOption.SO_LINGER, 0)
                                     .childOption(ChannelOption.SO_KEEPALIVE, keepAlive)

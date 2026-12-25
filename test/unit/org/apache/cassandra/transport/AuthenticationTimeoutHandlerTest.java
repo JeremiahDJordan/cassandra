@@ -34,6 +34,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.metrics.ClientMetrics;
+import org.apache.cassandra.net.SocketFactory;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.transport.messages.AuthResponse;
 import org.apache.cassandra.transport.messages.AuthSuccess;
@@ -181,7 +182,7 @@ public class AuthenticationTimeoutHandlerTest extends CQLTester
     @Test
     public void testHandlerIsInstalledOnlyWhenTimeoutIsEnabled()
     {
-        PipelineConfigurator configurator = new PipelineConfigurator(false, false, false, EncryptionOptions.TlsEncryptionPolicy.UNENCRYPTED);
+        PipelineConfigurator configurator = new PipelineConfigurator(SocketFactory.Provider.NIO, false, false, EncryptionOptions.TlsEncryptionPolicy.UNENCRYPTED);
         // a connection is created on STARTUP only, which is never sent here
         Connection.Factory connectionFactory = (channel, version) -> { throw new AssertionError(); };
 

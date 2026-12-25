@@ -45,7 +45,7 @@ import com.datastax.driver.core.Session;
 import com.datastax.driver.core.SimpleStatement;
 import io.netty.buffer.ByteBuf;
 import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.service.NativeTransportService;
+import org.apache.cassandra.net.SocketFactory;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.messages.QueryMessage;
 import org.apache.cassandra.transport.messages.ResultMessage;
@@ -68,7 +68,7 @@ public class DriverBurnTest extends CQLTester
     @Before
     public void setup()
     {
-        PipelineConfigurator configurator = new PipelineConfigurator(NativeTransportService.useEpoll(), false, false, UNENCRYPTED)
+        PipelineConfigurator configurator = new PipelineConfigurator(SocketFactory.Provider.optimalProvider(), false, false, UNENCRYPTED)
         {
             protected ClientResourceLimits.ResourceProvider resourceProvider(ClientResourceLimits.Allocator allocator)
             {

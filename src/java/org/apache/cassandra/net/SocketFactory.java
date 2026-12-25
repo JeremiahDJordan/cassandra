@@ -24,6 +24,7 @@ import java.nio.channels.ClosedChannelException;
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeoutException;
 import javax.annotation.Nullable;
 import javax.net.ssl.SSLEngine;
@@ -54,6 +55,10 @@ import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.channel.unix.Errors;
+import io.netty.channel.uring.IoUringChannelOption;
+import io.netty.channel.uring.IoUringIoHandler;
+import io.netty.channel.uring.IoUringServerSocketChannel;
+import io.netty.channel.uring.IoUringSocketChannel;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslClosedEngineException;
@@ -86,9 +91,9 @@ public final class SocketFactory
 
     private static final int EVENT_THREADS = INTERNODE_EVENT_THREADS.getInt(FBUtilities.getAvailableProcessors());
 
-    enum Provider
+    public enum Provider
     {
-        NIO
+        NIO("Java NIO", "nioEventLoopGroup")
         {
             @Override
             IoHandlerFactory ioHandlerFactory()
@@ -103,12 +108,12 @@ public final class SocketFactory
             }
 
             @Override
-            ChannelFactory<NioServerSocketChannel> serverChannelFactory()
+            public ChannelFactory<NioServerSocketChannel> serverChannelFactory()
             {
                 return NioServerSocketChannel::new;
             }
         },
-        EPOLL
+        EPOLL("native Epoll", "epollEventLoopGroup")
         {
             @Override
             IoHandlerFactory ioHandlerFactory()
@@ -123,11 +128,40 @@ public final class SocketFactory
             }
 
             @Override
-            ChannelFactory<EpollServerSocketChannel> serverChannelFactory()
+            public ChannelFactory<EpollServerSocketChannel> serverChannelFactory()
             {
                 return EpollServerSocketChannel::new;
             }
+        },
+        IO_URING("native io_uring", "ioUringEventLoopGroup")
+        {
+            @Override
+            IoHandlerFactory ioHandlerFactory()
+            {
+                return IoUringIoHandler.newFactory();
+            }
+
+            @Override
+            ChannelFactory<IoUringSocketChannel> clientChannelFactory()
+            {
+                return IoUringSocketChannel::new;
+            }
+
+            @Override
+            public ChannelFactory<IoUringServerSocketChannel> serverChannelFactory()
+            {
+                return IoUringServerSocketChannel::new;
+            }
         };
+
+        public final String description;
+        private final String nativeTransportThreadNamePrefix;
+
+        Provider(String description, String nativeTransportThreadNamePrefix)
+        {
+            this.description = description;
+            this.nativeTransportThreadNamePrefix = nativeTransportThreadNamePrefix;
+        }
 
         EventLoopGroup makeEventLoopGroup(int threadCount, String threadNamePrefix)
         {
@@ -142,12 +176,24 @@ public final class SocketFactory
             };
         }
 
+        /**
+         * @return event loops for the native transport. The threads of NIO and epoll have the names Netty's own groups give them.
+         */
+        public EventLoopGroup makeNativeTransportEventLoopGroup()
+        {
+            ThreadFactory threadFactory = new DefaultThreadFactory(nativeTransportThreadNamePrefix, Thread.MAX_PRIORITY);
+            return new MultiThreadIoEventLoopGroup(threadFactory, ioHandlerFactory());
+        }
+
         abstract IoHandlerFactory ioHandlerFactory();
         abstract ChannelFactory<? extends Channel> clientChannelFactory();
-        abstract ChannelFactory<? extends ServerChannel> serverChannelFactory();
+        public abstract ChannelFactory<? extends ServerChannel> serverChannelFactory();
 
-        static Provider optimalProvider()
+        public static Provider optimalProvider()
         {
+            if (NativeTransportService.useIoUring())
+                return IO_URING;
+
             return NativeTransportService.useEpoll() ? EPOLL : NIO;
         }
     }
@@ -212,6 +258,8 @@ public final class SocketFactory
 
         if (provider == Provider.EPOLL)
             bootstrap.option(EpollChannelOption.TCP_USER_TIMEOUT, tcpUserTimeoutInMS);
+        else if (provider == Provider.IO_URING)
+            bootstrap.option(IoUringChannelOption.TCP_USER_TIMEOUT, tcpUserTimeoutInMS);
 
         return bootstrap;
     }
@@ -276,7 +324,7 @@ public final class SocketFactory
                 ')';
     }
 
-    EventLoopGroup defaultGroup()
+    public EventLoopGroup defaultGroup()
     {
         return defaultGroup;
     }

@@ -321,6 +321,11 @@ cluster that mixes it with this version. All but the last affect which schemas a
 
 New features
 ------------
+    - Client and internode connections can use io_uring instead of epoll with -Dcassandra.native.io_uring.enabled=true, on
+      Linux 5.9 or later. Where io_uring isn't available, such as in containers whose seccomp profile blocks it, the
+      node logs a warning and uses epoll or NIO. On kernels older than 5.12 a low limit of locked memory
+      (RLIMIT_MEMLOCK) can pass that check, but the node then fails to start, as it can't create the rings of its event
+      loops, until the limit is raised. This is experimental and off by default.
     - The new cassandra.yaml setting adaptive_sstable_chunk_length_enabled (false by default) chooses the compression
       chunk length of every SSTable from the data that a flush or a compaction writes to it, instead of using the
       chunk_length_in_kb of the table: 4 KiB if the rows have 4 KiB or less on average, 16 KiB otherwise. SSTables that

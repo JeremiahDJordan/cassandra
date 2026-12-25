@@ -21,7 +21,6 @@ import java.net.InetAddress;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -30,21 +29,20 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.epoll.Epoll;
-import io.netty.channel.epoll.EpollIoHandler;
-import io.netty.channel.nio.NioIoHandler;
+import io.netty.channel.uring.IoUring;
 import io.netty.util.Version;
-import io.netty.util.concurrent.DefaultThreadFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.cql3.SystemKeyspacesFiltering;
 import org.apache.cassandra.metrics.ClientMetrics;
+import org.apache.cassandra.net.SocketFactory;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.Server;
 import org.apache.cassandra.utils.INativeLibrary;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.NATIVE_EPOLL_ENABLED;
+import static org.apache.cassandra.config.CassandraRelevantProperties.NATIVE_IO_URING_ENABLED;
 
 /**
  * Handles native transport server lifecycle and associated resources. Lazily initialized.
@@ -68,8 +66,9 @@ public class NativeTransportService
         if (initialized)
             return;
 
-        workerGroup = newEventLoopGroup();
-        logger.info("Netty using {} event loop", useEpoll() ? "native Epoll" : "Java NIO");
+        SocketFactory.Provider provider = SocketFactory.Provider.optimalProvider();
+        workerGroup = provider.makeNativeTransportEventLoopGroup();
+        logger.info("Netty using {} event loop", provider.description);
 
         int nativePort = DatabaseDescriptor.getNativeTransportPort();
         int nativePortSSL = DatabaseDescriptor.getNativeTransportPortSSL();
@@ -173,13 +172,17 @@ public class NativeTransportService
     }
 
     /**
-     * @return event loops for the transport of {@link #useEpoll}, whose threads have the names Netty's deprecated groups give them
+     * @return whether to use io_uring instead of {@link #useEpoll epoll}
      */
-    public static EventLoopGroup newEventLoopGroup()
+    public static boolean useIoUring()
     {
-        boolean epoll = useEpoll();
-        ThreadFactory threadFactory = new DefaultThreadFactory(epoll ? "epollEventLoopGroup" : "nioEventLoopGroup", Thread.MAX_PRIORITY);
-        return new MultiThreadIoEventLoopGroup(threadFactory, epoll ? EpollIoHandler.newFactory() : NioIoHandler.newFactory());
+        if (!NATIVE_IO_URING_ENABLED.getBoolean())
+            return false;
+
+        if (!IoUring.isAvailable())
+            logger.warn("io_uring not available", IoUring.unavailabilityCause());
+
+        return IoUring.isAvailable();
     }
 
     /**

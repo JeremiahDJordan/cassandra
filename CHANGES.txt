@@ -1,4 +1,5 @@
 5.0.10
+ * Add an io_uring transport for client and internode connections, off by default (CNDB-XXX)
  * Upgrade netty to 4.2.22.Final (CNDB-XXX)
  * Merge the posting lists of SAI range, prefix and pattern searches in one walk of their terms, and record their
    merge metrics only for merges (CNDB-20781)

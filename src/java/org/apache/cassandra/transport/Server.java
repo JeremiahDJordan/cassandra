@@ -51,6 +51,7 @@ import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.SocketFactory;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaChangeListener;
@@ -69,7 +70,6 @@ public class Server implements CassandraDaemon.Server
     }
 
     private static final Logger logger = LoggerFactory.getLogger(Server.class);
-    private static final boolean useEpoll = NativeTransportService.useEpoll();
 
     private final ConnectionTracker connectionTracker;
 
@@ -91,19 +91,20 @@ public class Server implements CassandraDaemon.Server
     {
         this.socket = builder.getSocket();
         this.tlsEncryptionPolicy = builder.tlsEncryptionPolicy;
+        SocketFactory.Provider provider = SocketFactory.Provider.optimalProvider();
         if (builder.workerGroup != null)
         {
             workerGroup = builder.workerGroup;
         }
         else
         {
-            workerGroup = NativeTransportService.newEventLoopGroup();
+            workerGroup = provider.makeNativeTransportEventLoopGroup();
         }
 
         dispatcher = new Dispatcher(DatabaseDescriptor.useNativeTransportLegacyFlusher());
         pipelineConfigurator = builder.pipelineConfigurator != null
                                ? builder.pipelineConfigurator
-                               : new PipelineConfigurator(useEpoll,
+                               : new PipelineConfigurator(provider,
                                                           DatabaseDescriptor.getRpcKeepAlive(),
                                                           builder.tlsEncryptionPolicy,
                                                           dispatcher);

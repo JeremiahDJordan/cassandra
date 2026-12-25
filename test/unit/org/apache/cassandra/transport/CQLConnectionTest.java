@@ -75,7 +75,6 @@ import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.metrics.ClientMetrics;
 import org.apache.cassandra.net.*;
 import org.apache.cassandra.net.proxy.InboundProxyHandler;
-import org.apache.cassandra.service.NativeTransportService;
 import org.apache.cassandra.transport.CQLMessageHandler.MessageConsumer;
 import org.apache.cassandra.transport.ClientResourceLimits.Overload;
 import org.apache.cassandra.transport.messages.*;
@@ -2033,7 +2032,7 @@ public class CQLConnectionTest
 
         public ServerConfigurator(Builder builder)
         {
-            super(NativeTransportService.useEpoll(), false, false, UNENCRYPTED);
+            super(SocketFactory.Provider.optimalProvider(), false, false, UNENCRYPTED);
             this.consumer = builder.consumer;
             this.decoder = builder.decoder;
             this.allocationObserver = builder.observer;
