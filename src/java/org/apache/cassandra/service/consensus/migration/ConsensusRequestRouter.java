@@ -652,12 +652,14 @@ public class ConsensusRequestRouter
             for (org.apache.cassandra.dht.Range<Token> range : testRanges)
             {
                 Pair<AbstractBounds<PartitionPosition>, AbstractBounds<PartitionPosition>> intersectionAndRemainder = Range.intersectionAndRemainder(testBounds, range);
-                return intersectionAndRemainder.left != null;
+                if (intersectionAndRemainder.left != null)
+                    return true;
             }
             return false;
         };
 
-        if (bounds.left.getToken().equals(bounds.right.getToken()) && !bounds.inclusiveLeft() && bounds.inclusiveRight())
+        // The bounds of a single token are not equal, those of the whole ring are
+        if (bounds.left.getToken().equals(bounds.right.getToken()) && !bounds.left.equals(bounds.right) && !bounds.inclusiveLeft() && bounds.inclusiveRight())
         {
             return isTokenExclusivelyManagedByAccordForRead(transactionalMode, migrationFrom, tms, bounds.left.getToken());
         }
