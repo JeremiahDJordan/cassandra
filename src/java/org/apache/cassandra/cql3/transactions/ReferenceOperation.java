@@ -135,7 +135,9 @@ public class ReferenceOperation
             Operation operation = rawUpdate.prepare(metadata, receiver, true);
             TxnReferenceOperation.Kind kind = TxnReferenceOperation.Kind.from(operation);
             Term key = extractKeyOrIndex(operation);
-            
+            if (key != null)
+                key.collectMarkerSpecification(bindVariables, null);
+
             checkTrue(receiver != null, UNDEFINED_COLUMN_NAME_MESSAGE, column.toCQLString(), metadata);
             AbstractType<?> type = receiver.type;
             ColumnMetadata valueReceiver = receiver;
