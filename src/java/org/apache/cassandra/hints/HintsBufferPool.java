@@ -76,9 +76,7 @@ final class HintsBufferPool implements Closeable
                 return allocation;
 
             // allocation failed due to insufficient size remaining in the buffer
-            if (switchCurrentBuffer(current))
-                flushCallback.flush(current, this);
-
+            switchCurrentBuffer(current);
             current = currentBuffer;
         }
     }
@@ -104,10 +102,10 @@ final class HintsBufferPool implements Closeable
             currentBuffer = createBuffer();
     }
 
-    private synchronized boolean switchCurrentBuffer(HintsBuffer previous)
+    private synchronized void switchCurrentBuffer(HintsBuffer previous)
     {
         if (currentBuffer != previous)
-            return false;
+            return;
 
         HintsBuffer buffer = reserveBuffers.poll();
         if (buffer == null && allocatedBuffers >= MAX_ALLOCATED_BUFFERS)
@@ -123,8 +121,7 @@ final class HintsBufferPool implements Closeable
             }
         }
         currentBuffer = buffer == null ? createBuffer() : buffer;
-
-        return true;
+        flushCallback.flush(previous, this);
     }
 
     private HintsBuffer createBuffer()
