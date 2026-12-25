@@ -34,8 +34,9 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 
 /**
- * {@code DSE_6_9} -> {@code UPGRADING} -> {@code NONE}, one node at a time (see {@link DseModeToUpgradingTestBase}),
- * and the startup check of the DSE 6 mode refusing the files of a node that ran outside it.
+ * {@code DSE_6_9} -> {@code UPGRADING} -> {@code NONE} -> trie sstables, one node at a time (see
+ * {@link DseModeToUpgradingTestBase}), and the startup check of the DSE 6 mode refusing the files of a node that ran
+ * outside it.
  */
 @Category(SlowDseUpgradeTests.class)
 public class Dse6ModeToUpgradingTest extends DseModeToUpgradingTestBase
@@ -65,8 +66,8 @@ public class Dse6ModeToUpgradingTest extends DseModeToUpgradingTestBase
                     restart(instance, "DSE_6_9");
             }
 
-            rollToUpgradingThenNone(cluster, () -> List.of(DseUpgradeMarker.path().toString()),
-                                    "DSE_6_9", "da-[0-9]+-bti-Data\\.db");
+            rollToUpgradingNoneAndTrie(cluster, () -> List.of(DseUpgradeMarker.path().toString()),
+                                       "DSE_6_9", "da-[0-9]+-bti-Data\\.db");
         }
     }
 }

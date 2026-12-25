@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -39,6 +40,7 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableCallable;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.DseStartupChecks;
@@ -51,14 +53,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The end of an in-place upgrade from DSE: the nodes leave the DSE mode for {@code storage_compatibility_mode:
- * UPGRADING} one at a time, then switch to {@code NONE} one at a time. At every step each node coordinates writes and
- * reads at ALL and lightweight transactions, and each restarted node reads from its own files a row flushed in the
- * DSE mode (from a file written in the DSE mode at the restarts in UPGRADING; by the restarts in NONE a compaction
- * in UPGRADING may have rewritten it), and the rows of {@code compaction_history} and {@code peer_events} it wrote in
- * the DSE mode, whose tables compact. Once every node runs UPGRADING, a table created through one node reaches the
- * others. Right after the first node starts outside the mode, the startup check of the DSE mode refuses its files:
- * the node cannot enter the mode again. The restarts do not drain, as after a crash (the harness cannot stop an
- * instance after a drain).
+ * UPGRADING} one at a time, then switch to {@code NONE} one at a time, then to trie sstables and trie reads one at a
+ * time. At every step each node coordinates writes and reads at ALL and lightweight transactions, and each restarted
+ * node reads from its own files a row flushed in the DSE mode (from a file written in the DSE mode at the restarts in
+ * UPGRADING; by the restarts in NONE a compaction in UPGRADING may have rewritten it, and the move to trie sstables
+ * rewrites it), and the rows of {@code compaction_history} and {@code peer_events} it wrote in the DSE mode, whose
+ * tables compact. Once every node runs UPGRADING, a table created through one node reaches the others. Right after the
+ * first node starts outside the mode, the startup check of the DSE mode refuses its files: the node cannot enter the
+ * mode again. The restarts do not drain, as after a crash (the harness cannot stop an instance after a drain).
  */
 public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
 {
@@ -67,7 +69,7 @@ public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
     /** The key of the row written and flushed while every node runs the DSE mode. */
     private static final int FLUSHED_IN_THE_MODE = 0;
 
-    /** The tables {@link #rollToUpgradingThenNone} writes to, created before the nodes enter the mode. */
+    /** The tables {@link #rollToUpgradingNoneAndTrie} writes to, created before the nodes enter the mode. */
     static void createTables(Cluster cluster)
     {
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int)"));
@@ -87,12 +89,13 @@ public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
 
     /**
      * Rolls the nodes of {@code cluster}, all in {@code dseMode}, to UPGRADING (each stopped, its files of the upgrade
-     * named by {@code upgradeFiles} deleted, started in UPGRADING), then to NONE. Once node 1 runs UPGRADING, before
-     * the other nodes move, the startup check of {@code dseMode} refuses the files of node 1: a commit log segment of
-     * version 111 and, unless null, a {@code system.local} data file matching {@code systemLocalData}.
+     * named by {@code upgradeFiles} deleted, started in UPGRADING), then to NONE, then to trie sstables and trie
+     * reads in NONE. Once node 1 runs UPGRADING, before the other nodes move, the startup check of {@code dseMode}
+     * refuses the files of node 1: a commit log segment of version 111 and, unless null, a {@code system.local} data
+     * file matching {@code systemLocalData}.
      */
-    static void rollToUpgradingThenNone(Cluster cluster, SerializableCallable<List<String>> upgradeFiles,
-                                        String dseMode, String systemLocalData)
+    static void rollToUpgradingNoneAndTrie(Cluster cluster, SerializableCallable<List<String>> upgradeFiles,
+                                           String dseMode, String systemLocalData)
     throws Exception
     {
         cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, v) VALUES (?, ?)"), ConsistencyLevel.ALL,
@@ -131,6 +134,32 @@ public abstract class DseModeToUpgradingTestBase extends TestBaseImpl
             assertSystemTablesOfTheModeRead(cluster.get(node));
             check(cluster, key);
         }
+        for (int node = 1; node <= NODES; node++)
+        {
+            IInvokableInstance instance = cluster.get(node);
+            instance.config().set("sstable", Map.of("selected_format", "trie"));
+            instance.config().set("trie_read_path_enabled", true);
+            restart(instance, "NONE");
+            instance.nodetoolResult("upgradesstables", "-a").asserts().success();
+            assertThat(liveVersions(instance, "t")).containsExactly("trie-aa");
+            assertThat(liveVersions(instance, "lwt")).containsExactly("trie-aa");
+            assertFlushedRowRead(instance);
+            assertThat(cluster.coordinator(node).execute(withKeyspace("SELECT v FROM %s.t WHERE k = ?"),
+                                                         ConsistencyLevel.ALL, FLUSHED_IN_THE_MODE))
+            .isDeepEqualTo(new Object[][]{ { FLUSHED_IN_THE_MODE } });
+            assertSystemTablesOfTheModeRead(instance);
+            check(cluster, key);
+        }
+    }
+
+    private static Set<String> liveVersions(IInvokableInstance instance, String table)
+    {
+        return instance.callOnInstance(() -> {
+            Set<String> versions = new HashSet<>();
+            for (SSTableReader sstable : Keyspace.open(KEYSPACE).getColumnFamilyStore(table).getLiveSSTables())
+                versions.add(sstable.descriptor.version.toFormatAndVersionString());
+            return versions;
+        });
     }
 
     static void restart(IInvokableInstance instance, String mode) throws Exception
