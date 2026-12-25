@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Count a batchlog hint as delivered only once this node has applied it (CASSANDRA-XXXXX)
  * Keep the hints rejected for the other transaction system until they are delivered (CASSANDRA-XXXXX)
  * Replay commit log mutations for ranges that have started migrating to Accord since they were written (CASSANDRA-XXXXX)
  * Fix stalls and class loader leaks when in-JVM dtest and simulated nodes shut down (CASSANDRA-21997)
