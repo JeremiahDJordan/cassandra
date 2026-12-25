@@ -45,6 +45,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.marshal.FloatType;
@@ -86,6 +87,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     private final ReadCommand command;
     private final QueryController controller;
     private final QueryContext queryContext;
+    // The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send them
+    @Nullable
+    private final List<AbstractBounds<PartitionPosition>> replicatedRanges;
     private Plan plan;
 
     private static final FastThreadLocal<List<PrimaryKey>> nextKeys = new FastThreadLocal<>()
@@ -106,6 +110,17 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         this.command = command;
         this.queryContext = new QueryContext(command);
         this.controller = new QueryController(cfs, command, orderer, indexFeatureSet, queryContext, tableQueryMetrics);
+        this.replicatedRanges = command instanceof PartitionRangeReadCommand
+                                ? ((PartitionRangeReadCommand) command).replicatedRanges()
+                                : null;
+    }
+
+    private static boolean isInRanges(DecoratedKey key, List<AbstractBounds<PartitionPosition>> ranges)
+    {
+        for (AbstractBounds<PartitionPosition> range : ranges)
+            if (range.contains(key))
+                return true;
+        return false;
     }
 
     @Override
@@ -166,7 +181,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                                                     executionController, queryContext,
                                                                     command.nowInSec(),
                                                                     command.limits().count(),
-                                                                    ordering.context.getDefinition());
+                                                                    ordering.context.getDefinition(),
+                                                                    replicatedRanges);
                     result = new TopKProcessor(command).filter(retriever);
                 }
                 return CountReturnedTransformation.apply(result, queryContext, controller::finish);
@@ -398,12 +414,22 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 if (firstKey == null)
                     return Collections.emptyList();
             }
-            while (!controller.selects(firstKey) || isEqualToLastKey(firstKey));
+            while (!controller.selects(firstKey) || isEqualToLastKey(firstKey) || skipsUnreplicated(firstKey));
 
             lastKey = firstKey;
             threadLocalNextKeys.add(firstKey);
             fillNextSelectedKeysInPartition(firstKey.partitionKey(), threadLocalNextKeys);
             return threadLocalNextKeys;
+        }
+
+        private boolean skipsUnreplicated(PrimaryKey key)
+        {
+            if (replicatedRanges == null || isInRanges(key.partitionKey(), replicatedRanges))
+                return false;
+
+            // Skipped keys aren't read, so nothing else checks the timeout.
+            queryContext.checkpoint();
+            return true;
         }
 
         /**
@@ -544,6 +570,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private final ColumnFamilyStore.ViewFragment view;
         private final List<AbstractBounds<PartitionPosition>> keyRanges;
         private final boolean coversFullRing;
+        // See StorageAttachedIndexSearcher#replicatedRanges
+        @Nullable
+        private final List<AbstractBounds<PartitionPosition>> replicatedRanges;
         private final CloseableIterator<PrimaryKeyWithSortKey> scoredPrimaryKeyIterator;
         private final FilterTree filterTree;
         private final QueryController controller;
@@ -573,12 +602,14 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                             QueryContext queryContext,
                                             int nowInSec,
                                             int limit,
-                                            ColumnMetadata orderedColumn)
+                                            ColumnMetadata orderedColumn,
+                                            @Nullable List<AbstractBounds<PartitionPosition>> replicatedRanges)
         {
             IndexContext context = controller.getOrderer().context;
             this.view = controller.getQueryView(context).viewFragment;
             this.keyRanges = controller.dataRanges().stream().map(DataRange::keyRange).collect(Collectors.toList());
             this.coversFullRing = keyRanges.size() == 1 && RangeUtil.coversFullRing(keyRanges.get(0));
+            this.replicatedRanges = replicatedRanges;
 
             this.scoredPrimaryKeyIterator = scoredPrimaryKeyIterator;
             this.filterTree = filterTree;
@@ -667,20 +698,15 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
 
         /**
-         * Determine if the key is in one of the queried key ranges. We do not iterate through results in
-         * {@link PrimaryKey} order, so we have to check each range.
+         * Determine if the key is in one of the queried key ranges, and in one that this node replicates. We do not
+         * iterate through results in {@link PrimaryKey} order, so we have to check each range.
          * @param key
-         * @return true if the key is in one of the queried key ranges
+         * @return true if the key is in one of the queried key ranges, and in one that this node replicates
          */
         private boolean isInRange(DecoratedKey key)
         {
-            if (coversFullRing)
-                return true;
-
-            for (AbstractBounds<PartitionPosition> range : keyRanges)
-                if (range.contains(key))
-                    return true;
-            return false;
+            return (coversFullRing || isInRanges(key, keyRanges))
+                   && (replicatedRanges == null || isInRanges(key, replicatedRanges));
         }
 
         /**
@@ -695,6 +721,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 var key = scoredPrimaryKeyIterator.next();
                 if (isInRange(key.partitionKey()) && controller.selects(key))
                     return key;
+                // Skipped keys aren't read, so nothing else checks the timeout.
+                queryContext.checkpoint();
             }
             return null;
         }
