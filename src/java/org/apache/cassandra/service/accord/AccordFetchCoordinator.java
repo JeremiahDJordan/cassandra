@@ -244,7 +244,7 @@ public class AccordFetchCoordinator extends AbstractFetchCoordinator implements 
                     logger.info("Reporting failure of plan {} for bootstrap of {} from {}", planId, range, from, fail);
                     fail(from, Ranges.of(range), fail);
                 }
-            }, ((AccordCommandStore) commandStore()).exclusiveExecutor());
+            }, executor);
         }
     }
 
@@ -405,9 +405,24 @@ public class AccordFetchCoordinator extends AbstractFetchCoordinator implements 
         return null;
     }
 
+    /**
+     * Replies, streams that complete and aborts are all handled by our own executor, so we have to start there too
+     */
     @Override
     public void start()
     {
+        executor.execute(this::startExclusive, (success, failure) -> {
+            if (failure != null)
+                finishOnFailure(failure);
+        });
+    }
+
+    private void startExclusive()
+    {
+        // all ranges can have been aborted before we start
+        if (isDone())
+            return;
+
         StreamManager.instance.addListener(this);
         super.start();
     }
