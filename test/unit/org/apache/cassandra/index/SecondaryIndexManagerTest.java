@@ -87,6 +87,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -790,6 +791,43 @@ public class SecondaryIndexManagerTest extends CQLTester
     }
 
     @Test
+    public void rebuildAfterFailureToCreateBuildTasks() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
+        final String indexName = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(c) USING '%s'", TestingIndex.class.getName()));
+
+        TestingIndex.shouldFailCreateBuildTask = true;
+        RuntimeException failure = assertThrows(RuntimeException.class, () -> tryRebuild(indexName, false));
+        assertTrue(failure.getMessage().contains("configured to fail"));
+        assertNotMarkedAsBuilt(indexName);
+
+        // The index doesn't count as being built, so it can be rebuilt
+        TestingIndex.shouldFailCreateBuildTask = false;
+        assertTrue(tryRebuild(indexName, false));
+        assertMarkedAsBuilt(indexName);
+    }
+
+    @Test
+    public void rebuildWithFailureOfOneOfTwoIndexes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
+        final String failingIndexName = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(c) USING '%s'", TestingIndex.class.getName()));
+        final String indexName = createIndex("CREATE INDEX ON %s(b) USING 'legacy_local_table'");
+        for (int i = 0; i < 1000; i++)
+            execute("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", i, i, i);
+        flush();
+
+        TestingIndex.shouldFailCreateBuildTask = true;
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        assertThrows(RuntimeException.class, () -> cfs.indexManager.rebuildIndexesBlocking(Sets.newHashSet(failingIndexName, indexName)));
+
+        assertNotMarkedAsBuilt(failingIndexName);
+        assertMarkedAsBuilt(indexName);
+        assertTrue(isQueryable(indexName));
+        assertTrue(tryRebuild(indexName, false));
+    }
+
+    @Test
     public void initializingIndexNotQueryableButMaybeWritable()
     {
         TestingIndex.blockCreate();
@@ -1383,6 +1421,7 @@ public class SecondaryIndexManagerTest extends CQLTester
         static volatile boolean shouldBlockCreate = false;
         static volatile boolean shouldBlockBuild = false;
         static volatile boolean shouldFailCreate = false;
+        static volatile boolean shouldFailCreateBuildTask = false;
         static volatile boolean shouldFailBuild = false;
         static volatile Throwable failedCreateThrowable;
         static volatile Throwable failedBuildTrowable;
@@ -1440,6 +1479,7 @@ public class SecondaryIndexManagerTest extends CQLTester
             shouldBlockCreate = false;
             shouldBlockBuild = false;
             shouldFailCreate = false;
+            shouldFailCreateBuildTask = false;
             shouldFailBuild = false;
             failedCreateThrowable = null;
             failedBuildTrowable = null;
@@ -1488,6 +1528,9 @@ public class SecondaryIndexManagerTest extends CQLTester
                             buildWaitLatch.countDown();
                             buildLatch.await();
                         }
+                        if (shouldFailCreateBuildTask)
+                            throw new RuntimeException("Index is configured to fail.");
+
                         final SecondaryIndexBuilder builder = super.getIndexBuildTask(cfs, indexes, sstables, isFullRebuild);
                         return new SecondaryIndexBuilder()
                         {
