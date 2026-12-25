@@ -183,11 +183,12 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
             }
         }
 
-        BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer);
-        updateMin(minTimestamp, previous.stats().minTimestamp);
-        liveDataSize.addAndGet(initialSize + updater.dataSize);
+        // before the merge, as an index can fail when the update is in the memtable already
         columnsCollector.update(update.columns());
         statsCollector.update(update.stats());
+        updateMin(minTimestamp, update.stats().minTimestamp);
+        BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer);
+        liveDataSize.addAndGet(initialSize + updater.dataSize);
         currentOperations.addAndGet(update.operationCount());
         return updater.colUpdateTimeDelta;
     }
