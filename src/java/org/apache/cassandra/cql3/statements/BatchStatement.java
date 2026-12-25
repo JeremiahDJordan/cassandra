@@ -590,7 +590,7 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
         {
             return new ResultMessage.Rows(ModificationStatement.buildCasResultSet(ksName,
                                                                                   tableName,
-                                                                                  result,
+                                                                                  result == null ? null : casRequest.withoutDataReadForUpdates(result),
                                                                                   columnsWithConditions,
                                                                                   true,
                                                                                   state,
@@ -715,7 +715,7 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
             ResultSet resultSet =
                 ModificationStatement.buildCasResultSet(ksName,
                                                         tableName,
-                                                        result,
+                                                        result == null ? null : request.withoutDataReadForUpdates(result),
                                                         columnsWithConditions,
                                                         true,
                                                         state,
