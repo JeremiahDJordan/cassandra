@@ -282,7 +282,9 @@ Upgrading
     request. Auth cache request/hit/miss counts and the system_views.cidr_filtering_metrics_* counts and
     latencies will therefore report fewer events than before. (see CASSANDRA-21606)
     - Guardrail configurations of zero are now treated as zero instead of unlimited. See CASSANDRA-21517.
-
+    - A materialized view no longer has a transactional_mode. It doesn't take accord.default_transactional_mode, and
+      CREATE and ALTER MATERIALIZED VIEW refuse a transactional_mode or transactional_migration_from other than off
+      and none. Views that have a mode in the schema work as with off.
 
 Deprecation
 -----------
