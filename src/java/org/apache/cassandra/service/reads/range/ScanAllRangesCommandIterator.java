@@ -18,7 +18,9 @@
 
 package org.apache.cassandra.service.reads.range;
 
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 
 import com.google.common.base.Preconditions;
@@ -28,6 +30,7 @@ import org.apache.cassandra.db.EmptyIterators;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.EndpointsForRange;
@@ -72,18 +75,32 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
         // get all replicas to contact
         Set<InetAddressAndPort> replicasToQuery = null;
         ConsistencyLevel consistencyLevel = null;
+        Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = new HashMap<>();
         while (replicaPlans.hasNext())
         {
             if (replicasToQuery == null)
                 replicasToQuery = new HashSet<>();
 
             ReplicaPlan.ForRangeRead replicaPlan = replicaPlans.next();
-            replicasToQuery.addAll(replicaPlan.contacts().endpoints());
             consistencyLevel = replicaPlan.consistencyLevel();
+            // There can be tens of thousands of ranges, so this avoids Endpoints#endpoints(), which builds a map
+            EndpointsForRange contacts = replicaPlan.contacts();
+            for (int i = 0; i < contacts.size(); i++)
+                replicasToQuery.add(contacts.get(i).endpoint());
+            EndpointsForRange candidates = replicaPlan.candidates();
+            for (int i = 0; i < candidates.size(); i++)
+                replicatedRanges.computeIfAbsent(candidates.get(i).endpoint(), e -> new ReplicatedRanges()).add(replicaPlan.range());
         }
 
         if (replicasToQuery == null || replicasToQuery.isEmpty())
             return EmptyIterators.partition();
+
+        // A node may still have data of ranges that it doesn't replicate anymore, so it has to know those it does
+        ReplicatedRanges allRanges = new ReplicatedRanges();
+        allRanges.add(command.dataRange().keyRange());
+        replicatedRanges.keySet().retainAll(replicasToQuery);
+        replicatedRanges.values().removeIf(allRanges::equals);
+        replicatedRanges.forEach(command::validateReplicatedRanges);
 
         ReplicaPlan.ForRangeRead plan = ReplicaPlans.forFullRangeRead(keyspace, consistencyLevel, command.dataRange().keyRange(), replicasToQuery, totalRangeCount);
         ReplicaPlan.SharedForRangeRead sharedReplicaPlan = ReplicaPlan.shared(plan);
@@ -94,7 +111,10 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
         for (InetAddressAndPort endpoint : replicasToQuery)
         {
             Tracing.trace("Enqueuing request to {}", endpoint);
-            Message<ReadCommand> message = command.createMessage(false);
+            ReplicatedRanges ranges = replicatedRanges.get(endpoint);
+            Message<ReadCommand> message = ranges == null
+                                           ? command.createMessage(false)
+                                           : command.createMessage(ranges);
             MessagingService.instance().sendWithCallback(message, endpoint, handler);
             nodes++;
         }

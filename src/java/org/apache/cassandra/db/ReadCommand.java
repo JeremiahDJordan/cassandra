@@ -20,7 +20,9 @@ package org.apache.cassandra.db;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -85,6 +87,7 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageFlag;
+import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -928,6 +931,14 @@ public abstract class ReadCommand extends AbstractReadQuery
         return trackRepairedData
              ? Message.outWithFlags(verb(), this, MessageFlag.CALL_BACK_ON_FAILURE, MessageFlag.TRACK_REPAIRED_DATA)
              : Message.outWithFlag (verb(), this, MessageFlag.CALL_BACK_ON_FAILURE);
+    }
+
+    protected static Message<ReadCommand> withCustomParam(Message<ReadCommand> message, Map<String, byte[]> params)
+    {
+        Map<String, byte[]> existing = message.header.customParams();
+        Map<String, byte[]> customParams = existing == null ? new HashMap<>() : new HashMap<>(existing);
+        customParams.putAll(params);
+        return Message.builder(message).withParam(ParamType.CUSTOM_MAP, customParams).build();
     }
 
     public abstract Verb verb();
