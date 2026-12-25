@@ -882,15 +882,4 @@ public class Range<T extends RingPosition<T>> extends AbstractBounds<T> implemen
             return Pair.create(intersectionAndRemainder, null);
         }
     }
-
-    public static int compareRightToken(Token a, Token b)
-    {
-        if (a.isMinimum() && b.isMinimum())
-            return 0;
-        if (a.isMinimum())
-            return 1;
-        if (b.isMinimum())
-            return 0;
-        return a.compareTo(b);
-    }
 }

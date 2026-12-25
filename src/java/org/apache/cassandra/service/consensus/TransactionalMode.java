@@ -151,11 +151,9 @@ public enum TransactionalMode
             TableMigrationState tms = cm.consensusMigrationState.tableStates.get(tableId);
             checkState(tms != null || fromMode == TransactionalMigrationFromMode.none);
 
-            // One the data is repaired there will be no more Paxos reads
-            // so it is no longer necessary to honor the consistency level
-            // We are going to attempt to do the Accord transaction so first key migration will occur or has
-            // occurred which doesn't read, and then it will run on Accord forever because key migration occurred
-            if (tms == null || tms.repairedRanges.intersects(token))
+            // Non-SERIAL reads only go through Accord once their range is migrated, and nodes learn of that at different times,
+            // so writes need to be applied at the supplied consistency level until the whole table is migrated
+            if (tms == null)
                 return null;
         }
 
