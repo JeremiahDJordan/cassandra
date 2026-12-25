@@ -525,6 +525,10 @@ Upgrading
       rebuild_index on the nodes concerned. Older versions ignore the content of the marker. CREATE INDEX
       of a storage-attached index is rejected while a build of a dropped index of the same name on the table is still
       running on the node that runs the statement: retry once the build has stopped.
+    - nodetool rebuild_index of a storage-attached index fails while the node streams one of the sstables entire to
+      another node, or while another rebuild uses the sstable, also a rebuild of another index of the table. The index is
+      then not queryable on the node until a rebuild succeeds, so run it again once the stream or the other build has
+      ended. An sstable that is being rebuilt isn't streamed entire.
     - A node that receives SSTables by streaming (repair, rebuild, bootstrap, decommission...) or by nodetool import
       builds only the storage-attached indexes those SSTables are missing before adding them. That includes SSTables
       streamed entire, as DataStax 4.0 nodes send them without their index files; such a stream used to fail. A
