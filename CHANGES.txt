@@ -1,4 +1,5 @@
 5.0.10
+ * Send only the announced files of an entire SSTable, so that a stream does not hang when an SAI index is built before the SSTable is sent (CASSANDRA-XXXXX)
  * Build the SAI indexes that a streamed entire SSTable lacks, so that sstableloader can load tables with SAI indexes (CASSANDRA-XXXXX)
  * Check the attached indexes of all entire SSTables that a stream receives (CASSANDRA-XXXXX)
  * Republish local index status map when gossip is re-enabled (CASSANDRA-21950)
