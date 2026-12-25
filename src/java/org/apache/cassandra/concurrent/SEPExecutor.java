@@ -233,13 +233,15 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
     public void maybeExecuteImmediately(Runnable task)
     {
         task = taskFactory.toExecute(task);
-        if (!takeWorkPermit(false))
+        ImmediateTaskHolder taskHolder = getNestedCurrentTaskHolder();
+        // Only a SEPWorker, which has a task holder, runs the task itself. Other callers, such as scheduled tasks, can be
+        // interrupted, and an interrupted read closes the FileChannel that all readers of the sstable share.
+        if (taskHolder == ImmediateTaskHolder.NO_OP || !takeWorkPermit(false))
         {
             addTask(task);
         }
         else
         {
-            ImmediateTaskHolder taskHolder = getNestedCurrentTaskHolder();
             Runnable previousTask = taskHolder.setImmediateTask(task);
             try
             {

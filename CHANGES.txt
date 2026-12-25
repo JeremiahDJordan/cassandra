@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Run the local reads and writes of a stage on the calling thread only on workers of the shared pool (CASSANDRA-XXXXX)
  * Count a batchlog hint as delivered only once this node has applied it (CASSANDRA-XXXXX)
  * Sort read replicas only after dropping those that the read cannot use (CASSANDRA-XXXXX)
  * Make nodes that replay the cluster metadata log end with the same schema (CASSANDRA-18954)

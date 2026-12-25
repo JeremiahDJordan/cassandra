@@ -20,6 +20,8 @@ package org.apache.cassandra.concurrent;
 
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -41,6 +43,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.util.ChannelProxy;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -295,15 +300,19 @@ public class SEPExecutorTest
     }
 
     @Test
-    public void testMaybeExecuteImmediatelyCountsCompletedTask() throws InterruptedException, TimeoutException
+    public void testMaybeExecuteImmediatelyCountsCompletedTask() throws Exception
     {
         SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool");
         try
         {
             LocalAwareExecutorPlus executor = sharedPool.newExecutor(1, "TEST", "TEST");
-            AtomicReference<Thread> ranOn = new AtomicReference<>();
-            executor.maybeExecuteImmediately(() -> ranOn.set(Thread.currentThread()));
-            assertThat(ranOn.get()).isSameAs(Thread.currentThread());
+            LocalAwareExecutorPlus caller = sharedPool.newExecutor(1, "TEST", "CALLER");
+            boolean ranOnCaller = caller.submit(() -> {
+                AtomicReference<Thread> ranOn = new AtomicReference<>();
+                executor.maybeExecuteImmediately(() -> ranOn.set(Thread.currentThread()));
+                return ranOn.get() == Thread.currentThread();
+            }).get(10, TimeUnit.SECONDS);
+            assertThat(ranOnCaller).isTrue();
             assertThat(executor.getCompletedTaskCount()).isEqualTo(1);
         }
         finally
@@ -321,7 +330,7 @@ public class SEPExecutorTest
         {
             LocalAwareExecutorPlus executor = sharedPool.newExecutor(1, "TEST", "InlineTermination");
             CountDownLatch started = new CountDownLatch(1);
-            Thread caller = new Thread(() -> executor.maybeExecuteImmediately(() -> {
+            Thread caller = workerThread(() -> executor.maybeExecuteImmediately(() -> {
                 started.countDown();
                 Uninterruptibles.awaitUninterruptibly(release);
             }));
@@ -360,7 +369,7 @@ public class SEPExecutorTest
             CountDownLatch queuedTaskRan = new CountDownLatch(1);
             CountDownLatch started = new CountDownLatch(1);
             executor.execute(queuedTaskRan::countDown);
-            Thread caller = new Thread(() -> executor.maybeExecuteImmediately(() -> {
+            Thread caller = workerThread(() -> executor.maybeExecuteImmediately(() -> {
                 started.countDown();
                 Uninterruptibles.awaitUninterruptibly(release);
             }));
@@ -429,7 +438,9 @@ public class SEPExecutorTest
             AtomicBoolean ran = new AtomicBoolean();
             executor.execute(() -> ran.set(true));
             // with a task queued the inline call takes a work permit, and must give it back
-            executor.maybeExecuteImmediately(() -> ran.set(true));
+            Thread caller = workerThread(() -> executor.maybeExecuteImmediately(() -> ran.set(true)));
+            caller.start();
+            caller.join(TimeUnit.SECONDS.toMillis(10));
             // a spinning worker that read the executor list before shutdown() claims queued tasks this way
             assertThat(executor.takeWorkPermit(true)).isFalse();
             assertThat(ran.get()).isFalse();
@@ -474,7 +485,7 @@ public class SEPExecutorTest
             {
                 if (claim.compareAndSet(true, false))
                 {
-                    Thread thread = new Thread(() -> {
+                    Thread thread = workerThread(() -> {
                         if (inline)
                         {
                             maybeExecuteImmediately(inlineTaskRan::countDown);
@@ -636,7 +647,7 @@ public class SEPExecutorTest
             synchronized (executor)
             {
                 // the inline claim takes the last work permit, then waits for this lock
-                caller = new Thread(() -> executor.maybeExecuteImmediately(() -> ran.set(true)));
+                caller = workerThread(() -> executor.maybeExecuteImmediately(() -> ran.set(true)));
                 caller.start();
                 Util.spinAssertEquals(2, executor::getActiveTaskCount, 10);
 
@@ -683,7 +694,9 @@ public class SEPExecutorTest
             assertThat(executor.shutdownNow().size()).isZero();
             AtomicBoolean ran = new AtomicBoolean();
             executor.execute(() -> ran.set(true));
-            executor.maybeExecuteImmediately(() -> ran.set(true));
+            Thread caller = workerThread(() -> executor.maybeExecuteImmediately(() -> ran.set(true)));
+            caller.start();
+            caller.join(TimeUnit.SECONDS.toMillis(10));
             assertThat(executor.takeWorkPermit(true)).isFalse();
             assertThat(ran.get()).isFalse();
 
@@ -762,5 +775,43 @@ public class SEPExecutorTest
             release.countDown();
             sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
         }
+    }
+
+    @Test
+    public void testMaybeExecuteImmediatelyOnInterruptedThread() throws Exception
+    {
+        // a read on an interrupted thread closes the channel, which other readers share
+        File file = FileUtils.createDeletableTempFile("SEPExecutorTest", ".db");
+        Files.write(file.toPath(), new byte[]{ 1 });
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool");
+        try (ChannelProxy channel = new ChannelProxy(file))
+        {
+            LocalAwareExecutorPlus executor = sharedPool.newExecutor(1, "TEST", "TEST");
+            CountDownLatch readDone = new CountDownLatch(1);
+            Thread.currentThread().interrupt();
+            try
+            {
+                executor.maybeExecuteImmediately(() -> {
+                    channel.read(ByteBuffer.allocate(1), 0);
+                    readDone.countDown();
+                });
+            }
+            finally
+            {
+                Thread.interrupted();
+            }
+            assertThat(channel.read(ByteBuffer.allocate(1), 0)).isEqualTo(1);
+            assertThat(readDone.await(10, TimeUnit.SECONDS)).isTrue();
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    /** A thread that runs tasks given to {@link SEPExecutor#maybeExecuteImmediately} itself, as the workers of the pool do. */
+    private static Thread workerThread(Runnable task)
+    {
+        return new CassandraThread(null, task, "SEPExecutorTest-worker", new ImmediateTaskHolder.NoOp());
     }
 }
