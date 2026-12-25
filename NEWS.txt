@@ -1074,6 +1074,9 @@ Upgrading
     - ALTER TABLE ... WITH transactional_mode is refused if it starts a migration and the node that gets the statement
       has paxos_variant: v1, the default. Set v2 on all nodes first, which HCD_1 doesn't allow yet. Before, the migration
       started, and conditional writes and SERIAL reads of the table failed until all nodes had been restarted with v2.
+    - A node that starts with a new address waits until it finds a majority of the CMS members. Before, the start
+      failed after five rounds of discovery_timeout. The log says once a minute at most which members it knows
+      and has found.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
       while a rollback to 4.0 is possible. (CASSANDRA-21956)

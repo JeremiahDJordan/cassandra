@@ -107,6 +107,7 @@ import org.apache.cassandra.tcm.transformations.UnsafeJoin;
 import org.apache.cassandra.tcm.transformations.cms.Initialize;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -124,6 +125,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
  public class Startup
 {
     private static final Logger logger = LoggerFactory.getLogger(Startup.class);
+    private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
     public static void initialize(Set<InetAddressAndPort> seeds) throws InterruptedException, ExecutionException, IOException, StartupException
     {
@@ -171,7 +173,11 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                         // changed but not yet committed via the CMS or not yet been enacted locally.
                         ClusterMetadataService.instance().log().pause();
                         initMessaging.run();
-                        initializeCMSLookup(nodeId, replayed);
+                        while (initializeCMSLookup(nodeId, replayed) == null)
+                        {
+                            if (Thread.interrupted())
+                                throw new InterruptedException("Interrupted while searching for a majority of the CMS members");
+                        }
                         ClusterMetadataService.instance().log().unpause();
 
 
@@ -456,6 +462,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
      *
      * @param nodeId derived from the persisted id of this node from the system.peers table
      * @param replayed current ClusterMetadata after replaying the metadata log for startup
+     * @return null if no majority of the CMS members was found, as they may be starting too
      */
     private static ClusterMetadata initializeCMSLookup(NodeId nodeId, ClusterMetadata replayed)
     {
@@ -569,10 +576,12 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         }
         else
         {
-            throw new RuntimeException(String.format("Unable to identify a quorum of CMS members (found %s, required %s). " +
-                                                     "If attemping rediscovery after multiple endpoint changes, check that" +
-                                                     "seeds have been correctly updated.",
-                                                     confirmedCMS.size(), quorum));
+            noSpamLogger.warn("Found {} of the {} CMS members that this node needs to change its address from {} to {}: {}. The members " +
+                              "in its own metadata log are {}. It keeps searching, as they may still be starting. If they are up, " +
+                              "check that the seeds of this node are correct. If most of them have left the cluster since this node " +
+                              "was stopped, start it with its old address or replace it.",
+                              confirmedCMS.size(), quorum, oldAddress, newAddress, confirmedCMS, previousCMS);
+            return null;
         }
     }
 
