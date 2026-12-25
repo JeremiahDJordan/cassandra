@@ -117,6 +117,7 @@ import static org.apache.cassandra.service.accord.txn.TxnData.TxnDataNameKind.US
 import static org.apache.cassandra.service.accord.txn.TxnData.txnDataName;
 import static org.apache.cassandra.service.accord.txn.TxnRead.createTxnRead;
 import static org.apache.cassandra.service.accord.txn.TxnResult.Kind.retry_new_protocol;
+import static org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.getTableMetadata;
 import static org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.shouldReadEphemerally;
 
 public class TransactionStatement implements CQLStatement.CompositeCQLStatement, CQLStatement.ReturningCQLStatement
@@ -488,7 +489,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         return merged;
     }
 
-    private ConsistencyLevel consistencyLevelForAccordRead(ClusterMetadata cm, TableMetadatas.Complete tables, Keys keys, @Nullable ConsistencyLevel consistencyLevel)
+    private ConsistencyLevel consistencyLevelForAccordRead(ClusterMetadata cm, Keys keys, @Nullable ConsistencyLevel consistencyLevel)
     {
         // Write transactions are read/write so it creates a read and ends up needing a consistency level
         // which is fine to leave null
@@ -505,14 +506,14 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             // readCLForMode should return either null or the supplied consistency level
             // in which case we will read everything at that CL since Accord doesn't support per table
             // read consistency
-            ConsistencyLevel readCL = consistencyLevelForAccordRead(cm, tables, key, consistencyLevel);
+            ConsistencyLevel readCL = consistencyLevelForAccordRead(cm, key, consistencyLevel);
             if (readCL != null)
                 return readCL;
         }
         return null;
     }
 
-    private ConsistencyLevel consistencyLevelForAccordRead(ClusterMetadata cm, TableMetadatas.Complete tables, Key key, ConsistencyLevel consistencyLevel)
+    private ConsistencyLevel consistencyLevelForAccordRead(ClusterMetadata cm, Key key, ConsistencyLevel consistencyLevel)
     {
         // Null means no specific consistency behavior is required from Accord, it's functionally similar to
         // reading at ONE if you are reading data that wasn't written via Accord
@@ -522,13 +523,14 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         PartitionKey pk = (PartitionKey)key;
         TableId tableId = pk.table();
         Token token = pk.token();
-        TableParams tableParams = tables.getMetadata(tableId).params;
+        // the statement can have been prepared when the table was still migrating
+        TableParams tableParams = getTableMetadata(cm, tableId).params;
         TransactionalMode mode = tableParams.transactionalMode;
         TransactionalMigrationFromMode migrationFromMode = tableParams.transactionalMigrationFrom;
         return mode.readCLForMode(migrationFromMode, consistencyLevel, cm, tableId, token);
     }
 
-    private static ConsistencyLevel consistencyLevelForAccordCommit(ClusterMetadata cm, TableMetadatas.Complete tables, TableMetadatasAndKeys.KeyCollector keys, @Nullable ConsistencyLevel consistencyLevel)
+    private static ConsistencyLevel consistencyLevelForAccordCommit(ClusterMetadata cm, TableMetadatasAndKeys.KeyCollector keys, @Nullable ConsistencyLevel consistencyLevel)
     {
         checkArgument(!keys.isEmpty(), "keys should not be empty");
         // Null means no specific consistency behavior is required from Accord, it's functionally similar to ANY
@@ -541,14 +543,14 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             // commitCLForMode should return either null or the supplied consistency level
             // in which case we will commit everything at that CL since Accord doesn't support per table
             // commit consistency
-            ConsistencyLevel commitCL = consistencyLevelForAccordCommit(cm, tables, key, consistencyLevel);
+            ConsistencyLevel commitCL = consistencyLevelForAccordCommit(cm, key, consistencyLevel);
             if (commitCL != null)
                 return commitCL;
         }
         return null;
     }
 
-    private static ConsistencyLevel consistencyLevelForAccordCommit(ClusterMetadata cm, TableMetadatas.Complete tables, Key key, @Nullable ConsistencyLevel consistencyLevel)
+    private static ConsistencyLevel consistencyLevelForAccordCommit(ClusterMetadata cm, Key key, @Nullable ConsistencyLevel consistencyLevel)
     {
         // Null means no specific consistency behavior is required from Accord, it's functionally similar to ANY
         // if you aren't reading the result back via Accord
@@ -558,7 +560,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         PartitionKey pk = (PartitionKey)key;
         TableId tableId = pk.table();
         Token token = pk.token();
-        TableParams tableParams = tables.getMetadata(tableId).params;
+        TableParams tableParams = getTableMetadata(cm, tableId).params;
         TransactionalMode mode = tableParams.transactionalMode;
         TransactionalMigrationFromMode migrationFromMode = tableParams.transactionalMigrationFrom;
         // commitCLForMode should return either null or the supplied consistency level
@@ -584,8 +586,8 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             Preconditions.checkState(hasNoConditions, "No condition should exist without updates present");
             List<TxnNamedRead> reads = createNamedReads(options, null, keyCollector);
             Keys keys = keyCollector.build();
-            TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, tables, keys, options.getSerialConsistency(new QueryState(state))), Domain.Key);
-            Txn.Kind kind = shouldReadEphemerally(keys, tables.getMetadata((TableId)keys.get(0).prefix()).params, Read, read);
+            TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, keys, options.getSerialConsistency(new QueryState(state))), Domain.Key);
+            Txn.Kind kind = shouldReadEphemerally(keys, getTableMetadata(cm, (TableId)keys.get(0).prefix()).params, Read, read);
             return new Txn.InMemory(kind, keys, read, TxnQuery.ALL, null, new TableMetadatasAndKeys(tables, keys));
         }
         else
@@ -622,7 +624,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
                 autoReads.clear();
                 return maybeCreateTxnFromEmptyWrites(cm, state, options, tables);
             }
-            ConsistencyLevel commitCL = consistencyLevelForAccordCommit(cm, tables, keyCollector, options.getConsistency());
+            ConsistencyLevel commitCL = consistencyLevelForAccordCommit(cm, keyCollector, options.getConsistency());
             Keys keys = keyCollector.build();
 
             boolean returnsNoResult = returningSelect == null && returningReferences == null;
@@ -652,8 +654,8 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
 
         // Return a read only txn
         Keys keys = keyCollector.build();
-        TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, tables, keys, options.getSerialConsistency(new QueryState(state))), Domain.Key);
-        Txn.Kind kind = shouldReadEphemerally(keys, tables.getMetadata((TableId)keys.get(0).prefix()).params, Read, read);
+        TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, keys, options.getSerialConsistency(new QueryState(state))), Domain.Key);
+        Txn.Kind kind = shouldReadEphemerally(keys, getTableMetadata(cm, (TableId)keys.get(0).prefix()).params, Read, read);
         return new Txn.InMemory(kind, keys, read, TxnQuery.ALL, null, new TableMetadatasAndKeys(tables, keys));
     }
 
