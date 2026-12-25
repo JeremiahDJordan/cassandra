@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -67,7 +68,6 @@ import static accord.utils.Invariants.require;
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.cassandra.service.accord.IAccordService.SUPPORTED_READ_CONSISTENCY_LEVELS;
 import static org.apache.cassandra.service.accord.serializers.AccordSerializers.consistencyLevelSerializer;
-import static org.apache.cassandra.service.accord.txn.TxnData.TxnDataNameKind.CAS_READ;
 import static org.apache.cassandra.service.accord.txn.TxnData.TxnDataNameKind.USER;
 import static org.apache.cassandra.service.accord.txn.TxnData.txnDataName;
 import static org.apache.cassandra.utils.ArraySerializers.deserializeArray;
@@ -166,10 +166,15 @@ public class TxnRead extends AbstractKeySorted<TxnNamedRead> implements Read
         return new TxnRead(keyCollector.tables, reads, consistencyLevel);
     }
 
-    public static TxnRead createCasRead(SinglePartitionReadCommand readCommand, ConsistencyLevel consistencyLevel, TableMetadatasAndKeys tablesAndKeys)
+    /**
+     * @param readCommands the reads of the partition by name, with the one named {@code txnDataName(CAS_READ)}
+     */
+    public static TxnRead createCasRead(Map<Integer, SinglePartitionReadCommand> readCommands, ConsistencyLevel consistencyLevel, TableMetadatasAndKeys tablesAndKeys)
     {
-        TxnNamedRead read = new TxnNamedRead(txnDataName(CAS_READ), (PartitionKey) tablesAndKeys.keys.get(0), readCommand, tablesAndKeys.tables);
-        return new TxnRead(tablesAndKeys.tables, ImmutableList.of(read), consistencyLevel);
+        List<TxnNamedRead> reads = new ArrayList<>(readCommands.size());
+        for (Map.Entry<Integer, SinglePartitionReadCommand> e : readCommands.entrySet())
+            reads.add(new TxnNamedRead(e.getKey(), (PartitionKey) tablesAndKeys.keys.get(0), e.getValue(), tablesAndKeys.tables));
+        return new TxnRead(tablesAndKeys.tables, reads, consistencyLevel);
     }
 
     // A read that declares it will read from keys but doesn't actually read any data so dependent transactions will
@@ -405,7 +410,7 @@ public class TxnRead extends AbstractKeySorted<TxnNamedRead> implements Read
         if (results.isEmpty())
             return AsyncChains.success(new TxnData());
 
-        return AsyncChains.reduce(results, Data::merge);
+        return AsyncChains.reduce(results, TxnData::mergeInto, new TxnData());
     }
 
     public static final ParameterisedVersionedSerializer<TxnRead, TableMetadatasAndKeys, Version> serializer = new ParameterisedVersionedSerializer<>()
