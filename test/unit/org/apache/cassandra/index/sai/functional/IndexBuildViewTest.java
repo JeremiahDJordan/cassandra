@@ -31,14 +31,20 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
+import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Expression;
+import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
@@ -54,11 +60,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertTrue;
 
 /**
- * An index build is successful only if the SSTables it built are in the view of the index.
+ * An index build is successful only if the SSTables it built, and those added during the build, are in the view of the index.
  */
 public class IndexBuildViewTest extends SAITester
 {
@@ -84,8 +91,23 @@ public class IndexBuildViewTest extends SAITester
                                                                            .add(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndexBuilder.class).onMethod("completeSSTable").after("INVOKE complete"))
                                                                            .build();
 
+    // while a rebuild marks its indexes
+    private static final Injections.Barrier BEFORE_REBUILD = Injections.newBarrier("before_rebuild", 2, false)
+                                                                       .add(InvokePointBuilder.newInvokePoint().onClass(SystemKeyspace.class).onMethod("setIndexRemoved").atEntry())
+                                                                       .build();
+
+    private static final Injection CONTEXT_FAILURE = newFailureOnEntry("context_failure", SSTableContext.class, "create", RuntimeException.class);
+    private static final Injection WRITER_FAILURE = newFailureOnEntry("writer_failure", StorageAttachedIndexWriter.class, "createFlushObserverWriter", RuntimeException.class);
+    private static final Injection OTHER_INDEX_FAILURE = Injections.newCustom("other_index_failure")
+                                                                   .add(InvokePointBuilder.newInvokePoint().onClass(SSTableContext.class).onMethod("newSSTableIndex"))
+                                                                   .add(ActionBuilder.newActionBuilder()
+                                                                                     .conditions().when("$1.identifier().indexName.equals(\"" + OTHER_INDEX + "\")")
+                                                                                     .actions().doThrow(RuntimeException.class, Expression.quote("Injected failure!")))
+                                                                   .build();
+
     private final SSTableFormat<?, ?> format = DatabaseDescriptor.getSelectedSSTableFormat();
     private ColumnFamilyStore cfs;
+    private int rows;
 
     @Before
     public void createTableWithSSTable()
@@ -131,7 +153,7 @@ public class IndexBuildViewTest extends SAITester
         .satisfies(failure -> assertThat(rebuiltByCommandIn(failure)).containsExactlyInAnyOrder(INDEX, OTHER_INDEX));
         assertThat(getNotQueryableIndexes()).containsExactlyInAnyOrder(INDEX, OTHER_INDEX);
         for (String index : new String[]{ INDEX, OTHER_INDEX })
-            assertEquals(Index.Status.BUILD_FAILED, IndexStatusManager.instance.getIndexStatus(FBUtilities.getBroadcastAddressAndPort(), KEYSPACE, index));
+            assertEquals(Index.Status.BUILD_FAILED, status(index));
 
         rebuildIndexes(INDEX, OTHER_INDEX);
         assertBuilt();
@@ -218,10 +240,143 @@ public class IndexBuildViewTest extends SAITester
         assertBuilt();
     }
 
+    @Test
+    public void testResultOfCompactionFailsDuringInitialBuild() throws Throwable
+    {
+        buildMeanwhile(BEFORE_BUILD, () -> failMeanwhile(CONTEXT_FAILURE, this::compactKeepingBuilds));
+        assertBuildFailedUntilRebuild();
+    }
+
+    @Test
+    public void testWriterOfFlushFailsDuringInitialBuild() throws Throwable
+    {
+        buildMeanwhile(BEFORE_BUILD, () -> failMeanwhile(WRITER_FAILURE, this::insertAndFlush));
+        assertBuildFailedUntilRebuild();
+    }
+
+    @Test
+    public void testCompactionWithFailedWriterAddsResultDuringRebuild() throws Throwable
+    {
+        createIndex(CREATE_INDEX);
+        try (HeldCompaction compaction = heldCompactionWithFailedWriter())
+        {
+            inject(BEFORE_BUILD);
+            CompletableFuture<Void> rebuild = CompletableFuture.runAsync(() -> rebuildIndexes(INDEX));
+            runWhileHeld(BEFORE_BUILD, compaction::finish);
+            assertThatThrownBy(() -> rebuild.get(1, TimeUnit.MINUTES)).hasStackTraceContaining("without indexes " + INDEX + " during");
+        }
+        assertBuildFailedUntilRebuild();
+    }
+
+    @Test
+    public void testCompactionWithFailedWriterAddsResultAfterRebuild() throws Throwable
+    {
+        createIndex(CREATE_INDEX);
+        try (HeldCompaction compaction = heldCompactionWithFailedWriter())
+        {
+            rebuildIndexes(INDEX);
+            assertBuilt();
+            compaction.finish();
+        }
+        assertEquals(Index.Status.BUILD_FAILED, status(INDEX));
+        assertEquals(Collections.singleton(INDEX), getNotQueryableIndexes());
+        rebuildIndexes(INDEX);
+        assertBuilt();
+    }
+
+    @Test
+    public void testFlushFailsForOneIndexDuringRebuild() throws Throwable
+    {
+        createIndex(CREATE_INDEX);
+        createIndex(CREATE_OTHER_INDEX);
+        inject(BEFORE_BUILD);
+        CompletableFuture<Void> rebuild = CompletableFuture.runAsync(() -> rebuildIndexes(INDEX, OTHER_INDEX));
+        runWhileHeld(BEFORE_BUILD, () -> {
+            failMeanwhile(OTHER_INDEX_FAILURE, this::insertAndFlush, OTHER_INDEX);
+            assertEquals(Index.Status.FULL_REBUILD_STARTED, status(INDEX));
+        });
+
+        assertThatThrownBy(() -> rebuild.get(1, TimeUnit.MINUTES)).hasStackTraceContaining("without indexes " + OTHER_INDEX + " during");
+        assertEquals(Collections.singleton(OTHER_INDEX), getNotQueryableIndexes());
+        assertFalse(SystemKeyspace.isIndexBuilt(KEYSPACE, OTHER_INDEX));
+        assertBuilt();
+
+        rebuildIndexes(OTHER_INDEX);
+        assertTrue(SystemKeyspace.isIndexBuilt(KEYSPACE, OTHER_INDEX));
+        assertAllRowsFound("w");
+    }
+
+    @Test
+    public void testWriterOfFlushFailsWhileRebuildStarts() throws Throwable
+    {
+        createIndex(CREATE_INDEX);
+        createIndex(CREATE_OTHER_INDEX);
+        inject(BEFORE_REBUILD);
+        CompletableFuture<Void> rebuild = CompletableFuture.runAsync(() -> rebuildIndexes(INDEX, OTHER_INDEX));
+        runWhileHeld(BEFORE_REBUILD, () -> failMeanwhile(WRITER_FAILURE, this::insertAndFlush));
+
+        rebuild.get(1, TimeUnit.MINUTES);
+        assertBuilt();
+        assertAllRowsFound("w");
+    }
+
+    private static void enable(Injection failure) throws Throwable
+    {
+        Injections.inject(failure);
+        failure.enable();
+    }
+
+    private void failMeanwhile(Injection failure, Change change) throws Throwable
+    {
+        failMeanwhile(failure, change, INDEX);
+    }
+
+    private void failMeanwhile(Injection failure, Change change, String failedIndex) throws Throwable
+    {
+        enable(failure);
+        try
+        {
+            change.run();
+        }
+        finally
+        {
+            failure.disable();
+        }
+        assertEquals(Index.Status.BUILD_FAILED, status(failedIndex));
+    }
+
+    private static Index.Status status(String index)
+    {
+        return IndexStatusManager.instance.getIndexStatus(FBUtilities.getBroadcastAddressAndPort(), KEYSPACE, index);
+    }
+
+    private HeldCompaction heldCompactionWithFailedWriter() throws Throwable
+    {
+        enable(WRITER_FAILURE);
+        try
+        {
+            return new HeldCompaction(Long.MAX_VALUE);
+        }
+        finally
+        {
+            WRITER_FAILURE.disable();
+        }
+    }
+
+    /** Compacts the SSTable. Unlike a major compaction, this doesn't stop index builds. */
+    private void compactKeepingBuilds() throws Throwable
+    {
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        CompactionManager.instance.submitUserDefined(cfs, Collections.singleton(sstable.descriptor), FBUtilities.nowInSeconds()).get(1, TimeUnit.MINUTES);
+        assertThat(cfs.getLiveSSTables()).hasSize(1).doesNotContain(sstable);
+    }
+
+    /** Adds an SSTable with new keys, as only the start of a key isn't random. */
     private void insertAndFlush()
     {
         for (int k = 0; k < ROWS; k++)
             execute("INSERT INTO %s (k, v, w) VALUES (?, ?, ?)", SSTableWriterTestBase.random(k, KEY_SIZE), k % VALUES, k % VALUES);
+        rows += ROWS;
         flush();
     }
 
@@ -229,6 +384,7 @@ public class IndexBuildViewTest extends SAITester
     {
         DatabaseDescriptor.setSelectedSSTableFormat("big");
         truncate(false);
+        rows = 0;
         insertAndFlush();
     }
 
@@ -277,6 +433,7 @@ public class IndexBuildViewTest extends SAITester
         waitForAssert(() -> assertFalse(cfs.getCompactionStrategyManager().isActive() && cfs.indexManager.isIndexBuilding(INDEX)), 1, TimeUnit.MINUTES);
         assertEquals(Collections.singleton(INDEX), getNotQueryableIndexes());
         change.run();
+        assertNotEquals(Index.Status.BUILD_FAILED, status(INDEX));
         waitForIndexBuilds(INDEX);
     }
 
@@ -288,15 +445,16 @@ public class IndexBuildViewTest extends SAITester
 
     private void assertAllRowsFound(String column)
     {
-        int rows = 0;
+        int found = 0;
         for (int value = 0; value < VALUES; value++)
-            rows += execute("SELECT k FROM %s WHERE " + column + " = ?", value).size();
-        assertEquals(ROWS, rows);
+            found += execute("SELECT k FROM %s WHERE " + column + " = ?", value).size();
+        assertEquals(rows, found);
     }
 
     private void assertBuildFailedUntilRebuild()
     {
         assertFalse(SystemKeyspace.isIndexBuilt(KEYSPACE, INDEX));
+        assertEquals(Index.Status.BUILD_FAILED, status(INDEX));
         assertEquals(Collections.singleton(INDEX), getNotQueryableIndexes());
         rebuildIndexes(INDEX);
         assertBuilt();
