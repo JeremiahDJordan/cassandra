@@ -300,6 +300,14 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         return conditionColumns;
     }
 
+    /**
+     * The columns whose current values the statement needs.
+     */
+    public RegularAndStaticColumns columnsRequiringRead()
+    {
+        return requiresRead;
+    }
+
     public boolean updatesRegularRows()
     {
         // We're updating regular rows if all the clustering columns are provided.

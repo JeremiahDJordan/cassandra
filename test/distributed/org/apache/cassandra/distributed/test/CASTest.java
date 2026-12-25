@@ -19,6 +19,8 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 
@@ -85,6 +87,40 @@ public class CASTest extends TestBaseImpl
             assertRows(cluster.coordinator(1).execute("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 1", ConsistencyLevel.SERIAL),
                     row(1, 1, 2));
         }
+    }
+
+    @Test
+    public void testListsOfRowsWithoutCondition() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.create(3)))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, l list<int>, static_l list<int> static, PRIMARY KEY (pk, ck))");
+
+            int pk = 0;
+            for (String column : new String[]{ "l", "static_l" })
+            {
+                String where = " WHERE pk = ?" + (column.equals("l") ? " AND ck = 2" : "");
+                assertBatchChangingList(cluster, ++pk, column, "UPDATE " + KEYSPACE + ".tbl SET " + column + " = " + column + " - [1]" + where, Arrays.asList(2));
+                assertBatchChangingList(cluster, ++pk, column, "UPDATE " + KEYSPACE + ".tbl SET " + column + "[0] = 9" + where, Arrays.asList(9, 2));
+                assertBatchChangingList(cluster, ++pk, column, "DELETE " + column + "[0] FROM " + KEYSPACE + ".tbl" + where, Arrays.asList(2));
+            }
+        }
+    }
+
+    /**
+     * Runs the change of a list in a batch whose only condition is on another row, first with a condition that isn't met.
+     */
+    private static void assertBatchChangingList(Cluster cluster, int pk, String column, String change, List<Integer> expected)
+    {
+        for (int ck = 1; ck <= 2; ck++)
+            cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".tbl (pk, ck, v, l, static_l) VALUES (?, ?, 1, [1, 2], [1, 2])", ConsistencyLevel.QUORUM, pk, ck);
+
+        String batch = "BEGIN BATCH UPDATE " + KEYSPACE + ".tbl SET v = 2 WHERE pk = ? AND ck = 1 IF v = %d; " + change + "; APPLY BATCH";
+        String select = "SELECT " + column + " FROM " + KEYSPACE + ".tbl WHERE pk = ? AND ck = 2";
+        assertRows(cluster.coordinator(1).execute(String.format(batch, 5), ConsistencyLevel.QUORUM, pk, pk), row(false, pk, 1, 1));
+        assertRows(cluster.coordinator(1).execute(select, ConsistencyLevel.SERIAL, pk), row(Arrays.asList(1, 2)));
+        assertRows(cluster.coordinator(1).execute(String.format(batch, 1), ConsistencyLevel.QUORUM, pk, pk), row(true));
+        assertRows(cluster.coordinator(1).execute(select, ConsistencyLevel.SERIAL, pk), row(expected));
     }
 
     @Test
