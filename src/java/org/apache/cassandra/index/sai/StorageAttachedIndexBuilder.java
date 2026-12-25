@@ -215,9 +215,17 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         }
         catch (Throwable t)
         {
+            // The initial build looks for the SSTables that the truncate has kept at its end
+            boolean endedByTruncate = isInitialBuild && t instanceof CompactionInterruptedException && trigger() == StopTrigger.TRUNCATE;
             if (indexWriter != null)
             {
-                indexWriter.abort(t, true);
+                indexWriter.abort(t, !endedByTruncate);
+            }
+
+            if (endedByTruncate)
+            {
+                logger.info(logMessage("Ending the build of indexes {}, as the table has been truncated"), indexes);
+                return true;
             }
 
             if (t instanceof InterruptedException)
@@ -228,7 +236,6 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             }
             else if (t instanceof CompactionInterruptedException)
             {
-                //TODO Shouldn't do this if the stop was interrupted by a truncate
                 if (isInitialBuild)
                 {
                     logger.error(logMessage("Stop requested while building initial indexes {} on SSTable {}. {}"), indexes, sstable.descriptor, t.getMessage());
