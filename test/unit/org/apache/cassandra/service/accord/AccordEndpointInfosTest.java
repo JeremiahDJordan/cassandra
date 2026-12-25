@@ -23,7 +23,9 @@ import org.junit.Test;
 import org.quicktheories.generators.SourceDSL;
 
 import accord.local.Node;
+import accord.utils.SortedArrays.SortedArrayList;
 
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.accord.topology.AccordEndpointInfos;
 import org.apache.cassandra.service.accord.topology.AccordNodeInfos;
 import org.apache.cassandra.utils.CassandraGenerators;
@@ -40,5 +42,20 @@ public class AccordEndpointInfosTest
             AccordEndpointInfos mapping = AccordEndpointInfos.builder(1, 1, AccordNodeInfos.EMPTY).add(endpoint, id).build();
             Assertions.assertThat(mapping.mappedEndpointOrNull(id)).isEqualTo(endpoint);
         });
+    }
+
+    @Test
+    public void hardRemovedTest() throws Throwable
+    {
+        InetAddressAndPort first = InetAddressAndPort.getByName("127.0.0.1"), second = InetAddressAndPort.getByName("127.0.0.2");
+        AccordNodeInfos infos = AccordNodeInfos.EMPTY.withHardRemoved(SortedArrayList.ofSorted(new Node.Id(1), new Node.Id(2)));
+        // the first is still a member, the address of the second is used by another node
+        AccordEndpointInfos mapping = AccordEndpointInfos.builder(1, 3, infos)
+                                                         .add(first, new Node.Id(1))
+                                                         .removed(second, new Node.Id(2))
+                                                         .add(second, new Node.Id(3))
+                                                         .build();
+        Assertions.assertThat(mapping.isHardRemoved(new Node.Id(1))).isTrue();
+        Assertions.assertThat(mapping.isHardRemoved(mapping.mappedIdOrNull(second, null))).isFalse();
     }
 }
