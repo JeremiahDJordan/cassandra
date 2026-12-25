@@ -42,6 +42,8 @@ import accord.primitives.Keys;
 import accord.primitives.Range;
 import accord.primitives.Ranges;
 import accord.primitives.TxnId;
+import accord.utils.async.AsyncChain;
+import accord.utils.async.AsyncChains;
 
 import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.concurrent.Stage;
@@ -52,7 +54,6 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.exceptions.CasWriteTimeoutException;
-import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.io.UnversionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -79,9 +80,9 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.UUIDSerializer;
+import org.apache.cassandra.utils.concurrent.Future;
 
 import static accord.local.durability.DurabilityService.SyncLocal.Self;
-import static accord.local.durability.DurabilityService.SyncRemote.NoRemote;
 import static accord.local.durability.DurabilityService.SyncRemote.Quorum;
 import static org.apache.cassandra.config.DatabaseDescriptor.getReadRpcTimeout;
 import static org.apache.cassandra.config.DatabaseDescriptor.getWriteRpcTimeout;
@@ -178,20 +179,32 @@ public abstract class ConsensusKeyMigrationState
         }
 
         /*
-         * This will trigger a distributed migration for the key, but will only block on local completion
-         * so Paxos reads can return a result as soon as the local state is ready
+         * This will trigger a distributed migration for the key, which is complete once this node and a quorum have applied
+         * the transactions of the key.
          */
-        public long maybePerformAccordToPaxosKeyMigration(boolean isForWrite)
+        public Future<Long> performAccordToPaxosKeyMigration(boolean isForWrite)
         {
-            if (paxosReadSatisfiedByKeyMigration())
-                return IAccordService.NO_HLC;
-
-            // TODO (desired): Better query start time
             TableMigrationState tms = tableMigrationState;
-            return repairKeyAccord(key, tms.tableId, tms.minMigrationEpoch(key.getToken()).getEpoch(), Dispatcher.RequestTime.forImmediateExecution(), false, isForWrite);
+            ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(tms.tableId);
+            long start = nanoTime();
+            return AccordService.toFuture(migrateKeysAccord(ImmutableList.of(key), tms.tableId, tms.minMigrationEpoch(key.getToken()).getEpoch(), isForWrite)
+                                          .map(maxHlc -> {
+                                              if (cfs != null)
+                                                  cfs.metric.keyMigration.addNano(nanoTime() - start);
+                                              return maxHlc;
+                                          }));
         }
 
-        boolean paxosReadSatisfiedByKeyMigration()
+        /*
+         * The max HLC of the transactions that Accord finished when the key was migrated to Paxos, which a ballot has to be
+         * after. NO_HLC if the key wasn't migrated on its own, a repair that migrates its range raises the low bound of ballots.
+         */
+        public long maxAccordHLC()
+        {
+            return consensusMigratedAt != null && consensusMigratedAt.migratedAtTarget == paxos ? consensusMigratedAt.maxHLC : IAccordService.NO_HLC;
+        }
+
+        public boolean paxosReadSatisfiedByKeyMigration()
         {
             // No migration in progress, it's safe
             if (tableMigrationState == null)
@@ -294,44 +307,61 @@ public abstract class ConsensusKeyMigrationState
                                 TableId tableId,
                                 long minEpoch,
                                 Dispatcher.RequestTime requestTime,
-                                boolean global,
                                 boolean isForWrite)
     {
-        return repairKeysAccord(ImmutableList.of(key), tableId, minEpoch, requestTime, global, isForWrite);
+        return repairKeysAccord(ImmutableList.of(key), tableId, minEpoch, requestTime, isForWrite);
     }
 
     static long repairKeysAccord(List<DecoratedKey> keys,
                                  TableId tableId,
                                  long minEpoch,
                                  Dispatcher.RequestTime requestTime,
-                                 boolean global,
                                  boolean isForWrite)
     {
-        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(tableId);
-        if (isForWrite) ClientRequestsMetricsHolder.casWriteMetrics.accordKeyMigrations.mark();
-        else ClientRequestsMetricsHolder.casReadMetrics.accordKeyMigrations.mark();
-        // Global will always create a transaction to effect the barrier so all replicas
-        // will soon be ready to execute, but only waits for the local replica to be ready
-        // Local will only create a transaction if it can't find an existing one to wait on
-        Keys partitionKeys = AccordService.intersecting(Keys.of(keys, k -> new PartitionKey(tableId, k)));
-        if (partitionKeys.isEmpty())
-            throw new RetryOnDifferentSystemException();
-
-        IAccordService accord = AccordService.instance();
-
         long start = nanoTime();
         long deadline = requestTime.computeDeadline(isForWrite ? getWriteRpcTimeout(TimeUnit.NANOSECONDS) : getReadRpcTimeout(TimeUnit.NANOSECONDS));
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(tableId);
         RequestBookkeeping bookkeeping = new LatencyRequestBookkeeping(cfs == null ? null : cfs.metric.keyMigration);
-        AccordService.getBlocking(accord.syncKeysForMigration(TxnId.minForEpoch(minEpoch), partitionKeys, Self, global ? Quorum : NoRemote),
-              partitionKeys, bookkeeping, start, deadline);
+        Keys partitionKeys = Keys.of(keys, k -> new PartitionKey(tableId, k));
+        return AccordService.getBlocking(migrateKeysAccord(keys, tableId, minEpoch, isForWrite), partitionKeys, bookkeeping, start, deadline);
+    }
+
+    /*
+     * Creates a transaction that depends on all earlier ones of the keys, and completes once it is applied. Paxos reads need
+     * that on this node, and non-SERIAL reads at a quorum. Returns the max HLC of the transactions, or NO_HLC if the migration
+     * of the table has finished, as Accord then has no unfinished transactions of the keys and doesn't know them any more.
+     */
+    private static AsyncChain<Long> migrateKeysAccord(List<DecoratedKey> keys, TableId tableId, long minEpoch, boolean isForWrite)
+    {
+        if (isForWrite) ClientRequestsMetricsHolder.casWriteMetrics.accordKeyMigrations.mark();
+        else ClientRequestsMetricsHolder.casReadMetrics.accordKeyMigrations.mark();
+        Keys partitionKeys = AccordService.intersecting(Keys.of(keys, k -> new PartitionKey(tableId, k)));
+        // Without an HLC a ballot is still late enough, as the repair that finishes the migration first raises the low bound of
+        // the ballots on all replicas above Accord's last transaction
+        if (partitionKeys.isEmpty())
+            return AsyncChains.success(IAccordService.NO_HLC);
+
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(tableId);
+        IAccordService accord = AccordService.instance();
         Range[] asRanges = new Range[partitionKeys.size()];
         for (int i = 0; i < partitionKeys.size(); i++)
             asRanges[i] = partitionKeys.get(i).asRange();
-        Ranges ranges = Ranges.of(asRanges);
-        RequestBookkeeping maxConflictBookkeeping = new LatencyRequestBookkeeping(cfs == null ? null : cfs.keyspace.metric.accordGetMaxConflicts);
-        long maxHlc = AccordService.getBlocking(AccordService.instance().maxConflict(ranges), null, ranges, maxConflictBookkeeping, start, deadline, false).hlc();
-        maybeSaveAccordKeyMigrationLocally((PartitionKey) partitionKeys.get(0), Epoch.create(minEpoch), maxHlc);
-        return maxHlc;
+        return accord.syncKeysForMigration(TxnId.minForEpoch(minEpoch), partitionKeys, Self, Quorum)
+                     .flatMap(ignore -> {
+                         long start = nanoTime();
+                         return accord.maxConflict(Ranges.of(asRanges)).map(maxConflict -> {
+                             if (cfs != null)
+                                 cfs.keyspace.metric.accordGetMaxConflicts.addNano(nanoTime() - start);
+                             return maxConflict;
+                         });
+                     })
+                     .map(maxConflict -> {
+                         long maxHlc = maxConflict.hlc();
+                         for (int i = 0; i < partitionKeys.size(); i++)
+                             maybeSaveAccordKeyMigrationLocally((PartitionKey) partitionKeys.get(i), Epoch.create(minEpoch), maxHlc);
+                         return maxHlc;
+                     })
+                     .recover(failure -> AccordService.intersecting(partitionKeys).isEmpty() ? AsyncChains.success(IAccordService.NO_HLC) : null);
     }
 
     static long repairKeyPaxos(EndpointsForToken naturalReplicas,
