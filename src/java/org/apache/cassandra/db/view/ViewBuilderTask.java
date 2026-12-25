@@ -115,7 +115,7 @@ public class ViewBuilderTask extends CompactionInfo.Holder implements Callable<L
                                                        .generateViewUpdates(Collections.singleton(view), data, empty, nowInSec, true);
 
             AtomicLong noBase = new AtomicLong(Long.MAX_VALUE);
-            mutations.forEachRemaining(m -> StorageProxy.mutateMV(key.getKey(), m, true, noBase, Dispatcher.RequestTime.forImmediateExecution()));
+            mutations.forEachRemaining(m -> StorageProxy.mutateMV(key.getKey(), m, true, false, noBase, Dispatcher.RequestTime.forImmediateExecution()));
         }
     }
 
