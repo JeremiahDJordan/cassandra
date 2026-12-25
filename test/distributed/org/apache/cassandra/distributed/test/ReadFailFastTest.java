@@ -17,14 +17,21 @@
 package org.apache.cassandra.distributed.test;
 
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.junit.After;
 import org.junit.AfterClass;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.net.Verb;
 import org.assertj.core.api.Assertions;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -36,11 +43,23 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
  * the two replicas a QUORUM read of RF 3 contacts. The read timeouts are long, so a read that waits for them is
  * told apart from one that fails right away.
  */
+@RunWith(Parameterized.class)
 public class ReadFailFastTest extends TestBaseImpl
 {
     private static final int TIMEOUT_SECONDS = 30;
 
+    private static final AtomicInteger trieReadsSent = new AtomicInteger();
+
     private static Cluster cluster;
+
+    @Parameterized.Parameter
+    public boolean trieReads;
+
+    @Parameterized.Parameters(name = "trieReads={0}")
+    public static Object[] parameters()
+    {
+        return new Object[]{ false, true };
+    }
 
     @BeforeClass
     public static void setupCluster() throws Throwable
@@ -53,8 +72,10 @@ public class ReadFailFastTest extends TestBaseImpl
                                         .set("read_request_timeout", TIMEOUT_SECONDS + "s")
                                         .set("range_request_timeout", TIMEOUT_SECONDS + "s")
                                         .set("native_transport_timeout", TIMEOUT_SECONDS + "s");
+                                  // the budget lets trie reads visit more of the deleted rows than the failure threshold
                                   if (config.num() == 2)
-                                      config.set("tombstone_warn_threshold", 2).set("tombstone_failure_threshold", 5);
+                                      config.set("tombstone_warn_threshold", 2).set("tombstone_failure_threshold", 5)
+                                            .set("trie_read_exact_tombstone_budget", 100);
                               })
                               .start(), 3);
 
@@ -69,6 +90,11 @@ public class ReadFailFastTest extends TestBaseImpl
             for (int c = 0; c < 10; c++)
                 cluster.coordinator(1).execute(withKeyspace("DELETE FROM " + table + " WHERE k = 0 AND c = ?"), ConsistencyLevel.ALL, c);
         }
+
+        cluster.filters().outbound().verbs(Verb.TRIE_READ_REQ.id, Verb.TRIE_RANGE_REQ.id).messagesMatching((from, to, message) -> {
+            trieReadsSent.incrementAndGet();
+            return false;
+        }).drop();
     }
 
     @AfterClass
@@ -76,6 +102,20 @@ public class ReadFailFastTest extends TestBaseImpl
     {
         if (cluster != null)
             cluster.close();
+    }
+
+    @Before
+    public void setReadPath()
+    {
+        boolean enabled = trieReads;
+        cluster.forEach(instance -> instance.runOnInstance(() -> DatabaseDescriptor.setTrieReadPathEnabled(enabled)));
+        trieReadsSent.set(0);
+    }
+
+    @After
+    public void checkReadPath()
+    {
+        Assertions.assertThat(trieReadsSent.get() > 0).isEqualTo(trieReads);
     }
 
     /**
