@@ -1442,6 +1442,12 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         */
         if (localEndpointState != null)
         {
+            // Messages about a quarantined endpoint are not applied, so each newer one would count as a heartbeat. Another
+            // node that bootstraps with the address of one that has left still needs its heartbeats, to be convicted if it
+            // stops.
+            if (justRemovedEndpoints.containsKey(endpoint) && STATUS_LEFT.equals(getGossipStatus(localEndpointState)))
+                return;
+
             IFailureDetector fd = IFailureDetector.instance;
             int localGeneration = localEndpointState.getHeartBeatState().getGeneration();
             int remoteGeneration = remoteEndpointState.getHeartBeatState().getGeneration();
