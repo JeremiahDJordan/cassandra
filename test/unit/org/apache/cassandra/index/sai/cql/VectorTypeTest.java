@@ -48,6 +48,22 @@ public class VectorTypeTest extends VectorTester
     private static final IPartitioner partitioner = Murmur3Partitioner.instance;
 
     @Test
+    public void testOrderOfJsonWildcard()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (pk, val) VALUES (0, [0.0, 1.0])");
+        execute("INSERT INTO %s (pk, val) VALUES (1, [1.0, 0.0])");
+        execute("INSERT INTO %s (pk, val) VALUES (2, [1.0, 1.0])");
+
+        assertRows(execute("SELECT JSON * FROM %s ORDER BY val ANN OF [1.0, 0.1] LIMIT 3"),
+                   row("{\"pk\": 1, \"val\": [1.0, 0.0]}"),
+                   row("{\"pk\": 2, \"val\": [1.0, 1.0]}"),
+                   row("{\"pk\": 0, \"val\": [0.0, 1.0]}"));
+    }
+
+    @Test
     public void endToEndTest()
     {
         createTable("CREATE TABLE %s (pk int, str_val text, val vector<float, 3>, PRIMARY KEY(pk))");
