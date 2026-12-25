@@ -33,6 +33,7 @@ import org.junit.runner.RunWith;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Range;
@@ -164,6 +165,40 @@ public class CompactionsBytemanTest extends CQLTester
         Util.spinAssertEquals(true, () -> cfs.getCompactingSSTables().size() == 0, 5);
         FBUtilities.waitOnFuture(CompactionManager.instance.submitBackground(cfs));
         assertEquals(0, CompactionManager.instance.getOngoingBackgroundCompactionsCount());
+    }
+
+    private static Runnable duringCompaction;
+
+    public static void runDuringCompaction()
+    {
+        Runnable runnable = duringCompaction;
+        duringCompaction = null;
+        if (runnable != null)
+            runnable.run();
+    }
+
+    @Test
+    @BMRule(name = "Flush older data after the sstables to compact were chosen",
+            targetClass = "CompactionTask$CompactionOperation",
+            targetMethod = "<init>",
+            targetLocation = "AT INVOKE getCompactionAwareWriter",
+            action = "org.apache.cassandra.db.compaction.CompactionsBytemanTest.runDuringCompaction()")
+    public void testOlderDataFlushedDuringCompaction() throws Throwable
+    {
+        createLowGCGraceTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("DELETE FROM %s USING TIMESTAMP 100 WHERE id = 1");
+        execute("INSERT INTO %s (id, val) VALUES (2, 'live') USING TIMESTAMP 100");
+        cfs.forceBlockingFlush(UNIT_TESTS);
+        Thread.sleep(TimeUnit.SECONDS.toMillis(2)); // let the deletion get past gc_grace_seconds
+
+        duringCompaction = () -> {
+            QueryProcessor.executeInternal(formatQuery("INSERT INTO %s (id, val) VALUES (1, 'deleted') USING TIMESTAMP 50"));
+            cfs.forceBlockingFlush(UNIT_TESTS);
+        };
+        cfs.forceMajorCompaction(false);
+
+        assertEmpty(execute("SELECT * FROM %s WHERE id = 1"));
     }
 
     private void createPossiblyExpiredSSTable(final ColumnFamilyStore cfs, final boolean expired) throws Throwable
