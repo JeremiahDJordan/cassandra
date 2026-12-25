@@ -229,7 +229,7 @@ public class SSTableImporter
             abortIfDraining();
 
             // Validate existing SSTable-attached indexes, and then build any that are missing:
-            Lock addLock = cfs.indexManager.buildSSTableAttachedIndexesBeforeAdding(newSSTables, Collections.emptySet(), false, options.validateIndexChecksum);
+            Lock addLock = cfs.indexManager.buildSSTableAttachedIndexesBeforeAdding(newSSTables, Collections.emptySet(), options.validateIndexChecksum);
             try
             {
                 cfs.getTracker().addSSTables(newSSTables, OperationType.UNKNOWN);
