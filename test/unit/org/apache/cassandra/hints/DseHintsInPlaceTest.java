@@ -534,7 +534,7 @@ public class DseHintsInPlaceTest extends CQLTester
     {
         createFixtureSchema(DseVersion.DSE_6_8_65);
         Path dseFile = writeDseFile(DseVersion.DSE_6_8_65);
-        MessagingService.instance().versions.set(peer, MessagingService.VERSION_40);
+        MessagingService.instance().versions.set(peer, MessagingService.current_version);
         HintsStore store = startService();
         Gossiper.instance.injectApplicationState(peer, ApplicationState.SCHEMA,
                                                  StorageService.instance.valueFactory.schema(UUID.randomUUID()));

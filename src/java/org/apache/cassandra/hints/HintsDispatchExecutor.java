@@ -533,10 +533,14 @@ final class HintsDispatchExecutor
                 // Before the metadata service is initialized, a DataStax 5.0 node without the schema check of
                 // HintVerbHandler acknowledges a hint for a table it doesn't know yet as one for a dropped table, so
                 // hints wait until the node has the schema of this node. Afterwards every node fails such a hint. Not
-                // to a DSE node in a DSE mode, which never has it.
+                // to a DSE node in a DSE mode, which never has it, nor to a node of an Apache or DataStax 4.x version.
+                // Schema changes don't pass between those and this node, so the hints could wait until these nodes are
+                // upgraded.
                 if (!isTransfer
                     && ClusterMetadata.current().epoch.isBefore(Epoch.EMPTY)
                     && !(DseCompat.enabled() && DseCompat.dialectFor(optVersion.get()) < MessagingService.VERSION_40)
+                    && optVersion.get() != MessagingService.VERSION_40
+                    && !MessagingService.isDataStax40(optVersion.get())
                     && !HintsEndpointProvider.instance.isSameSchemaVersion(hostId))
                 {
                     store.offerFirst(descriptor);
