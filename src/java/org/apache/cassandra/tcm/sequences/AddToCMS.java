@@ -137,7 +137,7 @@ public class AddToCMS extends MultiStepOperation<Epoch>
     {
         try
         {
-            ReconfigureCMS.streamRanges(finishJoin.replicaForStreaming(), streamCandidates);
+            ReconfigureCMS.streamRanges(finishJoin.replicaForStreaming(), streamCandidates, this::isSuperseded);
             ClusterMetadataService.instance().commit(finishJoin);
         }
         catch (Throwable t)

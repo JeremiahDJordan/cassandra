@@ -18,29 +18,54 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 
+import com.google.common.util.concurrent.Uninterruptibles;
+
+import org.awaitility.Awaitility;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IMessage;
+import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.streaming.DataMovement;
+import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.sequences.DataMovements;
 import org.apache.cassandra.tcm.sequences.SingleNodeSequences;
 import org.apache.cassandra.tcm.transformations.PrepareLeave;
 import org.apache.cassandra.tools.nodetool.RemoveNode;
+import org.apache.cassandra.utils.FBUtilities;
 
+import static org.apache.cassandra.distributed.impl.Instance.deserializeMessage;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.pauseBeforeCommit;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.pauseBeforeEnacting;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.unpauseCommits;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.unpauseEnactment;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.waitForCMSToQuiesce;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -50,6 +75,12 @@ import static org.junit.Assert.assertTrue;
  */
 public class RemoveNodeTest extends TestBaseImpl
 {
+    @BeforeClass
+    public static void setup()
+    {
+        DatabaseDescriptor.daemonInitialization();
+    }
+
     @Test
     public void testAbort() throws Exception
     {
@@ -102,6 +133,153 @@ public class RemoveNodeTest extends TestBaseImpl
                     assertTrue(metadata.directory.peerState(NodeId.fromString(nodeId)) == NodeState.JOINED);
                 });
             }
+        }
+    }
+
+    @Test
+    public void testDestinationRestartsWhileStreaming() throws Exception
+    {
+        testRemovalWithoutReport((cluster, removal) -> {
+            cluster.filters().reset();
+            restart(cluster.get(2));
+        }, true, NodeState.LEFT);
+    }
+
+    /**
+     * The first attempt is over when its report arrives, and node 2 hasn't got the request of the second one.
+     */
+    @Test
+    public void testLateReportOfEarlierAttempt() throws Exception
+    {
+        testRemovalWithoutReport((cluster, removal) -> {
+            cluster.filters().verbs(Verb.INITIATE_DATA_MOVEMENTS_REQ.id).from(1).to(2).drop();
+            long mark = cluster.get(1).logs().mark();
+            restart(cluster.get(2));
+            watchFor(cluster.get(1), mark, "Received stream completion from /127.0.0.3");
+
+            reportFromNode2(cluster, removal.report, true);
+            watchFor(cluster.get(1), mark, "no tracker registered for that operation");
+            assertFalse(removal.command.isDone());
+
+            cluster.filters().reset();
+            restart(cluster.get(2));
+        }, true, NodeState.LEFT);
+    }
+
+    /**
+     * Each attempt starts the streams of all nodes again.
+     */
+    @Test
+    public void testFailedStreamsAreNotRepeatedAtOnce() throws Exception
+    {
+        AtomicInteger attempts = new AtomicInteger();
+        testRemovalWithoutReport((cluster, removal) -> {
+            cluster.filters().reset();
+            cluster.filters().verbs(Verb.DATA_MOVEMENT_EXECUTED_REQ.id).from(2).to(1).messagesMatching((from, to, message) -> {
+                attempts.incrementAndGet();
+                CompletableFuture.runAsync(() -> reportFromNode2(cluster, message, false));
+                return true;
+            }).drop();
+            reportFromNode2(cluster, removal.report, false);
+            Awaitility.await().atMost(1, TimeUnit.MINUTES).until(() -> attempts.get() > 0);
+            Uninterruptibles.sleepUninterruptibly(5, TimeUnit.SECONDS);
+            cluster.filters().reset();
+        }, true, NodeState.LEFT);
+        assertTrue("Attempts: " + attempts, attempts.get() <= 2);
+    }
+
+    @Test
+    public void testAbortWhileStreaming() throws Exception
+    {
+        testRemovalWithoutReport((cluster, removal) -> cluster.get(1).nodetoolResult("abortremovenode", "--node", removal.nodeId).asserts().success(),
+                                 false, NodeState.JOINED);
+    }
+
+    @Test
+    public void testAbortAndRemoveAgainWhileStreaming() throws Exception
+    {
+        testRemovalWithoutReport((cluster, removal) -> {
+            cluster.get(1).nodetoolResult("abortremovenode", "--node", removal.nodeId).asserts().success();
+            cluster.filters().reset();
+            cluster.get(1).nodetoolResult("removenode", removal.nodeId, "--force").asserts().success();
+        }, false, NodeState.LEFT);
+    }
+
+    private static class Removal
+    {
+        private String nodeId;
+        private Future<NodeToolResult> command;
+        private volatile IMessage report;
+    }
+
+    /**
+     * Node 2 gets data of the removed node 4, but node 1 doesn't learn that it is complete.
+     */
+    private static void testRemovalWithoutReport(BiConsumer<Cluster, Removal> whileWaiting, boolean isRemoved, NodeState expected) throws Exception
+    {
+        try (Cluster cluster = init(Cluster.build(4)
+                                           .withConfig(conf -> conf.with(Feature.NETWORK, Feature.GOSSIP))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY)"));
+            for (int k = 0; k < 100; k++)
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k) VALUES (?)"), ConsistencyLevel.ALL, k);
+
+            Removal removal = new Removal();
+            removal.nodeId = cluster.get(4).callOnInstance(() -> ClusterMetadata.current().myNodeId().toUUID().toString());
+            cluster.get(4).shutdown().get();
+            cluster.filters().verbs(Verb.DATA_MOVEMENT_EXECUTED_REQ.id).from(2).to(1).messagesMatching((from, to, message) -> {
+                removal.report = message;
+                return true;
+            }).drop();
+
+            removal.command = CompletableFuture.supplyAsync(() -> cluster.get(1).nodetoolResult("removenode", removal.nodeId, "--force"));
+            cluster.get(1).logs().watchFor("Received stream completion from /127.0.0.3");
+            Awaitility.await().atMost(1, TimeUnit.MINUTES).until(() -> removal.report != null);
+            whileWaiting.accept(cluster, removal);
+
+            NodeToolResult result = removal.command.get(2, TimeUnit.MINUTES);
+            assertEquals(result.getStderr(), isRemoved ? 0 : 1, result.getRc());
+            String nodeId = removal.nodeId;
+            cluster.get(1).runOnInstance(() -> assertEquals(expected, ClusterMetadata.current().directory.peerState(NodeId.fromString(nodeId))));
+        }
+    }
+
+    /**
+     * Gives node 1 the report of node 2, which may have expired, with the given result.
+     */
+    private static void reportFromNode2(Cluster cluster, IMessage original, boolean success)
+    {
+        String operationId = ((DataMovement.Status) deserializeMessage(original).payload).operationId;
+        cluster.get(1).runOnInstance(() -> {
+            InetAddressAndPort from = ClusterMetadata.current().directory.endpoint(new NodeId(2));
+            DataMovement.Status report = new DataMovement.Status(success, StreamOperation.RESTORE_REPLICA_COUNT.name(), operationId);
+            try
+            {
+                DataMovements.instance.doVerb(Message.builder(Verb.DATA_MOVEMENT_EXECUTED_REQ, report).from(from).build());
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        });
+    }
+
+    private static void restart(IInvokableInstance instance)
+    {
+        FBUtilities.waitOnFuture(instance.shutdown());
+        instance.startup();
+    }
+
+    private static void watchFor(IInvokableInstance instance, long mark, String pattern)
+    {
+        try
+        {
+            instance.logs().watchFor(mark, pattern);
+        }
+        catch (TimeoutException e)
+        {
+            throw new AssertionError(e);
         }
     }
 
