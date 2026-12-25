@@ -238,15 +238,34 @@ public final class HintsService implements HintsServiceMBean
     }
 
     /**
-     * Flush the buffer pool for the selected target nodes, then fsync their writers.
+     * Flush the buffer pool for the selected target nodes, then fsync their writers. Fails also if an earlier flush of
+     * hints for these nodes has failed since the last call.
      *
      * @param hostIds host ids of the nodes to flush and fsync hints for
      */
     public void flushAndFsyncBlockingly(Iterable<UUID> hostIds)
     {
         Iterable<HintsStore> stores = filter(transform(hostIds, catalog::getNullable), Objects::nonNull);
-        writeExecutor.flushBufferPool(bufferPool, stores);
+        Future<?> flushFuture = writeExecutor.flushBufferPool(bufferPool, stores);
         writeExecutor.fsyncWritersBlockingly(stores);
+        try
+        {
+            flushFuture.get();
+        }
+        catch (InterruptedException e)
+        {
+            throw new UncheckedInterruptedException(e);
+        }
+        catch (ExecutionException e)
+        {
+            throw new RuntimeException(e);
+        }
+
+        boolean failedBefore = false;
+        for (HintsStore store : stores)
+            failedBefore |= store.clearFlushFailed();
+        if (failedBefore)
+            throw new RuntimeException("An earlier flush of hints failed");
     }
 
     public synchronized void startDispatch()

@@ -18,6 +18,7 @@
 package org.apache.cassandra.hints;
 
 import java.net.UnknownHostException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -45,6 +46,7 @@ import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
 import org.junit.AfterClass;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -98,6 +100,7 @@ import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -673,6 +676,49 @@ public class HintsServiceTest
                 spy.interceptMessageOut(100),
                 spy.interceptNoMsg(200, TimeUnit.MILLISECONDS)
         ).get();
+    }
+
+    @Test
+    public void testFlushAndFsyncFailsIfTheHintsCannotBeWritten()
+    {
+        long now = Clock.Global.currentTimeMillis();
+        Mutation mutation = new RowUpdateBuilder(metadata, now, "key").clustering("column0").add("val", "value0").build();
+        UUID hostId = UUID.randomUUID();
+        java.io.File directory = DatabaseDescriptor.getHintsDirectory().toJavaIOFile();
+        assertTrue(directory.setWritable(false));
+        try
+        {
+            Assume.assumeFalse(directory.canWrite());
+            HintsService.instance.write(hostId, Hint.create(mutation, now));
+            assertThatThrownBy(() -> HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId))).isInstanceOf(RuntimeException.class);
+        }
+        finally
+        {
+            assertTrue(directory.setWritable(true));
+        }
+    }
+
+    @Test
+    public void testFlushAndFsyncFailsIfAnEarlierFlushFailed()
+    {
+        long now = Clock.Global.currentTimeMillis();
+        Mutation mutation = new RowUpdateBuilder(metadata, now, "key").clustering("column0").add("val", "value0").build();
+        UUID hostId = UUID.randomUUID();
+        java.io.File directory = DatabaseDescriptor.getHintsDirectory().toJavaIOFile();
+        assertTrue(directory.setWritable(false));
+        try
+        {
+            Assume.assumeFalse(directory.canWrite());
+            HintsService.instance.write(hostId, Hint.create(mutation, now));
+            // flushes all hints
+            assertThatThrownBy(() -> HintsService.instance.transferHints(() -> hostId)).hasRootCauseInstanceOf(AccessDeniedException.class);
+        }
+        finally
+        {
+            assertTrue(directory.setWritable(true));
+        }
+        assertThatThrownBy(() -> HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId))).isInstanceOf(RuntimeException.class);
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId));
     }
 
     @Test
