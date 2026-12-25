@@ -367,6 +367,14 @@ Upgrading
       nodetool rebuild_index, a change of the table and a restart try to create the index again. If an SAI index is
       dropped while it is unavailable on a node, use another name for a new one, as the node may still have the files of
       the dropped index. Disk errors and corrupt SSTables are still handled by disk_failure_policy. (CASSANDRA-XXXXX)
+    - A logged BATCH on tables with Accord transactions gets the timestamp of its transaction, unless it
+      uses USING TIMESTAMP or some of its partitions are not on Accord. In that last case it keeps the
+      timestamp of the request, which drivers take from the clock of the client. If the BATCH deletes a
+      partition or a range of rows and also writes to it, these writes are now kept, also if the DELETE
+      comes last, as in an unlogged BATCH. A logged BATCH with a partition on Accord that mixes statements
+      with and without USING TIMESTAMP is rejected by default, as an unlogged one is, see
+      accord.mixed_time_source_handling. All of this also applies to single statements and unlogged batches
+      on tables with materialized views or triggers.
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
