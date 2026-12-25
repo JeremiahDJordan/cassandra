@@ -35,6 +35,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SSTableContext;
@@ -47,11 +48,13 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.v1.MetadataSource;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
+import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Component;
+import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
@@ -366,6 +369,77 @@ public class IndexLoadFailureTest extends SAITester
 
         waitForIndexQueryable(v);
         assertRows(3);
+    }
+
+    /**
+     * The index writer of a flush can't be created, and a rebuild starts and ends before the SSTable is added.
+     */
+    @Test
+    public void testFlushWithoutIndexWriterDuringRebuild() throws Throwable
+    {
+        createTableWithSSTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        String v = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForIndexQueryable(v);
+
+        execute("INSERT INTO %s (k, v) VALUES (1, 0)");
+        testWriteWithoutIndexWriter(v, InvokePointBuilder.newInvokePoint().onClass(Tracker.class).onMethod("replaceFlushed"), this::flush,
+                                    () -> cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(v)));
+    }
+
+    /**
+     * The index writer of a compaction that started after the initial build has selected its SSTables can't be created, and
+     * the build ends before the result is added.
+     */
+    @Test
+    public void testCompactionWithoutIndexWriterDuringInitialBuild() throws Throwable
+    {
+        createTableWithSSTable();
+        execute("INSERT INTO %s (k, v) VALUES (1, 0)");
+        flush();
+        Injections.Barrier holdBuild = hold("hold_build", InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndex.class).onMethod("groupBySize"));
+        String v = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        waitForAssert(() -> assertEquals(1, holdBuild.getCount()), 1, TimeUnit.MINUTES);
+
+        testWriteWithoutIndexWriter(v, InvokePointBuilder.newInvokePoint().onClass(SSTableRewriter.class).onMethod("doPrepare"), this::compact,
+                                    () -> {
+                                        holdBuild.countDown();
+                                        waitForIndexBuilds(v);
+                                    });
+    }
+
+    private void testWriteWithoutIndexWriter(String index, InvokePointBuilder beforeAdded, Runnable write, Runnable build) throws Throwable
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Injections.Counter writerFailures = failWriters();
+        Injections.Barrier holdWrite = hold("hold_write", beforeAdded);
+        CompletableFuture<Void> writing = CompletableFuture.runAsync(write);
+        waitForAssert(() -> assertEquals(1, holdWrite.getCount()), 1, TimeUnit.MINUTES);
+        assertTrue(writerFailures.get() > 0);
+        writerFailures.disable();
+
+        build.run();
+        // the rows are still in the memtable or the sources of the compaction
+        assertRows(2);
+
+        holdWrite.countDown();
+        writing.get(1, TimeUnit.MINUTES);
+        assertFalse(cfs.indexManager.isIndexQueryable(index));
+
+        holdWrite.disable();
+        cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(index));
+        assertRows(2);
+    }
+
+    /** Fails creating index writers, and counts the failures. */
+    private static Injections.Counter failWriters() throws Throwable
+    {
+        Injections.Counter failures = Injections.newCounter("failed_writers")
+                                                .add(InvokePointBuilder.newInvokePoint().onClass(RowMapping.class).onMethod("create"))
+                                                .withLastActionBuilder(action -> action.actions().doThrow(RuntimeException.class, quote("Injected failure")))
+                                                .build();
+        Injections.inject(failures);
+        return failures;
     }
 
     /** Creates a table with one SSTable, and returns the directory of the files of another one. */
