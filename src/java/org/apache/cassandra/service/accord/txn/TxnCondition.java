@@ -61,6 +61,7 @@ import org.apache.cassandra.utils.ObjectSizes;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.cassandra.service.accord.serializers.AccordSerializers.clusteringSerializer;
 import static org.apache.cassandra.service.accord.txn.TxnData.TxnDataNameKind.CAS_READ;
+import static org.apache.cassandra.service.accord.txn.TxnData.casStaticReadName;
 import static org.apache.cassandra.service.accord.txn.TxnData.txnDataName;
 import static org.apache.cassandra.utils.CollectionSerializers.deserializeList;
 import static org.apache.cassandra.utils.CollectionSerializers.serializeCollection;
@@ -488,7 +489,9 @@ public abstract class TxnCondition
         public boolean applies(@Nonnull TxnData data)
         {
             checkNotNull(data);
-            TxnDataKeyValue value = (TxnDataKeyValue)data.get(txnDataName(CAS_READ));
+            TxnDataKeyValue value = clustering == Clustering.STATIC_CLUSTERING ? (TxnDataKeyValue)data.get(casStaticReadName()) : null;
+            if (value == null)
+                value = (TxnDataKeyValue)data.get(txnDataName(CAS_READ));
             Row row = value != null ? value.getRow(clustering) : null;
             for (Bound bound : bounds)
             {

@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -37,6 +38,7 @@ import accord.primitives.Txn;
 
 import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.cql3.FunctionContext.PartialFunctionContext;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.RowUpdateBuilder;
 import org.apache.cassandra.cql3.RowUpdateBuilder.NoTimeRowUpdateBuilder;
@@ -62,6 +64,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.service.AccordTimestamps;
@@ -83,13 +86,17 @@ import org.apache.cassandra.service.accord.txn.TxnWrite;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
+import org.apache.cassandra.utils.btree.BTreeSet;
 
 import static com.google.common.base.Preconditions.checkState;
 import static org.apache.cassandra.service.StorageProxy.ConsensusAttemptResult;
 import static org.apache.cassandra.service.StorageProxy.ConsensusAttemptResult.RETRY_NEW_PROTOCOL;
 import static org.apache.cassandra.service.StorageProxy.ConsensusAttemptResult.casResult;
 import static org.apache.cassandra.service.accord.txn.TxnData.TxnDataNameKind.CAS_READ;
+import static org.apache.cassandra.service.accord.txn.TxnData.casRowReadName;
+import static org.apache.cassandra.service.accord.txn.TxnData.casStaticReadName;
 import static org.apache.cassandra.service.accord.txn.TxnData.txnDataName;
 import static org.apache.cassandra.service.accord.txn.TxnResult.Kind.retry_new_protocol;
 import static org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter.getTableMetadata;
@@ -268,6 +275,42 @@ public class CQL3CasRequest implements CASRequest
     }
 
     /**
+     * The reads of an Accord transaction by name. If {@link #readCommand} reads by row, Accord has no result, and so no
+     * static row, if none of the rows exists. The static row then has its own read. An existence condition is on the
+     * result of a whole read, so each has its own if there are several rows.
+     */
+    private Map<Integer, SinglePartitionReadCommand> accordReadCommands(long nowInSec)
+    {
+        Map<Integer, SinglePartitionReadCommand> commands = new LinkedHashMap<>();
+        commands.put(txnDataName(CAS_READ), readCommand(nowInSec));
+
+        RegularAndStaticColumns columns = columnsToRead();
+        if (!columns.statics.isEmpty() && !conditions.isEmpty())
+        {
+            ColumnFilter statics = ColumnFilter.selection(new RegularAndStaticColumns(columns.statics, Columns.NONE));
+            ClusteringIndexNamesFilter noRows = new ClusteringIndexNamesFilter(BTreeSet.empty(metadata.comparator), false);
+            commands.put(casStaticReadName(), SinglePartitionReadCommand.create(metadata, nowInSec, key, statics, noRows));
+        }
+
+        ColumnFilter regulars = ColumnFilter.selection(new RegularAndStaticColumns(Columns.NONE, columns.regulars));
+        int index = 0;
+        for (RowCondition condition : conditions.values())
+        {
+            if (hasOwnRead(condition))
+            {
+                ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(FBUtilities.singleton(condition.clustering, metadata.comparator), false);
+                commands.put(casRowReadName(index++), SinglePartitionReadCommand.create(metadata, nowInSec, key, regulars, filter));
+            }
+        }
+        return commands;
+    }
+
+    private boolean hasOwnRead(RowCondition condition)
+    {
+        return conditions.size() > 1 && !(condition instanceof ColumnsConditions);
+    }
+
+    /**
      * Checks whether the conditions represented by this object applies provided the current state of the partition on
      * which those conditions are.
      *
@@ -413,7 +456,27 @@ public class CQL3CasRequest implements CASRequest
 
         public abstract boolean appliesTo(FilteredPartition current) throws InvalidRequestException;
 
-        public abstract TxnCondition asTxnCondition();
+        /**
+         * @param readName the name of the read that an existence condition on a row is on
+         */
+        public abstract TxnCondition asTxnCondition(int readName);
+
+        /**
+         * The static row has no liveness of its own, so it exists if one of its columns does.
+         */
+        protected static TxnCondition staticRowCondition(TableMetadata metadata, boolean exists)
+        {
+            List<TxnCondition> columns = new ArrayList<>(metadata.staticColumns().size());
+            Operator operator = exists ? Operator.NEQ : Operator.EQ;
+            for (ColumnMetadata column : metadata.staticColumns())
+            {
+                ColumnCondition.Bound bound = column.type.isMultiCell()
+                                              ? new ColumnCondition.MultiCellBound(column, metadata, operator, null)
+                                              : new ColumnCondition.SimpleBound(column, metadata, operator, null);
+                columns.add(new TxnCondition.ColumnConditionsAdapter(Clustering.STATIC_CLUSTERING, Collections.singletonList(bound)));
+            }
+            return new TxnCondition.BooleanGroup(exists ? TxnCondition.Kind.OR : TxnCondition.Kind.AND, columns);
+        }
     }
 
     private interface ToCQL
@@ -421,7 +484,7 @@ public class CQL3CasRequest implements CASRequest
         String toCQL();
     }
 
-    private static class NotExistCondition extends RowCondition implements ToCQL
+    private class NotExistCondition extends RowCondition implements ToCQL
     {
         private NotExistCondition(Clustering<?> clustering)
         {
@@ -439,14 +502,16 @@ public class CQL3CasRequest implements CASRequest
             return "IF NOT EXISTS";
         }
 
-        public TxnCondition asTxnCondition()
+        @Override
+        public TxnCondition asTxnCondition(int readName)
         {
-            TxnReference txnReference = TxnReference.row(txnDataName(CAS_READ));
-            return new TxnCondition.Exists(txnReference, TxnCondition.Kind.IS_NULL);
+            if (clustering == Clustering.STATIC_CLUSTERING)
+                return staticRowCondition(metadata, false);
+            return new TxnCondition.Exists(TxnReference.row(readName), TxnCondition.Kind.IS_NULL);
         }
     }
 
-    private static class ExistCondition extends RowCondition implements ToCQL
+    private class ExistCondition extends RowCondition implements ToCQL
     {
         private ExistCondition(Clustering<?> clustering)
         {
@@ -464,10 +529,12 @@ public class CQL3CasRequest implements CASRequest
             return "IF EXISTS";
         }
 
-        public TxnCondition asTxnCondition()
+        @Override
+        public TxnCondition asTxnCondition(int readName)
         {
-            TxnReference txnReference = TxnReference.row(txnDataName(CAS_READ));
-            return new TxnCondition.Exists(txnReference, TxnCondition.Kind.IS_NOT_NULL);
+            if (clustering == Clustering.STATIC_CLUSTERING)
+                return staticRowCondition(metadata, true);
+            return new TxnCondition.Exists(TxnReference.row(readName), TxnCondition.Kind.IS_NOT_NULL);
         }
     }
 
@@ -500,7 +567,7 @@ public class CQL3CasRequest implements CASRequest
         }
 
         @Override
-        public TxnCondition asTxnCondition()
+        public TxnCondition asTxnCondition(int readName)
         {
             return new TxnCondition.ColumnConditionsAdapter(clustering, conditions);
         }
@@ -515,16 +582,15 @@ public class CQL3CasRequest implements CASRequest
     @Override
     public Txn toAccordTxn(ClusterMetadata cm, ConsistencyLevel consistencyLevel, ConsistencyLevel commitConsistencyLevel, ClientState clientState, long nowInSecs)
     {
-        SinglePartitionReadCommand readCommand = readCommand(nowInSecs);
         TableMetadata metadata = getTableMetadata(cm, this.metadata.id);
         TableMetadatas.Complete tables = TableMetadatas.of(metadata);
-        TableMetadatasAndKeys tablesAndKeys = new TableMetadatasAndKeys(tables, Keys.of(new PartitionKey(metadata.id, readCommand.partitionKey())));
+        TableMetadatasAndKeys tablesAndKeys = new TableMetadatasAndKeys(tables, Keys.of(new PartitionKey(metadata.id, key)));
         Update update = createUpdate(cm, tables, clientState, commitConsistencyLevel);
         // If the write strategy is sending all writes through Accord there is no need to use the supplied consistency
         // level since Accord will manage reading safely
         TableParams tableParams = tables.getMetadata(metadata.id).params;
-        consistencyLevel = tableParams.transactionalMode.readCLForMode(tableParams.transactionalMigrationFrom, consistencyLevel, cm, metadata.id, readCommand.partitionKey().getToken());
-        TxnRead read = TxnRead.createCasRead(readCommand, consistencyLevel, tablesAndKeys);
+        consistencyLevel = tableParams.transactionalMode.readCLForMode(tableParams.transactionalMigrationFrom, consistencyLevel, cm, metadata.id, key.getToken());
+        TxnRead read = TxnRead.createCasRead(accordReadCommands(nowInSecs), consistencyLevel, tablesAndKeys);
         // In a CAS requesting only one key is supported and writes
         // can't be dependent on any data that is read (only conditions)
         // so the only relevant keys are the read key
@@ -547,10 +613,11 @@ public class CQL3CasRequest implements CASRequest
         List<TxnCondition> txnConditions = new ArrayList<>(conditions.size() + (staticConditions == null ? 0 : 1));
         if (staticConditions != null)
         {
-            txnConditions.add(staticConditions.asTxnCondition());
+            txnConditions.add(staticConditions.asTxnCondition(txnDataName(CAS_READ)));
         }
+        int index = 0;
         for (RowCondition condition : conditions.values())
-            txnConditions.add(condition.asTxnCondition());
+            txnConditions.add(condition.asTxnCondition(hasOwnRead(condition) ? casRowReadName(index++) : txnDataName(CAS_READ)));
         // CAS forbids empty conditions
         checkState(!txnConditions.isEmpty());
         return txnConditions.size() == 1 ? txnConditions.get(0) : new TxnCondition.BooleanGroup(TxnCondition.Kind.AND, txnConditions);
