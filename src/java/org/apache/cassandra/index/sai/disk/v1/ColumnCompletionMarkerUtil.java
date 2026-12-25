@@ -22,8 +22,12 @@ import java.io.IOException;
 
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
 import org.apache.cassandra.index.sai.utils.IndexIdentifier;
+import org.apache.cassandra.io.sstable.Component;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.SyncUtil;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 
@@ -41,6 +45,7 @@ public class ColumnCompletionMarkerUtil
 
     /**
      * Creates a column index completion marker for the specified column index, storing in it whether the index is empty.
+     * The marker is written under a temporary name, as the index counts as complete once the marker exists.
      *
      * @param descriptor the index descriptor
      * @param indexIdentifier the column index identifier
@@ -48,12 +53,16 @@ public class ColumnCompletionMarkerUtil
      */
     public static void create(IndexDescriptor descriptor, IndexIdentifier indexIdentifier, boolean isEmpty) throws IOException
     {
-        try (IndexOutputWriter output = descriptor.openPerIndexOutput(IndexComponent.COLUMN_COMPLETION_MARKER, indexIdentifier))
+        Component marker = descriptor.version.makePerIndexComponent(IndexComponent.COLUMN_COMPLETION_MARKER, indexIdentifier);
+        File tmpFile = descriptor.sstableDescriptor.tmpFileFor(marker);
+        try (IndexOutputWriter output = IndexFileUtils.instance.openOutput(tmpFile))
         {
             SAICodecUtils.writeHeader(output);
             output.writeByte(isEmpty ? EMPTY : NOT_EMPTY);
             SAICodecUtils.writeFooter(output);
         }
+        tmpFile.move(descriptor.sstableDescriptor.fileFor(marker));
+        SyncUtil.trySyncDir(descriptor.sstableDescriptor.directory);
     }
 
     /**

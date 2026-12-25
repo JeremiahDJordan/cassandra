@@ -42,6 +42,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.utils.IndexIdentifier;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.ColumnCompletionMarkerUtil;
 import org.apache.cassandra.index.sai.disk.v1.SSTableComponentsWriter;
 import org.apache.cassandra.index.sai.disk.v1.SSTableIndexWriter;
 import org.apache.cassandra.index.sai.utils.IndexTermType;
@@ -107,9 +108,18 @@ public class NodeStartupTest extends SAITester
                                                                                     .add(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndex.class).onMethod("startPreJoinTask").atExit())
                                                                                     .build();
 
+    private static final Injections.Barrier columnMarkerReleasesPreJoinStart = Injections.newBarrierCountDown("pre_join_marker", 1, false)
+                                                                                         .add(InvokePointBuilder.newInvokePoint().onClass(ColumnCompletionMarkerUtil.class).onMethod("create").after("INVOKE writeHeader"))
+                                                                                         .build();
+
+    private static final Injections.Barrier buildWaitsInColumnMarker = Injections.newBarrierAwait("marker_pre_join", 1, false)
+                                                                                 .add(InvokePointBuilder.newInvokePoint().onClass(ColumnCompletionMarkerUtil.class).onMethod("create").after("INVOKE writeByte"))
+                                                                                 .build();
+
     private static final Injections.Barrier[] barriers = new Injections.Barrier[] { preJoinWaitsForBuild, buildReleasesPreJoin, buildWaitsForPreJoin,
                                                                                     preJoinReleasesBuild, preJoinStartWaitsMidBuild, midBuildReleasesPreJoinStart, midBuildWaitsPreJoinFinish, preJoinFinishReleasesMidBuild,
-                                                                                    preJoinStartWaitsForMarker, markerReleasesPreJoinStart, buildWaitsAfterMarker, preJoinFinishReleasesMarker
+                                                                                    preJoinStartWaitsForMarker, markerReleasesPreJoinStart, buildWaitsAfterMarker, preJoinFinishReleasesMarker,
+                                                                                    columnMarkerReleasesPreJoinStart, buildWaitsInColumnMarker
     };
 
     private static final Injections.Counter buildCounter = Injections.newCounter("buildCounter")
@@ -183,7 +193,8 @@ public class NodeStartupTest extends SAITester
         PRE_JOIN_RUNS_AFTER_BUILD(preJoinWaitsForBuild, buildReleasesPreJoin),
         PRE_JOIN_RUNS_BEFORE_BUILD(buildWaitsForPreJoin, preJoinReleasesBuild),
         PRE_JOIN_RUNS_MID_BUILD(preJoinStartWaitsMidBuild, midBuildReleasesPreJoinStart, midBuildWaitsPreJoinFinish, preJoinFinishReleasesMidBuild),
-        PRE_JOIN_RUNS_AFTER_GROUP_MARKER(preJoinStartWaitsForMarker, markerReleasesPreJoinStart, buildWaitsAfterMarker, preJoinFinishReleasesMarker);
+        PRE_JOIN_RUNS_AFTER_GROUP_MARKER(preJoinStartWaitsForMarker, markerReleasesPreJoinStart, buildWaitsAfterMarker, preJoinFinishReleasesMarker),
+        PRE_JOIN_RUNS_DURING_COLUMN_MARKER(preJoinStartWaitsForMarker, columnMarkerReleasesPreJoinStart, buildWaitsInColumnMarker, preJoinFinishReleasesMarker);
 
         private final Injection[] injections;
 
@@ -239,6 +250,7 @@ public class NodeStartupTest extends SAITester
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.ALL_EMPTY, StartupTaskRunOrder.PRE_JOIN_RUNS_AFTER_BUILD, 1, 1, 1, DOCS });
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.ALL_EMPTY, StartupTaskRunOrder.PRE_JOIN_RUNS_MID_BUILD, 1, 1, 1, DOCS });
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.ALL_EMPTY, StartupTaskRunOrder.PRE_JOIN_RUNS_AFTER_GROUP_MARKER, 1, 1, 1, DOCS });
+        scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.ALL_EMPTY, StartupTaskRunOrder.PRE_JOIN_RUNS_DURING_COLUMN_MARKER, 1, 1, 1, DOCS });
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.PER_SSTABLE_INCOMPLETE, StartupTaskRunOrder.PRE_JOIN_RUNS_BEFORE_BUILD, 1, 1, 1, DOCS });
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.PER_SSTABLE_INCOMPLETE, StartupTaskRunOrder.PRE_JOIN_RUNS_AFTER_BUILD, 1, 1, 1, DOCS });
         scenarios.add( new Object[] { Populator.INDEXABLE_ROWS, IndexStateOnRestart.PER_SSTABLE_INCOMPLETE, StartupTaskRunOrder.PRE_JOIN_RUNS_MID_BUILD, 1, 1, 1, DOCS });
