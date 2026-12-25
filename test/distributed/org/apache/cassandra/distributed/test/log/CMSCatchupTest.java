@@ -19,9 +19,11 @@
 package org.apache.cassandra.distributed.test.log;
 
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
+import org.awaitility.Awaitility;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
@@ -30,11 +32,43 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.sequences.AddToCMS;
 
 @RequiresClusterMetadataService
 public class CMSCatchupTest extends TestBaseImpl
 {
+    /**
+     * A node that misses an entry of the metadata log fetches it when it gets a later one.
+     */
+    @Test
+    public void testCatchupAfterMissedReplication() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(2).start()))
+        {
+            cluster.schemaChange(withKeyspace("create table %s.tbl (id int primary key)"));
+
+            // node2 misses one entry, and no message but the replication of a later one can tell it that it is behind
+            AtomicBoolean dropReplication = new AtomicBoolean(true);
+            cluster.filters().inbound().from(1).to(2).messagesMatching((from, to, message) -> {
+                if (message.verb() == Verb.TCM_REPLICATION.id)
+                    return dropReplication.getAndSet(false);
+                return message.verb() != Verb.TCM_FETCH_PEER_LOG_RSP.id;
+            }).drop();
+            cluster.coordinator(1).execute(withKeyspace("alter table %s.tbl with comment = 'missed'"), ConsistencyLevel.ONE);
+            Awaitility.await().atMost(30, TimeUnit.SECONDS).until(() -> !dropReplication.get());
+            cluster.coordinator(1).execute(withKeyspace("alter table %s.tbl with comment = 'replicated'"), ConsistencyLevel.ONE);
+
+            long epoch = epoch(cluster, 1);
+            Awaitility.await().atMost(30, TimeUnit.SECONDS).until(() -> epoch(cluster, 2) == epoch);
+        }
+    }
+
+    private static long epoch(Cluster cluster, int node)
+    {
+        return cluster.get(node).callOnInstance(() -> ClusterMetadata.current().epoch.getEpoch());
+    }
+
     @Test
     public void testCMSCatchup() throws Exception
     {

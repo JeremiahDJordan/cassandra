@@ -21,6 +21,8 @@ package org.apache.cassandra.tcm.log;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.google.common.collect.ImmutableList;
 
@@ -36,6 +38,7 @@ import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
@@ -267,6 +270,7 @@ public class LogState
     {
         private static final Logger logger = LoggerFactory.getLogger(ReplicationHandler.class);
         private final LocalLog log;
+        private final AtomicBoolean isCheckScheduled = new AtomicBoolean();
 
         public ReplicationHandler(LocalLog log)
         {
@@ -277,6 +281,18 @@ public class LogState
         {
             logger.info("Received logstate {} from {}", message.payload, message.from());
             log.append(message.payload);
+            // The missing entries may still arrive. If not, nothing else may tell this node about them, as messages of
+            // versions before 6.0 don't have the epoch.
+            if (log.hasGaps() && isCheckScheduled.compareAndSet(false, true))
+                ScheduledExecutors.optionalTasks.schedule(() -> fetchMissing(message.from()), 1, TimeUnit.SECONDS);
+        }
+
+        private void fetchMissing(InetAddressAndPort from)
+        {
+            isCheckScheduled.set(false);
+            Optional<Epoch> latest = log.highestPending();
+            if (latest.isPresent() && log.hasGaps())
+                ClusterMetadataService.instance().fetchLogFromPeerOrCMSAsync(ClusterMetadata.current(), from, latest.get());
         }
     }
 
