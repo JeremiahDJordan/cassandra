@@ -834,7 +834,7 @@ public class PartitionUpdate extends AbstractBTreePartition
                     TCMMetrics.instance.coordinatorBehindSchema.mark();
                     throw new CoordinatorBehindException(e.getMessage(), e);
                 }
-                throw e;
+                throw new UnknownTableException(e.getMessage(), e.id, remoteVersion);
             }
             UnfilteredRowIteratorSerializer.Header header = UnfilteredRowIteratorSerializer.serializer.deserializeHeader(tableMetadata, null, in, version, flag);
             return deserialize(header, remoteVersion, tableMetadata, in, version, flag);

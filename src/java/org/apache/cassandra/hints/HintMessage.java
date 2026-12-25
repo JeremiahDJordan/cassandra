@@ -28,13 +28,17 @@ import javax.annotation.Nullable;
 import com.google.common.primitives.Ints;
 
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.exceptions.CoordinatorBehindException;
+import org.apache.cassandra.exceptions.IncompatibleSchemaException;
 import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.TrackedDataInputPlus;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.UUIDSerializer;
 
 /**
@@ -150,22 +154,45 @@ public final class HintMessage implements SerializableHintMessage
          * It's not an exceptional scenario to have a hints file streamed that have partition updates for tables
          * that don't exist anymore. We want to handle that case gracefully instead of dropping the connection for every
          * one of them.
+         *
+         * If this node doesn't know a table or a version of it yet, because it is behind the sender, the hint fails with an
+         * IncompatibleSchemaException. This node then catches up, and the sender keeps the hint and sends it again.
          */
         public HintMessage deserialize(DataInputPlus in, int version) throws IOException
         {
             UUID hostId = UUIDSerializer.serializer.deserialize(in, version);
 
             long hintSize = in.readUnsignedVInt();
+            return deserializeHint(hostId, hintSize, in, version);
+        }
+
+        static HintMessage deserializeHint(UUID hostId, long hintSize, DataInputPlus in, int version) throws IOException
+        {
             TrackedDataInputPlus countingIn = new TrackedDataInputPlus(in);
             try
             {
-                return new HintMessage(hostId, Hint.serializer.deserialize(countingIn, version));
+                Hint hint = Hint.serializer.deserialize(countingIn, version);
+                for (PartitionUpdate update : hint.mutation.getPartitionUpdates())
+                {
+                    if (update.serializedAtEpoch != null && update.serializedAtEpoch.isAfter(update.metadata().epoch))
+                        throw new IncompatibleSchemaException(String.format("Hint for %s is from epoch %s, but was decoded with the table's version from epoch %s",
+                                                                            update.metadata(), update.serializedAtEpoch, update.metadata().epoch));
+                }
+                return new HintMessage(hostId, hint);
             }
             catch (UnknownTableException | CoordinatorBehindException e)
             {
-                TableId id = ((UnknownTableException) (e instanceof CoordinatorBehindException ? e.getCause() : e)).id;
+                boolean isDropped = e instanceof CoordinatorBehindException;
+                UnknownTableException unknown = (UnknownTableException) (isDropped ? e.getCause() : e);
+                // Only an epoch of the metadata log tells a table that was dropped from one that is new to this node. A node
+                // before 6.0 has none, and neither has one that is upgraded until the metadata log is initialized.
+                boolean isNew = !isDropped && unknown.epoch != null && unknown.epoch.isEqualOrAfter(Epoch.FIRST);
+                // The table is known by now if this node caught up while it decoded the hint.
+                if (isNew || Schema.instance.getTableMetadata(unknown.id) != null)
+                    throw unknown;
+
                 in.skipBytes(Ints.checkedCast(hintSize - countingIn.getBytesRead()));
-                return new HintMessage(hostId, id);
+                return new HintMessage(hostId, unknown.id);
             }
         }
     }
