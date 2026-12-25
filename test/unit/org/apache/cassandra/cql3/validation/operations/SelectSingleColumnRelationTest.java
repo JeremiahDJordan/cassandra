@@ -55,6 +55,19 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
+    public void testInvalidListElementRelation() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int PRIMARY KEY, b list<int>, c frozen<list<int>>)");
+
+        assertInvalidMessage("Indexes on list entries (b[index] = value) are not supported.",
+                             "SELECT * FROM %s WHERE b[0] = 1 ALLOW FILTERING");
+        assertInvalidMessage("Indexes on list entries (b[index] = value) are not supported.",
+                             "SELECT * FROM %s WHERE b[?] != ? ALLOW FILTERING", 0, 1);
+        assertInvalidMessage("Indexes on list entries (c[index] = value) are not supported.",
+                             "SELECT * FROM %s WHERE a = 0 AND c[0] = 1 ALLOW FILTERING");
+    }
+
+    @Test
     public void testInvalidCollectionNonEQRelation() throws Throwable
     {
         createTable("CREATE TABLE %s (a int PRIMARY KEY, b set<int>, c int)");
