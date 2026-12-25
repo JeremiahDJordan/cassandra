@@ -217,7 +217,7 @@ public class ReadDataSerializer implements IVersionedSerializer<ReadData>
                 PartialDeps deps = DepsSerializers.partialDeps.deserialize(in);
                 FullRoute<?> route = KeySerializers.fullRoute.deserialize(in);
                 Writes writes = hasWrites ? CommandSerializers.writes.deserialize(in, version) : null;
-                return ApplyThenWaitUntilApplied.SerializerSupport.create(txnId, scope, minEpoch, executeAt, route, txn, deps, writes, TxnDataResult.PERSISTABLE);
+                return ApplyThenWaitUntilApplied.SerializerSupport.create(txnId, scope, minEpoch, executeAt, executeAtEpoch, route, txn, deps, writes, TxnDataResult.PERSISTABLE);
             }
         }
     }
