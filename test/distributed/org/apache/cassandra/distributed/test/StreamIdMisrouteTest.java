@@ -18,10 +18,9 @@
 
 package org.apache.cassandra.distributed.test;
 
-import java.util.ArrayList;
 import java.util.Collections;
-import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -58,6 +57,7 @@ import static org.apache.cassandra.config.DatabaseDescriptor.getNativeTransportP
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Regression test for CASSANDRA-21508. A coordinator that load-sheds a request which waited past its
@@ -93,6 +93,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 public class StreamIdMisrouteTest extends TestBaseImpl
 {
     private static final int TIMED_OUT_STREAM_ID = 42; // any non-zero id; before the fix the reply was forced to 0
+    private static final String PENDING_REQUESTS = "org.apache.cassandra.metrics.ThreadPools.PendingTasks.transport.Native-Transport-Requests";
 
     @BeforeClass
     public static void initClientSide()
@@ -111,7 +112,7 @@ public class StreamIdMisrouteTest extends TestBaseImpl
     public void loadShedErrorIsStampedWithRequestStreamId() throws Throwable
     {
         try (Cluster cluster = init(Cluster.build().withNodes(1)
-                                           .withInstanceInitializer(SlowSelect::install)
+                                           .withInstanceInitializer(BlockedSelect::install)
                                            .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL)
                                                                        // one NTR thread so a slow query blocks the queue head
                                                                        .set("native_transport_max_threads", 1)
@@ -127,37 +128,33 @@ public class StreamIdMisrouteTest extends TestBaseImpl
             ExecutorService executor = Executors.newCachedThreadPool();
 
             // Two independent connections. A SimpleClient's response queue is a SynchronousQueue, so
-            // concurrent execute() calls on ONE client would race; we use one client to build the
-            // backlog and a second, dedicated client for the request whose stream id we assert on.
-            try (SimpleClient filler = SimpleClient.builder(host.address, host.port)
-                                                   .protocolVersion(ProtocolVersion.V5).build().connect(false);
+            // concurrent execute() calls on ONE client would race; we use one client to block the
+            // worker and a second, dedicated client for the request whose stream id we assert on.
+            try (SimpleClient blocker = SimpleClient.builder(host.address, host.port)
+                                                    .protocolVersion(ProtocolVersion.V5).build().connect(false);
                  SimpleClient victim = SimpleClient.builder(host.address, host.port)
                                                    .protocolVersion(ProtocolVersion.V5).build().connect(false))
             {
-                // Warm up both connections while the server is still fast.
-                filler.execute(query(withKeyspace("SELECT * FROM %s.tbl"), 1));
-                victim.execute(query(withKeyspace("SELECT * FROM %s.tbl"), 1));
+                // From here the first non-internal SELECT that is executed blocks the single NTR worker.
+                cluster.get(1).runOnInstance(() -> Assert.assertTrue(BlockedSelect.enabled.compareAndSet(false, true)));
 
-                // From here every non-internal SELECT sleeps 1s, far past the 150ms queue deadline.
-                cluster.get(1).runOnInstance(() -> Assert.assertTrue(SlowSelect.enabled.compareAndSet(false, true)));
+                // On a busy host a query can wait past the deadline and be shed itself, so repeat it.
+                executor.submit(() -> {
+                    while (!cluster.get(1).callOnInstance(() -> BlockedSelect.blocked.get()))
+                        blocker.execute(query(withKeyspace("SELECT * FROM %s.tbl"), 1), false);
+                });
+                await().atMost(30, TimeUnit.SECONDS).until(() -> cluster.get(1).callOnInstance(() -> BlockedSelect.blocked.get()));
 
-                // Saturate the single NTR worker and pile several requests behind it, so anything
-                // enqueued now waits well beyond native_transport_timeout before a worker frees up.
-                List<Future<?>> backlog = new ArrayList<>();
-                for (int i = 0; i < 8; i++)
-                {
-                    int streamId = 10 + i;
-                    backlog.add(executor.submit(() ->
-                                                filler.execute(query(withKeyspace("SELECT * FROM %s.tbl"), streamId), false)));
-                }
-
-                // Let the backlog form and the queue-time clock run past the 150ms deadline.
-                TimeUnit.MILLISECONDS.sleep(800);
-
-                // This request enqueues behind a queue that is already older than the deadline, so the
-                // worker load-sheds it immediately when it is dequeued. It goes out on stream id 42.
-                Message.Response shed =
-                victim.execute(query(withKeyspace("SELECT * FROM %s.tbl"), TIMED_OUT_STREAM_ID), false);
+                // This request is queued until the worker is released past the 150ms deadline, so the worker
+                // load-sheds it immediately when it is dequeued. It goes out on stream id 42.
+                Future<Message.Response> response =
+                executor.submit(() -> victim.execute(query(withKeyspace("SELECT * FROM %s.tbl"), TIMED_OUT_STREAM_ID), false));
+                await().atMost(30, TimeUnit.SECONDS).until(() -> (int) cluster.get(1).metrics().getGauge(PENDING_REQUESTS) == 1);
+                TimeUnit.MILLISECONDS.sleep(200);
+                // a reply that comes after its query timed out in the client would block the close of the client
+                blocker.close();
+                cluster.get(1).runOnInstance(() -> BlockedSelect.release.countDown());
+                Message.Response shed = response.get(30, TimeUnit.SECONDS);
 
                 Assert.assertTrue("Expected an OVERLOADED error, got: " + shed,
                                   shed instanceof ErrorMessage
@@ -168,22 +165,10 @@ public class StreamIdMisrouteTest extends TestBaseImpl
                 Assert.assertEquals("Load-shed OVERLOADED error should carry the request's own stream id (" +
                                     TIMED_OUT_STREAM_ID + ')',
                                     TIMED_OUT_STREAM_ID, shed.getSource().header.streamId);
-
-                // Drain the backlog so the connection can close cleanly.
-                cluster.get(1).runOnInstance(() -> SlowSelect.enabled.set(false));
-                for (Future<?> f : backlog)
-                {
-                    try
-                    {
-                        f.get(30, TimeUnit.SECONDS);
-                    }
-                    catch (Exception ignored)
-                    { /* shed/timed out */ }
-                }
             }
             finally
             {
-                cluster.get(1).runOnInstance(() -> SlowSelect.enabled.set(false));
+                cluster.get(1).runOnInstance(() -> BlockedSelect.release.countDown());
                 executor.shutdownNow();
             }
         }
@@ -225,18 +210,20 @@ public class StreamIdMisrouteTest extends TestBaseImpl
     }
 
     /**
-     * ByteBuddy interceptor that makes client-issued SELECTs sleep past the queue deadline, so a
-     * request queued behind one is load-shed by Dispatcher. Mirrors OverloadTest.SlowSelect.
+     * ByteBuddy interceptor that blocks a client-issued SELECT, and with it the worker, until it is released, so
+     * that a request queued behind it waits past the queue deadline and is load-shed by Dispatcher.
      */
-    public static class SlowSelect
+    public static class BlockedSelect
     {
         static final AtomicBoolean enabled = new AtomicBoolean(false);
+        static final AtomicBoolean blocked = new AtomicBoolean(false);
+        static final CountDownLatch release = new CountDownLatch(1);
 
         static void install(ClassLoader cl, int nodeNumber)
         {
             new ByteBuddy().rebase(SelectStatement.class)
                            .method(named("execute").and(takesArguments(QueryState.class, QueryOptions.class, Dispatcher.RequestTime.class)))
-                           .intercept(MethodDelegation.to(SlowSelect.class))
+                           .intercept(MethodDelegation.to(BlockedSelect.class))
                            .make()
                            .load(cl, ClassLoadingStrategy.Default.INJECTION);
         }
@@ -247,7 +234,10 @@ public class StreamIdMisrouteTest extends TestBaseImpl
                                                  @SuperCall Callable<ResultMessage.Rows> zuper) throws Exception
         {
             if (enabled.get() && !state.getClientState().isInternal)
-                TimeUnit.SECONDS.sleep(1);
+            {
+                blocked.set(true);
+                release.await(60, TimeUnit.SECONDS);
+            }
             return zuper.call();
         }
     }
