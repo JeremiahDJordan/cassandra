@@ -23,6 +23,7 @@ import java.util.HashMap;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 
 import static org.junit.Assert.assertEquals;
@@ -320,6 +321,23 @@ public class CollectionIndexingTest extends SAITester.Versioned
             assertRows(execute("SELECT id FROM %s WHERE text_map CONTAINS 'v1'"));
             assertRows(execute("SELECT id FROM %s WHERE text_map NOT CONTAINS 'v1'"), row(1), row(2));
         });
+    }
+
+    /**
+     * The last element of each row is over the size limit of a term, so only the others are indexed.
+     */
+    @Test
+    public void indexListsThatEndWithTooLargeTerm()
+    {
+        createTable("CREATE TABLE %s (pk int primary key, value list<text>)");
+        String large = "x".repeat(IndexContext.MAX_STRING_TERM_SIZE + 1);
+        execute("INSERT INTO %s (pk, value) VALUES (?, ?)", 1, Arrays.asList("v1", large));
+        execute("INSERT INTO %s (pk, value) VALUES (?, ?)", 2, Arrays.asList("v1", "v2", large));
+        flush();
+
+        createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex'");
+
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE value CONTAINS 'v1'"), row(1), row(2));
     }
 
     private void createPopulatedMap()
