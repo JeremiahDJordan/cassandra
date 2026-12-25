@@ -1150,7 +1150,7 @@ public class CompactionStrategyManager implements INotificationConsumer
         readLock.lock();
         try
         {
-            Directories.DataDirectory[] locations = cfs.getDirectories().getWriteableLocations();
+            Directories.DataDirectory[] locations = currentBoundaries.directories.toArray(new Directories.DataDirectory[0]);
             if (partitionSSTablesByTokenRange)
             {
                 for (AbstractStrategyHolder holder : holders)
