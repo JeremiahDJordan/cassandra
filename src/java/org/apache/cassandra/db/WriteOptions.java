@@ -72,6 +72,11 @@ public enum WriteOptions
     FOR_ACCORD_APPLY(false, true, false, null, false),
 
     /**
+     * The view updates of a write that Accord applies aren't in its journal, so they need the commit log.
+     */
+    FOR_ACCORD_VIEW_UPDATE(true, true, false, null, false),
+
+    /**
      * Paxos commit must write to commit log, independent of keyspace settings.
      *
      * It can also used paired view replication, since we can ensure it's the first time the

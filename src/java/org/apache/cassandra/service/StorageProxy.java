@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -37,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
@@ -74,6 +76,7 @@ import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.MutationExceededMaxSizeException;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
@@ -95,6 +98,7 @@ import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.view.ViewUtils;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.CDCWriteException;
 import org.apache.cassandra.exceptions.CasWriteTimeoutException;
 import org.apache.cassandra.exceptions.CasWriteUnknownResultException;
 import org.apache.cassandra.exceptions.CoordinatorBehindException;
@@ -1782,7 +1786,8 @@ public class StorageProxy implements StorageProxyMBean
 
             if (StorageService.instance.isStarting() || StorageService.instance.isJoining() || StorageService.instance.isMoving())
             {
-                BatchlogManager.store(Batch.createLocal(batchUUID, FBUtilities.timestampMicros(), mutations), writeOptions);
+                Batch batch = Batch.createLocal(batchUUID, FBUtilities.timestampMicros(), mutations);
+                applyViewUpdates(options -> BatchlogManager.store(batch, options), mutations, writeOptions);
             }
             else
             {
@@ -1827,7 +1832,7 @@ public class StorageProxy implements StorageProxyMBean
                     {
                         try
                         {
-                            mutation.apply(writeOptions);
+                            applyViewUpdates(mutation::apply, Collections.singleton(mutation), writeOptions);
                             nonLocalMutations.remove(mutation);
                             // won't trigger cleanup
                             cleanup.decrement();
@@ -1856,7 +1861,10 @@ public class StorageProxy implements StorageProxyMBean
 
                 // Apply to local batchlog memtable in this thread
                 if (!nonLocalMutations.isEmpty())
-                    BatchlogManager.store(Batch.createLocal(batchUUID, FBUtilities.timestampMicros(), nonLocalMutations), writeOptions);
+                {
+                    Batch batch = Batch.createLocal(batchUUID, FBUtilities.timestampMicros(), nonLocalMutations);
+                    applyViewUpdates(options -> BatchlogManager.store(batch, options), nonLocalMutations, writeOptions);
+                }
 
                 // Perform remote writes
                 if (!wrappers.isEmpty())
@@ -1868,6 +1876,36 @@ public class StorageProxy implements StorageProxyMBean
             final long endTime = nanoTime();
             metrics.viewWriteMetrics.executionTimeMetrics.addNano(endTime - startTime);
             metrics.viewWriteMetrics.serviceTimeMetrics.addNano(endTime - requestTime.startedAtNanos());
+        }
+    }
+
+    /**
+     * Applies view updates with the options of their base mutation. Accord only replays a base mutation until its table is
+     * flushed, so its view updates need the commit log. As the base mutation can't be refused any more, updates that the
+     * commit log doesn't take are applied without it.
+     */
+    private static void applyViewUpdates(Consumer<WriteOptions> apply, Collection<Mutation> mutations, WriteOptions writeOptions)
+    {
+        String keyspaceName = mutations.iterator().next().getKeyspaceName();
+        if (writeOptions != WriteOptions.FOR_ACCORD_APPLY || !Keyspace.open(keyspaceName).getMetadata().params.durableWrites)
+        {
+            apply.accept(writeOptions);
+            return;
+        }
+
+        try
+        {
+            apply.accept(WriteOptions.FOR_ACCORD_VIEW_UPDATE);
+        }
+        catch (MutationExceededMaxSizeException | CDCWriteException e)
+        {
+            Set<String> views = new HashSet<>();
+            for (Mutation mutation : mutations)
+                for (PartitionUpdate update : mutation.getPartitionUpdates())
+                    views.add(update.metadata().name);
+            logger.warn("Applying updates of materialized views {} in keyspace {} without the commit log, so a crash can lose them: {}",
+                        views, keyspaceName, e.getMessage());
+            apply.accept(writeOptions);
         }
     }
 
