@@ -105,7 +105,7 @@ public class AssureSufficientLiveNodesTest extends CassandraTestBase
             String rack = "rake" + ip.addressBytes[1];
             ClusterMetadataTestHelper.addEndpoint(ip, new Murmur3Partitioner.LongToken(i), dc, rack);
         }
-        // Need to register the local endpoint as ReplicaLayout::for(Range|Token)ReadLiveSorted sorts replicas by proximity to
+        // Need to register the local endpoint as ReplicaPlans::for(Range)Read sorts replicas by proximity to
         // the local node. We use constants from SimpleSnitch to preserve previous test behaviour
         InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
         ClusterMetadataTestHelper.register(local, SimpleLocationProvider.LOCATION);
