@@ -16,7 +16,10 @@
 
 package org.apache.cassandra.index.sai;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Random;
 import java.util.Set;
@@ -24,6 +27,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import com.google.common.base.Predicates;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -40,6 +44,8 @@ import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
@@ -51,8 +57,18 @@ import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.TOCComponent;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.RangesAtEndpoint;
+import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.streaming.PreviewKind;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.TimeUUID;
+import org.apache.cassandra.utils.concurrent.Refs;
 
+import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -150,12 +166,31 @@ public class IndexBuildDuringCompactionTest extends SAITester
     }
 
     /**
-     * An index created while a major compaction completes its result, which its writer created without the index, must not
-     * become queryable without that result. The initial build waits for the compaction, and then builds the index on the
-     * result.
+     * An index created while an operation that rewrites sstables completes its result, which its writer created without
+     * the index, must not become queryable without that result. The initial build waits for the operation, and then
+     * builds the index on the result.
      */
     @Test
     public void testIndexCreatedWhileMajorCompactionCompletes() throws Throwable
+    {
+        testIndexCreatedWhileResultIsCompleted(ColumnFamilyStore::forceMajorCompaction);
+    }
+
+    @Test
+    public void testIndexCreatedWhileCleanupCompletes() throws Throwable
+    {
+        // this node owns all ranges, so the cleanup keeps all rows
+        StorageService.instance.getTokenMetadata().updateNormalToken(DatabaseDescriptor.getPartitioner().getMinimumToken(), FBUtilities.getBroadcastAddressAndPort());
+        testIndexCreatedWhileResultIsCompleted(cfs -> CompactionManager.instance.forceUserDefinedCleanup(cfs.getLiveSSTables().iterator().next().getFilename()));
+    }
+
+    @Test
+    public void testIndexCreatedWhileAnticompactionCompletes() throws Throwable
+    {
+        testIndexCreatedWhileResultIsCompleted(IndexBuildDuringCompactionTest::anticompact);
+    }
+
+    private void testIndexCreatedWhileResultIsCompleted(Consumer<ColumnFamilyStore> operation) throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int)");
         disableCompaction();
@@ -164,23 +199,48 @@ public class IndexBuildDuringCompactionTest extends SAITester
         waitForTableIndexesQueryable();
         writeSSTables();
 
-        Injections.Barrier holdCompaction = holdCompactionBeforeItCompletesItsResult();
-        CompletableFuture<Void> compaction = CompletableFuture.runAsync(cfs::forceMajorCompaction);
-        waitForAssert(() -> assertThat(holdCompaction.getCount()).isEqualTo(1), 60, TimeUnit.SECONDS);
+        Injections.Barrier holdResult = holdCompactionBeforeItCompletesItsResult();
+        CompletableFuture<Void> rewrite = CompletableFuture.runAsync(() -> operation.accept(cfs));
+        waitForAssert(() -> assertThat(holdResult.getCount()).isEqualTo(1), 60, TimeUnit.SECONDS);
 
         String index = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "w"));
-        // the initial build of the new index is over, or waits for the compaction it has stopped
+        // the initial build of the new index is over, or waits for the operation it has stopped
         waitForAssert(() -> assertThat(!cfs.indexManager.isIndexBuilding(index)
-                                       || CompactionManager.instance.active.getTableOperations().stream().anyMatch(TableOperation::isStopRequested)).isTrue(),
+                                       || CompactionManager.instance.active.getTableOperations().stream().anyMatch(op -> op.isStopRequested() && op.getProgress().metadata().id.equals(cfs.metadata.id))).isTrue(),
                       60, TimeUnit.SECONDS);
-        holdCompaction.countDown();
-        holdCompaction.disable();
-        compaction.get(60, TimeUnit.SECONDS);
+        holdResult.countDown();
+        holdResult.disable();
+        rewrite.get(60, TimeUnit.SECONDS);
         waitForAssert(() -> assertThat(cfs.indexManager.isIndexBuilding(index)).isFalse(), 60, TimeUnit.SECONDS);
 
         assertThat(cfs.indexManager.isIndexQueryable(index)).isTrue();
         assertAllRowsFound("v", SSTABLES * ROWS_PER_SSTABLE);
         assertAllRowsFound("w", SSTABLES * ROWS_PER_SSTABLE);
+    }
+
+    private static void anticompact(ColumnFamilyStore cfs)
+    {
+        Range<Token> range = new Range<>(DatabaseDescriptor.getPartitioner().getMinimumToken(),
+                                         DatabaseDescriptor.getPartitioner().getToken(ByteBufferUtil.bytes(0)));
+        Collection<SSTableReader> sstables = cfs.getLiveSSTables();
+        TimeUUID session = nextTimeUUID();
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(sstables, OperationType.ANTICOMPACTION);
+             Refs<SSTableReader> refs = Refs.ref(sstables))
+        {
+            InetAddressAndPort endpoint = FBUtilities.getBroadcastAddressAndPort();
+            ActiveRepairService.instance().registerParentRepairSession(session, endpoint, Collections.singletonList(cfs), Collections.singleton(range),
+                                                                       true, 1000, false, PreviewKind.NONE);
+            RangesAtEndpoint replicas = RangesAtEndpoint.builder(endpoint).add(Replica.fullReplica(endpoint, range)).build();
+            CompactionManager.instance.performAnticompaction(cfs, replicas, refs, txn, session, () -> false);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+        finally
+        {
+            ActiveRepairService.instance().removeParentRepairSession(session);
+        }
     }
 
     /**
