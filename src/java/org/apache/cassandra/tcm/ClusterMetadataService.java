@@ -517,14 +517,16 @@ public class ClusterMetadataService
     {
         ClusterMetadata metadata = ClusterMetadata.current();
         Set<NodeId> excludedNodes = new HashSet<>(resolveIgnoredEndpoints(metadata, ignoredEndpoints));
+        Set<NodeId> downNodes = new HashSet<>();
         Set<NodeId> allJoinedNodes = Sets.newHashSetWithExpectedSize(metadata.directory.allJoinedEndpoints().size());
         for (InetAddressAndPort ep : metadata.directory.allJoinedEndpoints())
         {
             NodeId id = metadata.directory.peerId(ep);
             allJoinedNodes.add(id);
             if (!FailureDetector.instance.isAlive(ep))
-                excludedNodes.add(id);
+                downNodes.add(id);
         }
+        excludedNodes.addAll(downNodes);
 
         // Placement needs at least one candidate to work with; leaving none is rejected here because the strategy
         // itself would fail on an assertion rather than reporting anything useful.
@@ -533,6 +535,7 @@ public class ClusterMetadataService
 
         PrepareCMSReconfiguration.Complex transformation = new PrepareCMSReconfiguration.Complex(replicationParams, excludedNodes);
         transformation.verify(metadata);
+        transformation.verifyMajority(metadata, downNodes);
 
         ClusterMetadataService.instance()
                               .commit(transformation);

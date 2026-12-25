@@ -467,6 +467,8 @@ New features
 
 Upgrading
 ---------
+    - nodetool cms reconfigure is refused if one of its steps would leave the CMS without a majority of live members, or
+      if it has none already. Before, it could hang, and no other metadata change was possible either.
     - If there are tables with Accord transactions, nodetool abortbootstrap also marks the aborted node like nodetool accord
       mark_hard_removed does. If the node can't be marked, the command fails although the bootstrap has been aborted, and
       says what to do. Repeating it fails, as the node is not a member any more.

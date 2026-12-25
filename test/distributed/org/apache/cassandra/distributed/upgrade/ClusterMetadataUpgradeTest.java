@@ -128,6 +128,7 @@ public class ClusterMetadataUpgradeTest extends UpgradeTestBase
                 return metadata.directory.location(metadata.directory.peerId(node2)).rack;
             });
             assertEquals("bbb", rack);
+            cluster.get(1).nodetoolResult("cms", "reconfigure", "3").asserts().failure().errorContains("cms initialize");
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().failure();
             cluster.get(3).logs().watchFor("Initiator nodes different from ours");
             cluster.get(3).shutdown().get();
