@@ -187,6 +187,7 @@ Merged from 4.1:
  * Fix races deleting CDC files and commit log segments (CASSANDRA-19039)
  * PreV5Handlers.toFlushItem may leak memory on disconnected channel (CASSANDRA-21766)
 Merged from 4.0:
+ * Flush the tables of legacy secondary indexes before the table they index (CASSANDRA-XXXXX)
  * Refuse an unset map key in conditions, and an empty list index or unset set element in updates (CASSANDRA-XXXXX)
  * Validate only the preview kind's sstables in a sequential preview repair (CASSANDRA-XXXXX)
  * Release the buffers of a multi-frame native protocol request once it is processed (CASSANDRA-21884)
