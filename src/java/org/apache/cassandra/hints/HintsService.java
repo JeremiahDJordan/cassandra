@@ -40,6 +40,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.ReplicaLayout;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -226,8 +227,26 @@ public final class HintsService implements HintsServiceMBean
         String keyspaceName = hint.mutation().getKeyspaceName();
         Token token = hint.mutation().key().getToken();
 
-        EndpointsForToken replicas = ReplicaLayout.forTokenWriteLiveAndDown(Keyspace.open(keyspaceName), token).all();
+        return hostIdsToHint(ReplicaLayout.forTokenWriteLiveAndDown(Keyspace.open(keyspaceName), token).all());
+    }
 
+    /**
+     * Write a hint for the nodes that are taking over the hint's token from its replicas. If the data that they
+     * stream from this node was read before the hint is applied, they get the write only this way.
+     */
+    void writeForPendingReplicas(Hint hint)
+    {
+        String keyspaceName = hint.mutation().getKeyspaceName();
+        Token token = hint.mutation().key().getToken();
+
+        ReplicaLayout.ForTokenWrite replicas = ReplicaLayout.forTokenWriteLiveAndDown(Keyspace.open(keyspaceName), token);
+        // a pending replica passes nothing on, or two of them would send the hint back and forth
+        if (!replicas.pending().isEmpty() && replicas.natural().endpoints().contains(FBUtilities.getBroadcastAddressAndPort()))
+            tryWrite(hostIdsToHint(replicas.pending()), hint);
+    }
+
+    private static List<UUID> hostIdsToHint(EndpointsForToken replicas)
+    {
         // judicious use of streams: eagerly materializing probably cheaper
         // than performing filters / translations 2x extra via Iterables.filter/transform
         List<UUID> hostIds = replicas.stream()
@@ -435,13 +454,14 @@ public final class HintsService implements HintsServiceMBean
      * We should also flush the buffer if there are any hints for the node there, and close the writer (if any),
      * so that we don't leave any hint files lying around.
      *
-     * Once that is done, we can simply delete all hint files and remove the host id from the catalog.
+     * Once that is done, we can convert the hints or simply delete all hint files, and remove the host id from the catalog.
      *
      * The worst that can happen if we don't get everything right is a hints file (or two) remaining undeleted.
      *
      * @param hostId id of the node being excised
+     * @param convert whether to write the hints again for the replicas that own their tokens now
      */
-    public void excise(UUID hostId)
+    public void excise(UUID hostId, boolean convert)
     {
         HintsStore store = catalog.getNullable(hostId);
         if (store == null)
@@ -468,8 +488,11 @@ public final class HintsService implements HintsServiceMBean
         // interrupt the current dispatch session to end (if any), so that the currently dispatched file gets removed
         dispatchExecutor.interruptDispatch(store.hostId);
 
-        // delete all the hints files and remove the HintsStore instance from the map in the catalog
-        catalog.exciseStore(hostId);
+        // convert or delete all the hints files and remove the HintsStore instance from the map in the catalog
+        if (convert)
+            dispatchExecutor.convert(store, () -> catalog.exciseStore(hostId));
+        else
+            catalog.exciseStore(hostId);
     }
 
     /**
