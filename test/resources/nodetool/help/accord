@@ -24,6 +24,12 @@ SYNOPSIS
                 [(-u <username> | --username <username>)] accord mark_rejoining [--]
                 <nodeIds>
 
+        nodetool [(-h <host> | --host <host>)] [(-p <port> | --port <port>)]
+                [(-pw <password> | --password <password>)]
+                [(-pwf <passwordFilePath> | --password-file <passwordFilePath>)]
+                [(-u <username> | --username <username>)] accord mark_hard_removed
+                [--accept-data-loss] [--] <nodeIds>
+
 OPTIONS
         -h <host>, --host <host>
             Node hostname or ip address
@@ -51,3 +57,11 @@ COMMANDS
         mark_rejoining
             Mark a stale replica as being allowed to participate in durability status
             coordination again
+        mark_hard_removed
+            Continue without a dead replica that is being replaced or removed. This
+            cannot be undone, and the node must never start again
+
+            With --accept-data-loss option, Mark the nodes even if the nodes that are
+            marked can have acknowledged transactions that the remaining replicas do
+            not know. Such transactions are lost, or leave the remaining replicas with
+            different data. Do not use this if one of these nodes can be started again
