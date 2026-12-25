@@ -42,6 +42,7 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DataRateSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -426,6 +427,40 @@ public class CompactionsBytemanTest extends CQLTester
             for (File directory : cfs.getDirectoriesForFiles(sstables))
                 assertEquals(Long.valueOf(0), remainingWrites.get(directory));
         }
+    }
+
+    private static Runnable duringCompaction;
+
+    public static void runDuringCompaction()
+    {
+        Runnable runnable = duringCompaction;
+        duringCompaction = null;
+        if (runnable != null)
+            runnable.run();
+    }
+
+    @Test
+    @BMRule(name = "Flush older data after the sstables to compact were chosen",
+            targetClass = "CompactionTask$CompactionOperation",
+            targetMethod = "<init>",
+            targetLocation = "AT INVOKE getCompactionAwareWriter",
+            action = "org.apache.cassandra.db.compaction.CompactionsBytemanTest.runDuringCompaction()")
+    public void testOlderDataFlushedDuringCompaction() throws Throwable
+    {
+        createLowGCGraceTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("DELETE FROM %s USING TIMESTAMP 100 WHERE id = 1");
+        execute("INSERT INTO %s (id, val) VALUES (2, 'live') USING TIMESTAMP 100");
+        Util.flush(cfs);
+        Thread.sleep(TimeUnit.SECONDS.toMillis(2)); // let the deletion get past gc_grace_seconds
+
+        duringCompaction = () -> {
+            QueryProcessor.executeInternal(formatQuery("INSERT INTO %s (id, val) VALUES (1, 'deleted') USING TIMESTAMP 50"));
+            Util.flush(cfs);
+        };
+        cfs.forceMajorCompaction(false);
+
+        assertEmpty(execute("SELECT * FROM %s WHERE id = 1"));
     }
 
     private void createPossiblyExpiredSSTable(final ColumnFamilyStore cfs, final boolean expired) throws Throwable
