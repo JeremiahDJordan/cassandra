@@ -127,28 +127,31 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
     private static final Logger logger = LoggerFactory.getLogger(Startup.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
-    public static void initialize(Set<InetAddressAndPort> seeds) throws InterruptedException, ExecutionException, IOException, StartupException
-    {
-        initialize(seeds,
-                   p -> p,
-                   () -> MessagingService.instance().waitUntilListeningUnchecked());
-    }
-
+    /**
+     * @param replayCommitLog runs before messaging starts if the node has its own cluster metadata, otherwise at the
+     *                        end, when it has got the metadata from its peers
+     */
     public static void initialize(Set<InetAddressAndPort> seeds,
                                   Function<Processor, Processor> wrapProcessor,
+                                  Runnable replayCommitLog,
                                   Runnable initMessaging) throws InterruptedException, ExecutionException, IOException, StartupException
     {
         StartupMode mode = StartupMode.get(seeds);
         // the other modes are admitted once their peers are seen
-        if (mode != StartupMode.VOTE && mode != StartupMode.UPGRADE)
+        boolean hasMetadata = mode != StartupMode.VOTE && mode != StartupMode.UPGRADE;
+        if (hasMetadata)
             CC4UpgradeNodesPersistence.archiveIfDue();
+        Runnable replayAndInitMessaging = () -> {
+            replayCommitLog.run();
+            initMessaging.run();
+        };
         switch (mode)
         {
             case FIRST_CMS:
                 logger.info("Initializing as first CMS node in a new cluster");
                 initializeAsNonCmsNode(wrapProcessor);
                 initializeAsFirstCMSNode();
-                initMessaging.run();
+                replayAndInitMessaging.run();
                 break;
             case NORMAL:
                 logger.info("Initializing as non CMS node");
@@ -159,7 +162,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 // If null, this node has not yet registered so there will be more nothing to do here
                 if (localHostId == null)
                 {
-                    initMessaging.run();
+                    replayAndInitMessaging.run();
                 }
                 else
                 {
@@ -172,7 +175,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                         // Build temporary mappings for addressing CMS nodes who's addresses have been
                         // changed but not yet committed via the CMS or not yet been enacted locally.
                         ClusterMetadataService.instance().log().pause();
-                        initMessaging.run();
+                        replayAndInitMessaging.run();
                         while (initializeCMSLookup(nodeId, replayed) == null)
                         {
                             if (Thread.interrupted())
@@ -195,7 +198,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                     else
                     {
                         // nothing more to do, so just initialize messaging
-                        initMessaging.run();
+                        replayAndInitMessaging.run();
                     }
                 }
                 break;
@@ -245,9 +248,11 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             case BOOT_WITH_CLUSTERMETADATA:
                 String fileName = CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA.getString();
                 logger.warn("Initializing with cluster metadata from: {}", fileName);
-                reinitializeWithClusterMetadata(fileName, wrapProcessor, initMessaging);
+                reinitializeWithClusterMetadata(fileName, wrapProcessor, replayAndInitMessaging);
                 break;
         }
+        if (!hasMetadata)
+            replayCommitLog.run();
     }
 
     /**

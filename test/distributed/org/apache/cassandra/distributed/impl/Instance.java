@@ -838,6 +838,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         CassandraDaemon.disableAutoCompaction(Schema.instance.localKeyspaces().names());
         Startup.initialize(DatabaseDescriptor.getSeeds(),
                            TestProcessor::new,
+                           CassandraDaemon::replayCommitLog,
                            () -> {
                                 if (config.has(NETWORK))
                                 {
@@ -868,29 +869,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         // Start up virtual table support
         CassandraDaemon.getInstanceForTesting().setupVirtualKeyspaces();
 
-        // Replay any CommitLogSegments found on disk
-        try
-        {
-            CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP);
-            NodeId self = ClusterMetadata.current().myNodeId();
-            if (self != NodeId.UNREGISTERED)
-                AccordService.localStartup(self);
-        }
-        catch (IOException e)
-        {
-            throw new RuntimeException(e);
-        }
-
-        CassandraDaemon.getInstanceForTesting().reloadNodesAfterCommitLogReplay();
-
-        try
-        {
-            PaxosState.maybeRebuildUncommittedState();
-        }
-        catch (IOException e)
-        {
-            throw new RuntimeException(e);
-        }
+        NodeId self = ClusterMetadata.current().myNodeId();
+        if (self != NodeId.UNREGISTERED)
+            AccordService.localStartup(self);
 
         Verb.HINT_REQ.unsafeSetSerializer(DTestSerializer::new);
 
@@ -939,7 +920,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
             ClusterMetadataService cms = ClusterMetadataService.instance();
             cms.processor().fetchLogAndWait();
-            NodeId self = Register.maybeRegister();
+            self = Register.maybeRegister();
 
             RegistrationStatus.instance.onRegistration();
             if (!AccordService.isSetupOrStarting())

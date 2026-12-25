@@ -259,6 +259,8 @@ public class Nodes
 
     public void reload()
     {
+        // an update that isn't written yet, such as the host id, would be lost
+        awaitInflightUpdateCompletion();
         this.local.load();
         this.peers.load();
     }
@@ -274,9 +276,8 @@ public class Nodes
     }
 
     /**
-     * Wait for all in-flight updates to complete. Only used for testing to coordinate with other unsafe operations.
+     * Wait for all in-flight updates to complete.
      */
-    @VisibleForTesting
     public void awaitInflightUpdateCompletion()
     {
         local.awaitInflightUpdateCompletion();
