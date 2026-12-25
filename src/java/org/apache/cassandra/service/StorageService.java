@@ -176,6 +176,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.schema.ViewMetadata;
+import org.apache.cassandra.service.accord.AccordOperations;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationState;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationTarget;
@@ -1686,6 +1687,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (Gossiper.instance.isKnownEndpoint(endpoint) && FailureDetector.instance.isAlive(endpoint))
             throw new RuntimeException("Can't abort bootstrap for " + nodeId + " - it is alive");
         NodeState nodeState = metadata.directory.peerState(nodeId);
+        logger.info("Aborting bootstrap of node {} ({}) in state {}", nodeId.id(), endpoint, nodeState);
         switch (nodeState)
         {
             case REGISTERED:
@@ -1699,6 +1701,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                     ClusterMetadataService.instance().commit(new CancelInProgressSequence(nodeId));
                 }
                 ClusterMetadataService.instance().commit(new Unregister(nodeId, EnumSet.of(REGISTERED, BOOTSTRAPPING, BOOT_REPLACING), ClusterMetadataService.instance().placementProvider()));
+                AccordOperations.instance.markAborted(nodeId);
                 break;
             default:
                 throw new RuntimeException("Can't abort bootstrap for node " + nodeId + " since the state is " + nodeState);
