@@ -747,6 +747,13 @@ Upgrading
       Before, only the last function was used, and the rows were grouped by the plain values of c1. These were too
       many groups if the function returns the same for several of the values, and the right ones otherwise.
       GROUP BY k, c1, floor(c2, 1h) returns the same groups as before.
+    - A node that bootstraps, also to replace another node, fails to start if it still has no schema after waiting for
+      one, whatever -Dcassandra.skip_schema_check, -Dcassandra.skip_schema_check_for_endpoints and
+      -Dcassandra.skip_schema_check_for_versions are set to. Before, these let it join without streaming any table, and
+      its tables stayed empty until a repair. A 5.0 node doesn't get the schema from 4.0 nodes, so during an upgrade from
+      4.0 a new 5.0 node needs another 5.0 node that is up, and one of these properties to skip the 4.0 nodes. If no 5.0
+      node is up, bootstrap or replace with a 4.0 node. Remove the property once the 4.0 nodes are upgraded, as a node
+      doesn't pull schema changes from the endpoints and versions it skips.
 
 5.0.9
 =====
