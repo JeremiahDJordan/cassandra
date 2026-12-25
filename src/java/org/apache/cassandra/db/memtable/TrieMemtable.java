@@ -820,12 +820,14 @@ public class TrieMemtable extends AbstractShardedMemtable
                 }
                 finally
                 {
-                    indexer.commit();
                     updateMinTimestamp(update.stats().minTimestamp);
                     updateLiveDataSize(updater.dataSize);
                     updateCurrentOperations(update.operationCount());
 
                     stats = stats.mergeWith(update.stats());
+
+                    // The indexes write their entries on commit, when the update can be read
+                    indexer.commit();
                 }
                 this.cellDataBufferManager.opOrderGroup = null;
             }
