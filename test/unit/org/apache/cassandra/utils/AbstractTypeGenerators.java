@@ -352,6 +352,7 @@ public final class AbstractTypeGenerators
         private Gen<Integer> defaultSizeGen = VERY_SMALL_POSITIVE_SIZE_GEN;
         private Gen<Integer> vectorSizeGen, tupleSizeGen, udtSizeGen, compositeSizeGen;
         private Gen<AbstractType<?>> primitiveGen = PRIMITIVE_TYPE_GEN, compositeElementGen;
+        private boolean hasFloat = true;
         private Gen<String> userTypeKeyspaceGen = IDENTIFIER_GEN;
         private Function<Integer, Gen<AbstractType<?>>> defaultSetKeyFunc;
         private Predicate<AbstractType<?>> typeFilter = null;
@@ -374,6 +375,7 @@ public final class AbstractTypeGenerators
             udtSizeGen = other.udtSizeGen;
             compositeSizeGen = other.compositeSizeGen;
             primitiveGen = other.primitiveGen;
+            hasFloat = other.hasFloat;
             compositeElementGen = other.compositeElementGen;
             userTypeKeyspaceGen = other.userTypeKeyspaceGen;
             defaultSetKeyFunc = other.defaultSetKeyFunc;
@@ -480,6 +482,7 @@ public final class AbstractTypeGenerators
             if (!PRIMITIVE_TYPE_DATA_GENS.containsKey(instance))
                 throw new IllegalArgumentException("Type " + instance + " is not a primitive type, or PRIMITIVE_TYPE_DATA_GENS needs to add support");
             primitiveGen = filter(primitiveGen, t -> t != instance);
+            hasFloat &= instance != FloatType.instance;
             return this;
         }
 
@@ -493,6 +496,7 @@ public final class AbstractTypeGenerators
         {
             // any previous filters will be ignored...
             primitiveGen = SourceDSL.arbitrary().pick(ArrayUtils.add(remaining, first));
+            hasFloat = first == FloatType.instance || ArrayUtils.contains(remaining, FloatType.instance);
             return this;
         }
 
@@ -500,6 +504,7 @@ public final class AbstractTypeGenerators
         {
             // any previous filters will be ignored...
             primitiveGen = Objects.requireNonNull(gen);
+            hasFloat = true;
             return this;
         }
 
@@ -571,6 +576,9 @@ public final class AbstractTypeGenerators
             }
             else
                 kindGen = SourceDSL.arbitrary().enumValues(TypeKind.class);
+            // there is no element type for a vector
+            if (!hasFloat && VECTOR_FLOAT_ONLY.getBoolean())
+                kindGen = filter(kindGen, kind -> kind != TypeKind.VECTOR);
             return buildRecursive(maxDepth, maxDepth, kindGen, multiCellGen);
         }
 
