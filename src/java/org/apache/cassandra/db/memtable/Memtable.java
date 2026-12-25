@@ -223,7 +223,7 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
      * overshoot it. Nesting is identified by enterMemtableWrite() on {@link org.apache.cassandra.db.CassandraWriteContext}.
      * <p>
      * That covers the indexes that write to a table of their own, legacy 2i from
-     * {@code indexer.onInserted()}. An index that keeps its own structures instead, SAI and SASI, reaches the
+     * {@code indexer.commit()}. An index that keeps its own structures instead, SAI and SASI, reaches the
      * pool through {@link #markExtraOnHeapUsed} rather than through a put, and that call never waits.
      */
     default long checkSpaceAndPut(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)

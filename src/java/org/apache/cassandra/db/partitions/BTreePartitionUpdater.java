@@ -66,13 +66,10 @@ public class BTreePartitionUpdater implements UpdateFunction<Row, Row>, ColumnDa
 
         try
         {
-            indexer.start();
-
             return makeMergedPartition(current, update);
         }
         finally
         {
-            indexer.commit();
             reportAllocatedMemory();
         }
     }
