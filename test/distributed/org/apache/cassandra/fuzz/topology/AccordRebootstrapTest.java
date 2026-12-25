@@ -20,6 +20,7 @@ package org.apache.cassandra.fuzz.topology;
 
 import java.nio.file.Path;
 import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntPredicate;
 
@@ -51,6 +52,8 @@ import org.apache.cassandra.service.consensus.TransactionalMode;
 
 import static org.apache.cassandra.distributed.shared.ClusterUtils.waitForCMSToQuiesce;
 import static org.apache.cassandra.harry.checker.TestHelper.withRandom;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class AccordRebootstrapTest extends FuzzTestBase
 {
@@ -109,6 +112,12 @@ public class AccordRebootstrapTest extends FuzzTestBase
                 history1.writeAndValidate();
                 history2.writeAndValidate();
                 history3.writeAndValidate();
+
+                // each table is repaired on its own
+                Object[][] repairs = cluster.coordinator(1).execute("SELECT columnfamily_names FROM system_distributed.parent_repair_history", ConsistencyLevel.ALL);
+                assertTrue(repairs.length > 0);
+                for (Object[] repair : repairs)
+                    assertEquals(1, ((Set<?>) repair[0]).size());
             });
         }
     }
