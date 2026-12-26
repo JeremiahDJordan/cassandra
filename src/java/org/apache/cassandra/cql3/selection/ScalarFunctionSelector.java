@@ -18,6 +18,7 @@
 package org.apache.cassandra.cql3.selection;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -73,6 +74,15 @@ final class ScalarFunctionSelector extends AbstractFunctionSelector<ScalarFuncti
         checkTrue(fun.isMonotonic(), "Only monotonic functions are supported in the GROUP BY clause. Got: %s ", fun);
         for (int i = 0, m = argSelectors.size(); i < m; i++)
             argSelectors.get(i).validateForGroupBy();
+    }
+
+    @Override
+    public Selector copy()
+    {
+        List<Selector> argSelectorCopies = new ArrayList<>(argSelectors.size());
+        for (int i = 0, m = argSelectors.size(); i < m; i++)
+            argSelectorCopies.add(argSelectors.get(i).copy());
+        return new ScalarFunctionSelector(ProtocolVersion.CURRENT, fun, argSelectorCopies);
     }
 
     ScalarFunctionSelector(ProtocolVersion version, Function fun, List<Selector> argSelectors)
