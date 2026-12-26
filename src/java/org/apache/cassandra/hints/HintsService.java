@@ -147,7 +147,7 @@ public final class HintsService implements HintsServiceMBean
                                                                                         TimeUnit.MILLISECONDS);
 
         // periodically cleanup the expired hints
-        HintsCleanupTrigger cleanupTrigger = new HintsCleanupTrigger(catalog, dispatchExecutor);
+        HintsCleanupTrigger cleanupTrigger = new HintsCleanupTrigger(catalog, writeExecutor, dispatchExecutor);
         triggerCleanupFuture = ScheduledExecutors.optionalTasks.scheduleWithFixedDelay(cleanupTrigger, 1, 1, TimeUnit.HOURS);
 
         metrics = new HintedHandoffMetrics();
