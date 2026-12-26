@@ -167,6 +167,15 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
+    - SERIAL and LOCAL_SERIAL reads of a partition that use an index and filter on several columns go through Paxos or
+      Accord, as other serial reads of a partition do. They could return an old value before. They can time out under
+      contention, and each page has to be read within read_request_timeout instead of range_request_timeout, with Paxos
+      v1 also within cas_contention_timeout. For an aggregation the time counts until it starts its last page. With Paxos
+      v1 such reads are unavailable while the partition has more than one pending replica. On tables that use Accord or
+      migrate to it, they are refused at LOCAL_SERIAL, which Accord doesn't support. A page at another consistency level
+      can't follow one at SERIAL or LOCAL_SERIAL. During an upgrade, the next page of such a query fails if a node that
+      isn't upgraded yet serves it and an upgraded one has served the page before. Run the query again from the start.
+      (CASSANDRA-XXXXX)
     - A SELECT in a transaction that doesn't restrict the whole partition key is refused when the transaction is prepared.
       It failed at the execution before. While a table migrates to Accord, a transaction at ONE, LOCAL_ONE or NODE_LOCAL
       filters as at SERIAL, because it reads from several replicas. If it filters on several columns with a
