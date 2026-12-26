@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Sets;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,7 +40,12 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentDiscovery;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.SSTableIndexComponentsState;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IVerifier;
@@ -47,6 +53,7 @@ import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
@@ -129,7 +136,7 @@ public class SSTableImporter
                                     String keyspace = cfs.getKeyspaceName();
                                     String table = cfs.getTableName();
 
-                                    SSTableReader reader = SSTableReader.open(cfs, descriptor);
+                                    SSTableReader reader = SSTableReader.openForBatch(cfs, descriptor, entry.getValue(), cfs.metadata);
                                     StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
                                     if (group == null)
                                         throw new IllegalStateException(String.format("Missing SAI index group to import for SSTable %s on %s.%s",
@@ -210,9 +217,12 @@ public class SSTableImporter
 
                     File targetDir = getTargetDirectory(dir, oldDescriptor, entry.getValue());
                     Descriptor newDescriptor = cfs.getUniqueDescriptorFor(entry.getKey(), targetDir);
-                    maybeMutateMetadata(entry.getKey(), options);
-                    movedSSTables.add(new MovedSSTable(newDescriptor, entry.getKey(), entry.getValue()));
-                    SSTableReader sstable = SSTableReader.moveAndOpenSSTable(cfs, entry.getKey(), newDescriptor, entry.getValue(), options.copyData);
+                    Set<Component> components = options.copyData ? withoutIncompleteIndexes(oldDescriptor, entry.getValue()) : entry.getValue();
+                    if (!options.copyData)
+                        maybeMutateMetadata(entry.getKey(), options);
+                    movedSSTables.add(new MovedSSTable(newDescriptor, entry.getKey(), components));
+                    SSTableReader sstable = SSTableReader.moveAndOpenSSTable(cfs, entry.getKey(), newDescriptor, components, options.copyData,
+                                                                             () -> prepareCopy(newDescriptor, components, options));
                     newSSTablesPerDirectory.add(sstable);
                 }
                 catch (Throwable t)
@@ -329,7 +339,8 @@ public class SSTableImporter
         SSTableReader sstable = null;
         try
         {
-            sstable = SSTableReader.open(cfs, descriptor, components, cfs.metadata);
+            // only the first key is needed, and this way no missing file is made in the source directory
+            sstable = SSTableReader.openForBatch(cfs, descriptor, components, cfs.metadata);
             targetDirectory = cfs.getDirectories().getLocationForDisk(cfs.diskBoundaryManager.getDiskBoundaries(cfs).getCorrectDiskForSSTable(sstable));
         }
         finally
@@ -422,6 +433,9 @@ public class SSTableImporter
         {
             // no logging here as for moveSSTablesBack case above as logging is done in delete method
             movedSSTable.newDescriptor.getFormat().delete(movedSSTable.newDescriptor);
+            // which leaves those of storage-attached indexes
+            for (Component component : movedSSTable.components)
+                movedSSTable.newDescriptor.fileFor(component).deleteIfExists();
         }
     }
 
@@ -487,19 +501,79 @@ public class SSTableImporter
      */
     private void maybeMutateMetadata(Descriptor descriptor, Options options) throws IOException
     {
-        if (descriptor.fileFor(Components.STATS).exists())
+        if ((options.resetLevel || options.clearRepaired) && descriptor.fileFor(Components.STATS).exists())
         {
-            if (options.resetLevel)
-            {
-                descriptor.getMetadataSerializer().mutateLevel(descriptor, 0);
-            }
-            if (options.clearRepaired)
-            {
-                descriptor.getMetadataSerializer().mutateRepairMetadata(descriptor, ActiveRepairService.UNREPAIRED_SSTABLE,
-                                                                        null,
-                                                                        false);
-            }
+            descriptor.getMetadataSerializer().mutate(descriptor, "the state of an imported sstable", stats -> {
+                if (options.resetLevel)
+                    stats = stats.mutateLevel(0);
+                if (options.clearRepaired)
+                    stats = stats.mutateRepairedMetadata(ActiveRepairService.UNREPAIRED_SSTABLE, null, false);
+                return stats;
+            });
         }
+    }
+
+    /**
+     * Changes the files of a copy before its data file is there, so that a crash doesn't leave it with the metadata of
+     * the source.
+     */
+    private void prepareCopy(Descriptor descriptor, Set<Component> components, Options options)
+    {
+        try
+        {
+            if (components.contains(Components.TOC))
+            {
+                Set<Component> toc = TOCComponent.loadTOC(descriptor, false);
+                toc.removeIf(SSTableImporter::isIndexComponent);
+                toc.addAll(Sets.filter(components, SSTableImporter::isIndexComponent));
+                TOCComponent.rewriteTOC(descriptor, toc);
+            }
+            maybeMutateMetadata(descriptor, options);
+        }
+        catch (IOException | FSWriteError e)
+        {
+            throw new RuntimeException("Failed to change the metadata of " + descriptor, e);
+        }
+    }
+
+    /**
+     * Leaves out the files of storage-attached indexes that have to be built. The build writes to files that have the
+     * names of the new ones, and in the data directory they would be hard links to those of the source. A table without
+     * such an index needs none of them, and they can be of a version that this node doesn't know.
+     */
+    private Set<Component> withoutIncompleteIndexes(Descriptor descriptor, Set<Component> components)
+    {
+        if (StorageAttachedIndexGroup.getIndexGroup(cfs) == null)
+            return Sets.filter(components, component -> !isIndexComponent(component));
+
+        SSTableIndexComponentsState state = IndexComponentDiscovery.instance().discoverComponents(descriptor, cfs.metadata());
+        // the names of the complete indexes, and null if the files that they share are complete
+        Set<String> complete = new HashSet<>();
+        for (Component component : components)
+        {
+            Version.ParsedFileName file = Version.tryParseFileName(component.name).orElse(null);
+            if (file != null && isInUse(file, state) && (file.component == IndexComponentType.GROUP_COMPLETION_MARKER || file.component == IndexComponentType.COLUMN_COMPLETION_MARKER))
+                complete.add(file.indexName);
+        }
+
+        Set<Component> remaining = new HashSet<>();
+        for (Component component : components)
+        {
+            Version.ParsedFileName file = Version.tryParseFileName(component.name).orElse(null);
+            if (file == null || isInUse(file, state) && complete.contains(null) && complete.contains(file.indexName))
+                remaining.add(component);
+        }
+        return remaining;
+    }
+
+    private static boolean isInUse(Version.ParsedFileName file, SSTableIndexComponentsState state)
+    {
+        return file.buildId.equals(file.indexName == null ? state.perSSTableBuild() : state.perIndexBuild(file.indexName));
+    }
+
+    private static boolean isIndexComponent(Component component)
+    {
+        return component.name.startsWith(Version.SAI_DESCRIPTOR);
     }
 
     public static class Options
