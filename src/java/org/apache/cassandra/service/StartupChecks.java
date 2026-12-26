@@ -21,6 +21,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.RuntimeMXBean;
+import java.nio.file.DirectoryStream;
 import java.nio.file.FileStore;
 import java.nio.file.FileVisitResult;
 import java.nio.file.FileVisitor;
@@ -31,13 +32,12 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
@@ -396,36 +396,6 @@ public class StartupChecks
         // This value is in KB.
         private static final long MAX_RECOMMENDED_READ_AHEAD_KB_SETTING = 128;
 
-        /**
-         * Function to get the block device system path(Example: /dev/sda) from the
-         * data directories defined in cassandra config.(cassandra.yaml)
-         * @param dataDirectories list of data directories from cassandra.yaml
-         * @return Map of block device path and data directory
-         */
-        private Map<String, String> getBlockDevices(String[] dataDirectories) {
-            Map<String, String> blockDevices = new HashMap<String, String>();
-
-            for (String dataDirectory : dataDirectories)
-            {
-                try
-                {
-                    Path p = File.getPath(dataDirectory);
-                    FileStore fs = Files.getFileStore(p);
-
-                    String blockDirectory = fs.name();
-                    if(StringUtils.isNotEmpty(blockDirectory))
-                    {
-                        blockDevices.put(blockDirectory, dataDirectory);
-                    }
-                }
-                catch (IOException e)
-                {
-                    logger.warn("IO exception while reading file {}.", dataDirectory, e);
-                }
-            }
-            return blockDevices;
-        }
-
         @Override
         public void execute(StartupChecksOptions options)
         {
@@ -433,15 +403,18 @@ public class StartupChecks
                 return;
 
             String[] dataDirectories = DatabaseDescriptor.getRawConfig().data_file_directories;
-            Map<String, String> blockDevices = getBlockDevices(dataDirectories);
+            Set<String> blockDevices = new HashSet<>();
 
-            for (Map.Entry<String, String> entry: blockDevices.entrySet())
+            for (String dataDirectory : dataDirectories)
             {
-                String blockDeviceDirectory = entry.getKey();
-                String dataDirectory = entry.getValue();
                 try
                 {
-                    Path readAheadKBPath = StartupChecks.getReadAheadKBPath(blockDeviceDirectory);
+                    FileStore fileStore = Files.getFileStore(File.getPath(dataDirectory));
+                    String blockDeviceDirectory = fileStore.name();
+                    if (!blockDevices.add(blockDeviceDirectory))
+                        continue;
+
+                    Path readAheadKBPath = StartupChecks.getReadAheadKBPath(File.getPath("/"), fileStore.type(), blockDeviceDirectory);
 
                     if (readAheadKBPath == null || Files.notExists(readAheadKBPath))
                     {
@@ -453,7 +426,7 @@ public class StartupChecks
                     if (data.isEmpty())
                         continue;
 
-                    int readAheadKbSetting = Integer.parseInt(data.get(0));
+                    long readAheadKbSetting = Long.parseLong(data.get(0));
 
                     if (readAheadKbSetting > MAX_RECOMMENDED_READ_AHEAD_KB_SETTING)
                     {
@@ -465,7 +438,11 @@ public class StartupChecks
                 }
                 catch (final IOException e)
                 {
-                    logger.warn("IO exception while reading file {}.", blockDeviceDirectory, e);
+                    logger.warn("IO exception while reading the 'read_ahead_kb' setting of data directory {}.", dataDirectory, e);
+                }
+                catch (final NumberFormatException e)
+                {
+                    logger.debug("Unable to parse the 'read_ahead_kb' setting of data directory {}.", dataDirectory, e);
                 }
             }
         }
@@ -781,30 +758,63 @@ public class StartupChecks
         }
     };
 
+    /**
+     * A btrfs file system has a read-ahead setting of its own, and doesn't use those of its devices.
+     *
+     * @param root the directory with {@code dev} and {@code sys}
+     * @param mounted what the file system is on, which can also be a server or any other name
+     * @return the path of the setting, or {@code null} if it isn't known
+     */
+    @Nullable
     @VisibleForTesting
-    public static Path getReadAheadKBPath(String blockDirectoryPath)
+    static Path getReadAheadKBPath(Path root, String fileSystemType, String mounted)
     {
-        Path readAheadKBPath = null;
-
-        final String READ_AHEAD_KB_SETTING_PATH = "/sys/block/%s/queue/read_ahead_kb";
         try
         {
-            String[] blockDirComponents = blockDirectoryPath.split("/");
-            if (blockDirComponents.length >= 2 && blockDirComponents[1].equals("dev"))
-            {
-                String deviceName = blockDirComponents[2].replaceAll("[0-9]*$", "");
-                if (StringUtils.isNotEmpty(deviceName))
-                {
-                    readAheadKBPath = File.getPath(String.format(READ_AHEAD_KB_SETTING_PATH, deviceName));
-                }
-            }
+            Path devices = root.resolve("dev");
+            Path device = File.getPath(mounted).normalize();
+            if (!device.startsWith(devices))
+                return null;
+
+            // a container may not have the device
+            if (Files.exists(device))
+                device = device.toRealPath();
+            // the names in other directories, such as /dev/mapper, aren't those of the kernel
+            if (!device.getParent().equals(devices))
+                return null;
+
+            String deviceName = device.getFileName().toString();
+            return fileSystemType.equals("btrfs") ? getBtrfsReadAheadKBPath(root.resolve("sys/fs/btrfs"), deviceName)
+                                                  : getDiskReadAheadKBPath(root.resolve("sys/class/block"), deviceName);
         }
         catch (Exception e)
         {
-            logger.error("Error retrieving device path for {}.", blockDirectoryPath);
+            logger.debug("Unable to find the 'read_ahead_kb' setting of {}.", mounted, e);
+            return null;
         }
+    }
 
-        return readAheadKBPath;
+    private static Path getBtrfsReadAheadKBPath(Path btrfsDirectory, String deviceName) throws IOException
+    {
+        try (DirectoryStream<Path> fileSystems = Files.newDirectoryStream(btrfsDirectory))
+        {
+            for (Path fileSystem : fileSystems)
+            {
+                if (Files.exists(fileSystem.resolve("devices").resolve(deviceName)))
+                    return fileSystem.resolve("bdi/read_ahead_kb");
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The kernel tells which devices are partitions. Their names don't: {@code sda1} is one, and {@code nvme0n1} isn't.
+     */
+    private static Path getDiskReadAheadKBPath(Path blockDevicesDirectory, String deviceName) throws IOException
+    {
+        Path device = blockDevicesDirectory.resolve(deviceName).toRealPath();
+        Path disk = Files.exists(device.resolve("partition")) ? device.getParent() : device;
+        return blockDevicesDirectory.resolve(disk.getFileName()).resolve("queue/read_ahead_kb");
     }
 
     @VisibleForTesting
