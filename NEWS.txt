@@ -475,6 +475,11 @@ Upgrading
       written before NONE stays shared, and can expire while another element still holds the value. An element whose key
       is an empty int, uuid, timestamp or similar value (blobAsInt(0x)) keeps sharing the entry written before NONE,
       with its limitation.
+    - nodetool import builds missing storage-attached indexes even when verification is enabled. Use
+      --require-index-components to refuse SSTables without them. Verification leaves damaged index files in the
+      source directory and refuses an SSTable if its index format can't store a missing index. Even with
+      --no-verify, token verification checks the index checksums. Use --no-index-validation to skip them except
+      those of the index metadata, which are checked when an index is opened.
     - Commit logs written with direct or standard I/O, compression or encryption can use up to the new
       `commitlog_buffer_space` (the smaller of 1GiB and 1/8 of the heap by default) for the buffers of segments that
       are not yet synced, instead of `commitlog_max_compression_buffers_in_pool` (3) segments, so writes no longer wait

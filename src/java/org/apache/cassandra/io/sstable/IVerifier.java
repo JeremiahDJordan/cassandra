@@ -61,6 +61,11 @@ public interface IVerifier extends Closeable
          */
         public final boolean quick;
 
+        /**
+         * Check that the storage-attached indexes are complete and undamaged.
+         */
+        public final boolean verifyAttachedIndexes;
+
         public final Function<String, ? extends Collection<Range<Token>>> tokenLookup;
 
         private Options(boolean invokeDiskFailurePolicy,
@@ -70,6 +75,7 @@ public interface IVerifier extends Closeable
                         boolean mutateRepairStatus,
                         boolean checkOwnsTokens,
                         boolean quick,
+                        boolean verifyAttachedIndexes,
                         Function<String, ? extends Collection<Range<Token>>> tokenLookup)
         {
             this.invokeDiskFailurePolicy = invokeDiskFailurePolicy;
@@ -79,6 +85,7 @@ public interface IVerifier extends Closeable
             this.mutateRepairStatus = mutateRepairStatus;
             this.checkOwnsTokens = checkOwnsTokens;
             this.quick = quick;
+            this.verifyAttachedIndexes = verifyAttachedIndexes;
             this.tokenLookup = tokenLookup;
 
             if (validateAllRows && !extendedVerification)
@@ -96,6 +103,7 @@ public interface IVerifier extends Closeable
                    ", mutateRepairStatus=" + mutateRepairStatus +
                    ", checkOwnsTokens=" + checkOwnsTokens +
                    ", quick=" + quick +
+                   ", verifyAttachedIndexes=" + verifyAttachedIndexes +
                    '}';
         }
 
@@ -108,6 +116,7 @@ public interface IVerifier extends Closeable
             private boolean mutateRepairStatus = false; // mutating repair status can be dangerous
             private boolean checkOwnsTokens = false;
             private boolean quick = false;
+            private boolean verifyAttachedIndexes = true;
             private Function<String, ? extends Collection<Range<Token>>> tokenLookup = StorageService.instance::getLocalAndPendingRanges;
 
             public Builder invokeDiskFailurePolicy(boolean param)
@@ -152,6 +161,12 @@ public interface IVerifier extends Closeable
                 return this;
             }
 
+            public Builder verifyAttachedIndexes(boolean param)
+            {
+                this.verifyAttachedIndexes = param;
+                return this;
+            }
+
             public Builder tokenLookup(Function<String, ? extends Collection<Range<Token>>> tokenLookup)
             {
                 this.tokenLookup = tokenLookup;
@@ -160,7 +175,7 @@ public interface IVerifier extends Closeable
 
             public Options build()
             {
-                return new Options(invokeDiskFailurePolicy, extendedVerification, validateAllRows, checkVersion, mutateRepairStatus, checkOwnsTokens, quick, tokenLookup);
+                return new Options(invokeDiskFailurePolicy, extendedVerification, validateAllRows, checkVersion, mutateRepairStatus, checkOwnsTokens, quick, verifyAttachedIndexes, tokenLookup);
             }
         }
     }
