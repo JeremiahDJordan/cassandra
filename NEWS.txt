@@ -470,6 +470,12 @@ New features
 
 Upgrading
 ---------
+    - If a cluster with Accord tables is recovered with a dump of the cluster metadata (nodetool cms dump and
+      -Dcassandra.unsafe_boot_with_clustermetadata), Accord doesn't follow later changes of the schema and the
+      topology until its state is removed on all nodes. Before that, the replacement of a node fails, and after a
+      decommission the new owners can lack rows of these tables. Removing the state too early loses acknowledged
+      writes. nodetool cms dump and the start with a dump warn about it. See "Recovery of the cluster metadata" in the
+      documentation on operating Accord for the steps.
     - nodetool cms reconfigure is refused if one of its steps would leave the CMS without a majority of live members, or
       if it has none already. Before, it could hang, and no other metadata change was possible either.
     - If there are tables with Accord transactions, nodetool abortbootstrap also marks the aborted node like nodetool accord

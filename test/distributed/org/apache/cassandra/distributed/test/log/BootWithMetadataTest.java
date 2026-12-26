@@ -21,27 +21,46 @@ package org.apache.cassandra.distributed.test.log;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
+import org.apache.commons.io.FileUtils;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
+import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.tcm.CMSOperations;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.serialization.VerboseMetadataSerializer;
+import org.apache.cassandra.tools.ToolRunner;
 
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.start;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.psjava.util.AssertStatus.assertTrue;
 
 @RequiresClusterMetadataService
@@ -134,6 +153,163 @@ public class BootWithMetadataTest extends TestBaseImpl
                 });
 
             cluster.coordinator(3).execute(withKeyspace("create table %s.yy (id int primary key)"), ConsistencyLevel.ONE);
+        }
+    }
+
+    /**
+     * The node says that Accord doesn't follow the cluster metadata if it keeps its state
+     */
+    @Test
+    public void bootWithAccordStateWarnsTest() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(1)
+                                             .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                               .set("accord.enabled", true)
+                                                               .set("accord.catchup_on_start_fail_latency", "5s"))
+                                             .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'"));
+            String filename = dump(cluster.get(1));
+            long mark = cluster.get(1).logs().mark();
+            cluster.get(1).shutdown().get();
+            start(cluster.get(1), (props) -> props.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, filename));
+            assertFalse(cluster.get(1).logs().grep(mark, "After this start, Accord doesn't follow changes").getResult().isEmpty());
+        }
+    }
+
+    /**
+     * The recovery with Accord tables as documented, in which another node becomes the only member of the CMS
+     */
+    @Test
+    public void newCMSWithAccordTableTest() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(3)
+                                             .withConfig(c -> c.with(NETWORK, GOSSIP)
+                                                               .set("accord.enabled", true)
+                                                               .set("accord.catchup_on_start_fail_latency", "20s")
+                                                               .set("accord.journal.stop_marker_failure_policy", "ALLOW_UNSAFE_STARTUP"))
+                                             .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'"));
+            String filename = dump(cluster.get(2));
+            int nodeId = cluster.get(2).callOnInstance(() -> ClusterMetadata.current().myNodeId().id());
+            String resetFilename = filename + ".reset";
+            ToolRunner.invoke("tools/bin/cmsofflinetool", "resetcms", "-f", filename, "-id", String.valueOf(nodeId), "-o", resetFilename)
+                      .assertOnExitCode();
+            for (int k = 0; k < 20; k++)
+                cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, v) VALUES (?, ?)"), ConsistencyLevel.ALL, k, k);
+
+            // the journal of Accord has the only copy of the writes that weren't flushed
+            cluster.forEach(i -> i.runOnInstance(() -> assertTrue(Keyspace.open(KEYSPACE).getColumnFamilyStore("t").getLiveSSTables().isEmpty())));
+            for (int i = 1; i <= 3; i++)
+                kill(cluster.get(i));
+
+            startAll(cluster, resetFilename);
+            for (int k = 0; k < 20; k++)
+                assertRows(cluster.coordinator(1 + k % 3).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = ?"), ConsistencyLevel.SERIAL, k), row(k, k));
+
+            for (int i = 1; i <= 3; i++)
+            {
+                long mark = cluster.get(i).logs().mark();
+                cluster.get(i).shutdown().get();
+                cluster.get(i).startup();
+                assertFalse(cluster.get(i).logs().grep(mark, "Finished catchup with all quorums").getResult().isEmpty());
+            }
+
+            for (int i = 1; i <= 3; i++)
+                cluster.get(i).shutdown().get();
+            for (int i = 1; i <= 3; i++)
+                removeAccordState(cluster.get(i));
+            startAll(cluster, null);
+
+            for (int k = 0; k < 20; k++)
+                assertRows(cluster.coordinator(1 + k % 3).execute(withKeyspace("SELECT k, v FROM %s.t WHERE k = ?"), ConsistencyLevel.SERIAL, k), row(k, k));
+
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.later (k int PRIMARY KEY) WITH transactional_mode = 'full'"));
+            cluster.coordinator(3).execute(withKeyspace("INSERT INTO %s.later (k) VALUES (1)"), ConsistencyLevel.QUORUM);
+            cluster.forEach(i -> i.runOnInstance(() -> {
+                assertTrue(ClusterMetadata.current().fullCMSMembers().contains(InetAddressAndPort.getByNameUnchecked("127.0.0.2")));
+                long epoch = ClusterMetadata.current().epoch.getEpoch();
+                await().atMost(1, TimeUnit.MINUTES).until(() -> AccordService.instance().currentEpoch() >= epoch);
+            }));
+        }
+    }
+
+    /**
+     * Starts node 2, with the given cluster metadata if there is a file, and the others without waiting for it
+     */
+    private static void startAll(Cluster cluster, String filename) throws Exception
+    {
+        ExecutorService executor = Executors.newFixedThreadPool(3);
+        try
+        {
+            List<Future<?>> starts = new ArrayList<>();
+            try (WithProperties properties = new WithProperties())
+            {
+                if (filename != null)
+                    properties.set(CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA, filename);
+                Future<?> first = executor.submit(() -> cluster.get(2).startup());
+                starts.add(first);
+                // all instances see the property, so wait until node 2 has read and reset it
+                await().atMost(1, TimeUnit.MINUTES)
+                       .until(() -> first.isDone() || !CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA.isPresent());
+            }
+            starts.add(executor.submit(() -> cluster.get(1).startup()));
+            starts.add(executor.submit(() -> cluster.get(3).startup()));
+            for (Future<?> future : starts)
+                future.get(5, TimeUnit.MINUTES);
+        }
+        finally
+        {
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * The stop of an instance flushes its tables, so the files are copied before it and put back after it
+     */
+    private static void kill(IInvokableInstance instance) throws Exception
+    {
+        Path journal = Path.of(instance.config().getString("accord.journal_directory"));
+        Path root = journal.getParent();
+        Path copy = root.resolveSibling(root.getFileName() + ".killed");
+        // files can be removed during the copy
+        await().atMost(1, TimeUnit.MINUTES).ignoreExceptionsInstanceOf(IOException.class).until(() -> {
+            FileUtils.deleteDirectory(copy.toFile());
+            // the journal last, because it is never behind the tables
+            FileUtils.copyDirectory(root.toFile(), copy.toFile(), file -> !file.toPath().equals(journal));
+            FileUtils.copyDirectory(journal.toFile(), copy.resolve(root.relativize(journal)).toFile());
+            return true;
+        });
+        instance.shutdown().get();
+        PathUtils.deleteRecursive(root);
+        Files.move(copy, root);
+    }
+
+    private static String dump(IInvokableInstance instance)
+    {
+        return instance.callOnInstance(() -> {
+            try
+            {
+                return CMSOperations.instance.dumpClusterMetadata();
+            }
+            catch (IOException e)
+            {
+                throw new RuntimeException(e);
+            }
+        });
+    }
+
+    private static void removeAccordState(IInvokableInstance instance)
+    {
+        Path journal = Path.of(instance.config().getString("accord.journal_directory"));
+        PathUtils.deleteRecursive(journal);
+        PathUtils.createDirectoryIfNotExists(journal);
+        for (String directory : (String[]) instance.config().get("data_file_directories"))
+        {
+            Path state = Path.of(directory, SchemaConstants.ACCORD_KEYSPACE_NAME);
+            if (Files.exists(state))
+                PathUtils.deleteRecursive(state);
         }
     }
 }
