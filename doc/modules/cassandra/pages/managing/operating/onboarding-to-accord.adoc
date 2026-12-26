@@ -42,11 +42,18 @@ when the `transactional++_++mode` of a table is altered.
 `accord.journal_directory` holds what the node has voted for. A node that has run Accord before doesn't start without it, for
 instance because a disk isn't mounted. If the journal can't be restored, start the node once with `accord.journal.replay` set
 to `REBOOTSTRAP_INCOMPLETE`. The node then rebuilds its Accord state from the other replicas, and waits until enough of them
-are up. Remove the setting once the node has started.
+are up. Remove the setting once the node has started. Don't use the old journal again after that. If its disk is mounted
+again, empty the directory first.
 
 Snapshots don't contain the journal. If all replicas have lost it, for instance in a cluster that was restored from snapshots,
 none of them can rebuild its state from the others. Stop all clients, and start all nodes once with
-`accord.journal.stop_marker_failure_policy` set to `ALLOW_UNSAFE_STARTUP`.
+`accord.journal.stop_marker_failure_policy` set to `ALLOW_UNSAFE_STARTUP`. The replicas can differ then, as writes that one of
+them had not applied yet were only in its journal. So run `nodetool repair --full` on the tables with Accord transactions
+before the clients connect again.
+
+Don't use `ALLOW_UNSAFE_STARTUP` for a single node, as it would start without its votes. Otherwise leave
+`accord.journal.stop_marker_failure_policy` at `EXIT`, its default. With the other policies, a start
+without the disk of the journal removes what is left of the Accord state at once.
 
 === Table parameters
 
