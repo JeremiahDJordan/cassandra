@@ -22,6 +22,7 @@ package org.apache.cassandra.index;
 
 import java.util.*;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
@@ -32,6 +33,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Assume;
 
 import org.junit.Assert;
@@ -818,6 +820,27 @@ public class CustomIndexTest extends CQLTester
     }
 
     @Test
+    public void testFailing2iFlushWaitsForTableFlush() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, value int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'org.apache.cassandra.index.CustomIndexTest$BrokenCustom2IWithSlowTableFlush'");
+        execute("INSERT INTO %s (pk, value) VALUES (?, ?)", 0, 0);
+
+        try
+        {
+            flush();
+            fail("Exception should have been propagated");
+        }
+        catch (Throwable t)
+        {
+            assertTrue(t.getMessage().contains("Broken2I"));
+        }
+
+        BrokenCustom2IWithSlowTableFlush index = (BrokenCustom2IWithSlowTableFlush) getCurrentColumnFamilyStore().indexManager.listIndexes().iterator().next();
+        assertTrue("The writers were aborted while the table was still being flushed", index.partitionWritten);
+    }
+
+    @Test
     public void indexBuildingPagesLargePartitions() throws Throwable
     {
         createTable("CREATE TABLE %s(k int, c int, v int, PRIMARY KEY(k,c))");
@@ -1021,6 +1044,57 @@ public class CustomIndexTest extends CQLTester
         public Callable<?> getBlockingFlushTask()
         {
             throw new RuntimeException("Broken2I");
+        }
+    }
+
+    /**
+     * An index that fails to flush while a partition of the table is being written
+     */
+    public static class BrokenCustom2IWithSlowTableFlush extends BrokenCustom2I
+    {
+        private final CountDownLatch partitionStarted = new CountDownLatch(1);
+        private volatile boolean partitionWritten;
+
+        public BrokenCustom2IWithSlowTableFlush(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        @Override
+        public Callable<?> getBlockingFlushTask()
+        {
+            Uninterruptibles.awaitUninterruptibly(partitionStarted, 1, TimeUnit.MINUTES);
+            return super.getBlockingFlushTask();
+        }
+
+        @Override
+        public SSTableFlushObserver getFlushObserver(Descriptor descriptor, LifecycleNewTracker tracker)
+        {
+            return new SSTableFlushObserver()
+            {
+                public void begin()
+                {
+                }
+
+                public void startPartition(DecoratedKey key, long keyPosition, long keyPositionForSASI)
+                {
+                    partitionStarted.countDown();
+                    Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
+                }
+
+                public void staticRow(Row staticRow)
+                {
+                }
+
+                public void nextUnfilteredCluster(Unfiltered unfilteredCluster)
+                {
+                    partitionWritten = true;
+                }
+
+                public void complete()
+                {
+                }
+            };
         }
     }
 
