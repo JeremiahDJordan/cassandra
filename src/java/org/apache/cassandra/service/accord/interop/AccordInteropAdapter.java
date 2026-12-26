@@ -31,6 +31,7 @@ import accord.coordinate.CoordinationAdapter.Adapters.TxnAdapter;
 import accord.coordinate.ExecuteFlag.CoordinationFlags;
 import accord.coordinate.ExecutePath;
 import accord.local.Node;
+import accord.messages.Accept;
 import accord.messages.Apply;
 import accord.primitives.Ballot;
 import accord.primitives.Deps;
@@ -48,6 +49,7 @@ import org.apache.cassandra.service.accord.txn.AccordUpdate;
 import org.apache.cassandra.service.accord.txn.TxnRead;
 
 import static accord.api.ProtocolModifiers.sendMinimal;
+import static accord.coordinate.ExecutePath.FAST;
 import static accord.messages.Apply.Kind.Maximal;
 import static accord.messages.Apply.Kind.Minimal;
 
@@ -87,7 +89,7 @@ public class AccordInteropAdapter extends TxnAdapter
     @Override
     public void execute(Node node, ExclusiveAsyncExecutor executor, Topologies any, FullRoute<?> route, Ballot ballot, ExecutePath path, CoordinationFlags flags, TxnId txnId, Txn txn, Timestamp executeAt, Deps stableDeps, Deps sendDeps, BiConsumer<? super Result, Throwable> callback)
     {
-        if (!doInteropExecute(node, executor, route, ballot, txnId, txn, executeAt, stableDeps, callback))
+        if (!doInteropExecute(node, executor, route, ballot, path, txnId, txn, executeAt, stableDeps, callback))
             super.execute(node, executor, any, route, ballot, path, flags, txnId, txn, executeAt, stableDeps, sendDeps, callback);
     }
 
@@ -100,7 +102,7 @@ public class AccordInteropAdapter extends TxnAdapter
         super.persist(node, executor, any, require, sendTo, route, ballot, flags, txnId, txn, executeAt, deps, writes, result, informDurableOnDone, callback);
     }
 
-    private boolean doInteropExecute(Node node, ExclusiveAsyncExecutor executor, FullRoute<?> route, Ballot ballot, TxnId txnId, Txn txn, Timestamp executeAt, Deps deps, BiConsumer<? super Result, Throwable> callback)
+    private boolean doInteropExecute(Node node, ExclusiveAsyncExecutor executor, FullRoute<?> route, Ballot ballot, ExecutePath path, TxnId txnId, Txn txn, Timestamp executeAt, Deps deps, BiConsumer<? super Result, Throwable> callback)
     {
         // Unrecoverable repair always needs to be run by AccordInteropExecution
         AccordUpdate.Kind updateKind = AccordUpdate.kind(txn.update());
@@ -108,10 +110,18 @@ public class AccordInteropAdapter extends TxnAdapter
         if (updateKind != AccordUpdate.Kind.UNRECOVERABLE_REPAIR && (consistencyLevel == null || consistencyLevel == ConsistencyLevel.ONE || txn.read().keys().isEmpty()))
             return false;
 
+        if (path == FAST && txnId.hasPrivilegedCoordinator())
+        {
+            // A recovery invalidates the transaction if it isn't stable at its coordinator, so no other replica may be stable first.
+            // The reads don't wait for that, so take the medium or slow path, as ExecuteTxn does if it can't execute locally.
+            propose(node, executor, null, route, txnId.hasMediumPath() ? Accept.Kind.MEDIUM : Accept.Kind.SLOW, ballot, txnId, txn, executeAt, deps, callback);
+            return true;
+        }
+
         AccordInteropExecution execution;
         try
         {
-            execution = new AccordInteropExecution(node, txnId, txn, updateKind, route, ballot, executeAt, deps, callback, executor, consistencyLevel, endpointMapper);
+            execution = new AccordInteropExecution(node, txnId, txn, updateKind, route, ballot, path, executeAt, deps, callback, executor, consistencyLevel, endpointMapper);
         }
         catch (Throwable t)
         {
