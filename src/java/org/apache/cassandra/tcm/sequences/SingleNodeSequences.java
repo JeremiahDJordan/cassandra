@@ -88,6 +88,7 @@ public interface SingleNodeSequences
         checkCanDecommission(metadata);
         StorageService.instance.checkNoKeptBatches();
         AccordTopology.awaitCaughtUpForTopologyChange(metadata);
+        metadata = ClusterMetadata.current();
         logger.debug("DECOMMISSIONING");
 
         if (skipAccordWait)
@@ -186,6 +187,7 @@ public interface SingleNodeSequences
         if (metadata.directory.peerState(toRemove) == NodeState.LEAVING)
             logger.warn("Node {} is already leaving or being removed, continuing removal anyway", endpoint);
         AccordTopology.awaitCaughtUpForTopologyChange(metadata);
+        metadata = ClusterMetadata.current();
 
         metadata = ReconfigureCMS.maybeReconfigureCMS(metadata, endpoint);
         checkCanRemove(metadata, toRemove, endpoint);
