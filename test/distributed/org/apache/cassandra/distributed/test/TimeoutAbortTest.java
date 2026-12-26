@@ -25,8 +25,10 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.shared.WithProperties;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_READ_ITERATION_DELAY_MS;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.psjava.util.AssertStatus.assertTrue;
 
@@ -35,8 +37,8 @@ public class TimeoutAbortTest extends TestBaseImpl
     @Test
     public void timeoutTest() throws IOException, InterruptedException
     {
-        TEST_READ_ITERATION_DELAY_MS.setInt(5000);
-        try (Cluster cluster = init(Cluster.build(1).start()))
+        try (WithProperties properties = new WithProperties().set(TEST_READ_ITERATION_DELAY_MS, 5000);
+             Cluster cluster = init(Cluster.build(1).start()))
         {
             cluster.schemaChange(withKeyspace("create table %s.tbl (id int, ck1 int, ck2 int, d int, primary key (id, ck1, ck2))"));
             cluster.coordinator(1).execute(withKeyspace("delete from %s.tbl using timestamp 5 where id = 1 and ck1 = 77 "), ConsistencyLevel.ALL);
@@ -58,6 +60,23 @@ public class TimeoutAbortTest extends TestBaseImpl
             assertTrue(caughtException);
             List<String> errors = cluster.get(1).logs().grepForErrors().getResult();
             assertFalse(errors.toString(), errors.stream().anyMatch(s -> s.contains("open RT bound")));
+        }
+    }
+
+    @Test
+    public void localRangeReadTimeoutTest() throws IOException
+    {
+        try (WithProperties properties = new WithProperties().set(TEST_READ_ITERATION_DELAY_MS, 20);
+             Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(c -> c.set("read_request_timeout", "500ms").set("range_request_timeout", "60s"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("create table %s.tbl (id int, ck int, primary key (id, ck))"));
+            for (int i = 0; i < 100; i++)
+                cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (id, ck) values (1, ?)"), ConsistencyLevel.ALL, i);
+
+            // takes at least 2 seconds
+            assertEquals(100, cluster.coordinator(1).execute(withKeyspace("select * from %s.tbl"), ConsistencyLevel.ALL).length);
         }
     }
 }
