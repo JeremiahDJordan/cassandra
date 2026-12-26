@@ -97,6 +97,9 @@ New features
 
 Upgrading
 ---------
+    - nodetool import refuses a source directory that is the data directory of a table of the node. From the directory
+      of another table, it took the live SSTables of that table. Import from a copy of a snapshot or a backup instead.
+      To load new SSTables from the data directory of the table itself, use nodetool refresh. (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. (CASSANDRA-21956)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs

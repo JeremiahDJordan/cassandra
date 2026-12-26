@@ -147,6 +147,7 @@ Merged from 4.1:
  * Fix races deleting CDC files and commit log segments (CASSANDRA-19039)
  * PreV5Handlers.toFlushItem may leak memory on disconnected channel (CASSANDRA-21766)
 Merged from 4.0:
+ * Refuse to import from the data directory of a table (CASSANDRA-XXXXX)
  * Don't apply the disk failure policy to an import of an sstable with another partitioner (CASSANDRA-XXXXX)
  * Release the buffers of a multi-frame native protocol request once it is processed (CASSANDRA-21884)
  * Fix handling of native protocol errors (CASSANDRA-21956)

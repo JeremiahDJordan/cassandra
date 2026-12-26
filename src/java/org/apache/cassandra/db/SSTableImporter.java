@@ -19,6 +19,7 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -32,6 +33,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
@@ -72,7 +74,7 @@ public class SSTableImporter
      * are returned so that the user can re-upload files or remove corrupt files.
      *
      * If one of the directories in srcPaths is not readable/does not exist, we exit immediately to let
-     * the user change permissions or similar on the directory.
+     * the user change permissions or similar on the directory. The same goes for the data directory of a table.
      *
      * @param options
      * @return list of failed directories
@@ -342,6 +344,9 @@ public class SSTableImporter
                 {
                     throw new RuntimeException("Insufficient permissions on directory " + path);
                 }
+                // the offline tools only import copies, and the check would open keyspaces that they don't use
+                if (DatabaseDescriptor.isDaemonInitialized())
+                    validateNotDataDirectory(dir, path);
                 listers.add(Pair.create(cfs.getDirectories().sstableLister(dir, Directories.OnTxnErr.IGNORE).skipTemporary(true), path));
             }
         }
@@ -351,6 +356,47 @@ public class SSTableImporter
         }
 
         return listers;
+    }
+
+    /**
+     * An import from the data directory of another table would move its live sstables or change their metadata. For the
+     * data directory of the table itself there is nodetool refresh.
+     */
+    private void validateNotDataDirectory(File dir, String path)
+    {
+        for (ColumnFamilyStore table : ColumnFamilyStore.all())
+        {
+            for (ColumnFamilyStore store : table.concatWithIndexes())
+            {
+                for (File dataDirectory : store.getDirectories().getCFDirectories())
+                {
+                    if (isSameFile(dir, dataDirectory))
+                        throw new RuntimeException(String.format("Cannot import from %s, because it is the data directory of %s.%s%s",
+                                                                 path, store.getKeyspaceName(), store.getTableName(), alternative(store)));
+                }
+            }
+        }
+    }
+
+    private String alternative(ColumnFamilyStore store)
+    {
+        if (store == cfs)
+            return ". Use nodetool refresh to load new SSTables from it";
+
+        return store.isIndex() ? "" : ". Import from a copy of a snapshot or a backup of the table instead";
+    }
+
+    private static boolean isSameFile(File a, File b)
+    {
+        try
+        {
+            return Files.isSameFile(a.toPath(), b.toPath());
+        }
+        catch (IOException e)
+        {
+            // the source directory was readable just before, so it isn't one that can't be read or doesn't exist
+            return false;
+        }
     }
 
     private static class MovedSSTable
