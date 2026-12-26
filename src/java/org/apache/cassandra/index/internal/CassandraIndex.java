@@ -433,18 +433,19 @@ public abstract class CassandraIndex implements Index
             public void updateRow(Row oldRow, Row newRow)
             {
                 assert oldRow.isStatic() == newRow.isStatic();
-                if (newRow.isStatic() != indexedColumn.isStatic())
+                if (newRow.isStatic() != indexedColumn.isStatic() && !indexedColumn.isPartitionKey())
                     return;
 
                 if (isPrimaryKeyIndex())
+                {
                     indexPrimaryKey(newRow.clustering(),
                                     getPrimaryKeyIndexLiveness(newRow),
                                     newRow.deletion());
-
-                if (indexedColumn.isComplex())
+                }
+                else if (indexedColumn.isComplex())
                 {
                     indexCells(newRow.clustering(), newRow.getComplexColumnData(indexedColumn));
-                    removeCells(oldRow.clustering(), oldRow.getComplexColumnData(indexedColumn));
+                    removeReplacedCells(oldRow, newRow);
                 }
                 else
                 {
@@ -502,6 +503,27 @@ public abstract class CassandraIndex implements Index
                     removeCell(clustering, cell);
             }
 
+            private void removeReplacedCells(Row oldRow, Row newRow)
+            {
+                ComplexColumnData oldCells = oldRow.getComplexColumnData(indexedColumn);
+                if (oldCells == null)
+                    return;
+
+                for (Cell<?> oldCell : oldCells)
+                {
+                    // The entry in an index on keys doesn't depend on the value, and its deletion at an equal timestamp
+                    // would also delete the entry of the new cell
+                    Cell<?> newCell = newRow.getCell(indexedColumn, oldCell.path());
+                    if (newCell == null || !newCell.isLive(nowInSec) || !hasSameIndexedValue(oldCell, newCell))
+                        removeCell(oldRow.clustering(), oldCell);
+                }
+            }
+
+            private boolean hasSameIndexedValue(Cell<?> oldCell, Cell<?> newCell)
+            {
+                return getIndexedValue(null, null, oldCell).equals(getIndexedValue(null, null, newCell));
+            }
+
             private void removeCell(Clustering<?> clustering, Cell<?> cell)
             {
                 if (cell == null || !cell.isLive(nowInSec))
@@ -523,18 +545,29 @@ public abstract class CassandraIndex implements Index
 
             private LivenessInfo getPrimaryKeyIndexLiveness(Row row)
             {
-                long timestamp = row.primaryKeyLivenessInfo().timestamp();
-                int ttl = row.primaryKeyLivenessInfo().ttl();
+                LivenessInfo liveness = row.primaryKeyLivenessInfo();
+                long timestamp = liveness.timestamp();
+                int ttl = liveness.ttl();
+                long localExpirationTime = liveness.localExpirationTime();
                 for (Cell<?> cell : row.cells())
                 {
-                    long cellTimestamp = cell.timestamp();
                     if (cell.isLive(nowInSec))
                     {
-                        if (cellTimestamp > timestamp)
-                            timestamp = cellTimestamp;
+                        timestamp = Math.max(timestamp, cell.timestamp());
+
+                        // The entry must not expire before the cells of the row
+                        if (!cell.isExpiring())
+                        {
+                            ttl = LivenessInfo.NO_TTL;
+                        }
+                        else if (ttl != LivenessInfo.NO_TTL && cell.localDeletionTime() > localExpirationTime)
+                        {
+                            ttl = cell.ttl();
+                            localExpirationTime = cell.localDeletionTime();
+                        }
                     }
                 }
-                return LivenessInfo.create(timestamp, ttl, nowInSec);
+                return LivenessInfo.withExpirationTime(timestamp, ttl, localExpirationTime);
             }
         };
     }
