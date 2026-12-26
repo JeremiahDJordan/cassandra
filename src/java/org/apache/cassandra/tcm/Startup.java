@@ -679,6 +679,8 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         {
             case REGISTERED:
             case LEFT:
+                AccordTopology.awaitCaughtUpForTopologyChange(metadata);
+                metadata = ClusterMetadata.current();
                 if (isReplacing)
                     ReconfigureCMS.maybeReconfigureCMS(metadata, DatabaseDescriptor.getReplaceAddress());
 

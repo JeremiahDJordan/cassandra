@@ -389,8 +389,11 @@ number of command stores which defaults to
 
 If the Cluster Metadata Service (CMS) is lost for good, one node can be started with a dump of the cluster metadata. The dump gets a
 much later epoch than the cluster has, so that no node is ahead of it. Accord needs consecutive epochs and can't pass this gap. Until
-its state is removed on all nodes, it doesn't follow changes of the schema and the topology. The replacement of a node fails then. A
-decommission succeeds, but the new owners of its ranges can lack rows of the Accord tables.
+its state is removed on all nodes, it doesn't follow changes of the schema and the topology. A node refuses to join, to replace another
+one, to move, to be decommissioned and to remove another one as long as its own Accord is behind. The same goes for new Accord tables,
+and for changes of the transactional mode of a table or of the replication of a keyspace with Accord tables. `nodetool assassinate`
+isn't refused, but the new owners can lack rows of the Accord tables after it. The log says so. Run a full repair of these tables once the
+state is removed.
 
 The state of Accord must not be removed too early. Accord doesn't write to the commit log when it applies a transaction to a table.
 Until the table is flushed, the journal of Accord has the only copy of the write. A normal stop of the node flushes the tables, but a

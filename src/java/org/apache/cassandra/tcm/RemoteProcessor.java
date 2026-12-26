@@ -213,7 +213,7 @@ public final class RemoteProcessor implements Processor
         // Synchonous, non-debounced call if we are waiting for the highest epoch (without knowing/caring what it is).
         // Should be used sparingly.
         if (waitFor == null)
-            return fetchLogAndWait(new CandidateIterator(candidates(true), false), log);
+            return fetchLogAndWait(new CandidateIterator(candidates(true)), log);
 
         Future<ClusterMetadata> cmFuture = null;
         try
