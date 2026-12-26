@@ -893,6 +893,10 @@ public final class TxnUpdate extends AccordUpdate
         if (update == null || update.getClass() != TxnUpdate.class)
             return false;
 
+        // a replica only reads its own data
+        if (((TxnRead) txn.read()).cassandraConsistencyLevel() != null)
+            return false;
+
         TxnUpdate txnUpdate = (TxnUpdate) update;
         return txnUpdate.permitsReplicaExecution();
     }
