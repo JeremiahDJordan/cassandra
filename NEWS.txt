@@ -233,6 +233,13 @@ Upgrading
       that the write is older than the TRUNCATE. It merges them within accord.journal.compaction_period (one minute by
       default) after a segment is full. Writes that were under way during the TRUNCATE can come back too, and all rows
       if the journal couldn't be synced, which is logged. If rows have come back, truncate the table again.
+    - If a cluster with Accord tables is recovered with a dump of the cluster metadata (nodetool cms dump and
+      -Dcassandra.unsafe_boot_with_clustermetadata), Accord doesn't follow later changes of the schema and the
+      topology until its state is removed on all nodes. Before that, the replacement of a node fails, and after a
+      decommission the new owners can lack rows of these tables. Removing the state too early loses acknowledged
+      writes. nodetool cms dump and the start with a dump warn about it. See "Recovery of the cluster metadata" in the
+      documentation on operating Accord for the steps.
+      (CASSANDRA-XXXXX)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first

@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Warn about the state of Accord when a dump of the cluster metadata is written or booted from (CASSANDRA-XXXXX)
  * Take the latency of an Accord request before the client is answered (CASSANDRA-XXXXX)
  * Ask the replicas again if a repair gets no answer from Accord (CASSANDRA-XXXXX)
  * Don't bring back rows of a truncated table when Accord replays its journal (CASSANDRA-XXXXX)

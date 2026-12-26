@@ -385,6 +385,82 @@ The additional memory and CPU will be amplified proportional to the
 number of command stores which defaults to
 `DatabaseDescriptor.getAvailableProcessors()`.
 
+== Recovery of the cluster metadata
+
+If the Cluster Metadata Service (CMS) is lost for good, one node can be started with a dump of the cluster metadata. The dump gets a
+much later epoch than the cluster has, so that no node is ahead of it. Accord needs consecutive epochs and can't pass this gap. Until
+its state is removed on all nodes, it doesn't follow changes of the schema and the topology. The replacement of a node fails then. A
+decommission succeeds, but the new owners of its ranges can lack rows of the Accord tables.
+
+The state of Accord must not be removed too early. Accord doesn't write to the commit log when it applies a transaction to a table.
+Until the table is flushed, the journal of Accord has the only copy of the write. A normal stop of the node flushes the tables, but a
+node that was killed hasn't done so. So the cluster is first started with the dump and the state of Accord, and the state is removed in
+a second round.
+
+This is only for a CMS that has lost the majority of its members for good. If a majority can be started, don't use a dump. After a
+kill, set `accord.journal.stop_marker_failure_policy` as described below, start the nodes, set it back, and replace those that don't
+start.
+
+*The clients have to stay stopped from the start to the end of the procedure.* Otherwise acknowledged writes can be lost.
+
+Prepare the file:
+
+. Stop the clients.
+. Whenever a node was killed, also later in this procedure, set `accord.journal.stop_marker_failure_policy` to `ALLOW_UNSAFE_STARTUP`
+on it. It doesn't start with the default.
+. Write a dump with `nodetool cms dump`, without options, on the running node with the highest epoch in `nodetool cms describe`. Copy
+the file from its temporary directory to a safe place. After a kill, a node can't finish its start without the CMS, but the dump can
+be written as soon as `nodetool cms describe` answers. A dump of `offlineclustermetadatadump` can't replace it, because its epoch isn't
+raised.
+. Make one node that can be started the only member of the CMS with `cmsofflinetool resetcms -f <dump> -ip <address> -o <file>`.
+. If a node was being added, replaced, moved or decommissioned, cancel this in the file with `cmsofflinetool abortbootstrap`,
+`abortmove` or `abortdecommission`, which take the same options. For `abortbootstrap`, `-ip` is the address of the new node, not of the
+replaced one. Don't start this node again. Repeat the replacement with empty directories after the state of Accord is removed.
+
+Start the cluster with the file and the state of Accord:
+
+. Run `nodetool drain` on the nodes that are up, and stop all nodes.
+. Start the node that is a member of the CMS in the file with `-Dcassandra.unsafe_boot_with_clustermetadata=<file>`. Start the
+other nodes without waiting for it, because its start only finishes when they are up. The catch-up of Accord can keep the nodes
+waiting for `accord.catchup_on_start_fail_latency`, 15 minutes by default.
+. Remove `-Dcassandra.unsafe_boot_with_clustermetadata` from the options of that node. Otherwise it starts with the file again.
+. When all nodes are up, run `nodetool drain` on one node, restart it, and wait until it has logged `Finished catchup with all
+quorums` in this start. Then go on with the next node, until all have logged it.
+
+This line is the only sign that a node has applied all earlier transactions. Accord does this catch-up at a start, and it often can't
+finish while all nodes start together. A node also starts without it, and logs `Catchup was incomplete`, for example. In this case,
+check that all other nodes are up and that `accord.catchup_on_start` isn't disabled, and restart the node again. With a replication
+factor of 1 or 2, this can take several attempts. Don't go on without the line.
+
+If a range has lost so many replicas that no quorum is left, the nodes with this range never log the line. This is the case with two
+lost nodes at a replication factor of 3, and with one at a replication factor of 2. One is also enough if it was being replaced, because
+Accord still counts the new node as a further replica. *This procedure doesn't cover this case yet.* Don't remove the state of Accord
+then, as it can have the only copy of writes. Keep copies of the data directories and of `accord.journal_directory` of all nodes.
+
+Don't add, replace, move or remove nodes and don't create Accord tables until the state of Accord is removed. A node that can't start
+any more is replaced after that. Keep a copy of its data directories, and don't start it again with its old state. If it is the only
+member of the CMS, start again with a new dump from another node.
+
+Remove the state of Accord:
+
+. Run `nodetool drain` on all nodes, and stop them. Each node has to log `DRAINED`, without a `Caught exception while waiting for
+memtable flushes` or `AccordService exception shutting down` before it. If a node was killed and can be started again, or one of
+these is logged, start all nodes again, and repeat the restarts one at a time with the line above, and this step.
+. On *all* nodes, remove the content of the directory `accord.journal_directory` (`accord_journal` by default), and the directory
+`system_accord` in the data directories. If `local_system_data_file_directory` is set, `system_accord` is in that directory.
+. Set `accord.journal.stop_marker_failure_policy` back where it was changed.
+. Start all nodes, and then the clients.
+. Run `nodetool cms reconfigure <replication factor>` to give the CMS several members again.
+
+A node that was down during the procedure must not be started before the state of Accord is removed on it too. Run a full repair of the
+Accord tables on it afterwards.
+
+If a cluster was started with a dump earlier and has kept the state of Accord, first check that no node has
+`-Dcassandra.unsafe_boot_with_clustermetadata` in its options any more. Cancel a join or replacement that has failed since with
+`nodetool abortbootstrap --ip <address of the new node>`, and don't start that node again. Then stop the clients, do the restarts
+one at a time, and remove the state in the same way. If nodes were added, replaced or removed since the start with the dump, run a
+full repair of the Accord tables before the clients connect again. Until it is done, reads of these tables can miss rows.
+
 == Metrics
 
 Accord's read and write metrics are counted under the existing `Read` and `Write` scope along with eventually consistent
