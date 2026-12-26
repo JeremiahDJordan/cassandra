@@ -60,6 +60,9 @@ Upgrading
       communicate with AWS IMDS of version 2. This change is transparent, there does not need 
       to be done anything upon upgrade. Furthermore, IMDS of version 2 can be configured to be required in AWS EC2 console.
       Consult cassandra-rackdc.properties for more details. (CASSANDRA-16555)
+    - nodetool import loads the SSTables of a source directory into the given table also if the directory isn't named
+      after that keyspace and table. Such SSTables were skipped without an error before. They must have been written
+      with the schema of the given table. (CASSANDRA-19401)
 
 Deprecation
 ---------
