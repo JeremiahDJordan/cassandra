@@ -2704,14 +2704,21 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                                              "Stopping parent sessions {} due to truncation of tableId=" + metadata.id);
         data.notifyTruncated(noSnapshot, truncatedAt, DatabaseDescriptor.getAutoSnapshotTtl());
 
-        discardSSTables(truncatedAt);
+        try
+        {
+            discardSSTables(truncatedAt);
 
-        indexManager.truncateAllIndexesBlocking(truncatedAt);
-        viewManager.truncateBlocking(replayAfter, truncatedAt);
+            indexManager.truncateAllIndexesBlocking(truncatedAt);
+            viewManager.truncateBlocking(replayAfter, truncatedAt);
 
-        SystemKeyspace.saveTruncationRecord(ColumnFamilyStore.this, truncatedAt, replayAfter);
-        logger.trace("cleaning out row cache");
-        invalidateCaches();
+            SystemKeyspace.saveTruncationRecord(ColumnFamilyStore.this, truncatedAt, replayAfter);
+        }
+        finally
+        {
+            // also if a step fails, because the sstables are discarded then
+            logger.trace("cleaning out row cache");
+            invalidateCaches();
+        }
         return true;
     }
 
