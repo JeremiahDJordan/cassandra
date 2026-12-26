@@ -21,6 +21,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -51,6 +52,7 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.TokenSupplier;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.Verb;
@@ -64,6 +66,7 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 
 @RequiresClusterMetadataService
@@ -203,6 +206,42 @@ public class AccordMigrationFromAccordReadTest extends TestBaseImpl
             assertRows(cluster.coordinator(4).execute(withKeyspace("UPDATE %s.tbl SET v = ? WHERE k = ? IF v = ?"), ConsistencyLevel.QUORUM, k + 1, k, k), row(true));
             assertRows(cluster.coordinator(4).execute(SELECT, ConsistencyLevel.SERIAL, k), row(k, k + 1));
             assertRows(cluster.coordinator(4).execute(SELECT, ConsistencyLevel.QUORUM, k), row(k, k + 1));
+        }
+    }
+
+    /**
+     * A replica that is starting refuses to prepare as long as its Accord can't migrate the key
+     */
+    @Test
+    public void testConditionalUpdateDuringRestart() throws Throwable
+    {
+        try (Cluster cluster = createCluster("10s"))
+        {
+            int k = keysOfNode1(1)[0];
+            cluster.schemaChange(CREATE);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, ?)"), ConsistencyLevel.QUORUM, k, k);
+            cluster.schemaChange(MIGRATE);
+
+            IInvokableInstance starting = cluster.get(2);
+            long mark = starting.logs().mark();
+            starting.shutdown().get();
+            AtomicInteger refused = new AtomicInteger();
+            cluster.filters().verbs(Verb.FAILURE_RSP.id).from(2).to(4).messagesMatching((from, to, message) -> {
+                refused.incrementAndGet();
+                return false;
+            }).drop();
+            // Accord doesn't start before it has the topologies
+            IMessageFilters.Filter topologies = cluster.filters().verbs(Verb.ACCORD_FETCH_TOPOLOGY_REQ.id).from(2).drop();
+            CompletableFuture<Void> start = CompletableFuture.runAsync(starting::startup);
+            ClusterUtils.awaitRingStatus(cluster.get(4), starting, "Up");
+
+            assertRows(cluster.coordinator(4).execute(withKeyspace("UPDATE %s.tbl SET v = ? WHERE k = ? IF v = ?"), ConsistencyLevel.QUORUM, k + 1, k, k), row(true));
+            Awaitility.await().atMost(20, TimeUnit.SECONDS).until(() -> refused.get() > 0);
+            assertThat(starting.logs().grep(mark, "Failed to migrate the key").getResult()).isEmpty();
+
+            topologies.off();
+            start.get(3, TimeUnit.MINUTES);
+            assertRows(cluster.coordinator(2).execute(SELECT, ConsistencyLevel.SERIAL, k), row(k, k + 1));
         }
     }
 

@@ -73,6 +73,7 @@ import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.SensorsCustomParams;
 import org.apache.cassandra.sensors.SensorsFactory;
 import org.apache.cassandra.sensors.Type;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.consensus.migration.ConsensusKeyMigrationState.KeyMigrationState;
 import org.apache.cassandra.service.consensus.migration.ConsensusRequestRouter;
 import org.apache.cassandra.service.paxos.PaxosPrepare.Status.Outcome;
@@ -517,9 +518,19 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
             {
                 KeyMigrationState keyMigrationState = getKeyMigrationState(request.table.id, request.partitionKey);
                 if (keyMigrationState.paxosReadSatisfiedByKeyMigration())
+                {
                     maxHLC = keyMigrationState.maxAccordHLC();
-                else
+                }
+                else if (AccordService.isSetup())
+                {
                     keyMigration = keyMigrationState.performAccordToPaxosKeyMigration(request.isForWrite);
+                }
+                else
+                {
+                    // the node is still starting, and the other replicas can answer
+                    onFailure.accept(RequestFailure.UNKNOWN);
+                    return;
+                }
             }
         }
         catch (Exception e)
