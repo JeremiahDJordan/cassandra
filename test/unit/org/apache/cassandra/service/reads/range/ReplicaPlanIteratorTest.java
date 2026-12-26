@@ -19,6 +19,7 @@
 package org.apache.cassandra.service.reads.range;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import org.junit.BeforeClass;
@@ -33,14 +34,17 @@ import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.ExcludingBounds;
 import org.apache.cassandra.dht.IncludingExcludingBounds;
 import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static org.apache.cassandra.Util.rp;
 import static org.apache.cassandra.Util.token;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 
 public class ReplicaPlanIteratorTest
 {
@@ -138,6 +142,38 @@ public class ReplicaPlanIteratorTest
         testRanges(bounds(rp(""), rp("")), bounds(rp(""), endOf("1")), range(endOf("1"), endOf("6")), range(endOf("6"), rp("")));
         testRanges(exBounds(rp(""), rp("")), range(rp(""), endOf("1")), range(endOf("1"), endOf("6")), exBounds(endOf("6"), rp("")));
         testRanges(incExBounds(rp(""), rp("")), bounds(rp(""), endOf("1")), range(endOf("1"), endOf("6")), exBounds(endOf("6"), rp("")));
+    }
+
+    @Test
+    public void testMove() throws Throwable
+    {
+        InetAddressAndPort endpoint = InetAddressAndPort.getByName("127.0.0.6");
+        AbstractBounds<PartitionPosition> queryRange = range(rp("0"), rp("7"));
+        try (ReplicaPlanIterator iterator = new ReplicaPlanIterator(queryRange, null, keyspace, TABLE_ID, ConsistencyLevel.ANY))
+        {
+            assertEquals(range(rp("0"), endOf("1")), iterator.next().range());
+
+            // the read placement has the new token, and the token map has the old one
+            ClusterMetadataTestHelper.MoveProcess move = ClusterMetadataTestHelper.lazyMove(endpoint, Collections.singleton(token("4")))
+                                                                                  .prepareMove()
+                                                                                  .startMove()
+                                                                                  .midMove();
+            assertFalse(ClusterMetadata.current().tokenMap.tokens().contains(token("4")));
+
+            // the ranges that are left are split again
+            assertEquals(range(endOf("1"), endOf("4")), iterator.next().range());
+            assertEquals(range(endOf("4"), endOf("6")), iterator.next().range());
+            assertEquals(range(endOf("6"), rp("7")), iterator.next().range());
+            assertFalse(iterator.hasNext());
+
+            testRanges(queryRange, range(rp("0"), endOf("1")), range(endOf("1"), endOf("4")), range(endOf("4"), endOf("6")), range(endOf("6"), rp("7")));
+
+            move.finishMove();
+            testRanges(queryRange, range(rp("0"), endOf("1")), range(endOf("1"), endOf("4")), range(endOf("4"), rp("7")));
+        }
+
+        // the other tests need the old token
+        ClusterMetadataTestHelper.lazyMove(endpoint, Collections.singleton(token("6"))).prepareMove().startMove().midMove().finishMove();
     }
 
     @Test
