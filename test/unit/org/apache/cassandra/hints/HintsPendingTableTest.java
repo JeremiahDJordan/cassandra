@@ -123,7 +123,7 @@ public class HintsPendingTableTest extends CQLTester
             }
         }
 
-        HintsService.instance.flushAndFsyncBlockingly(uuids);
+        HintsService.instance.flushAndFsyncBlockingly(uuids, HintsService.instance.failedDiskWrites());
 
         return uuids;
     }

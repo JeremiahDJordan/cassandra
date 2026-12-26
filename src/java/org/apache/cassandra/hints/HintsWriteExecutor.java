@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.util.Iterator;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -54,6 +55,7 @@ final class HintsWriteExecutor
     private final HintsCatalog catalog;
     private final ByteBuffer writeBuffer;
     private final ExecutorPlus executor;
+    private final AtomicLong failedTasks = new AtomicLong();
 
     HintsWriteExecutor(HintsCatalog catalog)
     {
@@ -87,12 +89,35 @@ final class HintsWriteExecutor
                         FBUtilities.prettyPrintMemory(WRITE_BUFFER_SIZE));
     }
 
+    private Future<?> submit(Runnable task)
+    {
+        return executor.submit(() -> {
+            try
+            {
+                task.run();
+            }
+            catch (Throwable t)
+            {
+                failedTasks.incrementAndGet();
+                throw t;
+            }
+        });
+    }
+
+    /**
+     * @return how many flushes, syncs and closes of files have failed so far, each of which may have lost hints
+     */
+    long failedTasks()
+    {
+        return failedTasks.get();
+    }
+
     /**
      * Flush the provided buffer, recycle it and offer it back to the pool.
      */
     Future<?> flushBuffer(HintsBuffer buffer, HintsBufferPool bufferPool)
     {
-        return executor.submit(new FlushBufferTask(buffer, bufferPool));
+        return submit(new FlushBufferTask(buffer, bufferPool));
     }
 
     /**
@@ -100,7 +125,11 @@ final class HintsWriteExecutor
      */
     Future<?> flushBufferPool(HintsBufferPool bufferPool)
     {
-        return executor.submit(new FlushBufferPoolTask(bufferPool));
+        // the pool replaces its buffer and submits the flush of the replaced one under the same lock
+        synchronized (bufferPool)
+        {
+            return submit(new FlushBufferPoolTask(bufferPool.currentBuffer()));
+        }
     }
 
     /**
@@ -108,14 +137,17 @@ final class HintsWriteExecutor
      */
     Future<?> flushBufferPool(HintsBufferPool bufferPool, Iterable<HintsStore> stores)
     {
-        return executor.submit(new PartiallyFlushBufferPoolTask(bufferPool, stores));
+        synchronized (bufferPool)
+        {
+            return submit(new PartiallyFlushBufferPoolTask(bufferPool.currentBuffer(), stores));
+        }
     }
 
     void fsyncWritersBlockingly(Iterable<HintsStore> stores)
     {
         try
         {
-            executor.submit(new FsyncWritersTask(stores)).get();
+            submit(new FsyncWritersTask(stores)).get();
         }
         catch (InterruptedException e)
         {
@@ -129,12 +161,12 @@ final class HintsWriteExecutor
 
     Future<?> closeWriter(HintsStore store)
     {
-        return executor.submit(store::closeWriter);
+        return submit(store::closeWriter);
     }
 
     Future<?> closeAllWriters()
     {
-        return executor.submit(() -> catalog.stores().forEach(HintsStore::closeWriter));
+        return submit(() -> catalog.stores().forEach(HintsStore::closeWriter));
     }
 
     private final class FlushBufferTask implements Runnable
@@ -166,16 +198,15 @@ final class HintsWriteExecutor
 
     private final class FlushBufferPoolTask implements Runnable
     {
-        private final HintsBufferPool bufferPool;
+        private final HintsBuffer buffer;
 
-        FlushBufferPoolTask(HintsBufferPool bufferPool)
+        FlushBufferPoolTask(HintsBuffer buffer)
         {
-            this.bufferPool = bufferPool;
+            this.buffer = buffer;
         }
 
         public void run()
         {
-            HintsBuffer buffer = bufferPool.currentBuffer();
             buffer.waitForModifications();
             try
             {
@@ -191,18 +222,17 @@ final class HintsWriteExecutor
 
     private final class PartiallyFlushBufferPoolTask implements Runnable
     {
-        private final HintsBufferPool bufferPool;
+        private final HintsBuffer buffer;
         private final Iterable<HintsStore> stores;
 
-        PartiallyFlushBufferPoolTask(HintsBufferPool bufferPool, Iterable<HintsStore> stores)
+        PartiallyFlushBufferPoolTask(HintsBuffer buffer, Iterable<HintsStore> stores)
         {
-            this.bufferPool = bufferPool;
+            this.buffer = buffer;
             this.stores = stores;
         }
 
         public void run()
         {
-            HintsBuffer buffer = bufferPool.currentBuffer();
             buffer.waitForModifications();
             stores.forEach(store -> flush(buffer.consumingHintsIterator(store.hostId), store));
         }
