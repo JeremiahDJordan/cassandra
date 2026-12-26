@@ -223,9 +223,8 @@ public class NonStrictFilteringTest extends TestBaseImpl
     }
 
     /**
-     * SERIAL reads need reconciliation, so partition-restricted queries that the replicas can't strictly filter are
-     * range reads at SERIAL too. Range reads don't run Paxos, so they read at QUORUM without the linearizability of a
-     * SERIAL read; the results are correct for settled data.
+     * SERIAL reads need reconciliation, so the coordinator filters the rows of partition-restricted queries that the
+     * replicas can't strictly filter.
      */
     @Test
     public void testPartitionRestrictedSerialRead()

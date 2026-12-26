@@ -1413,6 +1413,8 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
                             readCommand = readCommand.withTransactionalSettings(false, readCommand.nowInSec());
                             readCommand.withholdStaticCandidates();
                         }
+                        // the coordinator of a prepare reconciles and filters the data of all the replicas
+                        readCommand.allowNonStrictFiltering();
                         long readStartNanos = nanoTime();
                         try (ReadExecutionController executionController = readCommand.executionController();
                              UnfilteredPartitionIterator iterator = readCommand.executeLocally(executionController, cm))

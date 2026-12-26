@@ -1392,8 +1392,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         // the rows of all the replicas at the coordinator: a single-partition read would return the unfiltered rows of
         // one replica when the digests match. Whether the replicas use an index is decided from the commands, whose
         // index plan covers nested expressions. Reads of several partitions stay single-partition reads, which don't
-        // compare digests when their replicas may return candidate rows (see ReadCommand#returnsCandidateRows).
-        if (rowFilter.isStrict() || readsByPartitionKey)
+        // compare digests when their replicas may return candidate rows (see ReadCommand#returnsCandidateRows). So do
+        // serial reads, as a range read doesn't go through Paxos.
+        if (rowFilter.isStrict() || readsByPartitionKey || options.getConsistency().isSerialConsistency())
             return getSliceCommands(options, state, columnFilter, rowFilter, limit, nowInSec, indexRegistry, potentialTxnConflicts);
 
         ReadQuery sliceQuery = getSliceCommands(options, state, columnFilter, rowFilter, limit, nowInSec, indexRegistry, potentialTxnConflicts);
