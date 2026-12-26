@@ -853,6 +853,14 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             return;
         }
 
+        if (entry.is(Status.FAILED_TO_LOAD))
+        {
+            RuntimeException fail = new RuntimeException("Failed to load " + entry.key(), entry.loadFailure());
+            if (!isContinuation() || !isOptional(entry)) throw fail;
+            onFailedToLoadExclusive(entry, fail);
+            return;
+        }
+
         if (entry.isLoaded()) completeSetupOfLoaded(entry);
         else
         {
