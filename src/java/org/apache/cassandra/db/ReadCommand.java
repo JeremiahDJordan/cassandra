@@ -788,6 +788,15 @@ public abstract class ReadCommand extends AbstractReadQuery
         return cfs.indexManager.getBestIndexQueryPlanFor(rowFilter);
     }
 
+    /**
+     * The index query plan for a copy of this command with the given row filter. The plan has a filter of its own, made from
+     * the one of the command.
+     */
+    protected Index.QueryPlan indexQueryPlanFor(RowFilter rowFilter)
+    {
+        return indexQueryPlan == null || rowFilter == rowFilter() ? indexQueryPlan : findIndexQueryPlan(metadata(), rowFilter);
+    }
+
     @Override
     public void maybeValidateIndexes()
     {

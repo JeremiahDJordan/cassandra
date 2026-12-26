@@ -130,6 +130,26 @@ public class AccordFilteringReadTest extends TestBaseImpl
     }
 
     /**
+     * A single replica answers the read, and filters the rows that the index finds.
+     */
+    @Test
+    public void testDeletedElement()
+    {
+        String table = KEYSPACE + ".elements";
+        cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, a int, s set<int>, PRIMARY KEY (k, c)) WITH transactional_mode = 'full'");
+        cluster.schemaChange("CREATE INDEX ON " + table + "(a) USING 'legacy_local_table'");
+        cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, a, s) VALUES (1, 1, 1, {1, 2})", ALL);
+        cluster.coordinator(1).execute("UPDATE " + table + " SET s = s - {1} WHERE k = 1 AND c = 1", ALL);
+
+        for (String key : new String[]{ "", "k = 1 AND " })
+        {
+            String select = "SELECT c FROM " + table + " WHERE " + key + "a = 1 AND s CONTAINS ";
+            assertRows(cluster.coordinator(1).execute(select + "1 ALLOW FILTERING", SERIAL));
+            assertRows(cluster.coordinator(1).execute(select + "2 ALLOW FILTERING", SERIAL), row(1));
+        }
+    }
+
+    /**
      * Migrates a table to Accord up to the point where Accord can read it, and the key 1.
      */
     private static void migrateKey(String table)
