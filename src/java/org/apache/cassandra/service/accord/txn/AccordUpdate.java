@@ -69,11 +69,6 @@ public abstract class AccordUpdate implements Update
         return ((AccordUpdate)update).kind();
     }
 
-    public void failCondition()
-    {
-
-    }
-
     public boolean checkAnyConditionMatch(Data data)
     {
         throw new UnsupportedOperationException();

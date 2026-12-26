@@ -69,6 +69,7 @@ import org.apache.cassandra.service.accord.serializers.Version;
 import org.apache.cassandra.service.accord.txn.TxnCondition.SerializedTxnCondition;
 import org.apache.cassandra.service.accord.txn.TxnWrite.Fragment;
 import org.apache.cassandra.service.accord.txn.TxnWrite.LateBindWrite;
+import org.apache.cassandra.service.consensus.migration.TableMigrationHistory;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ArraySerializers;
@@ -81,7 +82,6 @@ import static accord.utils.ArrayBuffers.cachedInts;
 import static accord.utils.Invariants.requireArgument;
 import static accord.utils.SortedArrays.Search.CEIL;
 import static com.google.common.base.Preconditions.checkState;
-import static java.lang.Boolean.FALSE;
 import static org.apache.cassandra.db.SerializationHeader.StableHeaderSerializer.STABLE;
 import static org.apache.cassandra.service.accord.txn.TxnUpdate.BlockFragment.NO_BLOCK_FRAGMENTS;
 import static org.apache.cassandra.service.accord.txn.TxnUpdate.ConditionalBlock.NO_CONDITIONAL_BLOCKS;
@@ -934,6 +934,36 @@ public final class TxnUpdate extends AccordUpdate
     }
 
     @Override
+    public TxnWrite apply(Txn txn, Timestamp executeAt, Data data)
+    {
+        if (!keys.isEmpty() && TxnQuery.isRejected(txn.query(), executeAt, txn.keys(), txn.read()))
+        {
+            validationException = null;
+            return emptyWrite();
+        }
+        return apply(executeAt, data);
+    }
+
+    /**
+     * The keys of the update are enough, as replicas only execute transactions with a single key themselves
+     */
+    @Override
+    public boolean canApply(Timestamp executeAt)
+    {
+        for (Key key : keys)
+        {
+            if (!TableMigrationHistory.instance.isKnown(((PartitionKey) key).table(), executeAt.epoch()))
+                return false;
+        }
+        return true;
+    }
+
+    private TxnWrite emptyWrite()
+    {
+        return new TxnWrite(TableMetadatas.none(), Collections.emptyList(), SimpleBitSets.allUnset(numConditionalBlocks()));
+    }
+
+    @Override
     public TxnWrite apply(Timestamp executeAt, Data data)
     {
         ClusterMetadata cm = ClusterMetadata.current();
@@ -952,12 +982,12 @@ public final class TxnUpdate extends AccordUpdate
         }
 
         if (pair == null)
-            return new TxnWrite(TableMetadatas.none(), Collections.emptyList(), SimpleBitSets.allUnset(numConditionalBlocks()));
+            return emptyWrite();
 
         List<LateBindWrite> allWrites = pair.left;
         SimpleBitSet conditionalBlockBitSet = pair.right;
         if (keys.isEmpty())
-            return new TxnWrite(TableMetadatas.none(), Collections.emptyList(), SimpleBitSets.allUnset(numConditionalBlocks()));
+            return emptyWrite();
 
         return new TxnWrite(tables, allWrites, conditionalBlockBitSet);
     }
@@ -1085,12 +1115,6 @@ public final class TxnUpdate extends AccordUpdate
             }
         }
         return result;
-    }
-
-    @Override
-    public void failCondition()
-    {
-        anyConditionResult = FALSE;
     }
 
     @Override
