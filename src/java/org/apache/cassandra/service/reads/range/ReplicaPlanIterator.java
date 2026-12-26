@@ -26,6 +26,7 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Lists;
 
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
@@ -40,6 +41,7 @@ import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.compatibility.TokenRingUtils;
+import org.apache.cassandra.tcm.ownership.ReplicaGroups;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.Pair;
 
@@ -49,9 +51,11 @@ class ReplicaPlanIterator extends AbstractIterator<ReplicaPlan.ForRangeRead>
     private final ConsistencyLevel consistency;
     private final TableId tableId;
     private final Index.QueryPlan indexQueryPlan;
-    @VisibleForTesting
-    final Iterator<? extends AbstractBounds<PartitionPosition>> ranges;
     private final int rangeCount;
+    @Nullable // for local and meta keyspaces, whose ranges are not split
+    private ReplicaGroups placement;
+    @VisibleForTesting
+    Iterator<? extends AbstractBounds<PartitionPosition>> ranges;
 
     ReplicaPlanIterator(AbstractBounds<PartitionPosition> keyRange,
                         @Nullable Index.QueryPlan indexQueryPlan,
@@ -65,15 +69,14 @@ class ReplicaPlanIterator extends AbstractIterator<ReplicaPlan.ForRangeRead>
         this.consistency = consistency;
 
         ReplicationParams replication = keyspace.getMetadata().params.replication;
-        List<? extends AbstractBounds<PartitionPosition>> l = replication.isLocal() || replication.isMeta()
-                                                              ? keyRange.unwrap()
-                                                              : getRestrictedRanges(keyRange);
+        this.placement = replication.isLocal() || replication.isMeta() ? null : readPlacement(ClusterMetadata.current());
+        List<? extends AbstractBounds<PartitionPosition>> l = placement == null ? keyRange.unwrap() : getRestrictedRanges(keyRange);
         this.ranges = l.iterator();
         this.rangeCount = l.size();
     }
 
     /**
-     * @return the number of {@link ReplicaPlan.ForRangeRead}s in this iterator
+     * @return the number of {@link ReplicaPlan.ForRangeRead}s in this iterator, unless the placement changes during the iteration
      */
     int size()
     {
@@ -86,14 +89,32 @@ class ReplicaPlanIterator extends AbstractIterator<ReplicaPlan.ForRangeRead>
         if (!ranges.hasNext())
             return endOfData();
 
-        return ReplicaPlans.forRangeRead(keyspace, tableId, indexQueryPlan, consistency, ranges.next(), 1);
+        // the replicas are looked up by the right token of a range, so it has to be split with the same placement
+        ClusterMetadata metadata = ClusterMetadata.current();
+        if (placement != null)
+        {
+            ReplicaGroups previous = placement;
+            placement = readPlacement(metadata);
+            if (!placement.ranges.equals(previous.ranges))
+                ranges = splitRemainingRanges();
+        }
+
+        return ReplicaPlans.forRangeRead(metadata, keyspace, tableId, indexQueryPlan, consistency, ranges.next(), 1, true);
+    }
+
+    private Iterator<AbstractBounds<PartitionPosition>> splitRemainingRanges()
+    {
+        List<AbstractBounds<PartitionPosition>> split = new ArrayList<>();
+        while (ranges.hasNext())
+            split.addAll(getRestrictedRanges(ranges.next()));
+        return split.iterator();
     }
 
     /**
      * Compute all ranges we're going to query, in sorted order. Nodes can be replica destinations for many ranges,
      * so we need to restrict each scan to the specific range we want, or else we'd get duplicate results.
      */
-    private static List<AbstractBounds<PartitionPosition>> getRestrictedRanges(final AbstractBounds<PartitionPosition> queryRange)
+    private List<AbstractBounds<PartitionPosition>> getRestrictedRanges(final AbstractBounds<PartitionPosition> queryRange)
     {
         // special case for bounds containing exactly 1 (non-minimum) token
         if (queryRange instanceof Bounds && queryRange.left.equals(queryRange.right) && !queryRange.left.isMinimum())
@@ -101,11 +122,10 @@ class ReplicaPlanIterator extends AbstractIterator<ReplicaPlan.ForRangeRead>
             return Collections.singletonList(queryRange);
         }
 
-        ClusterMetadata metadata = ClusterMetadata.current();
-
         List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>();
-        // divide the queryRange into pieces delimited by the ring and minimum tokens
-        Iterator<Token> ringIter = TokenRingUtils.ringIterator(metadata.tokenMap.tokens(), queryRange.left.getToken(), true);
+        // divide the queryRange into pieces delimited by the ranges of the read placement and the minimum token. During a
+        // move these have a token that is not in the token map yet
+        Iterator<Token> ringIter = TokenRingUtils.ringIterator(placementTokens(), queryRange.left.getToken(), true);
         AbstractBounds<PartitionPosition> remainder = queryRange;
         while (ringIter.hasNext())
         {
@@ -132,5 +152,18 @@ class ReplicaPlanIterator extends AbstractIterator<ReplicaPlan.ForRangeRead>
         ranges.add(remainder);
 
         return ranges;
+    }
+
+    private ReplicaGroups readPlacement(ClusterMetadata metadata)
+    {
+        return metadata.placement(keyspace.getMetadata().params.replication).reads;
+    }
+
+    private List<Token> placementTokens()
+    {
+        int size = placement.ranges.size();
+        if (size > 0 && placement.ranges.get(size - 1).right.isMinimum())
+            size--;
+        return Lists.transform(placement.ranges.subList(0, size), range -> range.right);
     }
 }
