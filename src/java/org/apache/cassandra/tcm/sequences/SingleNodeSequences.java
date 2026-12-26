@@ -114,8 +114,12 @@ public interface SingleNodeSequences
 
         StorageService.instance.clearTransientMode();
         InProgressSequences.finishInProgressSequences(self, false, sequence -> {
-            if (!skipAccordWait && sequence.nextStep() == Transformation.Kind.FINISH_LEAVE)
-                prepareAccordToLeave(sequence);
+            if (skipAccordWait)
+                return;
+            if (sequence.nextStep() == Transformation.Kind.START_LEAVE)
+                waitForAccord(sequence, () -> AccordDecommission.prepareToMoveRanges(sequence));
+            else if (sequence.nextStep() == Transformation.Kind.FINISH_LEAVE)
+                waitForAccord(sequence, AccordDecommission::prepareToLeave);
         });
         // before anything else, as a node that restarts without this would join again
         if (ClusterMetadata.current().directory.peerState(self) == NodeState.LEFT)
@@ -129,11 +133,15 @@ public interface SingleNodeSequences
             StorageService.instance.shutdownNetworking();
     }
 
-    private static void prepareAccordToLeave(MultiStepOperation<?> sequence)
+    private static void waitForAccord(MultiStepOperation<?> sequence, Runnable wait)
     {
+        // this one would otherwise take the same steps once both have waited
+        if (sequence.equals(AccordDecommission.waiting.getAndUpdate(waiting -> sequence.equals(waiting) ? waiting : sequence)))
+            throw new IllegalStateException("This node is still decommissioning and already waits for Accord");
+
         try
         {
-            AccordDecommission.prepareToLeave();
+            wait.run();
         }
         catch (Throwable t)
         {
@@ -141,6 +149,10 @@ public interface SingleNodeSequences
             StorageService.instance.markDecommissionFailed();
             logger.error("Decommission failed while waiting for Accord. Resume with nodetool decommission or abort with nodetool abortdecommission", t);
             throw t;
+        }
+        finally
+        {
+            AccordDecommission.waiting.compareAndSet(sequence, null);
         }
         checkNotCancelled(sequence, null);
     }
