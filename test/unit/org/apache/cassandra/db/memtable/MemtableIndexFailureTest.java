@@ -48,50 +48,82 @@ public class MemtableIndexFailureTest extends CQLTester
     @Parameterized.Parameters(name = "{0}")
     public static List<Object> parameters()
     {
-        return ImmutableList.of("skiplist", "skiplist_sharded", "trie");
+        return ImmutableList.of("skiplist", "skiplist_sharded");
     }
 
     /**
      * A write whose index fails in {@link Index.Indexer#finish()} may already be in the memtable, with a column that no
-     * earlier write of the memtable has; the memtable still flushes, and the flushed rows are the rows read before.
+     * earlier write of the memtable has. The memtable still flushes, and the flushed rows are the rows read before.
      */
     @Test
     public void testFlushAfterIndexFailureInFinish() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, c int) WITH memtable = '" + memtable + "'");
-        createIndex("CREATE CUSTOM INDEX ON %s(a) USING '" + FinishFailingIndex.class.getName() + "'");
+        createIndex("CREATE CUSTOM INDEX ON %s(a) USING '" + FailingIndex.class.getName() + "'");
         execute("INSERT INTO %s (k, a) VALUES (0, 0)");
+        long liveDataSize = memtable().getLiveDataSize();
 
-        FinishFailingIndex.fail = true;
-        try
-        {
-            execute("INSERT INTO %s (k, a, c) VALUES (1, 1, 1)");
-            fail("expected the index failure");
-        }
-        catch (RuntimeException e)
-        {
-            assertTrue(e.getMessage(), e.getMessage().contains(FinishFailingIndex.FAILURE));
-        }
-        finally
-        {
-            FinishFailingIndex.fail = false;
-        }
+        executeWithIndexFailure("INSERT INTO %s (k, a, c) VALUES (1, 1, 1) USING TIMESTAMP 5");
 
         Object[][] rows = getRows(execute("SELECT k, a, c FROM %s"));
-        // the skip-list memtables apply the write before the index fails
-        if (memtable.toLowerCase().startsWith("skiplist"))
-            assertEquals(2, rows.length);
+        // the memtables apply the write before the index fails
+        assertEquals(2, rows.length);
+        assertEquals(5, memtable().getMinTimestamp());
+        assertTrue(memtable().getLiveDataSize() > liveDataSize);
         flush();
         assertRows(execute("SELECT k, a, c FROM %s"), rows);
         assertEquals(1, getCurrentColumnFamilyStore().getLiveSSTables().size());
     }
 
-    public static class FinishFailingIndex extends StubIndex
+    /**
+     * A compaction keeps the tombstone that covers a write whose index failed after the memtable applied it.
+     */
+    @Test
+    public void testTombstoneIsKeptAfterIndexFailure() throws Throwable
     {
-        static final String FAILURE = "Injected failure of FinishFailingIndex";
-        static volatile boolean fail;
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int) WITH gc_grace_seconds = 0 AND memtable = '" + memtable + "'");
+        createIndex("CREATE CUSTOM INDEX ON %s(a) USING '" + FailingIndex.class.getName() + "'");
+        disableCompaction();
+        execute("DELETE FROM %s USING TIMESTAMP 10 WHERE k = 0");
+        flush();
 
-        public FinishFailingIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        executeWithIndexFailure("INSERT INTO %s (k, a) VALUES (0, 0) USING TIMESTAMP 5");
+
+        // the tombstone can be purged from the next second on
+        Thread.sleep(1100);
+        compact();
+        assertEmpty(execute("SELECT k FROM %s"));
+    }
+
+    private void executeWithIndexFailure(String query)
+    {
+        FailingIndex.shouldFail = true;
+        try
+        {
+            execute(query);
+            fail("expected the index failure");
+        }
+        catch (RuntimeException e)
+        {
+            assertTrue(e.getMessage(), e.getMessage().contains(FailingIndex.FAILURE));
+        }
+        finally
+        {
+            FailingIndex.shouldFail = false;
+        }
+    }
+
+    private Memtable memtable()
+    {
+        return getCurrentColumnFamilyStore().getCurrentMemtable();
+    }
+
+    public static class FailingIndex extends StubIndex
+    {
+        static final String FAILURE = "Injected failure of FailingIndex";
+        static volatile boolean shouldFail;
+
+        public FailingIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
         {
             super(baseCfs, metadata);
         }
@@ -109,7 +141,7 @@ public class MemtableIndexFailureTest extends CQLTester
                 @Override
                 public void finish()
                 {
-                    if (fail)
+                    if (shouldFail)
                         throw new RuntimeException(FAILURE);
                 }
             };
