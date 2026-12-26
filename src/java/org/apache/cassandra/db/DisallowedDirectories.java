@@ -155,7 +155,8 @@ public class DisallowedDirectories implements DisallowedDirectoriesMBean
             return file.parent();
 
         // the file with path cannot be read - try determining the directory manually.
-        if (file.path().endsWith(".db"))
+        // The log of a transaction is the first file that a flush or compaction creates.
+        if (file.path().endsWith(".db") || file.path().endsWith(".log"))
             return file.parent();
 
         // We may not be able to determine if it's a file or a directory if

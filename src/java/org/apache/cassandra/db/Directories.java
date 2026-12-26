@@ -641,6 +641,12 @@ public class Directories
                 allowedDirs.add(dir);
         }
 
+        // a failed write marks the directory of the table; if all of them are marked, writes go on trying them
+        List<DataDirectory> writableForTable = new ArrayList<>(allowedDirs);
+        writableForTable.removeIf(dir -> DisallowedDirectories.isUnwritable(getLocationForDisk(dir)));
+        if (!writableForTable.isEmpty())
+            allowedDirs = writableForTable;
+
         if (allowedDirs.isEmpty())
             throw new FSNoDiskAvailableForWriteError(metadata.keyspace);
 
