@@ -21,6 +21,7 @@ import java.io.IOError;
 import java.io.IOException;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
+import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -1493,7 +1494,7 @@ public class Directories
         if (dir.exists())
         {
             if (!dir.isDirectory())
-                throw new AssertionError(String.format("Invalid directory path %s: path exists but is not a directory", dir));
+                throw new AssertionError(String.format("Invalid directory path %s: path exists but is not a directory", dir), new NotDirectoryException(dir.path()));
         }
         else if (!dir.tryCreateDirectories() && !(dir.exists() && dir.isDirectory()))
         {
