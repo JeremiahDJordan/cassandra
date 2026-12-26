@@ -236,8 +236,17 @@ final class HintsWriteExecutor
     {
         while (true)
         {
-            if (iterator.hasNext())
-                flushInternal(iterator, store);
+            try
+            {
+                if (iterator.hasNext())
+                    flushInternal(iterator, store);
+            }
+            catch (Throwable t)
+            {
+                // hints that follow a partly written one can't be read
+                store.abandonWriter(t);
+                throw t;
+            }
 
             if (!iterator.hasNext())
                 break;
