@@ -79,6 +79,7 @@ import org.apache.cassandra.utils.concurrent.Condition;
 import static org.apache.cassandra.service.accord.execution.AccordCacheEntry.Status.FAILED_TO_LOAD;
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.Mode.RUN_WITHOUT_LOCK;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -277,6 +278,38 @@ public class AccordCanExecuteLoadingKeyTest
         assertTrue(String.valueOf(laterFailure.get()), laterFailure.get() instanceof InconsistentEntryException);
     }
 
+    private Throwable run(RoutingKey key) throws InterruptedException
+    {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Condition done = Condition.newOneTimeCondition();
+        store.execute(ExecutionContext.contextFor(null, null, RoutingKeys.of(key), LoadKeys.SYNC, FindKeys.CONFLICTS, "task"), (Consumer<? super SafeCommandStore>) ignore -> {},
+                      (success, fail) -> {
+                          failure.set(fail);
+                          done.signal();
+                      });
+        assertTrue(done.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        return failure.get();
+    }
+
+    /**
+     * A calculation loses nothing if a key fails to load, so later tasks fail because of the load, and not because the key lacks an update
+     */
+    @Test
+    public void testCalculationWithFailedLoadDoesNotMarkKey() throws InterruptedException
+    {
+        failLoad = true;
+        TxnId txnId = TxnId.fromValues(1, 1, 0, new Id(1));
+        Condition calculationDone = Condition.newOneTimeCondition();
+        store.execute(ExecutionContext.contextFor(txnId, null, RoutingKeys.of(ready, slow), LoadKeys.ASYNC, FindKeys.CONFLICTS, "parent"), (Consumer<? super SafeCommandStore>) parentStore -> {
+            parentStore.commandStore().executeContinuation(calculation(txnId, RoutingKeys.of(slow)), (Consumer<? super SafeCommandStore>) ignore -> {}, (success, fail) -> calculationDone.signal());
+            // the load fails before the calculation is submitted, which happens at the end of this task
+            releaseLoad.signal();
+            Util.spinAssertEquals(true, () -> isFailedToLoad(slow), TIMEOUT_SECONDS);
+        }, (success, fail) -> {});
+        assertTrue(calculationDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        assertFalse(run(slow) instanceof InconsistentEntryException);
+    }
+
     private boolean isFailedToLoad(RoutingKey key)
     {
         AtomicBoolean failed = new AtomicBoolean();
@@ -294,13 +327,24 @@ public class AccordCanExecuteLoadingKeyTest
 
     private static ExecutionContext update(TxnId txnId, RoutingKeys keys)
     {
+        return atomic(txnId, keys, false);
+    }
+
+    private static ExecutionContext calculation(TxnId txnId, RoutingKeys keys)
+    {
+        return atomic(txnId, keys, true);
+    }
+
+    private static ExecutionContext atomic(TxnId txnId, RoutingKeys keys, boolean abandonPartialSuccess)
+    {
         return new ExecutionContext()
         {
             @Override public TxnId primaryTxnId() { return txnId; }
             @Override public Unseekables<?> keys() { return keys; }
             @Override public LoadKeys loadKeys() { return LoadKeys.INCR; }
             @Override public ExecutionSequence executionSequence() { return ExecutionSequence.ATOMIC; }
-            @Override public boolean isIdempotent() { return true; }
+            @Override public boolean isIdempotent() { return !abandonPartialSuccess; }
+            @Override public boolean abandonPartialSuccess() { return abandonPartialSuccess; }
             @Override public String reason() { return "update"; }
         };
     }
