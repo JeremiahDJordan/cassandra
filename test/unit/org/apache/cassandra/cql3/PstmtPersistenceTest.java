@@ -200,6 +200,31 @@ public class PstmtPersistenceTest extends CQLTester
     }
 
     @Test
+    public void testEvictStalePreparedStatement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (key int PRIMARY KEY, val int)");
+        ClientState clientState = ClientState.forInternalCalls(keyspace());
+        String query = "SELECT val FROM " + currentTable() + " WHERE key = ?";
+
+        MD5Digest id = QueryProcessor.instance.prepare(query, clientState).statementId;
+        QueryProcessor.Prepared stale = QueryProcessor.instance.getPrepared(id);
+        alterTable("ALTER TABLE %s ADD val2 int");
+        assertEquals(id, QueryProcessor.instance.prepare(query, clientState).statementId);
+        QueryProcessor.Prepared prepared = QueryProcessor.instance.getPrepared(id);
+
+        // a late execution of the stale statement leaves the statement prepared again in place
+        QueryProcessor.instance.evictPrepared(id, stale);
+        Assert.assertSame(prepared, QueryProcessor.instance.getPrepared(id));
+        assertEquals(2, numberOfStatementsInMemory());
+        assertEquals(2, numberOfStatementsOnDisk());
+
+        // the statement is removed under both of its ids
+        QueryProcessor.instance.evictPrepared(id, prepared);
+        assertEquals(0, numberOfStatementsInMemory());
+        assertEquals(0, numberOfStatementsOnDisk());
+    }
+
+    @Test
     @BMRules(rules= {
              @BMRule(name = "CaptureWriteTimestamps",
                      targetClass = "SystemKeyspace",

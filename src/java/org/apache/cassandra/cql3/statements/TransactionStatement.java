@@ -72,6 +72,7 @@ import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.StaleTableMetadataException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableParams;
@@ -669,6 +670,7 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
     public ResultMessage execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
         checkTrue(DatabaseDescriptor.getAccordTransactionsEnabled(), TRANSACTIONS_DISABLED_MESSAGE);
+        throwIfStale();
 
         // check again since now we have query options; note that statements are quaranted to be single partition reads at this point
         for (NamedSelect assignment : assignments)
@@ -753,6 +755,16 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         // In the case of a write-only transaction, just return and empty result.
         // TODO: This could be modified to return an indication of whether a condition (if present) succeeds.
         return new ResultMessage.Void();
+    }
+
+    private void throwIfStale()
+    {
+        if (groupedUpdates != null)
+            forEachUpdate((update, ignored) -> StaleTableMetadataException.throwIfStale(update.metadata()), null);
+        for (NamedSelect assignment : assignments)
+            StaleTableMetadataException.throwIfStale(assignment.select.table);
+        if (returningSelect != null)
+            StaleTableMetadataException.throwIfStale(returningSelect.select.table);
     }
 
     @Override
