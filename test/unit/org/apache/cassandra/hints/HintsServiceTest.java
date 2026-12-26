@@ -184,6 +184,30 @@ public class HintsServiceTest
     }
 
     @Test
+    public void testFlushAndFsyncFailsIfAnEarlierCloseFailed()
+    {
+        long now = Clock.Global.currentTimeMillis();
+        Mutation mutation = new RowUpdateBuilder(metadata, now, "key").clustering("column0").add("val", "value0").build();
+        UUID hostId = UUID.randomUUID();
+        HintsService.instance.write(hostId, Hint.create(mutation, now));
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId));
+        java.io.File directory = DatabaseDescriptor.getHintsDirectory().toJavaIOFile();
+        assertTrue(directory.setWritable(false));
+        try
+        {
+            Assume.assumeFalse(directory.canWrite());
+            // closes all files
+            assertThatThrownBy(() -> HintsService.instance.transferHints(() -> hostId)).hasRootCauseInstanceOf(AccessDeniedException.class);
+        }
+        finally
+        {
+            assertTrue(directory.setWritable(true));
+        }
+        assertThatThrownBy(() -> HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId))).isInstanceOf(RuntimeException.class);
+        HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(hostId));
+    }
+
+    @Test
     public void testPageRetry() throws InterruptedException, ExecutionException, TimeoutException
     {
         // create spy for hint messages, but only create responses for 5 hints
