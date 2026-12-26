@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Clean the Accord journal up again after a node has lost ranges (CASSANDRA-XXXXX)
  * Don't fail the start of a node because of a truncated Accord transaction in its journal (CASSANDRA-XXXXX)
  * Tell Accord coordinators at once that a replica has failed a request (CASSANDRA-XXXXX)
  * Let Accord's catch-up at the start finish if replicas of a range start together (CASSANDRA-XXXXX)
