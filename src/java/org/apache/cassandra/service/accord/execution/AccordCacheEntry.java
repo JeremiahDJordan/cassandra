@@ -153,6 +153,7 @@ public class AccordCacheEntry<K, V, S extends SafeState<V> & SaferState<K, V, S>
     static final int LOCKED_MASK          = 0x00000180;
     static final int LOCKED_SHIFT         = Integer.numberOfTrailingZeros(LOCKED_MASK);
     static final int LOCKED_HOLDING_QUEUE = HOLD_QUEUE.ordinal() << LOCKED_SHIFT;
+    static final int LOCKED_UNQUEUED      = UNQUEUED.ordinal() << LOCKED_SHIFT;
     static final int IS_NOT_EVICTED = 0xF;
     static final int IS_LOADED = 0x8;
     static final int IS_NESTED = 0x4;
@@ -655,6 +656,11 @@ public class AccordCacheEntry<K, V, S extends SafeState<V> & SaferState<K, V, S>
             return miniQueue().lockedBy;
 
         return ((AccordCacheEntryQueue) queue).lockedBy();
+    }
+
+    final boolean isLockedUnqueued()
+    {
+        return (status & LOCKED_MASK) == LOCKED_UNQUEUED;
     }
 
     final boolean isLockedHoldingQueue()
