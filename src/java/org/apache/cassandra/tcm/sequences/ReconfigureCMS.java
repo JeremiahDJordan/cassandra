@@ -29,6 +29,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -88,6 +89,7 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.locator.MetaStrategy.entireRange;
 import static org.apache.cassandra.streaming.StreamOperation.RESTORE_REPLICA_COUNT;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
+import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 
 /**
  * This class is slightly different from most other MultiStepOperations in that it doesn't reify every component
@@ -196,6 +198,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
             throw new IllegalStateException(String.format("Can not advance in-progress sequence, since its kind is %s, but not %s", sequence.kind(), MultiStepOperation.Kind.RECONFIGURE_CMS));
 
         ReconfigureCMS transitionCMS = (ReconfigureCMS) sequence;
+        String failed = "The CMS reconfiguration failed";
         try
         {
             if (transitionCMS.next.activeTransition != null)
@@ -206,22 +209,26 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
                 ActiveTransition activeTransition = transitionCMS.next.activeTransition;
                 InetAddressAndPort endpoint = metadata.directory.endpoint(activeTransition.nodeId);
                 Replica replica = new Replica(endpoint, entireRange, true);
-                streamRanges(replica, activeTransition.streamCandidates(metadata.directory));
+                failed = "Some data streaming failed";
+                streamRanges(replica, activeTransition.streamCandidates(metadata.directory), transitionCMS::isSuperseded);
             }
             else
             {
                 // Run a paxos repair before starting either the addition or removal of a CMS member, where in both
                 // cases there is no active transition.
+                failed = "The Paxos repair for the CMS reconfiguration failed";
                 repairPaxosForCMSTopologyChange();
             }
 
             // Commit the next step in the sequence
+            failed = "Committing the next step of the CMS reconfiguration failed";
             ClusterMetadataService.instance().commit(transitionCMS.next);
             return SequenceState.continuable();
         }
         catch (Throwable t)
         {
-            String message = "Some data streaming failed. Use nodetool to check CMS reconfiguration state and resume. " +
+            // the cause stays out of the error, as nodetool prints only the deepest cause and it may not serialize
+            String message = failed + " (" + t + "). Use nodetool to check CMS reconfiguration state and resume. " +
                              "For more, see `nodetool help cms reconfigure`.";
             logger.warn(message, t);
             return SequenceState.error(new RuntimeException(message));
@@ -315,7 +322,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
                                                         DatabaseDescriptor.getCmsReconfigurationWaitTimeout(), toRemove, inProgress));
     }
 
-    private static void initiateRemoteStreaming(Replica replicaForStreaming, Set<InetAddressAndPort> streamCandidates)
+    private static void initiateRemoteStreaming(Replica replicaForStreaming, Set<InetAddressAndPort> streamCandidates, BooleanSupplier isCancelled)
     {
         ClusterMetadata metadata = ClusterMetadata.current();
         EndpointsForRange.Builder efr = EndpointsForRange.builder(entireRange);
@@ -325,7 +332,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
                                                           new EndpointsByReplica(Collections.singletonMap(replicaForStreaming, efr.build())))
                                            .build();
 
-        String operationId = replicaForStreaming.toString();
+        String operationId = replicaForStreaming + "-" + nextTimeUUID();
         DataMovements.ResponseTracker responseTracker = DataMovements.instance.registerMovements(RESTORE_REPLICA_COUNT, operationId, movements);
         movements.byEndpoint().forEach((ep, epMovements) -> {
             DataMovement msg = new DataMovement(operationId, RESTORE_REPLICA_COUNT.name(), epMovements);
@@ -336,7 +343,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
 
         try
         {
-            responseTracker.await();
+            responseTracker.await(isCancelled);
         }
         finally
         {
@@ -344,7 +351,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
         }
     }
 
-    public static void streamRanges(Replica replicaForStreaming, Set<InetAddressAndPort> streamCandidates) throws ExecutionException, InterruptedException
+    public static void streamRanges(Replica replicaForStreaming, Set<InetAddressAndPort> streamCandidates, BooleanSupplier isCancelled) throws ExecutionException, InterruptedException
     {
         InetAddressAndPort endpoint = replicaForStreaming.endpoint();
 
@@ -375,7 +382,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
         // We are neither a target, nor a source, so initiate streaming on the target
         else
         {
-            initiateRemoteStreaming(replicaForStreaming, streamCandidates);
+            initiateRemoteStreaming(replicaForStreaming, streamCandidates, isCancelled);
         }
 
     }
