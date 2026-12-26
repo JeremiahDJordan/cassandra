@@ -26,6 +26,7 @@ import accord.primitives.Seekables;
 import accord.primitives.TxnId;
 
 import org.apache.cassandra.db.WriteType;
+import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureException;
@@ -80,6 +81,12 @@ public abstract class RequestBookkeeping
     {
         markFailure();
         return newFailed(txnId, exceptionType, keysOrRanges);
+    }
+
+    public OverloadedException newOverloaded(@Nullable TxnId txnId, Seekables<?, ?> keysOrRanges)
+    {
+        markFailure();
+        return new OverloadedException("Accord rejected the request as too many earlier transactions on its keys have not been applied yet: " + describe(txnId, keysOrRanges));
     }
 
     private static RequestTimeoutException newTimeout(TxnId txnId, ThrowsExceptionType type, Seekables<?, ?> keysOrRanges)

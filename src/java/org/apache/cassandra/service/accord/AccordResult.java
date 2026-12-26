@@ -22,6 +22,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
 
@@ -33,6 +34,7 @@ import org.slf4j.LoggerFactory;
 import accord.coordinate.CoordinationFailed;
 import accord.coordinate.Exhausted;
 import accord.coordinate.Preempted;
+import accord.coordinate.Rejected;
 import accord.coordinate.Timeout;
 import accord.primitives.Seekable;
 import accord.primitives.Seekables;
@@ -53,6 +55,7 @@ import org.apache.cassandra.service.accord.api.PartitionKey;
 import org.apache.cassandra.service.accord.txn.RetryWithNewProtocolResult;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.AsyncFuture;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
@@ -171,7 +174,11 @@ public class AccordResult<V> extends AsyncFuture<V> implements BiConsumer<V, Thr
             }
             else
             {
-                report = bookkeeping.newFailed(txnId, keysOrRanges);
+                // the client isn't told the cause, or only that Accord is overloaded
+                NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, coordinationFailed.getClass().getName(), 1, TimeUnit.MINUTES,
+                                 "Accord request {} failed", txnId, fail);
+                boolean isOverloaded = coordinationFailed instanceof Rejected && ((Rejected) coordinationFailed).isOverloaded();
+                report = isOverloaded ? bookkeeping.newOverloaded(txnId, keysOrRanges) : bookkeeping.newFailed(txnId, keysOrRanges);
             }
             // this case happens when a non-timeout exception is seen, and we are unable to move forward
             if (txnId != null && txnId.isSyncPoint())
