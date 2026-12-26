@@ -27,6 +27,7 @@ import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import accord.topology.ActiveEpochs;
 import accord.topology.Topology;
 import accord.topology.TopologyRange;
 
@@ -148,14 +149,15 @@ public class FetchTopologies
         };
 
     public static final IVerbHandler<FetchTopologies> handler = message -> {
-        if (!AccordService.isSetup())
+        ActiveEpochs epochs = AccordService.activeEpochsForPeers(message.payload.minEpoch);
+        if (epochs == null)
         {
             logger.debug("Accord unitialized, responding with failure to {}", message.payload);
             MessagingService.instance().respondWithFailure(RequestFailure.UNKNOWN, message);
             return;
         }
 
-        TopologyRange topologies = AccordService.instance().topology().active().between(message.payload.minEpoch, message.payload.maxEpoch);
+        TopologyRange topologies = epochs.between(message.payload.minEpoch, message.payload.maxEpoch);
         logger.debug("Responding with {} failure to {}", topologies, message.payload);
         MessagingService.instance().respond(topologies, message);
     };
