@@ -49,14 +49,12 @@ import accord.utils.UnhandledEnum;
 
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.service.accord.AccordMessageSink.AccordMessageType;
-import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.accord.serializers.ApplySerializers.ApplySerializer;
 import org.apache.cassandra.service.accord.serializers.IVersionedSerializer;
 import org.apache.cassandra.service.accord.txn.AccordUpdate;
 import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static accord.utils.Invariants.requireArgument;
-import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 
 /**
@@ -72,7 +70,6 @@ public class AccordInteropApply extends Apply implements LocalListeners.ComplexL
         @Override
         public Apply create(Kind kind, Id to, Topologies participates, TxnId txnId, Ballot ballot, Route<?> route, Txn txn, Timestamp executeAt, Deps deps, Writes writes, PersistableResult result, FullRoute<?> fullRoute, ExecuteFlags flags)
         {
-            checkArgument(kind != Kind.Maximal || to.equals(AccordService.nodeId()), "Shouldn't need to send a maximal commit with interop support");
             ConsistencyLevel commitCL = txn.update() instanceof AccordUpdate ? ((AccordUpdate) txn.update()).cassandraCommitCL() : null;
             // Any asynchronous apply option should use the regular Apply that doesn't wait for writes to complete
             if (commitCL == null || commitCL == ConsistencyLevel.ANY)
@@ -93,6 +90,7 @@ public class AccordInteropApply extends Apply implements LocalListeners.ComplexL
     transient int waitingOnCount;
     transient Int2ObjectHashMap<LocalListeners.Registered> listeners;
     boolean failed;
+    private boolean racedWithRecovery;
 
     private AccordInteropApply(Kind kind, TxnId txnId, Ballot ballot, Route<?> route, long minEpoch, long waitForEpoch, long maxEpoch, Timestamp executeAt, PartialDeps deps, @Nullable PartialTxn txn, @Nullable FullRoute<?> fullRoute, Writes writes, PersistableResult result, ExecuteFlags flags)
     {
@@ -110,17 +108,19 @@ public class AccordInteropApply extends Apply implements LocalListeners.ComplexL
         ClusterMetadata cm = ClusterMetadata.current();
         checkState(cm.epoch.getEpoch() >= minEpoch, "TCM epoch %d is < minEpoch %d", cm.epoch.getEpoch(), minEpoch);
         ApplyReply reply = super.apply(safeStore, participants);
-        requireArgument(reply == ApplyReply.Redundant || reply == ApplyReply.Applied || reply == ApplyReply.Insufficient, "Unexpected ApplyReply");
+        requireArgument(reply == ApplyReply.Redundant || reply == ApplyReply.Applied || reply == ApplyReply.Insufficient || reply == ApplyReply.RaceWithRecovery, "Unexpected ApplyReply");
 
         // Hasn't necessarily finished applying yet so need to check and maybe add a listener
         // Redundant means we are competing with a recovery coordinator which is fine
         // we don't need to return an error we can wait for the Apply
         // Insufficient means it is safe to install the listener and wait for Apply to happen
         // once the coordinator sends a maximal commit
+        // RaceWithRecovery means the replica has promised a recovery, it applies the writes all the same
         // Applied doesn't actually mean the command is in the Applied state so we still need to check and maybe install
         // the listener
         SafeCommand safeCommand = safeStore.get(txnId, participants);
         Command current = safeCommand.current();
+        checkRacedWithRecovery(current);
         // Don't actually think it is possible for this to reach applied while we are stll running, but just to be safe
         // check anyways
         Status status = current.status();
@@ -160,13 +160,25 @@ public class AccordInteropApply extends Apply implements LocalListeners.ComplexL
         return reply;
     }
 
+    // the write can be applied by a later message, whose own answer isn't sent
+    private void checkRacedWithRecovery(Command command)
+    {
+        if (command.status().compareTo(Status.PreApplied) < 0 && command.promised().compareTo(ballot) > 0)
+            setRacedWithRecovery();
+    }
+
+    private synchronized void setRacedWithRecovery()
+    {
+        racedWithRecovery = true;
+    }
+
     private synchronized void ack()
     {
         // wait for -1 to ensure the setup phase has also completed. Setup calls ack in its callback
         // and prevents races where we respond before dispatching all the required reads (if the reads are
         // completing faster than the reads can be setup on all required shards)
         if (-1 == --waitingOnCount)
-            node.reply(replyTo, replyContext, ApplyReply.Applied, null, tracing());
+            node.reply(replyTo, replyContext, racedWithRecovery ? ApplyReply.RaceWithRecovery : ApplyReply.Applied, null, tracing());
     }
 
     @Override
@@ -184,6 +196,9 @@ public class AccordInteropApply extends Apply implements LocalListeners.ComplexL
             node.agent().onException(failure);
             fail();
         }
+
+        if (reply == ApplyReply.RaceWithRecovery)
+            setRacedWithRecovery();
 
         // Unless failed always ack to indicate setup has completed otherwise the counter never gets to -1
         if (failure == null)
@@ -231,6 +246,7 @@ public class AccordInteropApply extends Apply implements LocalListeners.ComplexL
     public boolean notify(SafeCommandStore safeStore, SafeCommand safeCommand)
     {
         Command command = safeCommand.current();
+        checkRacedWithRecovery(command);
         switch (command.status())
         {
             default: throw new UnhandledEnum(command.status());
