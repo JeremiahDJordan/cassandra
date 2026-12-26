@@ -32,6 +32,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.MultiStepOperation;
@@ -70,6 +71,8 @@ public interface SingleNodeSequences
 
         ClusterMetadata metadata = ClusterMetadata.current();
         checkCanDecommission(metadata);
+        AccordTopology.awaitCaughtUpForTopologyChange(metadata);
+        metadata = ClusterMetadata.current();
         logger.debug("DECOMMISSIONING");
 
         metadata = ReconfigureCMS.maybeReconfigureCMS(metadata, getBroadcastAddressAndPort());
@@ -129,6 +132,8 @@ public interface SingleNodeSequences
         checkCanRemove(metadata, toRemove, endpoint);
         if (metadata.directory.peerState(toRemove) == NodeState.LEAVING)
             logger.warn("Node {} is already leaving or being removed, continuing removal anyway", endpoint);
+        AccordTopology.awaitCaughtUpForTopologyChange(metadata);
+        metadata = ClusterMetadata.current();
 
         metadata = ReconfigureCMS.maybeReconfigureCMS(metadata, endpoint);
         checkCanRemove(metadata, toRemove, endpoint);
@@ -196,6 +201,7 @@ public interface SingleNodeSequences
             logger.error("Invalid request to move(Token); This node has more than one token and cannot be moved thusly.");
             throw new UnsupportedOperationException("This node has more than one token and cannot be moved thusly.");
         }
+        AccordTopology.awaitCaughtUpForTopologyChange(metadata);
 
         ClusterMetadataService.instance().commit(new PrepareMove(self,
                                                                  Collections.singleton(newToken),
@@ -243,6 +249,7 @@ public interface SingleNodeSequences
             logger.info(msg);
             throw new IllegalStateException(msg);
         }
+        AccordTopology.awaitCaughtUpForTopologyChange(metadata);
         StorageService.instance.clearTransientMode();
         InProgressSequences.finishInProgressSequences(self);
     }
