@@ -183,6 +183,7 @@ import static org.apache.cassandra.db.ConsistencyLevel.ONE;
 import static org.apache.cassandra.db.ConsistencyLevel.QUORUM;
 import static org.apache.cassandra.io.util.FileUtils.ONE_GIB;
 import static org.apache.cassandra.io.util.FileUtils.ONE_MIB;
+import static org.apache.cassandra.journal.Params.FlushMode.GROUP;
 import static org.apache.cassandra.journal.Params.FlushMode.PERIODIC;
 import static org.apache.cassandra.utils.Clock.Global.logInitializationOutcome;
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
@@ -678,15 +679,7 @@ public class DatabaseDescriptor
             logger.debug("Syncing log with a period of {}", conf.commitlog_sync_period.toString());
         }
 
-        if (conf.accord.journal.flushPeriod == null)
-        {
-            conf.accord.journal.flushPeriod = conf.commitlog_sync_period;
-            if (conf.accord.journal.flushMode == PERIODIC && conf.commitlog_sync_period.toMilliseconds() == 0)
-            {
-                logger.warn("Accord journal is configured in periodic mode, while Cassandra commit log is configured in {} mode", conf.commitlog_sync);
-                conf.accord.journal.flushPeriod = conf.accord.journal.periodicFlushLagBlock;
-            }
-        }
+        applyAccordJournalFlushPeriod(conf);
 
         if (conf.accord.durability_flush_interval == null)
             conf.accord.durability_flush_interval = conf.accord.shard_durability_cycle;
@@ -1445,6 +1438,25 @@ public class DatabaseDescriptor
         {
             throw new ConfigurationException("Invalid guardrails configuration: " + e.getMessage(), e);
         }
+    }
+
+    @VisibleForTesting
+    static void applyAccordJournalFlushPeriod(Config conf)
+    {
+        AccordConfig.JournalConfig journal = conf.accord.journal;
+        if (journal.flushPeriod == null)
+        {
+            journal.flushPeriod = journal.flushMode == GROUP ? conf.commitlog_sync_group_window : conf.commitlog_sync_period;
+            if (journal.flushMode == PERIODIC && conf.commitlog_sync_period.toMilliseconds() == 0)
+            {
+                logger.warn("Accord journal is configured in periodic mode, while Cassandra commit log is configured in {} mode", conf.commitlog_sync);
+                journal.flushPeriod = journal.periodicFlushLagBlock;
+            }
+        }
+
+        if (conf.accord.enabled && journal.flushMode == GROUP && journal.flushPeriod.toMilliseconds() == 0)
+            throw new ConfigurationException("accord.journal.flush_mode: GROUP needs accord.journal.flush_period or commitlog_sync_group_window to be " +
+                                             "set and greater than 0, as each write waits for the next sync, which comes once per period.", false);
     }
 
     // TODO (expected): move all of the Accord config setup and accessors into AccordConfig

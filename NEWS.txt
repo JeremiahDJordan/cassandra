@@ -281,6 +281,12 @@ Upgrading
     unchanged, and the datacenter and CIDR checks that ride along with them still run at least once per
     request. Auth cache request/hit/miss counts and the system_views.cidr_filtering_metrics_* counts and
     latencies will therefore report fewer events than before. (see CASSANDRA-21606)
+    - With accord.journal.flush_mode: BATCH or GROUP, a write to the journal of Accord is only acknowledged once it is
+      synced. Before, the first write after each sync was acknowledged at once, and a crash of the host could lose it.
+      With GROUP a write waits for up to one period, and a transaction takes about two of them, so the period must be
+      well below the request timeouts. It is commitlog_sync_group_window by default. If that isn't set, a node with GROUP
+      and Accord enabled only starts with accord.journal.flush_period. This setting and periodic_flush_lag_block couldn't
+      be read from cassandra.yaml before. The default mode, PERIODIC, doesn't change.
     - Guardrail configurations of zero are now treated as zero instead of unlimited. See CASSANDRA-21517.
 
 

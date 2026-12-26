@@ -696,6 +696,15 @@ public class YamlConfigurationLoaderTest
         assertThat(spec.global_durability_cycle.to(TimeUnit.NANOSECONDS)).isEqualTo(60000000000L);
     }
 
+    @Test
+    public void testAccordJournalFlushPeriod()
+    {
+        AccordConfig.JournalConfig journal = from("accord", ImmutableMap.of("journal", ImmutableMap.of("flush_period", "10ms",
+                                                                                                       "periodic_flush_lag_block", "20ms"))).accord.journal;
+        assertThat(journal.flushPeriod.toMilliseconds()).isEqualTo(10);
+        assertThat(journal.periodicFlushLagBlock.toMilliseconds()).isEqualTo(20);
+    }
+
     private static Config fromYaml(Object... values)
     {
         assert values.length % 2 == 0 : "Map can only be created with an even number of inputs: given " + values.length;

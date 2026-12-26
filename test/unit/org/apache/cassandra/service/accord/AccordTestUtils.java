@@ -370,7 +370,7 @@ public class AccordTestUtils
         if (new File(DatabaseDescriptor.getAccordJournalDirectory()).exists())
             ServerTestUtils.cleanupDirectory(DatabaseDescriptor.getAccordJournalDirectory());
         AccordConfig.JournalConfig spec = new AccordConfig.JournalConfig();
-        spec.flushPeriod = new DurationSpec.IntSecondsBound(1);
+        spec.flushPeriod = new DurationSpec.IntMillisecondsBound("1s");
         AccordJournal journal = new AccordJournal(spec);
         journal.start(null);
 
