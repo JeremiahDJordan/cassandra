@@ -44,6 +44,7 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
@@ -56,6 +57,7 @@ import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -223,6 +225,61 @@ public class ImportTest extends CQLTester
             assertEquals(0, sstable.getSSTableLevel());
     }
 
+
+    @Test
+    public void importIndexesCachedPartitionTest() throws Throwable
+    {
+        importRowOfCachedPartition("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        assertRows(execute("SELECT ck FROM %s WHERE v = 1"), row(1));
+        CacheService.instance.invalidateRowCache();
+    }
+
+    @Test
+    public void importIndexesCachedPartitionWithCustomIndexTest() throws Throwable
+    {
+        String indexName = importRowOfCachedPartition("CREATE CUSTOM INDEX ON %s (v) USING '" + BlockingStubIndex.class.getName() + '\'');
+        StubIndex index = (StubIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(indexName);
+        assertEquals(1, index.rowsInserted.stream().filter(row -> row.clustering().equals(Clustering.make(ByteBufferUtil.bytes(1)))).count());
+        CacheService.instance.invalidateRowCache();
+    }
+
+    /**
+     * Imports an sstable with the row (0, 1, 1), while the cached partition only has the row (0, 0, 0).
+     *
+     * @return the name of the index
+     */
+    private String importRowOfCachedPartition(String createIndex) throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 1)");
+        flush();
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        cfs.clearUnsafe();
+        File backupdir = moveToBackupDir(sstables);
+        String index = createIndex(createIndex);
+
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0));
+
+        new SSTableImporter(cfs).importNewSSTables(SSTableImporter.Options.options(backupdir.toString()).invalidateCaches(true).build());
+        return index;
+    }
+
+    public static class BlockingStubIndex extends StubIndex
+    {
+        public BlockingStubIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        @Override
+        public boolean shouldBuildBlocking()
+        {
+            return true;
+        }
+    }
 
     @Test
     public void importClearRepairedTest() throws Throwable
