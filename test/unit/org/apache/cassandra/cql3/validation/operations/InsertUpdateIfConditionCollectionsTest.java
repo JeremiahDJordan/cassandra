@@ -537,10 +537,17 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
                                       ? "frozen<list<text>>"
                                       : "list<text>"));
 
+            assertInvalidMessage("Invalid empty value for list element access",
+                                 "DELETE FROM %s WHERE k=0 IF l[?] = ?", ByteBuffer.allocate(0), null);
+
             execute("INSERT INTO %s(k, l) VALUES (0, ['foo', 'bar', 'foobar'])");
 
             assertInvalidMessage("Invalid null value for list element access",
                                  "DELETE FROM %s WHERE k=0 IF l[?] = ?", null, "foobar");
+            assertInvalidMessage("Invalid unset value for list element access",
+                                 "DELETE FROM %s WHERE k=0 IF l[?] = ?", unset(), "foobar");
+            assertInvalidMessage("Invalid empty value for list element access",
+                                 "DELETE FROM %s WHERE k=0 IF l[?] = ?", ByteBuffer.allocate(0), "foobar");
             assertInvalidMessage("Invalid negative list index -2",
                                  "DELETE FROM %s WHERE k=0 IF l[?] = ?", -2, "foobar");
 
@@ -750,6 +757,9 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
             execute("INSERT INTO %s (k, m) VALUES (0, {'foo' : 'bar'})");
             assertInvalidMessage("Invalid null value for map element access",
                                  "DELETE FROM %s WHERE k=0 IF m[?] = ?", null, "foo");
+            assertInvalidMessage("Invalid unset value for map element access",
+                                 "DELETE FROM %s WHERE k=0 IF m[?] = ?", unset(), "foo");
+            assertRows(execute("DELETE FROM %s WHERE k=0 IF m[?] = ?", "", "foo"), row(false, map("foo", "bar")));
             assertRows(execute("DELETE FROM %s WHERE k=0 IF m[?] = ?", "foo", "foo"), row(false, map("foo", "bar")));
             assertRows(execute("DELETE FROM %s WHERE k=0 IF m[?] = ?", "foo", null), row(false, map("foo", "bar")));
             assertRows(execute("SELECT * FROM %s"), row(0, map("foo", "bar")));
