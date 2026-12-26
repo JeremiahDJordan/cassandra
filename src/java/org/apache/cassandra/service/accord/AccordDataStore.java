@@ -27,14 +27,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import accord.api.DataStore;
+import accord.coordinate.CoordinateMaxConflict;
 import accord.local.CommandStore;
-import accord.local.CommandStores.RestrictedStoreSelector;
-import accord.local.MapReduceConsumeCommandStores;
 import accord.local.Node;
 import accord.local.RedundantBefore;
 import accord.local.SafeCommandStore;
 import accord.primitives.Ranges;
-import accord.primitives.Timestamp;
 import accord.primitives.TxnId;
 import accord.utils.Invariants;
 import accord.utils.SortedArrays.SortedArrayList;
@@ -42,6 +40,7 @@ import accord.utils.UnhandledEnum;
 import accord.utils.async.AsyncResults;
 
 import org.apache.cassandra.concurrent.ScheduledExecutors;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Range;
@@ -63,6 +62,9 @@ import org.apache.cassandra.utils.progress.ProgressEvent;
 import org.apache.cassandra.utils.progress.ProgressListener;
 
 import static accord.utils.Invariants.illegalArgument;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 public class AccordDataStore implements DataStore
 {
@@ -70,6 +72,7 @@ public class AccordDataStore implements DataStore
     private static final Map<FetchResult, Ranges> SYNCING = new ConcurrentHashMap<>();
 
     private static final Logger logger = LoggerFactory.getLogger(AccordDataStore.class);
+    private static final long MAX_CONFLICT_RETRY_NANOS = SECONDS.toNanos(1);
     enum FlushListenerKey { KEY }
 
     /**
@@ -175,12 +178,9 @@ public class AccordDataStore implements DataStore
                     default: throw new UnhandledEnum(event.getType());
                     case SUCCESS:
                         SYNCING.remove(syncResult);
-                        callback.fetched(ranges);
-                        syncResult.trySuccess(null);
-                        // fall-through to ensure started
-                    case START:
-                        reportStarted();
+                        reportFetched(nanoTime() + DatabaseDescriptor.getAccordRangeSyncPointTimeoutNanos());
                         break;
+                    case START:
                     case PROGRESS:
                     case NOTIFICATION:
                         break;
@@ -196,31 +196,28 @@ public class AccordDataStore implements DataStore
                 }
             }
 
-            private void reportStarted()
+            private void reportFetched(long deadlineNanos)
             {
-                StartingRangeFetch start;
-                synchronized (this)
-                {
-                    start = this.starting;
-                    if (start == null)
-                        return;
-                    this.starting = null;
-                }
-
-                node.commandStores().mapReduceConsume(new RestrictedStoreSelector(ranges, 0, Long.MAX_VALUE), new MapReduceConsumeCommandStores<Ranges, Timestamp>(ranges)
-                {
-                    @Override public Timestamp reduce(Timestamp o1, Timestamp o2) { return Timestamp.nonNullOrMax(o1, o2); }
-                    @Override public void accept(Timestamp result, Throwable failure)
+                // The data can contain every transaction that was applied before the repair has finished, also those that our
+                // own command stores don't know. Each of them was agreed by a quorum, so any quorum knows a bound.
+                CoordinateMaxConflict.maxConflict(node, ranges, (maxConflict, failure) -> {
+                    if (failure == null)
                     {
-                        if (failure == null && result == null)
-                            failure = new RuntimeException("No matching command stores for " + ranges);
+                        StartingRangeFetch start = takeStarting();
+                        if (start == null)
+                            return;
 
-                        if (failure != null) fail(start, failure);
-                        else start.started(result);
+                        // the ranges can't be completed any more if they are reported as fetched and the bound then fails
+                        start.started(maxConflict);
+                        callback.fetched(ranges);
+                        syncResult.trySuccess(null);
                     }
-                    @Override public TxnId primaryTxnId() { return null; }
-                    @Override public String reason() { return "Compute MaxConflict to report for fetch"; }
-                    @Override protected Timestamp applyInternal(SafeCommandStore safeStore) { return safeStore.commandStore().maxConflict(TxnId.NONE, ranges); }
+                    else if (deadlineNanos - nanoTime() > MAX_CONFLICT_RETRY_NANOS)
+                    {
+                        logger.debug("Could not get the max conflict of {} yet, trying again", ranges, failure);
+                        node.scheduler().once(() -> reportFetched(deadlineNanos), MAX_CONFLICT_RETRY_NANOS, NANOSECONDS);
+                    }
+                    else fail(failure);
                 });
             }
 
