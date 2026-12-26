@@ -54,6 +54,17 @@ public class SAIUtil
     }
 
     /**
+     * Waits until all nodes know that all indexes in the given keyspace are queryable.
+     */
+    public static void waitForIndexQueryableOnAllNodes(Cluster cluster, String keyspace)
+    {
+        assertGossipEnabled(cluster);
+        final List<String> indexes = getIndexes(cluster, keyspace);
+        cluster.forEach(node -> await().atMost(60, TimeUnit.SECONDS)
+                                       .untilAsserted(() -> assertIndexesQueryable(cluster, node, keyspace, indexes)));
+    }
+
+    /**
      * Waits until given index becomes queryable.
      */
     public static void waitForIndexQueryable(Cluster cluster, String keyspace, String index)
@@ -86,7 +97,11 @@ public class SAIUtil
      */
     private static void assertIndexesQueryable(Cluster cluster, String keyspace, final Iterable<String> indexes)
     {
-        IInvokableInstance localNode = cluster.get(1);
+        assertIndexesQueryable(cluster, cluster.get(1), keyspace, indexes);
+    }
+
+    private static void assertIndexesQueryable(Cluster cluster, IInvokableInstance localNode, String keyspace, final Iterable<String> indexes)
+    {
         final List<InetAddressAndPort> nodes =
             cluster.stream()
                    .map(node -> nodeAddress(node.broadcastAddress()))
