@@ -77,6 +77,9 @@ New features
 
 Upgrading
 ---------
+    - nodetool import refuses a source directory that is the data directory of a table of the node. From the directory
+      of another table, it took the live SSTables of that table. Import from a copy of a snapshot or a backup instead.
+      To load new SSTables from the data directory of the table itself, use nodetool refresh. (CASSANDRA-XXXXX)
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
       while a rollback to 4.0 is possible. (CASSANDRA-21956)
