@@ -27,7 +27,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Assert;
@@ -36,6 +38,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -160,6 +163,47 @@ public class HintsStoreTest
         store = HintsCatalog.load(directory, ImmutableMap.of()).get(hostId);
         assertEquals(new PendingHintsInfo(store.hostId, 2, t1, t2),
                      store.getPendingHintsInfo());
+    }
+
+    /**
+     * The cleanup of an orphaned host closes its file after the hints that are being written to it
+     */
+    @Test
+    public void testCleanupClosesTheFileOnTheWriteExecutor() throws Exception
+    {
+        HintsCatalog catalog = HintsCatalog.load(directory, ImmutableMap.of());
+        HintsWriteExecutor writeExecutor = new HintsWriteExecutor(catalog);
+        HintsDispatchExecutor dispatchExecutor = new HintsDispatchExecutor(directory, 1, new AtomicBoolean(true), host -> true);
+        HintsBufferPool pool = new HintsBufferPool(256, writeExecutor::flushBuffer);
+        HintsStore store = catalog.get(hostId);
+        store.getOrOpenWriter();
+
+        // the flush of a buffer with a pending write keeps the executor busy
+        HintsBuffer blocked = HintsBuffer.create(256);
+        HintsBuffer.Allocation pending = blocked.allocate(1);
+        writeExecutor.flushBuffer(blocked, pool);
+        long now = System.currentTimeMillis();
+        pool.write(ImmutableList.of(hostId), Hint.create(createHint(0, now).mutation, now));
+        writeExecutor.flushBufferPool(pool, ImmutableList.of(store));
+        boolean enabled = DatabaseDescriptor.isAutoHintsCleanupEnabled();
+        DatabaseDescriptor.setAutoHintsCleanupEnabled(true);
+        try
+        {
+            new HintsCleanupTrigger(catalog, writeExecutor, dispatchExecutor).run();
+        }
+        finally
+        {
+            DatabaseDescriptor.setAutoHintsCleanupEnabled(enabled);
+            pending.close();
+            writeExecutor.shutdownBlocking();
+            dispatchExecutor.shutdownBlocking();
+        }
+        assertFalse(store.isWriting());
+        try (HintsReader reader = HintsReader.open(new File(directory, store.poll().fileName())))
+        {
+            assertTrue(reader.iterator().next().hintsIterator().hasNext());
+        }
+        assertNull(store.poll());
     }
 
     private long writeHints(File directory, HintsDescriptor descriptor, int hintsCount, long hintCreationTime) throws IOException
