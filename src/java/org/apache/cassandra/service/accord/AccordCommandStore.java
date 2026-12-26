@@ -853,7 +853,7 @@ public class AccordCommandStore extends CommandStore
             loadRangesForEpoch(rangesForEpoch);
     }
 
-    AsyncChain<Boolean> saveState(Descriptor descriptor)
+    AsyncChain<Boolean> saveState(Descriptor descriptor, boolean isFlushed)
     {
         return chain((Unterminatable)() -> "Save State", safeStore -> {
             // our listeners or progress log can lack what it would have registered, and only a replay registers it again
@@ -870,6 +870,9 @@ public class AccordCommandStore extends CommandStore
                 }
                 return false;
             }
+
+            if (!isFlushed)
+                return false;
 
             File storeDir = storeSaveDir();
             {
