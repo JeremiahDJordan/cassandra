@@ -229,23 +229,52 @@ public final class HintsService implements HintsServiceMBean
     }
 
     /**
-     * Flush the buffer pool for the selected target nodes, then fsync their writers.
+     * Flush the buffer pool for the selected target nodes, then fsync their writers. Fails also if any other
+     * write of hints to disk has failed since the caller started to write its hints, as that can have lost them.
      *
      * @param hostIds host ids of the nodes to flush and fsync hints for
+     * @param failedDiskWrites {@link #failedDiskWrites()} from before the caller wrote its first hint
      */
-    public void flushAndFsyncBlockingly(Iterable<UUID> hostIds)
+    public void flushAndFsyncBlockingly(Collection<UUID> hostIds, long failedDiskWrites)
     {
-        Iterable<HintsStore> stores = filter(transform(hostIds, catalog::getNullable), Objects::nonNull);
-        writeExecutor.flushBufferPool(bufferPool, stores);
-        writeExecutor.fsyncWritersBlockingly(stores);
+        if (hostIds.isEmpty())
+            return;
+
+        flushAndFsyncStoresBlockingly(filter(transform(hostIds, catalog::getNullable), Objects::nonNull));
+        if (failedDiskWrites() != failedDiskWrites)
+            throw new RuntimeException("Another flush or sync of hints failed");
+    }
+
+    /**
+     * @return how many writes of hints to disk have failed so far, for {@link #flushAndFsyncBlockingly(Collection, long)}
+     */
+    public long failedDiskWrites()
+    {
+        return writeExecutor.failedTasks();
     }
 
     @VisibleForTesting
     public void flushAndFsyncBlockingly()
     {
-        List<HintsStore> stores = catalog.stores().collect(Collectors.toList());
-        writeExecutor.flushBufferPool(bufferPool, stores);
+        flushAndFsyncStoresBlockingly(catalog.stores().collect(Collectors.toList()));
+    }
+
+    private void flushAndFsyncStoresBlockingly(Iterable<HintsStore> stores)
+    {
+        Future<?> flushFuture = writeExecutor.flushBufferPool(bufferPool, stores);
         writeExecutor.fsyncWritersBlockingly(stores);
+        try
+        {
+            flushFuture.get();
+        }
+        catch (InterruptedException e)
+        {
+            throw new UncheckedInterruptedException(e);
+        }
+        catch (ExecutionException e)
+        {
+            throw new RuntimeException(e);
+        }
     }
 
     public synchronized void startDispatch()
