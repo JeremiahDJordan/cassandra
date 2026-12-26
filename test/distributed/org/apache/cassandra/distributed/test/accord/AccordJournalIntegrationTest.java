@@ -33,8 +33,17 @@ import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import org.junit.Assert;
 import org.junit.Test;
 
+import accord.local.Command;
+import accord.local.SafeCommandStore;
+import accord.primitives.Txn;
+
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.CassandraKeyspaceWriteHandler;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.WriteContext;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -43,16 +52,22 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.journal.Journal;
+import org.apache.cassandra.metrics.AccordReplicaMetrics;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.service.accord.journal.AccordJournal;
 import org.apache.cassandra.service.accord.journal.ReplayMarkers;
+import org.apache.cassandra.utils.Shared;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
+import static org.junit.Assert.assertTrue;
 
 public class AccordJournalIntegrationTest extends TestBaseImpl
 {
@@ -240,6 +255,136 @@ public class AccordJournalIntegrationTest extends TestBaseImpl
 
             restartNode.startup();
             insertData(cluster, TABLE);
+        }
+    }
+
+    @Test
+    public void restartAfterFailedWrite() throws Throwable
+    {
+        restartAfterFailedApply(false);
+    }
+
+    @Test
+    public void restartAfterFailureToRecordWrite() throws Throwable
+    {
+        restartAfterFailedApply(true);
+    }
+
+    private void restartAfterFailedApply(boolean afterWrite) throws Throwable
+    {
+        FailApply.State.afterWrite = afterWrite;
+        FailApply.State.txnId = null;
+        FailApply.State.failures.set(0);
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withoutVNodes()
+                                           .withConfig(config -> config.set("accord.catchup_on_start", "false"))
+                                           .withInstanceInitializer(FailApply::install)
+                                           .start()))
+        {
+            final String TABLE = createTable(cluster);
+            IInvokableInstance node = cluster.get(1);
+            insert(cluster, TABLE, 1, 1);
+            // this restart leaves a save point from before the failure
+            restart(node);
+
+            FailApply.State.enabled = true;
+            insert(cluster, TABLE, FailApply.KEY, 1);
+            Util.spinUntilTrue(() -> FailApply.State.failures.get() > 0);
+            insert(cluster, TABLE, 1, 2);
+            node.runOnInstance(() -> {
+                AccordJournal journal = ((AccordService) AccordService.instance()).journal();
+                journal.closeCurrentSegmentForTestingIfNonEmpty();
+                journal.runCompactorForTesting();
+            });
+
+            // it fails again when the journal is replayed
+            int failures = FailApply.State.failures.get();
+            restart(node);
+            assertRows(select(cluster, TABLE, 1), row(2));
+            assertTrue(FailApply.State.failures.get() > failures);
+
+            FailApply.State.enabled = false;
+            restart(node);
+            assertRows(select(cluster, TABLE, FailApply.KEY), row(1));
+            insert(cluster, TABLE, FailApply.KEY, 2);
+            assertRows(select(cluster, TABLE, FailApply.KEY), row(2));
+        }
+        finally
+        {
+            FailApply.State.enabled = false;
+        }
+    }
+
+    private static void restart(IInvokableInstance node)
+    {
+        ClusterUtils.stopUnchecked(node);
+        node.startup();
+    }
+
+    private static void insert(Cluster cluster, String table, int k, int v)
+    {
+        cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v) VALUES (?, 1, ?)", ConsistencyLevel.QUORUM, k, v);
+    }
+
+    private static Object[][] select(Cluster cluster, String table, int k)
+    {
+        return cluster.coordinator(1).execute("SELECT v FROM " + table + " WHERE k = ?", ConsistencyLevel.SERIAL, k);
+    }
+
+    public static class FailApply
+    {
+        static final int KEY = 2;
+
+        // restarts of the node don't reset it
+        @Shared
+        public static class State
+        {
+            public static volatile boolean enabled;
+            public static volatile boolean afterWrite;
+            public static volatile String txnId;
+            public static final AtomicInteger failures = new AtomicInteger();
+
+            public static void fail()
+            {
+                failures.incrementAndGet();
+                throw new RuntimeException("Injected failure to apply a transaction");
+            }
+        }
+
+        static void install(ClassLoader classLoader, int node)
+        {
+            new ByteBuddy().rebase(CassandraKeyspaceWriteHandler.class)
+                           .method(named("beginWrite"))
+                           .intercept(MethodDelegation.to(FailApply.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+            new ByteBuddy().rebase(AccordReplicaMetrics.Listener.class)
+                           .method(named("onApplied"))
+                           .intercept(MethodDelegation.to(FailApply.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        @SuppressWarnings("unused")
+        public static WriteContext beginWrite(Mutation mutation, boolean makeDurable, @SuperCall Callable<WriteContext> zuper) throws Exception
+        {
+            if (State.enabled && !State.afterWrite && mutation.getKeyspaceName().equals(KEYSPACE) && Int32Type.instance.compose(mutation.key().getKey()) == KEY)
+                State.fail();
+            return zuper.call();
+        }
+
+        @SuppressWarnings("unused")
+        public static void onApplied(SafeCommandStore safeStore, Command command, @SuperCall Runnable zuper)
+        {
+            if (State.enabled && State.afterWrite && command.txnId().is(Txn.Kind.Write))
+            {
+                // the first write is the one of KEY
+                if (State.txnId == null)
+                    State.txnId = command.txnId().toString();
+                if (State.txnId.equals(command.txnId().toString()))
+                    State.fail();
+            }
+            zuper.run();
         }
     }
 
