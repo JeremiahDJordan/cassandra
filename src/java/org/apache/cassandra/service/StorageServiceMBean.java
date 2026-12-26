@@ -948,6 +948,12 @@ public interface StorageServiceMBean extends NotificationEmitter
     */
     public void rebuild(String sourceDc, String keyspace, String tokens, String specificSources, boolean excludeLocalDatacenterNodes);
 
+    /**
+     * @param keyspace Name of a keyspace or null for all keyspaces.
+     * @return the tables that a rebuild leaves out, as they use Accord, in the format keyspace.table
+     */
+    public List<String> getAccordTablesLeftOutOfRebuild(String keyspace);
+
     /** Starts a bulk load and blocks until it completes. */
     public void bulkLoad(String directory);
 

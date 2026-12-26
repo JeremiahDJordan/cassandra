@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Say which tables nodetool rebuild leaves out because they use Accord (CASSANDRA-XXXXX)
  * Only run the Accord repair of the table that is repaired (CASSANDRA-XXXXX)
  * Write the updates of materialized views of Accord tables to the commit log (CASSANDRA-XXXXX)
  * Don't give materialized views a transactional mode (CASSANDRA-XXXXX)
