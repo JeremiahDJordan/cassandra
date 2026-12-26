@@ -246,6 +246,11 @@ public class Keyspace
         return cfs;
     }
 
+    public ColumnFamilyStore getIfExists(TableId id)
+    {
+        return columnFamilyStores.get(id);
+    }
+
     public boolean hasColumnFamilyStore(TableId id)
     {
         return columnFamilyStores.containsKey(id);
