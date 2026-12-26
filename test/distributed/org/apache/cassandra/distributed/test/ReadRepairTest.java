@@ -28,7 +28,9 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -157,6 +159,32 @@ public class ReadRepairTest extends TestBaseImpl
                 assertRows(cluster.get(3).executeInternal("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 1"),
                            row(1, 1, 1)); // the partition happened when the repaired node sending back ack. The mutation should be in fact applied.
             }
+        }
+    }
+
+    /**
+     * A range read waits for its read repair until the range request timeout.
+     */
+    @Test
+    public void rangeReadRepairTimeoutTest() throws Throwable
+    {
+        // the acknowledgement of the repair comes after the read timeout, and before the write timeout, when it would be
+        // ignored
+        try (Cluster cluster = init(builder().withNodes(2)
+                                             .withConfig(config -> config.set("read_request_timeout_in_ms", 1000L)
+                                                                         .set("write_request_timeout_in_ms", 10000L)
+                                                                         .set("range_request_timeout_in_ms", 60000L))
+                                             .start()))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH read_repair='blocking'");
+            cluster.get(1).executeInternal("INSERT INTO " + KEYSPACE + ".tbl (pk, ck, v) VALUES (1, 1, 1)");
+            cluster.filters().inbound().verbs(READ_REPAIR_RSP.id).to(1).messagesMatching((from, to, message) -> {
+                Uninterruptibles.sleepUninterruptibly(6, TimeUnit.SECONDS);
+                return false;
+            }).drop();
+
+            assertRows(cluster.coordinator(1).execute("SELECT * FROM " + KEYSPACE + ".tbl", ALL), row(1, 1, 1));
+            assertRows(cluster.get(2).executeInternal("SELECT * FROM " + KEYSPACE + ".tbl"), row(1, 1, 1));
         }
     }
 
