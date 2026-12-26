@@ -75,6 +75,9 @@ import accord.utils.async.Cancellable;
 
 import org.apache.cassandra.concurrent.DebuggableTask;
 import org.apache.cassandra.metrics.LogLinearDecayingHistograms;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.accord.AccordCommandStore;
 import org.apache.cassandra.service.accord.AccordCommandStore.Caches;
 import org.apache.cassandra.service.accord.RangeIndex;
@@ -1648,6 +1651,8 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         catch (Throwable t)
         {
             discardUpdatesExclusive();
+            if (isNonSync() && isAtomic() && !context.abandonPartialSuccess())
+                nonSync().active.forEach(key -> logUnsafeToRead(key, t));
             throw t;
         }
     }
@@ -1794,7 +1799,13 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 if (refs != null)
                 {
                     if (hasIncrementalStarted() && isAtomic() && !context.abandonPartialSuccess())
-                        refs.forEach((key, safeState) -> global(safeState).setUnsafeToRead());
+                    {
+                        refs.forEach((key, safeState) -> {
+                            if (key instanceof RoutingKey)
+                                logUnsafeToRead((RoutingKey) key, null);
+                            global(safeState).setUnsafeToRead();
+                        });
+                    }
 
                     logger.error("{} was abandoned by a failed prepare, orphaning {}", this, refs.keySet());
                 }
@@ -1886,9 +1897,12 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             if (!isUnsafeToRead && !context.abandonPartialSuccess())
             {
                 if (isAtomic())
+                {
+                    if (!entry.isUnsafeToRead() && entry.isCommandsForKey())
+                        logUnsafeToRead((RoutingKey) entry.key(), fail);
                     entry.setUnsafeToRead();
-                else
-                    entry.setInconsistent();
+                }
+                else entry.setInconsistent();
             }
 
             safeState.setAbandoned();
@@ -1923,6 +1937,18 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             Invariants.require(compareTo(WAITING_TO_RUN) <= 0 && !is(CANCELLED_UNREGISTERED));
             tryFailAndCompleteUnexecutedExclusive(fail != null ? fail : new InconsistentEntryException(entry.key()), FAILED);
         }
+    }
+
+    // nothing repeats the update while we run, so the key stays unsafe to read until the journal is replayed on restart
+    private static void logUnsafeToRead(RoutingKey key, Throwable fail)
+    {
+        TableId tableId = ((TokenKey) key).table();
+        TableMetadata table = Schema.instance.getTableMetadata(tableId);
+        NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, tableId.toString(), 1, TimeUnit.MINUTES,
+                         "Accord could not update its state of key {} of table {}. Transactions and sync points that need this key fail on this node, so a " +
+                         "decommission or a repair may not end. Restart this node to repeat the update. Its stop can take up to accord.shutdown_grace_period. " +
+                         "Other keys of the table may be affected too, but are logged at most once a minute.",
+                         key, table == null ? tableId : table, fail);
     }
 
     void onUnsafeToReadKeyExclusive(AccordCacheEntry<?, ?, ?> entry)
