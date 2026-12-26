@@ -25,10 +25,16 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
+import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.SuperCall;
+
 import org.awaitility.Awaitility;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.Constants;
@@ -39,6 +45,7 @@ import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.hints.Hint;
 import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
@@ -56,6 +63,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.config.DatabaseDescriptor.setPhiConvictThreshold;
 import static org.apache.cassandra.config.DatabaseDescriptor.setProgressBarrierMinConsistencyLevel;
 import static org.apache.cassandra.db.ConsistencyLevel.NODE_LOCAL;
@@ -475,5 +483,63 @@ public class HintedHandoffAddRemoveNodesTest extends TestBaseImpl
     private long count(Cluster cluster, String table, int node)
     {
         return (Long) cluster.get(node).executeInternal("SELECT COUNT(*) FROM " + KEYSPACE + '.' + table)[0][0];
+    }
+
+    /**
+     * The leaving node writes hints after it has transferred those it had, as it still coordinates writes.
+     */
+    @Test
+    public void shouldTransferHintsWrittenAfterLeaving() throws Exception
+    {
+        try (Cluster cluster = builder().withNodes(5)
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL)
+                                                                    // Just to make test pass faster
+                                                                    .set("progress_barrier_min_consistency_level", NODE_LOCAL)
+                                                                    .set("progress_barrier_default_consistency_level", NODE_LOCAL))
+                                        .withInstanceInitializer(WritesAfterLeaving::install)
+                                        .withoutVNodes()
+                                        .start())
+        {
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.late_hint_test (key int PRIMARY KEY, value int)"));
+            // node 5 doesn't get any ranges of node 2
+            cluster.get(5).shutdown().get();
+
+            ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1), 5);
+            cluster.get(2).nodetoolResult("decommission", "--force").asserts().success();
+            long totalHints = countTotalHints(cluster.get(2));
+            assertThat(totalHints).isGreaterThan(0);
+
+            // Bring node 5 back up and verify that it gets the writes that it missed.
+            cluster.get(5).startup();
+            await().atMost(60, SECONDS).pollDelay(3, SECONDS).until(() -> count(cluster, "late_hint_test", 5) >= totalHints);
+        }
+    }
+
+    /**
+     * Has node 2 coordinate writes when it has left the ring, before its client servers are stopped.
+     */
+    public static class WritesAfterLeaving
+    {
+        static final int ROWS = 64;
+
+        static void install(ClassLoader cl, int node)
+        {
+            if (node == 2)
+                new ByteBuddy().rebase(Gossiper.class)
+                               .method(named("unsafeBroadcastLeftStatus"))
+                               .intercept(MethodDelegation.to(WritesAfterLeaving.class))
+                               .make()
+                               .load(cl, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        @SuppressWarnings("unused")
+        public static void unsafeBroadcastLeftStatus(@SuperCall Callable<Void> zuper) throws Exception
+        {
+            zuper.call();
+            for (int i = 0; i < ROWS; i++)
+                QueryProcessor.process(String.format("INSERT INTO %s.late_hint_test (key, value) VALUES (%d, %d)", KEYSPACE, i, i),
+                                       org.apache.cassandra.db.ConsistencyLevel.ONE);
+        }
     }
 }
