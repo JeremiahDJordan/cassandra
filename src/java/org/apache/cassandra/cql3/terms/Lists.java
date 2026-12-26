@@ -364,6 +364,8 @@ public abstract class Lists
                 throw new InvalidRequestException("Invalid null value for list index");
             if (index == ByteBufferUtil.UNSET_BYTE_BUFFER)
                 throw new InvalidRequestException("Invalid unset value for list index");
+            if (!index.hasRemaining())
+                throw new InvalidRequestException("Invalid empty value for list index");
 
             Row existingRow = builder.getPrefetchedRow(partitionKey, builder.currentClustering());
             int existingSize = existingSize(existingRow, column);
@@ -555,10 +557,13 @@ public abstract class Lists
                 throw new InvalidRequestException("Invalid null value for list index");
             if (index == Constants.UNSET_VALUE)
                 return;
+            ByteBuffer indexBytes = index.get();
+            if (!indexBytes.hasRemaining())
+                throw new InvalidRequestException("Invalid empty value for list index");
 
             Row existingRow = builder.getPrefetchedRow(partitionKey, builder.currentClustering());
             int existingSize = existingSize(existingRow, column);
-            int idx = ByteBufferUtil.toInt(index.get());
+            int idx = ByteBufferUtil.toInt(indexBytes);
             if (existingSize == 0)
                 throw new InvalidRequestException("Attempted to delete an element from a list which is null");
             if (idx < 0 || idx >= existingSize)
