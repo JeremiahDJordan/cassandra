@@ -1843,7 +1843,18 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     @Override
     public Future<CommitLogPosition> signalFlushRequired(Memtable memtable, FlushReason reason)
     {
-        return switchMemtableIfCurrent(memtable, reason);
+        // An index table is flushed together with its base table. If it was flushed alone and that failed, a later flush
+        // of the base table would mark the writes as persisted without their index entries.
+        ColumnFamilyStore baseCfs = isIndex() ? keyspace.getIfExists(metadata.id) : null;
+        if (baseCfs == null) // not an index table, or the base table is being created or dropped
+            return switchMemtableIfCurrent(memtable, reason);
+
+        synchronized (baseCfs.data)
+        {
+            if (data.getView().getCurrentMemtable() == memtable)
+                return baseCfs.switchMemtable(reason);
+        }
+        return baseCfs.waitForFlushes();
     }
 
     @Override
