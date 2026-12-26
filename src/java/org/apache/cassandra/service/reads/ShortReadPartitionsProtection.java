@@ -55,6 +55,7 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
     private final Replica source;
 
     private final Runnable preFetchCallback; // called immediately before fetching more contents
+    private final Runnable followUpReadCallback; // called before each read, of more partitions or more rows of one
 
     private final DataLimits.Counter singleResultCounter; // unmerged per-source counter
     private final DataLimits.Counter mergedResultCounter; // merged end-result counter
@@ -68,6 +69,7 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
     public ShortReadPartitionsProtection(ReadCommand command,
                                          Replica source,
                                          Runnable preFetchCallback,
+                                         Runnable followUpReadCallback,
                                          DataLimits.Counter singleResultCounter,
                                          DataLimits.Counter mergedResultCounter,
                                          Dispatcher.RequestTime requestTime)
@@ -75,6 +77,7 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
         this.command = command;
         this.source = source;
         this.preFetchCallback = preFetchCallback;
+        this.followUpReadCallback = followUpReadCallback;
         this.singleResultCounter = singleResultCounter;
         this.mergedResultCounter = mergedResultCounter;
         this.requestTime = requestTime;
@@ -178,6 +181,7 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
     private <E extends Endpoints<E>, P extends ReplicaPlan.ForRead<E, P>>
     UnfilteredPartitionIterator executeReadCommand(ReadCommand cmd, ReplicaPlan.Shared<E, P> replicaPlan)
     {
+        followUpReadCallback.run();
         DataResolver<E, P> resolver = new DataResolver<>(cmd, replicaPlan, (NoopReadRepair<E, P>)NoopReadRepair.instance, requestTime);
         ReadCallback<E, P> handler = new ReadCallback<>(resolver, cmd, replicaPlan, requestTime);
 

@@ -234,7 +234,8 @@ public class PaxosPropose<OnDone extends Consumer<? super PaxosPropose.Status>> 
 
         if (!canSucceed(responses) && supersededBy != null)
         {
-            Superseded.SideEffects sideEffects = hasNoSideEffects(responses) ? NO : MAYBE;
+            // an empty proposal has no side effects, even if some replicas have accepted it
+            Superseded.SideEffects sideEffects = proposal.update.isEmpty() || hasNoSideEffects(responses) ? NO : MAYBE;
             return new Superseded(supersededBy, sideEffects);
         }
 
