@@ -18,6 +18,9 @@
 package org.apache.cassandra.db;
 
 import java.util.Collections;
+import java.util.concurrent.TimeUnit;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.assertj.core.api.Assertions;
 import org.jboss.byteman.contrib.bmunit.BMRule;
@@ -33,6 +36,7 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.exceptions.TruncateException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertFalse;
@@ -129,6 +133,43 @@ public class TruncateBlockingTest extends CQLTester
             assertFalse("SSTables should still be present after truncation failure",
                         cfs.getLiveSSTables().isEmpty());
         }
+    }
+
+    /**
+     * A write, a flush and a compaction that come between the flush of a truncate and its stop of the compactions.
+     */
+    @Test
+    @BMRule(name = "Flush and compact before the truncate stops compactions",
+            targetClass = "org.apache.cassandra.db.ColumnFamilyStore",
+            targetMethod = "runWithCompactionsDisabled(java.util.concurrent.Callable, org.apache.cassandra.db.compaction.OperationType, boolean, boolean)",
+            action = "org.apache.cassandra.db.TruncateBlockingTest.runBeforeCompactionsStop()")
+    public void testTruncateWithCompactionOfNewerData() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, v text)");
+        execute("INSERT INTO %s (id, v) VALUES (1, 'a')");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        beforeCompactionsStop = () -> {
+            // the age of an sstable has the resolution of a millisecond
+            Uninterruptibles.sleepUninterruptibly(10, TimeUnit.MILLISECONDS);
+            execute("INSERT INTO %s (id, v) VALUES (2, 'b')");
+            flush();
+            FBUtilities.waitOnFutures(CompactionManager.instance.submitMaximal(cfs, FBUtilities.nowInSeconds(), false, 0));
+        };
+        cfs.truncateBlocking();
+
+        assertEmpty(execute("SELECT * FROM %s WHERE id = 1"));
+    }
+
+    private static Runnable beforeCompactionsStop;
+
+    public static void runBeforeCompactionsStop()
+    {
+        Runnable runnable = beforeCompactionsStop;
+        beforeCompactionsStop = null;
+        if (runnable != null)
+            runnable.run();
     }
 
     @Test
