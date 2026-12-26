@@ -41,12 +41,16 @@ import com.google.common.collect.Iterables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.Schema;
-import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.SyncUtil;
 
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
@@ -106,11 +110,6 @@ final class HintsStore
     int getHintsExpirationsMapSize()
     {
         return hintsExpirations.size();
-    }
-
-    InetAddressAndPort address()
-    {
-        return StorageService.instance.getEndpointForHostId(hostId);
     }
 
     @Nullable
@@ -179,8 +178,33 @@ final class HintsStore
     {
         if (hostId.equals(HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID))
             return true;
-        InetAddressAndPort address = address();
-        return address != null && FailureDetector.instance.isAlive(address);
+        InetAddressAndPort address = targetAddress(hostId);
+        // without a target its hints become hints for other nodes
+        if (address == null)
+            return canWriteForNewTargets();
+        // a node that leaves refuses hints
+        return FailureDetector.instance.isAlive(address) && ClusterMetadata.current().directory.peerState(address) != NodeState.LEAVING;
+    }
+
+    /**
+     * A node that leaves hands the hints of a node that has left over to another node, as its other hints.
+     */
+    static boolean canWriteForNewTargets()
+    {
+        NodeState state = ClusterMetadata.current().myNodeState();
+        return DatabaseDescriptor.hintedHandoffEnabled() && state != NodeState.LEAVING && state != NodeState.LEFT;
+    }
+
+    /**
+     * @return the address to deliver the hints for the host to, or null if it isn't in the cluster. Nodes that have left
+     * keep their address in the cluster metadata.
+     */
+    @Nullable
+    static InetAddressAndPort targetAddress(UUID hostId)
+    {
+        Directory directory = ClusterMetadata.current().directory;
+        NodeId nodeId = NodeId.isValidNodeId(hostId) ? NodeId.fromUUID(hostId) : directory.nodeIdFromHostId(hostId);
+        return nodeId == null || directory.peerState(nodeId) == NodeState.LEFT ? null : directory.endpoint(nodeId);
     }
 
     HintsDescriptor poll()

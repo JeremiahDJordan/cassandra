@@ -21,10 +21,12 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Queue;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -39,8 +41,6 @@ import com.google.common.util.concurrent.RateLimiter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.concurrent.DebuggableTask.RunnableDebuggableTask;
-import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailure;
@@ -48,24 +48,25 @@ import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.service.AccordTimestamps;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.accord.IAccordService.IAccordResult;
 import org.apache.cassandra.service.accord.txn.TxnResult;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper.SplitMutation;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.ownership.DataPlacement;
-import org.apache.cassandra.tcm.ownership.VersionedEndpoints;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Clock;
-import org.apache.cassandra.utils.MonotonicClock;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.Condition;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -107,12 +108,13 @@ final class HintsDispatcher implements AutoCloseable
 
     // Hints from the batch log that were attempted on Accord don't have a list of hosts that need hinting
     // since Accord doesn't expose that on failure. If Accord no longer manages the range for this hint then we need
-    // to send the hint to all replicas after the page succeeds
+    // to send the hint to all replicas after the page succeeds. The same goes for hints of a node that has left, as the
+    // new owners of its ranges may have streamed them from it.
     private final Queue<Hint> hintsNeedingRehinting = new LinkedList<>();
 
     private HintsDispatcher(HintsReader reader, UUID hostId, @Nullable InetAddressAndPort address, int messagingVersion, BooleanSupplier abortRequested)
     {
-        checkArgument(address != null ^ hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID), "address must be nonnull or hostId must be " + RETRY_ON_DIFFERENT_SYSTEM_UUID);
+        checkArgument(address == null || !hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID), "address must be null if hostId is " + RETRY_ON_DIFFERENT_SYSTEM_UUID);
         currentPagePosition = null;
 
         this.reader = reader;
@@ -138,7 +140,9 @@ final class HintsDispatcher implements AutoCloseable
 
     String destination()
     {
-        return address == null ? "RETRY_ON_DIFFERENT_SYSTEM" : address.toString();
+        if (address != null)
+            return address.toString();
+        return hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID) ? "RETRY_ON_DIFFERENT_SYSTEM" : "the current replicas";
     }
 
     void seek(InputPosition position)
@@ -200,15 +204,15 @@ final class HintsDispatcher implements AutoCloseable
          * If that is not the case, we'll need to perform conversion to a newer (or an older) format, and decoding the hint
          * is an unavoidable intermediate step.
          *
-         * If these hints are from the batchlog and were originally attempted on Accord then
+         * If these hints are from the batchlog and were originally attempted on Accord, or if their node has left, then
          * we also need to decode so we can route the Hint contents appropriately.
          *
          * If filtering of hints is requested, because this is retrying a page that had some retry on different system
          * errors, then also don't go down the sendEncodedHints path since it won't re-route the mutation and will trigger
          * the same retry on different system error.
          */
-        boolean isBatchLogHints = hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID);
-        boolean sendEncodedHints = reader.descriptor().messagingVersion() == messagingVersion && !isBatchLogHints && hintsFilter == null;
+        boolean hasNoTarget = address == null;
+        boolean sendEncodedHints = reader.descriptor().messagingVersion() == messagingVersion && !hasNoTarget && hintsFilter == null;
         // If the hints filter is set then splitting the hints is needed and encoded hints can't do that
         checkState(!sendEncodedHints || hintsFilter == null, "Should not send encoded hints if hints filter is set");
         Action action = sendEncodedHints
@@ -239,10 +243,10 @@ final class HintsDispatcher implements AutoCloseable
 
         // If the only errors were retryDifferentSystem and we aren't already filtering the hints then retry
         // immediately otherwise we will repeat the page later including any successful hints we may have already delivered
-        // Hints for the batch log can hit RETRY_DIFFERENT_SYSTEM but don't need to be retried here and it could result
+        // Hints without a target can hit RETRY_DIFFERENT_SYSTEM but don't need to be retried here and it could result
         // in the same hint ending up in hintsNeedingRehinting twice
         boolean failedRetryDifferentSystem = false;
-        if (retryDifferentSystem > 0 && failures < 1 && timeouts < 1 && hintsFilter == null && !isBatchLogHints)
+        if (retryDifferentSystem > 0 && failures < 1 && timeouts < 1 && hintsFilter == null && !hasNoTarget)
         {
             reader.seek(currentPagePosition);
             Action retryResult = doSendHintsAndAwait(page, retryDifferentSystemHints);
@@ -250,9 +254,9 @@ final class HintsDispatcher implements AutoCloseable
                 failedRetryDifferentSystem = true;
         }
 
-        // The batchlog Accord hints need to return abort if any hint needs to be retried and retry the whole page
+        // Hints without a target need to return abort if any hint needs to be retried and retry the whole page
         // since we don't want hints to ping pong back and forth via hintsNeedingRehinting
-        if (failures > 0 || timeouts > 0 || failedRetryDifferentSystem || (isBatchLogHints && retryDifferentSystem > 0))
+        if (failures > 0 || timeouts > 0 || failedRetryDifferentSystem || (hasNoTarget && retryDifferentSystem > 0))
         {
             HintDiagnostics.pageFailureResult(this, success, failures, timeouts, retryDifferentSystem);
             return Action.ABORT;
@@ -260,60 +264,49 @@ final class HintsDispatcher implements AutoCloseable
         else
         {
             HintDiagnostics.pageSuccessResult(this, success, failures, timeouts, retryDifferentSystem);
-            rehintHintsNeedingRehinting();
-            return Action.CONTINUE;
+            return rehintHintsNeedingRehinting() ? Action.CONTINUE : Action.ABORT;
         }
     }
 
-    private void rehintHintsNeedingRehinting()
+    /**
+     * Writes the hints for the current replicas and applies them to this node if it is one.
+     *
+     * @return false if that failed, so that the page is dispatched again later
+     */
+    private boolean rehintHintsNeedingRehinting()
     {
-        ClusterMetadata cm = ClusterMetadata.current();
-        Hint hint;
-        while ((hint = hintsNeedingRehinting.poll()) != null)
+        if (hintsNeedingRehinting.isEmpty())
+            return true;
+
+        try
         {
-            HintsService.instance.writeForAllReplicas(hint);
-            Mutation mutation = hint.mutation;
-            // Also may need to apply locally because it's possible this is from the batchlog
-            // and we never applied it locally
-            // TODO (review): Additional error handling necessary? Hints are lossy
-            DataPlacement dataPlacement = cm.placement(cm.schema.getKeyspace(mutation.getKeyspaceName()).getMetadata().params.replication);
-            VersionedEndpoints.ForToken forToken = dataPlacement.writes.forToken(mutation.key().getToken());
-            Replica self = forToken.get().selfIfPresent();
-            if (self != null)
+            // before the hints are written, as each failure would leave another copy of them
+            List<Future<?>> applied = new ArrayList<>();
+            for (Hint hint : hintsNeedingRehinting)
             {
-                Stage.MUTATION.maybeExecuteImmediately(new RunnableDebuggableTask()
-                {
-                    private final long approxCreationTimeNanos = MonotonicClock.Global.approxTime.now();
-                    private volatile long approxStartTimeNanos;
-
-                    @Override
-                    public void run()
-                    {
-                        approxStartTimeNanos = MonotonicClock.Global.approxTime.now();
-                        mutation.apply();
-                    }
-
-                    @Override
-                    public long creationTimeNanos()
-                    {
-                        return approxCreationTimeNanos;
-                    }
-
-                    @Override
-                    public long startTimeNanos()
-                    {
-                        return approxStartTimeNanos;
-                    }
-
-                    @Override
-                    public String description()
-                    {
-                        return "HintsService rehinting Accord txn";
-                    }
-                });
+                if (StorageProxy.appliesLocally(hint.mutation))
+                    applied.add(hint.applyFuture());
             }
-        }
+            FBUtilities.waitOnFutures(applied);
 
+            long failedDiskWrites = HintsService.instance.failedDiskWrites();
+            Set<UUID> hostIds = new HashSet<>();
+            for (Hint hint : hintsNeedingRehinting)
+                hostIds.addAll(HintsService.instance.writeForAllReplicas(hint));
+            // the file of these hints is deleted after its last page
+            HintsService.instance.flushAndFsyncBlockingly(hostIds, failedDiskWrites);
+            return true;
+        }
+        catch (UncheckedInterruptedException e)
+        {
+            throw e;
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            logger.warn("Failed to write the hints for {} again for the current replicas, will retry", hostId, t);
+            return false;
+        }
     }
 
     private void updateMetrics(long success, long failures, long timeouts, long retryDifferentSystem)
@@ -365,14 +358,13 @@ final class HintsDispatcher implements AutoCloseable
         Callback callback = new Callback(address, hint.creationTime, accordTxnResult);
         if (normalHint != null)
         {
-            // We had a hint that was supposed to be done on Accord for the batch log (otherwise address would be non-null),
-            // but Accord no longer manages that table/range and now we don't know which nodes (if any) are missing the Mutation.
+            // Without an address, the hint was supposed to be done on Accord for the batch log, but Accord no longer manages
+            // that table/range, or its node has left. We don't know which nodes (if any) are missing the Mutation.
             // Convert them to per replica hints *after* all the hints in this page have been applied so we can be reasonably sure
             // this page isn't going to be played again thus avoiding any futher amplification from the same hint being
             // replayed and repeatedly converted to per replica hints
             if (address == null)
             {
-                checkState(hostId.equals(RETRY_ON_DIFFERENT_SYSTEM_UUID), "If there is no address to send the hint to then the host ID should be BATCHLOG_ACCORD_HINT_UUID");
                 callback.onResponse(null);
                 hintsNeedingRehinting.add(normalHint);
             }
@@ -422,7 +414,7 @@ final class HintsDispatcher implements AutoCloseable
             return new SplitHint(null, hint);
         if (splitMutation.normalMutation == null)
             return new SplitHint(splitMutation.accordMutation, null);
-        Hint normalHint = Hint.create(splitMutation.normalMutation, hint.creationTime, splitMutation.normalMutation.smallestGCGS());
+        Hint normalHint = Hint.create(splitMutation.normalMutation, hint.creationTime, hint.ttl());
         return new SplitHint(splitMutation.accordMutation, normalHint);
     }
 
