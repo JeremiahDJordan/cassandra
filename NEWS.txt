@@ -253,6 +253,10 @@ Upgrading
         partition instead of the row an index identified; the query now reads the row the index identified.
       - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
         or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
+    - ANN queries on SAI dot_product vector indexes with unit-length vectors no longer miss whole segments whose vectors
+      were compressed to zero by a codebook reused from another segment. Segments whose codebook can do that select
+      candidates by dot product, and can return fewer of the nearest rows. It takes a codebook made for vectors of which
+      many have only zeros in the same places.
     - ANN results on existing SAI dot_product vector indexes can change. Compressed segments written by SAI versions ca
       through eb select candidates with dot product unless the index's source_model declares unit-length vectors.
       Compaction checks whether the vectors it writes are unit length; compact again or rebuild the index to replace
