@@ -195,8 +195,9 @@ public class TableViews extends AbstractCollection<View>
         ColumnFamilyStore cfs = Keyspace.openAndGetStore(update.metadata());
         long start = nanoTime();
         Collection<Mutation> mutations;
+        // Accord has agreed on its writes, so tombstones in the partition can't make them fail
         try (ReadExecutionController orderGroup = command.executionController();
-             UnfilteredRowIterator existings = UnfilteredPartitionIterators.getOnlyElement(command.executeLocally(orderGroup), command);
+             UnfilteredRowIterator existings = UnfilteredPartitionIterators.getOnlyElement(command.executeLocally(orderGroup, null, !fromAccord), command);
              UnfilteredRowIterator updates = update.unfilteredIterator())
         {
             mutations = Iterators.getOnlyElement(generateViewUpdates(views, updates, existings, nowInSec, false));

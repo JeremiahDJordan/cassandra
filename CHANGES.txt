@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Apply the writes of Accord transactions if a materialized view can't be updated (CASSANDRA-XXXXX)
  * Say which tables nodetool rebuild leaves out because they use Accord (CASSANDRA-XXXXX)
  * Only run the Accord repair of the table that is repaired (CASSANDRA-XXXXX)
  * Refuse a CMS reconfiguration that would leave the CMS without a live majority (CASSANDRA-XXXXX)

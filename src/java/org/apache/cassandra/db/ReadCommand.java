@@ -582,6 +582,14 @@ public abstract class ReadCommand extends AbstractReadQuery
     // ClusterMetadata is null on startup when there are local reads from system tables before it's initialized
     public UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController, @Nullable ClusterMetadata cm)
     {
+        return executeLocally(executionController, cm, true);
+    }
+
+    /**
+     * @param failOnTombstones whether the read fails at the tombstone failure threshold. If not, it only warns.
+     */
+    public UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController, @Nullable ClusterMetadata cm, boolean failOnTombstones)
+    {
         long startTimeNanos = nanoTime();
 
         COMMAND.set(this);
@@ -623,7 +631,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                 iterator = withQueryCancellation(iterator);
                 iterator = maybeRecordPurgeableTombstones(iterator, cfs);
                 iterator = RTBoundValidator.validate(withoutPurgeableTombstones(iterator, cfs, executionController), Stage.PURGED, false);
-                iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos);
+                iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos, failOnTombstones);
 
                 // If we've used a 2ndary index, we know the result already satisfy the primary expression used, so
                 // no point in checking it again.
@@ -700,7 +708,7 @@ public abstract class ReadCommand extends AbstractReadQuery
      * Wraps the provided iterator so that metrics on what is scanned by the command are recorded.
      * This also log warning/trow TombstoneOverwhelmingException if appropriate.
      */
-    private UnfilteredPartitionIterator withMetricsRecording(UnfilteredPartitionIterator iter, final TableMetrics metric, final long startTimeNanos)
+    private UnfilteredPartitionIterator withMetricsRecording(UnfilteredPartitionIterator iter, final TableMetrics metric, final long startTimeNanos, boolean failOnTombstones)
     {
         class MetricRecording extends Transformation<UnfilteredRowIterator>
         {
@@ -771,7 +779,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             private void countTombstone(ClusteringPrefix<?> clustering)
             {
                 ++tombstones;
-                if (tombstones > failureThreshold && respectTombstoneThresholds)
+                if (tombstones > failureThreshold && respectTombstoneThresholds && failOnTombstones)
                 {
                     String query = ReadCommand.this.toCQLString();
                     Tracing.trace("Scanned over {} tombstones for query {}; query aborted (see tombstone_failure_threshold)", failureThreshold, query);
@@ -820,7 +828,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                         MessageParams.add(ParamType.TOMBSTONE_WARNING, tombstones);
                     else
                         ClientWarn.instance.warn(msg);
-                    if (tombstones < failureThreshold)
+                    if (tombstones < failureThreshold || !failOnTombstones)
                     {
                         metric.tombstoneWarnings.inc();
                     }
