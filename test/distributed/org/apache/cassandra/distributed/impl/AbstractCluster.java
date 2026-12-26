@@ -1224,6 +1224,8 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
             // wait on CMS members that are stopping too. A test that needs the declaration sets the property itself.
             if (!CassandraRelevantProperties.TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION.isPresent())
                 properties.set(CassandraRelevantProperties.TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION, true);
+            // all the nodes go down, so none of them has to wait for the others to hear of its shutdown
+            properties.set(CassandraRelevantProperties.SHUTDOWN_ANNOUNCE_DELAY_IN_MS, 0);
             futures = instances.stream()
                                .filter(i -> !i.isShutdown())
                                .map(IInstance::shutdown)
