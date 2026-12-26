@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.virtual;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.LinkedList;
@@ -32,11 +33,17 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.LoggingEvent;
 import com.datastax.driver.core.Row;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.DataRange;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.marshal.TimestampType;
 import org.apache.cassandra.db.virtual.AbstractVirtualTable.DataSet;
 import org.apache.cassandra.db.virtual.AbstractVirtualTable.Partition;
 import org.apache.cassandra.dht.LocalPartitioner;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.LOGS_VIRTUAL_TABLE_MAX_ROWS;
 import static org.junit.Assert.assertEquals;
@@ -120,6 +127,67 @@ public class LogMessagesTableTest extends CQLTester
 
         // 2 partitions, 5 rows in each
         assertEquals(2, numberOfPartitions());
+    }
+
+    @Test
+    public void testPaging()
+    {
+        registerVirtualTable();
+        getLoggingEvents(100, Instant.now(), 5).forEach(table::add);
+
+        String query = query("select timestamp, order_in_millisecond from %s");
+        List<List<Object>> expected = new ArrayList<>();
+        executeNet(query).forEach(row -> expected.add(List.of(row.getTimestamp(0), row.getInt(1))));
+        assertEquals(100, expected.size());
+
+        for (int pageSize : new int[]{ 1, 3, 5, 7 })
+        {
+            List<List<Object>> paged = new ArrayList<>();
+            executeNetWithPaging(query, pageSize).forEach(row -> paged.add(List.of(row.getTimestamp(0), row.getInt(1))));
+            assertEquals(expected, paged);
+        }
+    }
+
+    @Test
+    public void testTokenRestrictions() throws Throwable
+    {
+        registerVirtualTable();
+        List<LoggingEvent> loggingEvents = getLoggingEvents(10);
+        loggingEvents.forEach(table::add);
+        long third = loggingEvents.get(2).getTimeStamp();
+        long fifth = loggingEvents.get(4).getTimeStamp();
+        long eighth = loggingEvents.get(7).getTimeStamp();
+
+        // the latest messages come first in both directions
+        for (int pageSize : new int[]{ 2, 100 })
+        {
+            assertTimestamps(pageSize, "token(timestamp) > token(" + fifth + ')', loggingEvents, 9, 8, 7, 6, 5);
+            assertTimestamps(pageSize, "token(timestamp) <= token(" + fifth + ')', loggingEvents, 4, 3, 2, 1, 0);
+            assertTimestamps(pageSize, "token(timestamp) >= token(" + third + ") and token(timestamp) < token(" + eighth + ')', loggingEvents, 6, 5, 4, 3, 2);
+            assertTimestamps(pageSize, "token(timestamp) > token(" + eighth + ") and token(timestamp) < token(" + third + ')', loggingEvents);
+            assertTimestamps(pageSize, "timestamp in (" + third + ", " + eighth + ") and token(timestamp) > token(" + fifth + ')', loggingEvents, 7);
+        }
+
+        SelectStatement statement = (SelectStatement) QueryProcessor.getStatement(query("select timestamp from %s where token(timestamp) > token(" + third + ')'),
+                                                                                  ClientState.forInternalCalls());
+        String cql = ((ReadCommand) statement.getQuery(QueryOptions.DEFAULT, FBUtilities.nowInSeconds())).toCQLString();
+        assertTrue(cql, cql.contains("token(timestamp) > "));
+
+        assertRowsNet(executeNet(query("select min(token(timestamp)), max(token(timestamp)), max(cast(token(timestamp) as timestamp)) from %s")),
+                      row(new Date(loggingEvents.get(0).getTimeStamp()),
+                          new Date(loggingEvents.get(9).getTimeStamp()),
+                          new Date(loggingEvents.get(9).getTimeStamp())));
+
+        assertInvalidMessage("More than one restriction was found for the start bound on timestamp",
+                             query("select timestamp from %s where token(timestamp) > token(1) and token(timestamp) > token(2)"));
+    }
+
+    private void assertTimestamps(int pageSize, String restrictions, List<LoggingEvent> loggingEvents, int... indexes)
+    {
+        Object[][] rows = new Object[indexes.length][];
+        for (int i = 0; i < indexes.length; i++)
+            rows[i] = new Object[]{ new Date(loggingEvents.get(indexes[i]).getTimeStamp()) };
+        assertRowsNet(executeNetWithPaging(query("select timestamp from %s where " + restrictions), pageSize), rows);
     }
 
     @Test

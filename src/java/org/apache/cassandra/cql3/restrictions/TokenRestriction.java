@@ -282,16 +282,24 @@ public abstract class TokenRestriction implements PartitionKeyRestrictions
             throw new UnsupportedOperationException();
         }
 
+        /**
+         * The bounds are asked for in the order of the partitioner, which can be the reverse of that of the values.
+         */
+        private Bound inValueOrder(Bound b)
+        {
+            return metadata.partitioner.getTokenValidator().isReversed() ? b.reverse() : b;
+        }
+
         @Override
         public boolean hasBound(Bound b)
         {
-            return slice.hasBound(b);
+            return slice.hasBound(inValueOrder(b));
         }
 
         @Override
         public List<ByteBuffer> bounds(Bound b, QueryOptions options) throws InvalidRequestException
         {
-            return Collections.singletonList(slice.bound(b).bindAndGet(options));
+            return Collections.singletonList(slice.bound(inValueOrder(b)).bindAndGet(options));
         }
 
         @Override
@@ -303,7 +311,7 @@ public abstract class TokenRestriction implements PartitionKeyRestrictions
         @Override
         public boolean isInclusive(Bound b)
         {
-            return slice.isInclusive(b);
+            return slice.isInclusive(inValueOrder(b));
         }
 
         @Override
@@ -316,11 +324,11 @@ public abstract class TokenRestriction implements PartitionKeyRestrictions
 
             TokenRestriction.SliceRestriction otherSlice = (TokenRestriction.SliceRestriction) otherRestriction;
 
-            if (hasBound(Bound.START) && otherSlice.hasBound(Bound.START))
+            if (slice.hasBound(Bound.START) && otherSlice.slice.hasBound(Bound.START))
                 throw invalidRequest("More than one restriction was found for the start bound on %s",
                                      getColumnNamesAsString());
 
-            if (hasBound(Bound.END) && otherSlice.hasBound(Bound.END))
+            if (slice.hasBound(Bound.END) && otherSlice.slice.hasBound(Bound.END))
                 throw invalidRequest("More than one restriction was found for the end bound on %s",
                                      getColumnNamesAsString());
 
