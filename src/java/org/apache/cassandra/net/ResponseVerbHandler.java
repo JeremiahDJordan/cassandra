@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.net;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Collection;
 import java.util.EnumSet;
 import java.util.Optional;
@@ -36,6 +38,7 @@ import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.Sensor;
 import org.apache.cassandra.sensors.SensorsCustomParams;
 import org.apache.cassandra.sensors.Type;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.service.paxos.v1.AbstractPaxosCallback;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -74,11 +77,27 @@ public class ResponseVerbHandler implements IVerbHandler
                                                                      Verb.PAXOS2_CLEANUP_RSP2, Verb.PAXOS2_CLEANUP_FINISH_PREPARE_RSP, Verb.PAXOS2_CLEANUP_FINISH_PREPARE_REQ,
                                                                      Verb.PAXOS2_CLEANUP_COMPLETE_RSP, Verb.PAXOS2_CLEANUP_COMPLETE_REQ);
     @Override
+    @SuppressWarnings("unchecked")
     public void doVerb(Message message)
     {
         RequestCallbacks.CallbackInfo callbackInfo = MessagingService.instance().callbacks.remove(message.id(), message.from());
         if (callbackInfo == null)
         {
+            // Accord keeps the callbacks of its requests itself, but a failure has the same verb for all of them
+            IVerbHandler accordHandler = message.isFailureResponse() ? AccordService.responseHandlerOrNoop() : null;
+            if (accordHandler != null)
+            {
+                try
+                {
+                    accordHandler.doVerb(message);
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+                return;
+            }
+
             String msg = "Callback already removed for {} (from {})";
             if (logger.isTraceEnabled())
                 logger.trace(msg, message.id(), message.from());

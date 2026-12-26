@@ -26,7 +26,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MonotonicClock;
@@ -94,5 +96,13 @@ public class ResponseVerbHandlerTest
         long latency = reportedLatencyNanos.get();
         assertTrue("latency was not reported", latency != Long.MIN_VALUE);
         assertTrue("latency must not be negative but was " + latency, latency >= 0);
+    }
+
+    @Test
+    public void testLateFailureWithoutAccord()
+    {
+        AccordService.unsafeSetNoop();
+        Message<RequestFailure> failure = Message.failureResponse(1, approxTime.now(), RequestFailure.UNKNOWN);
+        ResponseVerbHandler.instance.doVerb(failure);
     }
 }
