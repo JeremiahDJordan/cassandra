@@ -1261,7 +1261,7 @@ public class StorageProxy implements StorageProxyMBean
         writeMetrics.mutationSize.update(size);
         writeMetricsForLevel(consistencyLevel).mutationSize.update(size);
         if (augmented != null || mutateAtomically || updatesView)
-            mutateAtomically(augmented != null ? augmented : (List<Mutation>)mutations, consistencyLevel, updatesView, requestTime);
+            mutateAtomically(augmented != null ? augmented : (List<Mutation>)mutations, consistencyLevel, updatesView, requestTime, accordTimestamps);
         else
             dispatchMutationsWithRetryOnDifferentSystem(mutations, consistencyLevel, requestTime, accordTimestamps);
     }
@@ -1434,11 +1434,13 @@ public class StorageProxy implements StorageProxyMBean
      * @param consistencyLevel the consistency level for the operation
      * @param requireQuorumForRemove at least a quorum of nodes will see update before deleting batchlog
      * @param requestTime object holding times when request got enqueued and started execution
+     * @param accordTimestamps whether the timestamps of the mutations are replaced if all of them execute on Accord
      */
     public static void mutateAtomically(List<Mutation> mutations,
                                         ConsistencyLevel consistencyLevel,
                                         boolean requireQuorumForRemove,
-                                        Dispatcher.RequestTime requestTime)
+                                        Dispatcher.RequestTime requestTime,
+                                        AccordTimestamps accordTimestamps)
     throws UnavailableException, OverloadedException, WriteTimeoutException
     {
         Tracing.trace("Determining replicas for atomic batch");
@@ -1501,6 +1503,14 @@ public class StorageProxy implements StorageProxyMBean
                 cleanup.setMutationsWaitingFor(wrappers.size() + (accordMutations.isEmpty() ? 0 : 1));
                 Tracing.trace("Split batch into Accord {} and normal {}", accordMutations, wrappers);
 
+                // The batch log replays the mutations with their own timestamps, so once a part of the batch needs it the Accord part
+                // has to keep them as well, also if a later attempt can execute all of it on Accord
+                if (!accordTimestamps.preserve && !wrappers.isEmpty())
+                    accordTimestamps = AccordTimestamps.DECLARED;
+                // a batch that is in the batch log already would be replayed anyway
+                if (!accordMutations.isEmpty() && accordTimestamps == AccordTimestamps.MIXED && !wroteToBatchLog)
+                    checkMixedTimeSourceHandling();
+
                 // If the entire batch can execute on Accord then we can skip the batch log entirely
                 // Write to the batch log first in case it fails so we don't end up with Accord applying
                 // part of the batch independently
@@ -1518,7 +1528,7 @@ public class StorageProxy implements StorageProxyMBean
                 }
 
                 // Start Accord executing so it executes while the mutations are synchronously applied
-                IAccordResult<TxnResult> accordResult = !accordMutations.isEmpty() ? mutateWithAccordAsync(cm, accordMutations, consistencyLevel, requestTime, AccordTimestamps.DECLARED) : null;
+                IAccordResult<TxnResult> accordResult = !accordMutations.isEmpty() ? mutateWithAccordAsync(cm, accordMutations, consistencyLevel, requestTime, accordTimestamps) : null;
 
                 Throwable failure = null;
                 try
