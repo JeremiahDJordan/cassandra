@@ -316,12 +316,14 @@ public class DataRange
 
     private void appendClause(PartitionPosition pos, StringBuilder sb, TableMetadata metadata, boolean isStart, boolean isInclusive)
     {
+        // the tokens are compared in the order of the values, which can be the reverse of that of the partitioner
+        boolean isLower = isStart != metadata.partitioner.getTokenValidator().isReversed();
         sb.append("token(");
         sb.append(ColumnMetadata.toCQLString(metadata.partitionKeyColumns()));
         sb.append(") ");
         if (pos instanceof DecoratedKey)
         {
-            sb.append(getOperator(isStart, isInclusive)).append(" ");
+            sb.append(getOperator(isLower, isInclusive)).append(" ");
             sb.append("token(");
             appendKeyString(sb, metadata.partitionKeyType, ((DecoratedKey)pos).getKey());
             sb.append(")");
@@ -329,14 +331,14 @@ public class DataRange
         else
         {
             Token.KeyBound keyBound = (Token.KeyBound) pos;
-            sb.append(getOperator(isStart, isStart == keyBound.isMinimumBound)).append(" ");
+            sb.append(getOperator(isLower, isStart == keyBound.isMinimumBound)).append(" ");
             sb.append(keyBound.getToken());
         }
     }
 
-    private static String getOperator(boolean isStart, boolean isInclusive)
+    private static String getOperator(boolean isLower, boolean isInclusive)
     {
-        return isStart
+        return isLower
              ? (isInclusive ? ">=" : ">")
              : (isInclusive ? "<=" : "<");
     }
