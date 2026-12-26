@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Log why an Accord request failed if the client gets no cause (CASSANDRA-XXXXX)
  * Update Accord to not treat a node as overloaded after a bootstrap (CASSANDRA-XXXXX)
  * Update Accord to report the right execution time for a sync point after bootstrap or pruning (CASSANDRA-XXXXX)
  * Don't let a catch-up or repair wait for the backoff of a background Accord sync point (CASSANDRA-XXXXX)
