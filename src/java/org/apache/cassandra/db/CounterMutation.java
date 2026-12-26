@@ -62,6 +62,9 @@ public class CounterMutation implements IMutation
     private final Mutation mutation;
     private final ConsistencyLevel consistency;
 
+    // what is sent to the other replicas, set once the mutation has been applied
+    private volatile Mutation result;
+
     public CounterMutation(Mutation mutation, ConsistencyLevel consistency)
     {
         this.mutation = mutation;
@@ -86,7 +89,8 @@ public class CounterMutation implements IMutation
     @Override
     public Supplier<Mutation> hintOnFailure()
     {
-        return null;
+        // the other replicas can only fail after the result was sent to them
+        return () -> result;
     }
 
     public void validateSize(int version, int overhead)
@@ -142,6 +146,7 @@ public class CounterMutation implements IMutation
 
             Mutation result = resultBuilder.build();
             result.apply();
+            this.result = result;
             return result;
         }
         finally
