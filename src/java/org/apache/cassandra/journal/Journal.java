@@ -18,6 +18,7 @@
 package org.apache.cassandra.journal;
 
 import java.io.IOException;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.FileStore;
@@ -140,14 +141,31 @@ public class Journal<K, V>
         @Override
         public void onFsync()
         {
-            waitingFor.drain(drained::add);
+            // not drain(), which stops after 4096 entries, and at one that is still being added
+            for (int i = waitingFor.size(); i > 0; i--)
+                drained.add(waitingFor.poll());
+
             List<WaitingFor> remaining = new ArrayList<>();
+            Throwable failure = null;
             for (WaitingFor wait : drained)
             {
-                if (flusher.isDurable(wait)) wait.run();
-                else remaining.add(wait);
+                if (!flusher.isDurable(wait))
+                {
+                    remaining.add(wait);
+                    continue;
+                }
+
+                try
+                {
+                    wait.run();
+                }
+                catch (Throwable t)
+                {
+                    failure = Throwables.merge(failure, t);
+                }
             }
             drained = remaining;
+            Throwables.maybeFail(failure);
         }
 
         @Override
@@ -159,9 +177,16 @@ public class Journal<K, V>
         private void submit(RecordPointer pointer, Runnable runnable)
         {
             if (flusher.isDurable(pointer))
+            {
                 runnable.run();
-            else
-                waitingFor.add(new WaitingFor(pointer, runnable));
+                return;
+            }
+
+            waitingFor.add(new WaitingFor(pointer, runnable));
+            // the queue publishes entries lazily, so without the fence both we and the flusher could miss the other's change
+            VarHandle.fullFence();
+            if (flusher.isDurable(pointer))
+                flusher.requestExtraFlush();
         }
     }
 
