@@ -1793,7 +1793,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 setRunState(RUN_FAILED);
                 if (refs != null)
                 {
-                    if (hasIncrementalStarted() && isAtomic())
+                    if (hasIncrementalStarted() && isAtomic() && !context.abandonPartialSuccess())
                         refs.forEach((key, safeState) -> global(safeState).setUnsafeToRead());
 
                     logger.error("{} was abandoned by a failed prepare, orphaning {}", this, refs.keySet());
@@ -1882,11 +1882,12 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
 
             // fine to mark immediately inconsistent even if we're not head, since all preceding tasks would do the same
             // notifications are already handled by our caller, either the load failure or the current owner of the entry lock
-            if (!isUnsafeToRead)
+            // nothing is lost if we may abandon our work, as for a calculation of dependencies
+            if (!isUnsafeToRead && !context.abandonPartialSuccess())
             {
                 if (isAtomic())
                     entry.setUnsafeToRead();
-                else if (!context.abandonPartialSuccess())
+                else
                     entry.setInconsistent();
             }
 
