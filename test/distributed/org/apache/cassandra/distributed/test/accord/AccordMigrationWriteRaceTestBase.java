@@ -76,16 +76,12 @@ import org.apache.cassandra.distributed.api.IMessageSink;
 import org.apache.cassandra.distributed.api.QueryResults;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.impl.Instance;
-import org.apache.cassandra.distributed.impl.TestChangeListener;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.hints.HintsService;
-import org.apache.cassandra.metrics.AccordClientRequestMetrics;
-import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
-import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.repair.RepairJobDesc;
@@ -106,8 +102,6 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
-import org.apache.cassandra.utils.concurrent.AsyncPromise;
-import org.apache.cassandra.utils.concurrent.Promise;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.Util.expectException;
@@ -119,6 +113,7 @@ import static org.apache.cassandra.distributed.shared.ClusterUtils.pauseBeforeEn
 import static org.apache.cassandra.distributed.shared.ClusterUtils.unpauseEnactment;
 import static org.apache.cassandra.distributed.test.accord.AccordMigrationWriteRaceTestBase.Scenario.BATCHLOG_FAILED_ROUTING_THEN_HINT;
 import static org.apache.cassandra.distributed.test.accord.AccordMigrationWriteRaceTestBase.Scenario.BATCHLOG_FAILED_TIMEOUT_THEN_HINT;
+import static org.apache.cassandra.distributed.test.accord.AccordMigrationWriteRaceTestBase.Scenario.BATCHLOG_KEPT_WHILE_BEHIND;
 import static org.apache.cassandra.distributed.test.accord.AccordMigrationWriteRaceTestBase.Scenario.BATCHLOG_SUCCESSFUL_ROUTING;
 import static org.apache.cassandra.distributed.test.accord.AccordMigrationWriteRaceTestBase.Scenario.HINT;
 import static org.apache.cassandra.distributed.test.accord.AccordMigrationWriteRaceTestBase.Scenario.MUTATION;
@@ -192,11 +187,12 @@ public abstract class AccordMigrationWriteRaceTestBase extends AccordTestBase
         HINT(true, false, true, false, true),
         // Apply the mutation from the batchlog directly
         BATCHLOG_SUCCESSFUL_ROUTING(false, true, true, true, false),
-        // Have the batchlog use hints to apply the mutation after failing to route, migrating back from Accord this is a timeout because you can't get Accord to fail at routing
-        // it either executes correctly in the old epoch or times out waiting for the new one to arrive
+        // Have the batchlog use hints to apply the mutation after failing to route
         BATCHLOG_FAILED_ROUTING_THEN_HINT(false, true, true, true, true),
         // Have the batchlog use hints to apply the mutation after a timeout
         BATCHLOG_FAILED_TIMEOUT_THEN_HINT(false, true, true, true, true),
+        // Have the batchlog keep the batch until the replaying node knows the version of the table it was written with
+        BATCHLOG_KEPT_WHILE_BEHIND(false, true, true, true, false),
         ;
 
         final boolean initiallyEnableHints;
@@ -253,6 +249,8 @@ public abstract class AccordMigrationWriteRaceTestBase extends AccordTestBase
         lowerMidToken = partitioner.midpoint(minToken, midToken);
         coordinator = SHARED_CLUSTER.coordinator(1);
         SHARED_CLUSTER.setMessageSink(messageSink);
+        // Node 3 is kept behind, so Accord's messages for the later epoch time out there
+        SHARED_CLUSTER.setUncaughtExceptionsFilter((node, t) -> node == 3 && t.getMessage() != null && t.getMessage().startsWith("Timed out waiting for epoch when processing message"));
     }
 
     @AfterClass
@@ -405,12 +403,14 @@ public abstract class AccordMigrationWriteRaceTestBase extends AccordTestBase
 
     private void testSplitAndRetryHintDeliveryAfterBatchlogTimeout(String batchCQL, Consumer<Cluster> validation) throws Throwable
     {
-        testSplitAndRetry(batchCQL, validation, BATCHLOG_FAILED_TIMEOUT_THEN_HINT);
+        testSplitAndRetry(batchCQL, validation, migrateAwayFromAccord ? BATCHLOG_KEPT_WHILE_BEHIND : BATCHLOG_FAILED_TIMEOUT_THEN_HINT);
     }
 
     private void testSplitAndRetryHintDeliveryAfterBatchlogRoutingFailure(String batchCQL, Consumer<Cluster> validation) throws Throwable
     {
-        testSplitAndRetry(batchCQL, validation, BATCHLOG_FAILED_ROUTING_THEN_HINT);
+        // The batchlog keeps the batch instead when migrating away from Accord
+        if (!migrateAwayFromAccord)
+            testSplitAndRetry(batchCQL, validation, BATCHLOG_FAILED_ROUTING_THEN_HINT);
     }
 
     private void testSplitAndRetryHintDelivery(String batchCQL, Consumer<Cluster> validation) throws Throwable
@@ -538,11 +538,7 @@ public abstract class AccordMigrationWriteRaceTestBase extends AccordTestBase
 
                      // Unfortunately the batch won't be replayed until some time has passed because the starting time
                      // for replay is the current time - timeout
-                     // Don't wait here for the batchlog if we need to spin on the creation of the Accord transaction
-                     // and then unpause to test Accord routing failure
-                     boolean unpauseAfterBatchLogCreatesTransaction = migrateAwayFromAccord && scenario == BATCHLOG_FAILED_ROUTING_THEN_HINT;
-                     if (!unpauseAfterBatchLogCreatesTransaction)
-                        Thread.sleep(BatchlogManager.BATCHLOG_REPLAY_TIMEOUT + DatabaseDescriptor.getWriteRpcTimeout(TimeUnit.MILLISECONDS));
+                     Thread.sleep(BatchlogManager.BATCHLOG_REPLAY_TIMEOUT + DatabaseDescriptor.getWriteRpcTimeout(TimeUnit.MILLISECONDS));
                      messageSink.reset();
 
                      // Force batch log delivery (or hint delivery) on the node that was out of sync, but should be in sync once we unpause
@@ -555,47 +551,24 @@ public abstract class AccordMigrationWriteRaceTestBase extends AccordTestBase
                          assertFalse(hasPendingHints());
                          BatchlogManager.instance.resumeReplay();
 
-                         // Unpausing needs to be done async because it waits for the batch log replay
-                         Promise<Void> unpaused = new AsyncPromise<>();
-                         if (unpauseAfterBatchLogCreatesTransaction)
-                         {
-                             logger.info("Creating thread to unpause after batchlog creates Accord transaction");
-                             new Thread(() -> {
-                                     try
-                                     {
-                                         // Unpause so it can route incorrectly instead of timing out waiting to fetch the epoch, need the transaction to be created first
-                                         // otherwise it will just be routed straight to non-Accord.
-                                         logger.info("Spinning waiting on a transaction");
-                                         Util.spinUntilTrue(() -> {
-                                             TinyEnumSet<CoordinationKind> txnKinds = TinyEnumSet.of(CoordinationKind.PreAccept, CoordinationKind.Propose, CoordinationKind.Stabilise, CoordinationKind.Execute, CoordinationKind.BeginRecovery);
-                                             List<Coordination> coordinations = AccordService.instance().node().coordinations().stream().filter(c -> txnKinds.test(c.kind())).collect(Collectors.toList());
-                                             if (!coordinations.isEmpty())
-                                             {
-                                                 logger.info("Found txns {}", coordinations);
-                                                 return true;
-                                             }
-                                             return false;
-                                         }, 20);
-                                         TestChangeListener.instance.unpause();
-                                         unpaused.trySuccess(null);
-                                     }
-                                     catch (Throwable t)
-                                     {
-                                         unpaused.tryFailure(t);
-                                     }
-                                 }).start();
-                         }
-                         else
-                         {
-                             // Force replay so mosts tests don't have to wait
-                             BatchlogManager.instance.forceBatchlogReplay();
-                             unpaused.trySuccess(null);
-                         }
-                         // Fetch errors
-                         unpaused.get();
+                         // Force replay so mosts tests don't have to wait
+                         BatchlogManager.instance.forceBatchlogReplay();
                          // Ensure the batch log did or didn't create pending hints depending on the test scenario
                          spinAssertEquals(scenario == BATCHLOG_FAILED_TIMEOUT_THEN_HINT || scenario == BATCHLOG_FAILED_ROUTING_THEN_HINT, () -> hasPendingHints(), 20);
                      }));
+
+                     if (scenario == BATCHLOG_KEPT_WHILE_BEHIND)
+                     {
+                         cluster.filters().reset();
+                         assertTrue(outOfSyncInstance.callOnInstance(() -> BatchlogManager.instance.countAllBatches()) > 0);
+                         unpauseEnactment(outOfSyncInstance);
+                         // The replay writes hints if it is still too early for a write
+                         outOfSyncInstance.runOnInstance(() -> HintsService.instance.resumeDispatch());
+                         Util.spinUntilTrue(() -> outOfSyncInstance.callOnInstance(() -> {
+                             runUnchecked(() -> BatchlogManager.instance.forceBatchlogReplay());
+                             return BatchlogManager.instance.countAllBatches() == 0;
+                         }), 20);
+                     }
                  }
 
                  // Mutation successfully applied from the coordinator after retrying scenario
@@ -667,45 +640,24 @@ public abstract class AccordMigrationWriteRaceTestBase extends AccordTestBase
                      // The filters wouldn't have been reset yet if they were needed to make the batchlog or original mutation time out
                      // Need to reset so Hints can use Accord txns
                      cluster.filters().reset();
-                     long startingAccordTimeouts = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics.timeouts.getCount());
-                     long startingAccordPreempted = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics.preempted.getCount());
-                     long startingAccordMigrationRejects = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics.accordMigrationRejects.getCount());
-                     long startingHintTimeouts = outOfSyncInstance.callOnInstance(() -> HintsServiceMetrics.hintsTimedOut.getCount());
-                     long startingTopologyMismatches = outOfSyncInstance.callOnInstance(() -> ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics.topologyMismatches.getCount());
                      outOfSyncInstance.runOnInstance(() -> HintsService.instance.resumeDispatch());
-                     // The initial hinting attempt should fail, unless it's a batchlog routing failure in which
-                     // case the coordinator has already caught up so the hint will succeed on the first try
-                     // Can only really have this case for BATCHLOG_FAILED_TIMEOUT_THEN_HINT because Accord timeouts don't
-                     // write hints so there is nothing to test
-                     if (migrateAwayFromAccord && scenario == BATCHLOG_FAILED_TIMEOUT_THEN_HINT)
-                     {
-                         Callable<Boolean> test = () -> outOfSyncInstance.callOnInstance(() -> {
-                             HintsService.instance.flushAndFsyncBlockingly();
-                             AccordClientRequestMetrics accordMetrics = ClientRequestsMetricsProvider.instance.metrics(null).accordWriteMetrics;
-                             logger.info("startingAccordTimeouts {}, startingAccordPreempts {}, startingAccordMigrationRejects {}, startingHintTimeouts {}, startingTopoloygMismatches {}, accord timeouts {}, accordPreempts {}, accordMigrationRejects {}, hint timeouts {}, topologyMismatches {}", startingAccordTimeouts, startingAccordPreempted, startingAccordMigrationRejects, startingHintTimeouts, startingTopologyMismatches, accordMetrics.timeouts.getCount(), accordMetrics.preempted.getCount(), accordMetrics.accordMigrationRejects.getCount(), HintsServiceMetrics.hintsTimedOut.getCount(), accordMetrics.topologyMismatches.getCount());
-                             return accordMetrics.timeouts.getCount() >= (startingAccordTimeouts + 1) && HintsServiceMetrics.hintsTimedOut.getCount() >= (startingHintTimeouts + 1);
-                         });
-                         Util.spinUntilTrue(test, 40);
-                     }
-                     else if (!migrateAwayFromAccord)
-                     {
-                         // Expect two retry on different system responses when migrating from Paxos to Accord, one from each
-                         // node that knows it is on the wrong system
-                         Util.spinUntilTrue(() ->
-                                            {
-                                                outOfSyncInstance.runOnInstance(() -> HintsService.instance.flushAndFsyncBlockingly());
-                                                return messageSink.messages.stream().filter(p -> {
-                                                    if (p.right.verb() != Verb.FAILURE_RSP.id)
-                                                        return false;
-                                                    if (!p.left.equals(outOfSyncInstance.broadcastAddress()))
-                                                        return false;
-                                                    RequestFailureReason reason = ((RequestFailure) Instance.deserializeMessage(p.right).payload).reason;
-                                                    if (reason == RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM)
-                                                        return true;
+                     // The initial hinting attempt should fail
+                     // Expect two retry on different system responses when migrating from Paxos to Accord, one from each
+                     // node that knows it is on the wrong system
+                     Util.spinUntilTrue(() ->
+                                        {
+                                            outOfSyncInstance.runOnInstance(() -> HintsService.instance.flushAndFsyncBlockingly());
+                                            return messageSink.messages.stream().filter(p -> {
+                                                if (p.right.verb() != Verb.FAILURE_RSP.id)
                                                     return false;
-                                                }).count() == 2;
-                                            }, 20);
-                     }
+                                                if (!p.left.equals(outOfSyncInstance.broadcastAddress()))
+                                                    return false;
+                                                RequestFailureReason reason = ((RequestFailure) Instance.deserializeMessage(p.right).payload).reason;
+                                                if (reason == RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM)
+                                                    return true;
+                                                return false;
+                                            }).count() == 2;
+                                        }, 20);
                      // After this hints should deliver and the final validation should succeed
                      // if we unpause enactment
                      unpauseEnactment(outOfSyncInstance);
@@ -789,7 +741,7 @@ public abstract class AccordMigrationWriteRaceTestBase extends AccordTestBase
         // now that we continue to write through Accord during migration away from Accord
         // Faking the completed repair is the only way to get it in a state where two coordinators know about the new
         // epoch and one doesn't
-        if (migrateAwayFromAccord && scenario.deliversViaHint && scenario.passesThroughBatchlog) //&& scenario != BATCHLOG_FAILED_ROUTING_THEN_HINT)
+        if (scenario == BATCHLOG_KEPT_WHILE_BEHIND)
         {
             String keyspace = KEYSPACE;
             String table = accordTableName;

@@ -18,9 +18,6 @@
 
 package org.apache.cassandra.distributed.test.accord;
 
-import org.junit.Ignore;
-
-@Ignore("Flakey")
 public class MigrationToAccordWriteRaceTest extends AccordMigrationWriteRaceTestBase
 {
     protected boolean migratingAwayFromAccord()
