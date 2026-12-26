@@ -1435,6 +1435,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
      */
     public SinglePartitionReadCommand withTransactionalSettings(boolean withoutReconciliation, long nowInSeconds)
     {
+        RowFilter rowFilter = withoutReconciliation ? rowFilter().withoutReconciliation() : rowFilter();
         return create(serializedAtEpoch(),
                       isDigestQuery(),
                       digestVersion(),
@@ -1443,11 +1444,11 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                       metadata(),
                       nowInSeconds,
                       columnFilter(),
-                      withoutReconciliation ? rowFilter().withoutReconciliation() : rowFilter(),
+                      rowFilter,
                       limits(),
                       partitionKey(),
                       clusteringIndexFilter(),
-                      indexQueryPlan(),
+                      indexQueryPlanFor(rowFilter),
                       isTrackingWarnings());
     }
 

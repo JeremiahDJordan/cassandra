@@ -272,6 +272,7 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
 
     public PartitionRangeReadCommand withTransactionalSettings(long nowInSec, AbstractBounds<PartitionPosition> range, boolean isRangeContinuation, boolean withoutReconciliation)
     {
+        RowFilter rowFilter = withoutReconciliation ? rowFilter().withoutReconciliation() : rowFilter();
         // If we're not a continuation of whatever range we've previously queried, we should ignore the states of the
         // DataLimits as it's either useless, or misleading. This is particularly important for GROUP BY queries, where
         // DataLimits.CQLGroupByLimits.GroupByAwareCounter assumes that if GroupingState.hasClustering(), then we're in
@@ -285,10 +286,10 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
                       metadata(),
                       nowInSec,
                       columnFilter(),
-                      withoutReconciliation ? rowFilter().withoutReconciliation() : rowFilter(),
+                      rowFilter,
                       isRangeContinuation ? limits() : limits().withoutState(),
                       dataRange().forSubRange(range),
-                      indexQueryPlan(),
+                      indexQueryPlanFor(rowFilter),
                       isTrackingWarnings());
     }
 

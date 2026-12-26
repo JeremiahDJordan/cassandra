@@ -550,6 +550,15 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     /**
+     * The index query plan for a copy of this command with the given row filter. The plan has a filter of its own, made from
+     * the one of the command.
+     */
+    protected Index.QueryPlan indexQueryPlanFor(RowFilter rowFilter)
+    {
+        return indexQueryPlan == null || rowFilter == rowFilter() ? indexQueryPlan : findIndexQueryPlan(metadata(), rowFilter);
+    }
+
+    /**
      * If the index manager for the CFS determines that there's an applicable
      * 2i that can be used to execute this command, call its (optional)
      * validation method to check that nothing in this command's parameters
