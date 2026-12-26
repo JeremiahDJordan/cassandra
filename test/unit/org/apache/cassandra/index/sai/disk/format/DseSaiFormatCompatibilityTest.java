@@ -94,7 +94,6 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.lucene.codecs.CodecUtil;
-import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.IndexInput;
 
 import static org.apache.cassandra.config.DseCompatibilityConfig.DSE_6_TRIE_INDEX_FORMAT_VERSION;
@@ -347,7 +346,7 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
         SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
         flipMiddleByte(cfs.getDirectories().getDirectoryForNewSSTables().toPath()
                           .resolve(FIXTURE_PREFIX + "SAI_" + LONG_TERMS_INDEX + "_PostingLists.db"));
-        assertThatThrownBy(() -> verify(cfs, sstable)).hasRootCauseInstanceOf(CorruptIndexException.class);
+        assertThatThrownBy(() -> verify(cfs, sstable)).hasStackTraceContaining("Invalid SAI components of index " + LONG_TERMS_INDEX);
     }
 
     /** DSE 6.9 writes the {@code ca} terms of the same long values with their CRC32, which verify checks. */
@@ -365,7 +364,7 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
         SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
         flipMiddleByte(cfs.getDirectories().getDirectoryForNewSSTables().toPath()
                           .resolve(FIXTURE_PREFIX + "SAI+ca+" + LONG_TERMS_INDEX + "+TermsData.db"));
-        assertThatThrownBy(() -> verify(cfs, sstable)).hasRootCauseInstanceOf(CorruptIndexException.class);
+        assertThatThrownBy(() -> verify(cfs, sstable)).hasStackTraceContaining("Invalid SAI components of index " + LONG_TERMS_INDEX);
     }
 
     /**
@@ -453,7 +452,7 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
 
         // one byte of the terms, between the header and the footer, so that only the checksum tells
         flipMiddleByte(perIndex.get(IndexComponentType.TERMS_DATA).file().toPath());
-        assertThatThrownBy(() -> verify(cfs, sstable)).hasRootCauseInstanceOf(CorruptIndexException.class);
+        assertThatThrownBy(() -> verify(cfs, sstable)).hasStackTraceContaining("Invalid SAI components of index " + LONG_TERMS_INDEX);
     }
 
     private void readsDseIndexAtTheDefaultVersion(DseVersion fixture) throws Throwable

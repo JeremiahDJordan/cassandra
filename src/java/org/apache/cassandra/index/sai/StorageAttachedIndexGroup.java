@@ -468,14 +468,14 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                     if (perIndexComponents.isComplete())
                         perIndexComponents.validateComponents(sstable, baseCfs.getTracker(), validateChecksum, true);
                     else if (throwOnIncomplete)
-                        throw new IllegalStateException(indexDescriptor.logMessage("Incomplete per-column index build for SSTable " + sstable.descriptor));
+                        throw new IllegalStateException(index.getIndexContext().logMessage("Incomplete per-column index build for SSTable " + sstable.descriptor));
                     else
                         complete = false;
                 }
             }
             else if (throwOnIncomplete)
             {
-                throw new IllegalStateException(indexDescriptor.logMessage("Incomplete per-SSTable index build" + sstable.descriptor));
+                throw new IllegalStateException(indexDescriptor.logMessage("Incomplete per-SSTable index build for SSTable " + sstable.descriptor));
             }
             else
             {

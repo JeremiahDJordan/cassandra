@@ -19,7 +19,6 @@
 package org.apache.cassandra.io.sstable.format;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.Collections;
@@ -140,7 +139,12 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
                 outputHandler.output("Error mutating repairedAt for SSTable %s, as part of markAndThrow", sstable.getFilename());
             }
         }
-        Exception e = new Exception(String.format("Invalid SSTable %s, please force %srepair", sstable.getFilename(), (mutateRepaired && options.mutateRepairStatus) ? "" : "a full "), cause);
+        throwInvalid(String.format("Invalid SSTable %s, please force %srepair", sstable.getFilename(), (mutateRepaired && options.mutateRepairStatus) ? "" : "a full "), cause);
+    }
+
+    private void throwInvalid(String message, Throwable cause)
+    {
+        Exception e = new Exception(message, cause);
         if (options.invokeDiskFailurePolicy)
             throw new CorruptSSTableException(e, sstable.getFilename());
         else
@@ -157,23 +161,31 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
 
         verifyBloomFilter();
 
+        boolean allRowsRead = verifyData();
+
         verifyStorageAttachedIndexes();
 
+        if (allRowsRead)
+            outputHandler.output("Verify of %s succeeded. All %d rows read successfully", sstable, goodRows);
+    }
+
+    private boolean verifyData()
+    {
         if (options.checkOwnsTokens && !isOffline && !(sstable.getPartitioner() instanceof LocalPartitioner))
         {
             if (verifyOwnedRanges() == 0)
-                return;
+                return false;
         }
 
         if (options.quick)
-            return;
+            return false;
 
         if (verifyDigest() && !options.extendedVerification)
-            return;
+            return false;
 
         verifySSTable();
 
-        outputHandler.output("Verify of %s succeeded. All %d rows read successfully", sstable, goodRows);
+        return true;
     }
 
     protected void verifyBloomFilter()
@@ -217,22 +229,13 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
                 logger.debug("SortedTableVerifier: No index manager for {}", sstable.getFilename());
             }
         }
-        catch (IllegalStateException e)
+        catch (IOException | RuntimeException e)
         {
-            // Convert IllegalStateException from incomplete indexes to CorruptSSTableException
             outputHandler.warn(e);
-            markAndThrow(new CorruptSSTableException(e, sstable.getFilename()));
-        }
-        catch (UncheckedIOException e)
-        {
-            // Convert UncheckedIOException from SAI validation to CorruptSSTableException
-            outputHandler.warn(e);
-            markAndThrow(new CorruptSSTableException(e.getCause(), sstable.getFilename()));
-        }
-        catch (Throwable t)
-        {
-            outputHandler.warn(t);
-            markAndThrow(t);
+            // A repair wouldn't write the index files again, so the repaired state stays. nodetool prints only the root
+            // cause, which has to be this message.
+            throwInvalid(String.format("The SAI index files of SSTable %s are damaged or missing: %s. If the SSTable is loaded and no index build is running, nodetool rebuild_index writes them again",
+                                       sstable.getFilename(), Throwables.getRootCause(e).getMessage()), null);
         }
     }
 
