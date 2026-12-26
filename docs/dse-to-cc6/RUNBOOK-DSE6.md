@@ -1278,13 +1278,14 @@ root, in bash, with DataStax 6.0 stopped and `dirs` every data directory of DSE:
      for t in local_metadata_log metadata_snapshots consensus_migration_state; do
        for d in "$dd"/system/$t-*/; do [ -d "$d" ] && rm -r -- "$d"; done
      done
-     for d in "$dd"/system_accord/journal-*/ "$dd"/system_accord/commands_for_key-*/ "$dd"/system_accord/; do
+     for d in "$dd"/system_accord/journal-*/ "$dd"/system_accord/commands_for_key-*/ \
+              "$dd"/system_accord/node_state-*/ "$dd"/system_accord/; do
        [ ! -d "$d" ] || rmdir -- "$d" || echo "STOP: $d is not empty"
      done
    done
    ```
 The block prints nothing when it succeeds. The three tables of `system` hold nothing before F5, and DSE 6.8 and 6.9
-start with them in place too. The two of `system_accord` exist only with `accord.enabled: true`, and are empty: never
+start with them in place too. The three of `system_accord` exist only with `accord.enabled: true`, and are empty: never
 delete them, or the keyspace's directory, with their content, or by a wildcard on the keyspace name. DSE allows a user
 keyspace of that name, whose data would be in the same directory; the preflight blocks on one (`RESERVED_KEYSPACE`). On
 `STOP`, start nothing and report.

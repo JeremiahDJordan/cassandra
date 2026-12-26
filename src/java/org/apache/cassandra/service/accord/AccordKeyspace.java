@@ -53,6 +53,7 @@ import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
@@ -68,6 +69,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.BytesType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
@@ -121,6 +123,7 @@ import static java.lang.String.format;
 import static java.util.Collections.emptyMap;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static org.apache.cassandra.config.AccordConfig.RangeIndexMode.journal_sai;
+import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.db.partitions.PartitionUpdate.singleRowUpdate;
 import static org.apache.cassandra.db.rows.BTreeRow.singleCellRow;
 import static org.apache.cassandra.schema.SchemaConstants.ACCORD_KEYSPACE_NAME;
@@ -132,9 +135,10 @@ public class AccordKeyspace
 
     public static final String JOURNAL = "journal";
     public static final String COMMANDS_FOR_KEY = "commands_for_key";
+    public static final String NODE_STATE = "node_state";
     public static final String JOURNAL_INDEX_NAME = "record";
 
-    public static final Set<String> TABLE_NAMES = ImmutableSet.of(COMMANDS_FOR_KEY, JOURNAL);
+    public static final Set<String> TABLE_NAMES = ImmutableSet.of(COMMANDS_FOR_KEY, JOURNAL, NODE_STATE);
 
     private static final ClusteringIndexFilter FULL_PARTITION = new ClusteringIndexNamesFilter(BTreeSet.of(new ClusteringComparator(), Clustering.EMPTY), false);
 
@@ -189,6 +193,15 @@ public class AccordKeyspace
         .bloomFilterFpChance(0.01)
         .build();
     }
+
+    private static final TableMetadata NodeState = parse(NODE_STATE,
+                                                         "accord state of the local node",
+                                                         "CREATE TABLE %s ("
+                                                         + "key text,"
+                                                         + "started boolean,"
+                                                         + "PRIMARY KEY(key))")
+                                                   .partitioner(new LocalPartitioner(UTF8Type.instance))
+                                                   .build();
 
     public static class CommandsForKeyAccessor
     {
@@ -523,10 +536,30 @@ public class AccordKeyspace
         return KeyspaceMetadata.create(ACCORD_KEYSPACE_NAME, KeyspaceParams.local(), tables(), Views.none(), Types.none(), UserFunctions.none());
     }
 
-    public static Tables TABLES = Tables.of(CommandsForKeys, Journal);
+    public static Tables TABLES = Tables.of(CommandsForKeys, Journal, NodeState);
     public static Tables tables()
     {
         return TABLES;
+    }
+
+    /**
+     * Records that Accord has started on this node. This isn't kept in the journal's directory, so that we notice if the journal is lost.
+     */
+    public static void setStarted()
+    {
+        if (hasStarted())
+            return;
+
+        // not through the commit log, which couldn't be replayed any more if Accord was disabled
+        PartitionUpdate.SimpleBuilder update = PartitionUpdate.simpleBuilder(NodeState, "local");
+        update.row().add("started", true);
+        new Mutation(update.build()).applyUnsafe();
+        flush(NodeState);
+    }
+
+    public static boolean hasStarted()
+    {
+        return !executeInternal(format("SELECT started FROM %s.%s WHERE key = 'local'", ACCORD_KEYSPACE_NAME, NODE_STATE)).isEmpty();
     }
 
     public static void truncateCommandsForKey()

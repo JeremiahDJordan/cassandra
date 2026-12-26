@@ -204,6 +204,15 @@ public class AccordJournal implements accord.api.Journal, RangeSearcher.Supplier
                     .max(Long::compare).orElse(0L);
     }
 
+    /**
+     * Whether some segments have been compacted into the table, which isn't stored with them, but the directory has none
+     */
+    public boolean hasLostSegments()
+    {
+        File directory = new File(getAccordJournalDirectory());
+        return maxTableDescriptor() > 0 && (!directory.exists() || Descriptor.list(directory).isEmpty());
+    }
+
     public long maxDescriptor()
     {
         return Math.max(segments.maxDescriptor(), maxTableDescriptor());
