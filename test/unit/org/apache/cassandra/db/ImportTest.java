@@ -60,6 +60,7 @@ import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.CacheService;
+import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeState;
@@ -717,6 +718,42 @@ public class ImportTest extends CQLTester
         }
         assertFalse(killer.wasKilled());
         assertEmpty(execute("SELECT * FROM %s"));
+    }
+
+    /**
+     * The data directories of tables and indexes can't be imported, but snapshots can.
+     */
+    @Test
+    public void testImportFromDataDirectory() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE INDEX ON %s (d) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (id, d) VALUES (0, 0)");
+        flush();
+        ColumnFamilyStore source = getCurrentColumnFamilyStore();
+        SSTableReader sstable = source.getLiveSSTables().iterator().next();
+        SSTableReader indexSSTable = source.indexManager.getAllIndexColumnFamilyStores().iterator().next().getLiveSSTables().iterator().next();
+        SnapshotManager.instance.takeSnapshot("import", source.getKeyspaceTableName());
+        Path temp = Files.createTempDirectory("importtest");
+        PathUtils.deleteRecursiveOnExit(temp);
+        Path link = temp.resolve("link");
+        Files.createSymbolicLink(link, sstable.descriptor.directory.toPath());
+
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        SSTableImporter importer = new SSTableImporter(getCurrentColumnFamilyStore());
+        String ownDirectory = getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables().toString();
+        for (String directory : new String[]{ sstable.descriptor.directory.toString(), link.toString(), indexSSTable.descriptor.directory.toString(), ownDirectory })
+        {
+            SSTableImporter.Options options = SSTableImporter.Options.options(directory).build();
+            assertThatThrownBy(() -> importer.importNewSSTables(options)).hasMessageContaining("it is the data directory of");
+        }
+        assertTrue(sstable.descriptor.fileFor(Components.DATA).exists());
+        assertTrue(indexSSTable.descriptor.fileFor(Components.DATA).exists());
+        assertEmpty(execute("SELECT * FROM %s"));
+
+        File snapshot = Directories.getSnapshotDirectory(sstable.descriptor, "import");
+        importer.importNewSSTables(SSTableImporter.Options.options(snapshot.toString()).copyData(true).build());
+        assertRows(execute("SELECT * FROM %s"), row(0, 0));
     }
 
     /**
