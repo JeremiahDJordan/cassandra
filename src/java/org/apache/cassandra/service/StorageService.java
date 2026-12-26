@@ -4548,13 +4548,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                 this.keyspace = keyspace;
                 try
                 {
-                    for (Map.Entry<Range<Token>, EndpointsForRange> entry : getRangeToAddressMap(keyspace).entrySet())
+                    for (EndpointsForRange replicas : replicasToLoad(keyspace))
                     {
-                        Range<Token> range = entry.getKey();
-                        EndpointsForRange replicas = entry.getValue();
                         Replicas.temporaryAssertFull(replicas);
                         for (InetAddressAndPort endpoint : replicas.endpoints())
-                            addRangeForEndpoint(range, endpoint);
+                            addRangeForEndpoint(replicas.range(), endpoint);
                     }
                 }
                 catch (Exception e)
@@ -4570,6 +4568,19 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         };
 
         return new SSTableLoader(dir, client, new OutputHandler.LogOutput()).stream();
+    }
+
+    /**
+     * @return the replicas for each range that need its rows, including those that are still taking it over
+     */
+    private Collection<EndpointsForRange> replicasToLoad(String keyspace)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        KeyspaceMetadata keyspaceMetadata = metadata.schema.getKeyspaces().getNullable(keyspace);
+        if (keyspaceMetadata == null || keyspaceMetadata.params.replication.isMeta())
+            return getRangeToAddressMap(keyspace).asMap().values();
+
+        return Lists.transform(metadata.placement(keyspaceMetadata.params.replication).writes.endpoints, VersionedEndpoints.ForRange::get);
     }
 
     public void rescheduleFailedDeletions()
