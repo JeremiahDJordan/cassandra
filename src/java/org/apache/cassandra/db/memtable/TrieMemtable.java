@@ -573,6 +573,7 @@ public class TrieMemtable extends AbstractShardedMemtable
             {
                 try
                 {
+                    indexer.start();
                     long onHeap = data.sizeOnHeap();
                     long offHeap = data.sizeOffHeap();
                     // Use the fast recursive put if we know the key is small enough to not cause a stack overflow.
@@ -593,6 +594,9 @@ public class TrieMemtable extends AbstractShardedMemtable
 
                     columnsCollector.update(update.columns());
                     statsCollector.update(update.stats());
+
+                    // The indexes write their entries on commit, when the update can be read
+                    indexer.commit();
                 }
             }
             finally
