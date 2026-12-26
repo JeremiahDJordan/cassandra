@@ -402,13 +402,16 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
                 }
             }
 
-            BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer);
-            updateMin(minTimestamp, update.stats().minTimestamp);
-            updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
-            liveDataSize.addAndGet(initialSize + updater.dataSize);
-            columnsCollector.update(update.columns());
-            statsCollector.update(update.stats());
-            currentOperations.addAndGet(update.operationCount());
+            long addedSize = initialSize;
+            // recorded once the update is applied, because the index can fail after that
+            BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer, applied -> {
+                updateMin(minTimestamp, update.stats().minTimestamp);
+                updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
+                liveDataSize.addAndGet(addedSize + applied.dataSize);
+                columnsCollector.update(update.columns());
+                statsCollector.update(update.stats());
+                currentOperations.addAndGet(update.operationCount());
+            });
             return updater.colUpdateTimeDelta;
         }
 
