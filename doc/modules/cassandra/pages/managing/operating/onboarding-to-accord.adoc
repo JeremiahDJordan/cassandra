@@ -66,6 +66,9 @@ table or alter `transactional++_++mode` and should not be set manually.
 It's possible to manually set `transactional++_++migration++_++from` to
 force the completion of migration without actually running the necessary
 migration steps.
+This isn't safe while the table is used. Reads can miss acknowledged
+writes, as nothing waits for the earlier writes of the other system any
+more.
 
 `transactional++_++migration++_++from` can be set to `none`, `off`,
 `full`, and `mixed++_++reads`. `off`, `full`, and `mixed++_++reads`
