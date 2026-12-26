@@ -53,6 +53,7 @@ import accord.local.CommandStore;
 import accord.local.CommandSummaries;
 import accord.local.CommandSummaries.Summary;
 import accord.local.ExecutionContext;
+import accord.local.FindKeys;
 import accord.local.LoadKeys;
 import accord.local.SafeCommandStore;
 import accord.local.SafeState;
@@ -576,6 +577,11 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         return true;
     }
 
+    private boolean hasScannedRangesFor(FindKeys findKeys)
+    {
+        return commandsForRanges() != null && context.findKeys().compareTo(findKeys) >= 0;
+    }
+
     // to be invoked only by the CommandStore owning thread, to take references to objects already in use by the current execution
     private void preSetup(SafeTask<?> parent)
     {
@@ -593,13 +599,14 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             // IMPORTANT NOTE: isKeySubset does not mean we have all references the child task will adopt:
             //   a range transaction might not have adopted a ref to a key we will update because that key is currently empty
             boolean isKeySubset = parent.isIncremental() ? parent.nonSync().active.containsAll(keysOrRanges) : parentKeysOrRanges.containsAll(keysOrRanges);
-            if (isKeySubset)
+            boolean needsCfr = keysOrRanges.domain() == Key ? context.findKeys() == SUPERSEDING : context.findKeys() != DECLARED;
+            if (isKeySubset && (!needsCfr || parent.hasScannedRangesFor(context.findKeys())))
             {
                 setInheritedRangeScan();
-                boolean needsCfr = keysOrRanges.domain() == Key ? context.findKeys() == SUPERSEDING : context.findKeys() != DECLARED;
                 if (needsCfr && inheritLoadedKeys)
                     ranges = parent.ranges;
             }
+            else Invariants.require(!needsCfr || !isAtomic(), "ATOMIC tasks can only use a range scan of their parent, as they take their position in the cache queues before their own would end");
 
             if (loadKeys != SYNC)
                 initNonSync(loadKeys);
