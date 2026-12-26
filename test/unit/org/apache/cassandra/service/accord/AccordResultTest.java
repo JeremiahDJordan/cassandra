@@ -24,17 +24,26 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
+import accord.coordinate.Truncated;
 import accord.primitives.Keys;
+import accord.primitives.TxnId;
 import accord.topology.TopologyMismatch;
 import accord.utils.async.AsyncResults;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.accord.api.PartitionKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 /**
  * @author LLM
@@ -85,6 +94,35 @@ public class AccordResultTest
         catch (InvalidRequestException expected)
         {
         }
+    }
+
+    @Test
+    public void failureWithoutCauseForTheClientIsLogged()
+    {
+        PartitionKey key = new PartitionKey(TableId.generate(), DatabaseDescriptor.getPartitioner().decorateKey(ByteBufferUtil.bytes(1)));
+        TxnId txnId = TxnId.fromValues(1, 1, 0, 1);
+        Truncated failure = new Truncated(txnId, null);
+        AccordResult<Object> result = new AccordResult<>(txnId, Keys.of(key), new NoopBookkeeping(), 0, Long.MAX_VALUE, true, null);
+
+        Logger logger = (Logger) LoggerFactory.getLogger(AccordResult.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try
+        {
+            Assert.assertTrue(result.tryFailure(failure));
+        }
+        finally
+        {
+            logger.detachAppender(appender);
+        }
+
+        Assert.assertTrue(result.cause() instanceof ReadFailureException);
+        Assert.assertEquals(1, appender.list.size());
+        ILoggingEvent event = appender.list.get(0);
+        Assert.assertEquals(Level.WARN, event.getLevel());
+        Assert.assertTrue(event.getFormattedMessage(), event.getFormattedMessage().contains(txnId.toString()));
+        Assert.assertEquals(Truncated.class.getName(), event.getThrowableProxy().getClassName());
     }
 
     private static final class NoopBookkeeping extends RequestBookkeeping
