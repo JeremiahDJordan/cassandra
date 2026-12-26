@@ -28,6 +28,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.InternodeOutboundMetrics;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.StorageService;
@@ -86,6 +87,8 @@ public class OutboundConnectionRateLimiterDTest extends TestBaseImpl
             cluster.get(2).shutdown().get(30, TimeUnit.SECONDS);
             cluster.get(2).startup();
 
+            // the restarted node keeps its first connection, so close it to have all types reconnect within a second
+            cluster.get(2).runOnInstance(() -> MessagingService.instance().interruptOutbound(InetAddressAndPort.getByNameUnchecked("127.0.0.1")));
             cluster.coordinator(2).execute("INSERT INTO ks.tbl (k, v) VALUES (?, ?)", ConsistencyLevel.ALL, 2, "after_restart");
             String largePayload = new String(new char[70000]);
             cluster.coordinator(2).execute("INSERT INTO ks.tbl (k, v) VALUES (?, ?)", ConsistencyLevel.ALL, 3, largePayload);
